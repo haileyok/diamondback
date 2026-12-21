@@ -1,0 +1,406 @@
+//! A body that is too long for memory. It goes into a file, and whoever needs a part of it reads that. The file has no name, so nothing is left of it when the
+//! job ends or the process does, however that comes about.
+//!
+//! There are few places for such files (`Arrivals`), and whoever sends one can take hours over it. So a place can be lost: to the same account with a newer password,
+//! and if all are taken, to anybody, if the file comes more slowly than others can be asked to wait for.
+
+use crate::clock::{MINUTE, SECOND};
+use crate::files::Files;
+use http::Incoming;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::net::IpAddr;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct Arrived {
+    file: File,
+    length: u64,
+}
+
+/// Why there is no such file.
+pub enum Unarrived {
+    /// Whoever sent it has gone, or was too slow.
+    Cut,
+    TooLong,
+    /// The disk has no room for it.
+    Full,
+    /// The account has another password now, or the app that sends it has no access any more.
+    Revoked,
+    /// Its place went to somebody else.
+    Slow,
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Unarrived {
+    fn from(error: io::Error) -> Unarrived {
+        if error.kind() == ErrorKind::StorageFull { Unarrived::Full } else { Unarrived::Failed(error) }
+    }
+}
+
+/// So much is written before anybody looks again how much of the disk is free.
+const STEP: u64 = 32 << 20;
+/// How long whoever receives it waits for the next piece before it looks whether it still has its place.
+pub const LOOK: u64 = 2 * SECOND;
+
+impl Arrived {
+    /// Reads the body to its end, which may take as long as whoever sends it likes. `length` is what its head says. `each` is asked after each piece, and whenever none has come for a
+    /// while, with how much is there. An error of it ends this.
+    pub fn receive<F: FnMut(u64) -> Result<(), Unarrived>>(files: &Files, body: Incoming, length: Option<u64>, most: u64, each: F) -> Result<Arrived, Unarrived> {
+        let (mut body, mut each) = (body, each);
+        let mut file = files.nameless()?;
+        let (mut length_now, mut has_room_until) = (0, STEP);
+        if !files.has_room(length.unwrap_or(0).min(most)) {
+            return Err(Unarrived::Full);
+        }
+        loop {
+            let piece = match body.read_within(Duration::from_millis(LOOK)) {
+                Ok(Some(piece)) => piece,
+                Ok(None) => return Ok(Arrived { file, length: length_now }),
+                Err(error) if error.kind() == ErrorKind::TimedOut => {
+                    each(length_now)?;
+                    continue;
+                }
+                Err(_) => return Err(Unarrived::Cut),
+            };
+            length_now += piece.len() as u64;
+            if length_now > most {
+                return Err(Unarrived::TooLong);
+            }
+            // Others write too.
+            if length_now > has_room_until {
+                if !files.has_room(STEP) {
+                    return Err(Unarrived::Full);
+                }
+                has_room_until = length_now + STEP;
+            }
+            file.write_all(&piece)?;
+            each(length_now)?;
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.length
+    }
+
+    /// Fills the buffer with what is there from `at` on.
+    pub fn read(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.file.read_exact_at(buffer, at)
+    }
+}
+
+/// How many such files there may be at once, of up to 900 MB, and how many from one client. Those for which there is no memory yet wait here too.
+pub const PLACES: usize = 8;
+const PLACES_EACH: usize = 2;
+/// What comes more slowly than this loses its place if all are taken and somebody else wants one: 256 KiB in a second. On a line that sends 2 Mbit/s the longest file that Cloudflare's
+/// tunnel takes, 100 MB or some 300,000 records, comes in six and a half minutes, and one of a million records in 21.
+const FLOOR: u64 = 256 * 1024;
+/// That goes by the last minute, and nobody is judged before they had half of one.
+const JUDGED: u64 = MINUTE;
+const BEGINS: u64 = 30 * SECOND;
+/// Whoever has given a place up lately, or lost it, is judged sooner. Or they could begin anew every half minute, and keep all others out with nothing sent.
+const BEGINS_AGAIN: u64 = 5 * SECOND;
+const LATELY: u64 = 60 * MINUTE;
+/// How many of those are known. Each has cost its account one of the few imports of an hour.
+const MOST_KNOWN: usize = 4096;
+/// How often somebody notes how much has come.
+const MARK: u64 = 5 * SECOND;
+
+/// The places for bodies that come into files, each from the first byte to the end of its import.
+#[derive(Clone)]
+pub struct Arrivals(Arc<Mutex<Places>>);
+
+struct Places {
+    all: Vec<Taken>,
+    next: u64,
+    /// Whose files didn't come to their end in the last hour, and when that was, the oldest first
+    left: VecDeque<Left>,
+}
+
+struct Left {
+    at: u64,
+    client: IpAddr,
+    account: u32,
+    epoch: u64,
+}
+
+impl Places {
+    /// These aren't among them any more.
+    fn remove<F: Fn(&Taken) -> bool>(&mut self, which: F, now: u64) {
+        let (gone, stay): (Vec<Taken>, Vec<Taken>) = std::mem::take(&mut self.all).into_iter().partition(which);
+        self.all = stay;
+        for taken in gone {
+            if taken.pace.is_some() {
+                self.left.push_back(Left { at: now, client: taken.client, account: taken.account, epoch: taken.epoch });
+            }
+        }
+        while self.left.len() > MOST_KNOWN || self.left.front().is_some_and(|left| left.at + LATELY <= now) {
+            self.left.pop_front();
+        }
+    }
+}
+
+struct Taken {
+    number: u64,
+    client: IpAddr,
+    account: u32,
+    epoch: u64,
+    /// `None`: all of it is here.
+    pace: Option<Pace>,
+}
+
+/// How fast a body comes.
+struct Pace {
+    /// From when on it can be judged.
+    judged: u64,
+    /// When somebody last looked
+    seen: u64,
+    length: u64,
+    /// How much was there at some moments of the last minute, and at the last one before that
+    marks: VecDeque<(u64, u64)>,
+}
+
+impl Pace {
+    fn note(&mut self, length: u64, now: u64) {
+        self.length = length;
+        self.seen = now;
+        if self.marks.back().is_none_or(|mark| now >= mark.0 + MARK) {
+            self.marks.push_back((now, length));
+        }
+        while self.marks.get(1).is_some_and(|mark| mark.0 + JUDGED <= now) {
+            self.marks.pop_front();
+        }
+    }
+
+    /// Bytes in a second. `None`: nobody can say yet.
+    fn speed(&self, now: u64) -> Option<u64> {
+        if now < self.judged {
+            return None;
+        }
+        let since = self.marks.iter().rev().find(|mark| mark.0 + JUDGED <= now).or(self.marks.front())?;
+        Some((self.length - since.1) * SECOND / now.saturating_sub(since.0).max(1))
+    }
+}
+
+/// A place among them. Dropping it gives it back.
+pub struct Arriving {
+    places: Arrivals,
+    number: u64,
+    pub account: u32,
+    pub epoch: u64,
+}
+
+impl Arrivals {
+    pub fn new() -> Arrivals {
+        Arrivals(Arc::new(Mutex::new(Places { all: Vec::new(), next: 0, left: VecDeque::new() })))
+    }
+
+    /// For the import of an account that has this `epoch`. An account has one at most: one that it got with an older password is lost. `None`: there is none for this client.
+    pub fn take(&self, client: IpAddr, account: u32, epoch: u64, now: u64) -> Option<Arriving> {
+        let mut places = self.0.lock().unwrap();
+        places.remove(|taken| taken.account == account && taken.epoch < epoch, now);
+        let has_one = places.all.iter().any(|taken| taken.account == account);
+        if has_one || places.all.iter().filter(|taken| taken.client == client).count() >= PLACES_EACH {
+            return None;
+        }
+        if places.all.len() >= PLACES {
+            let speeds = places.all.iter().filter_map(|taken| Some((taken.pace.as_ref()?.speed(now)?, taken.number)));
+            let (_, slowest) = speeds.filter(|one| one.0 < FLOOR).min()?;
+            places.remove(|taken| taken.number == slowest, now);
+        }
+        let number = places.next;
+        places.next += 1;
+        let has_left = places.left.iter().any(|left| left.client == client || left.account == account && left.epoch == epoch);
+        let judged = now + if has_left { BEGINS_AGAIN } else { BEGINS };
+        let pace = Pace { judged, seen: now, length: 0, marks: VecDeque::from([(now, 0)]) };
+        places.all.push(Taken { number, client, account, epoch, pace: Some(pace) });
+        Some(Arriving { places: self.clone(), number, account, epoch })
+    }
+
+    /// How many are taken.
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().all.len()
+    }
+}
+
+impl Arriving {
+    /// So much has come. `false`: somebody else has the place.
+    pub fn goes_on(&self, length: u64, now: u64) -> bool {
+        let mut places = self.places.0.lock().unwrap();
+        let Some(taken) = places.all.iter_mut().find(|taken| taken.number == self.number) else { return false };
+        if let Some(pace) = &mut taken.pace {
+            pace.note(length, now);
+        }
+        true
+    }
+
+    /// All of it has come, so it can't be too slow any more.
+    pub fn has_come(&self) {
+        let mut places = self.places.0.lock().unwrap();
+        places.all.iter_mut().filter(|taken| taken.number == self.number).for_each(|taken: &mut Taken| taken.pace = None);
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let mut places = self.places.0.lock().unwrap();
+        let seen = places.all.iter().find(|taken| taken.number == self.number).and_then(|taken| Some(taken.pace.as_ref()?.seen)).unwrap_or(0);
+        places.remove(|taken| taken.number == self.number, seen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(number: usize) -> IpAddr {
+        IpAddr::from([192, 0, 2, number as u8])
+    }
+
+    /// All places, for accounts 0 to 7 of as many clients, from the time 1000 on.
+    fn full(arrivals: &Arrivals) -> Vec<Arriving> {
+        (0..PLACES).map(|i| arrivals.take(client(i), i as u32, 0, 1000).unwrap()).collect()
+    }
+
+    /// Each gets so many bytes in a second, for as long as that takes.
+    fn send(all: &[Arriving], from: u64, seconds: u64, speeds: &[u64]) {
+        for second in 0..=seconds {
+            for (one, speed) in all.iter().zip(speeds) {
+                one.goes_on(speed * second, from + second * SECOND);
+            }
+        }
+    }
+
+    #[test]
+    fn how_many_there_are() {
+        let arrivals = Arrivals::new();
+        let one = arrivals.take(client(1), 1, 0, 1000).unwrap();
+        assert!(arrivals.take(client(2), 1, 0, 1000).is_none(), "an account has one");
+        let two = arrivals.take(client(1), 2, 0, 1000);
+        assert!(two.is_some() && arrivals.take(client(1), 3, 0, 1000).is_none(), "a client has two");
+        drop(one);
+        assert!(arrivals.take(client(1), 3, 0, 1000).is_some());
+        drop(two);
+        assert_eq!(arrivals.count(), 0);
+        let all = full(&arrivals);
+        assert!(arrivals.take(client(9), 9, 0, 1000).is_none());
+        drop(all);
+        assert_eq!(arrivals.count(), 0);
+    }
+
+    #[test]
+    fn a_new_password_takes_the_place_of_the_old_one() {
+        let arrivals = Arrivals::new();
+        let all = full(&arrivals);
+        // Fast or not, and also if all of it has come
+        send(&all, 1000, 40, &[FLOOR * 10; PLACES]);
+        all[1].has_come();
+        for account in [0, 1] {
+            let next = arrivals.take(client(9), account, 7, 42_000).unwrap();
+            assert!(!all[account as usize].goes_on(1, 42_000) && next.goes_on(1, 42_000));
+            assert!(arrivals.take(client(8), account, 7, 42_000).is_none());
+            assert_eq!(arrivals.count(), PLACES);
+            // Then it is free for others.
+            drop(next);
+            assert_eq!(arrivals.count(), PLACES - 1);
+            assert!(arrivals.take(client(8), account, 7, 42_000).is_some());
+            assert_eq!(arrivals.count(), PLACES - 1);
+            std::mem::forget(arrivals.take(client(10 + account as usize), 100 + account, 0, 42_000).unwrap());
+        }
+        // Whoever has lost one gives nobody else's back.
+        drop(all);
+        assert_eq!(arrivals.count(), 2);
+    }
+
+    #[test]
+    fn the_slowest_goes_if_others_wait() {
+        let arrivals = Arrivals::new();
+        let all = full(&arrivals);
+        let mut speeds = [FLOOR; PLACES];
+        (speeds[2], speeds[5], speeds[6]) = (FLOOR - 1, FLOOR / 100, 0);
+        send(&all, 1000, 29, &speeds);
+        assert!(arrivals.take(client(9), 9, 0, 30_000).is_none(), "nobody is judged so early");
+        send(&all, 1000, 30, &speeds);
+        // As long as nobody waits, each goes on.
+        assert!(all.iter().zip(speeds).all(|(one, speed)| one.goes_on(speed * 30, 31_000)));
+        let mut later = Vec::new();
+        for (number, gone) in [(9, 6), (10, 5), (11, 2)] {
+            later.push(arrivals.take(client(number), number as u32, 0, 31_000).unwrap());
+            assert!(!all[gone].goes_on(1 << 40, 31_000));
+            assert_eq!(arrivals.count(), PLACES);
+        }
+        assert!(arrivals.take(client(12), 12, 0, 31_000).is_none(), "no other is too slow");
+        assert_eq!([0, 1, 3, 4, 7].map(|at| all[at].goes_on(FLOOR * 30, 31_000)), [true; 5]);
+    }
+
+    /// Whoever sends nothing and begins anew just before they would be judged holds a place for a moment only.
+    #[test]
+    fn whoever_begins_anew_is_judged_sooner() {
+        let arrivals = Arrivals::new();
+        let all = full(&arrivals);
+        let now = 1000 + BEGINS - SECOND;
+        send(&all, 1000, 29, &[0; PLACES]);
+        assert!(arrivals.take(client(9), 9, 0, now).is_none());
+        // The first comes from the same address, the second for the same account, and the third for that account after a new password. The others' came to their end.
+        let mut all = all.into_iter();
+        let mut gone = || all.next().unwrap();
+        drop((gone(), gone(), gone()));
+        for one in all.by_ref() {
+            one.has_come();
+        }
+        let again: Vec<_> = [(0, 20, 0), (21, 1, 0), (22, 2, 1)].into_iter().map(|(number, account, epoch)| arrivals.take(client(number), account, epoch, now).unwrap()).collect();
+        let others: Vec<_> = (3..PLACES).map(|i| arrivals.take(client(i), i as u32, 0, now).unwrap()).collect();
+        assert!(arrivals.take(client(9), 9, 0, now + BEGINS_AGAIN - 1).is_none(), "nobody is judged at once");
+        let next = arrivals.take(client(9), 9, 0, now + BEGINS_AGAIN);
+        let last = arrivals.take(client(10), 10, 0, now + BEGINS_AGAIN);
+        assert!(next.is_some() && last.is_some() && arrivals.take(client(11), 11, 0, now + BEGINS_AGAIN).is_none());
+        assert_eq!([0, 1, 2].map(|at| again[at].goes_on(0, now + BEGINS_AGAIN)), [false, false, true]);
+        assert!(others.iter().all(|one| one.goes_on(0, now + BEGINS_AGAIN)));
+        // That is known for an hour, also of those who have lost one, and not of more than so many.
+        drop((next, last, again, others));
+        let known = |now: u64| {
+            let one = arrivals.take(client(0), 20, 0, now).unwrap();
+            let judged = arrivals.0.lock().unwrap().all[0].pace.as_ref().unwrap().judged;
+            one.has_come();
+            judged == now + BEGINS_AGAIN
+        };
+        assert!(known(now + BEGINS_AGAIN + LATELY - 1));
+        drop(arrivals.take(client(30), 30, 0, now + BEGINS_AGAIN + LATELY));
+        assert!(!known(now + BEGINS_AGAIN + LATELY));
+        for i in 0..MOST_KNOWN + 10 {
+            drop(arrivals.take(client(31), i as u32, 0, now + 2 * LATELY));
+        }
+        assert_eq!(arrivals.0.lock().unwrap().left.len(), MOST_KNOWN);
+    }
+
+    #[test]
+    fn the_last_minute_counts() {
+        let arrivals = Arrivals::new();
+        let all = full(&arrivals);
+        let end = 1000 + 100 * SECOND;
+        // One stops after it was fast for long, one was slow for long, and one waits with all that it has sent.
+        for second in 0..=100u64 {
+            for (at, one) in all.iter().enumerate() {
+                let length = match at {
+                    0 => FLOOR * 100 * second.min(40),
+                    1 => FLOOR * second.saturating_sub(39) * 2,
+                    2 => 1,
+                    _ => FLOOR * second,
+                };
+                one.goes_on(length, 1000 + second * SECOND);
+            }
+        }
+        all[2].has_come();
+        assert!(all[0].places.0.lock().unwrap().all.iter().all(|taken| taken.pace.as_ref().is_none_or(|pace: &Pace| pace.marks.len() <= 14)));
+        let next = arrivals.take(client(9), 9, 0, end).unwrap();
+        assert!(!all[0].goes_on(1 << 40, end) && (1..PLACES).all(|at| all[at].goes_on(1 << 40, end)));
+        assert!(arrivals.take(client(10), 10, 0, end).is_none());
+        drop(next);
+        // Nothing has to come for somebody to be too slow.
+        let last = arrivals.take(client(9), 9, 0, end).unwrap();
+        let next = arrivals.take(client(10), 10, 0, end + BEGINS);
+        assert!(next.is_some() && !last.goes_on(1, end + BEGINS));
+    }
+}

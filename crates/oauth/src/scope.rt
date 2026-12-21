@@ -1,0 +1,192 @@
+//! What an app may be allowed to do (atproto.com/specs/permission), in the syntax of the reference's `oauth-scopes`.
+
+use crate::form::{Escapes, fields, unescape};
+use syntax::{is_did, is_nsid};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    /// It wants to know who somebody is. Every app has to ask for this one.
+    Atproto,
+    /// `transition:email`, `:generic` and `:chat.bsky`, from before there were finer ones.
+    Email,
+    Generic,
+    Chat,
+    /// `*` among the collections is all of them.
+    Repo { collections: Vec<String>, creates: bool, updates: bool, deletes: bool },
+    /// Types such as `image/*`, in lower case.
+    Blob { types: Vec<String> },
+    /// Requests that go on to a service, or to any if that is `*`. Either this or the methods may be `*`, and not both.
+    Rpc { methods: Vec<String>, service: String },
+    Account { part: Part, manages: bool },
+    /// The handle, or `*`: all of the identity, with which an app can take the account away for good.
+    Identity { is_all: bool },
+    /// The permissions that a lexicon lists.
+    Include { set: String, service: Option<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Email,
+    Repo,
+    Status,
+}
+
+/// `name:first?key=value&key=value`. The first stands for one of the keys, which depends on the name.
+struct Parts {
+    first: Option<String>,
+    named: Vec<(String, String)>,
+}
+
+impl Parts {
+    /// All values of the key that the first stands for. `None` if it is there both ways, or if there are none.
+    fn first(&self, key: &str) -> Option<Vec<String>> {
+        let mut values = self.all(key);
+        if let Some(first) = &self.first {
+            if !values.is_empty() {
+                return None;
+            }
+            values.push(first.clone());
+        }
+        if values.is_empty() { None } else { Some(values) }
+    }
+
+    fn all(&self, key: &str) -> Vec<String> {
+        self.named.iter().filter(|pair| pair.0 == key).map(|pair| pair.1.clone()).collect()
+    }
+
+    fn has_only(&self, keys: &[&str]) -> bool {
+        self.named.iter().all(|pair| keys.contains(&pair.0.as_str()))
+    }
+}
+
+fn only(mut values: Vec<String>) -> Option<String> {
+    if values.len() == 1 { values.pop() } else { None }
+}
+
+impl Scope {
+    /// How many collections, types or methods it names. One that names none counts as one.
+    pub fn names(&self) -> usize {
+        match self {
+            Scope::Repo { collections: names, .. } | Scope::Blob { types: names } | Scope::Rpc { methods: names, .. } => names.len(),
+            _ => 1,
+        }
+    }
+
+    /// `None` if we don't know it. Whoever gives out tokens may leave out what it doesn't know, and says so.
+    pub fn read(text: &str) -> Option<Scope> {
+        match text {
+            "atproto" => return Some(Scope::Atproto),
+            "transition:email" => return Some(Scope::Email),
+            "transition:generic" => return Some(Scope::Generic),
+            "transition:chat.bsky" => return Some(Scope::Chat),
+            _ => {}
+        }
+        let (before, query) = text.split_once('?').unwrap_or((text, ""));
+        let (name, first) = match before.split_once(':') {
+            Some((name, first)) => (name, Some(unescape(first.as_bytes(), Escapes::Strict)?)),
+            None => (before, None),
+        };
+        let parts = Parts { first, named: fields(query.as_bytes())? };
+        match name {
+            "repo" => read_repo(&parts),
+            "blob" => read_blob(&parts),
+            "rpc" => read_rpc(&parts),
+            "account" => read_account(&parts),
+            "identity" => read_identity(&parts),
+            "include" => read_include(&parts),
+            _ => None,
+        }
+    }
+}
+
+fn read_repo(parts: &Parts) -> Option<Scope> {
+    let collections = parts.first("collection")?;
+    let actions = parts.all("action");
+    if !parts.has_only(&["collection", "action"]) || !collections.iter().all(|name| is_name_or_all(name)) {
+        return None;
+    }
+    if !actions.iter().all(|action| ["create", "update", "delete"].contains(&action.as_str())) {
+        return None;
+    }
+    let has = |action: &str| actions.is_empty() || actions.iter().any(|one| one == action);
+    Some(Scope::Repo { collections, creates: has("create"), updates: has("update"), deletes: has("delete") })
+}
+
+fn read_blob(parts: &Parts) -> Option<Scope> {
+    let types = parts.first("accept")?;
+    if !parts.has_only(&["accept"]) || !types.iter().all(|one| is_accept(one)) {
+        return None;
+    }
+    Some(Scope::Blob { types: types.iter().map(|one| one.to_ascii_lowercase()).collect() })
+}
+
+fn read_rpc(parts: &Parts) -> Option<Scope> {
+    let methods = parts.first("lxm")?;
+    let service = only(parts.all("aud"))?;
+    if !parts.has_only(&["lxm", "aud"]) || !methods.iter().all(|name| is_name_or_all(name)) {
+        return None;
+    }
+    // Every method of every service would be every request that the account can make.
+    let is_all = service == "*" && methods.iter().any(|name| name == "*");
+    if is_all || (service != "*" && !is_service(&service)) { None } else { Some(Scope::Rpc { methods, service }) }
+}
+
+fn read_account(parts: &Parts) -> Option<Scope> {
+    let part = match only(parts.first("attr")?)?.as_str() {
+        "email" => Part::Email,
+        "repo" => Part::Repo,
+        "status" => Part::Status,
+        _ => return None,
+    };
+    let actions = parts.all("action");
+    if !parts.has_only(&["attr", "action"]) || !actions.iter().all(|action| action == "read" || action == "manage") {
+        return None;
+    }
+    Some(Scope::Account { part, manages: actions.iter().any(|action| action == "manage") })
+}
+
+fn read_identity(parts: &Parts) -> Option<Scope> {
+    if !parts.has_only(&["attr"]) {
+        return None;
+    }
+    match only(parts.first("attr")?)?.as_str() {
+        "handle" => Some(Scope::Identity { is_all: false }),
+        "*" => Some(Scope::Identity { is_all: true }),
+        _ => None,
+    }
+}
+
+fn read_include(parts: &Parts) -> Option<Scope> {
+    let set = only(parts.first("nsid")?)?;
+    let mut services = parts.all("aud");
+    let is_right = parts.has_only(&["nsid", "aud"]) && is_nsid(set.as_bytes()) && services.len() < 2 && services.iter().all(|one| is_service(one));
+    if is_right { Some(Scope::Include { set, service: services.pop() }) } else { None }
+}
+
+fn is_name_or_all(name: &str) -> bool {
+    name == "*" || is_nsid(name.as_bytes())
+}
+
+/// `image/png`, `image/*` or `*/*`.
+fn is_accept(text: &str) -> bool {
+    let Some((kind, rest)) = text.split_once('/') else { return false };
+    let is_plain = |part: &str| !part.is_empty() && !part.contains(['/', ' ', '*']);
+    text == "*/*" || is_plain(kind) && (rest == "*" || is_plain(rest))
+}
+
+/// A DID of one of the two kinds that atproto has.
+pub fn is_atproto_did(text: &str) -> bool {
+    let is_right = match (text.strip_prefix("did:plc:"), text.strip_prefix("did:web:")) {
+        (Some(id), _) => id.len() == 24 && id.bytes().all(|byte| b"abcdefghijklmnopqrstuvwxyz234567".contains(&byte)),
+        // A path would have another colon, and a port an escape in front. Only a server under development has a port.
+        (_, Some(host)) => !host.contains(':') && (!host.contains('%') || host.starts_with("localhost%3A")),
+        _ => false,
+    };
+    is_right && is_did(text.as_bytes())
+}
+
+/// A DID and the name of one of its services: `did:web:api.example.com#appview`.
+fn is_service(text: &str) -> bool {
+    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?%".contains(&byte);
+    text.split_once('#').is_some_and(|(did, name)| is_atproto_did(did) && !name.is_empty() && name.bytes().all(is_part))
+}

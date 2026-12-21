@@ -1,0 +1,257 @@
+-- Whoever followed a repository from its first commit on has its exact records: `HistoryIsUnderstood`, by one commit after another.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cbor.specs.Data use Cid, IsText
+from Rattle.core.specs.Traits.Cmp use Less, text_cmp, text_eq
+from Rattle.curve.specs.Keys use Public, Secret, public_of
+from Rattle.mst.specs.Blocks use Block, Has, blocks, root
+from Rattle.mst.specs.Covering use Op
+from Rattle.mst.specs.Keys use Key
+from Rattle.mst.specs.Lemmas.Known use in_first, in_second
+from Rattle.mst.specs.Lemmas.Relay use decide_list
+from Rattle.mst.specs.Records use AreRecords, Records, find
+from Rattle.mst.specs.Tree use tree
+from Rattle.repo.specs.Batch use Did, Head, IsBefore
+from Rattle.repo.specs.Event use IsWritten
+from Rattle.repo.specs.History use
+    AreAllApart, ArePicked, Follows, Heard, HistoryIsUnderstood, IsHistory, IsKept, IsPicked, Rise, SignaturesPass, Step, all_sent,
+    all_writes, head_after, ours
+from Rattle.repo.specs.Lemmas.Batch.Keys use is_equal_itself, isnt_equal
+from Rattle.repo.specs.Lemmas.Batch.Left use cid_left, found_is_left
+use Rattle.repo.specs.Lemmas.Listener as listener
+from Rattle.repo.specs.Lemmas.Writes use all_performed, decide_has, has_without, ops_are_the_difference, without_has
+from Rattle.repo.specs.Listener use AreApart, Checks, after, started
+from Rattle.repo.specs.Writes use Write, key_of, keys_of, left_at, ops, perform, perform_all, written_by
+from Rattle.syntax.specs.Lemmas.Clock use comes_after
+from Rattle.syntax.specs.Tid use text
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Writes after writes
+
+performed_after : (writes others : List Write) (old now new : Records)
+    → perform_all writes old ≡ some now → perform_all others now ≡ some new → perform_all (writes ++ others) old ≡ some new
+performed_after [] others old now new are are' = subst (λ now. perform_all others now ≡ some new) (sym (cc only are)) are'
+performed_after (write ∷ writes) others old now new are are' =
+    by (perform write old) (λ after are. performed_after writes others after now new are are') are
+  where
+    by : (after : Option Records)
+        → ((after : Records) → perform_all writes after ≡ some now → perform_all (writes ++ others) after ≡ some new)
+        → elim after [ none ↦ none | some after ↦ perform_all writes after ] ≡ some now
+        → elim after [ none ↦ none | some after ↦ perform_all (writes ++ others) after ] ≡ some new
+    by none inner are = absurd (cc only are)
+    by (some after) inner are = inner after are
+
+left_after : (key : Key) (left : Option Block) (writes others : List Write)
+    → left_at key left (writes ++ others) ≡ left_at key (left_at key left writes) others
+left_after key left [] others = refl
+left_after key left (write ∷ writes) others = left_after key (cond (text_eq key (key_of write)) (written_by write) left) writes others
+
+-- What was left at a key before is forgotten if there is a write to it, and stays if there is none.
+is_forgotten : (key : Key) (writes : List Write) (left other : Option Block) → Has (keys_of writes) key
+    → left_at key left writes ≡ left_at key other writes
+is_forgotten key [] left other has = absurd has
+is_forgotten key (write ∷ writes) left other has =
+    by (decide_list key (key_of write)) (λ has. is_forgotten key writes _ _ has) has
+  where
+    by : (key ≡ key_of write) ⊎ (key ≢ key_of write)
+        → (Has (keys_of writes) key → left_at key (cond (text_eq key (key_of write)) (written_by write) left) writes
+            ≡ left_at key (cond (text_eq key (key_of write)) (written_by write) other) writes)
+        → Has (keys_of (write ∷ writes)) key
+        → left_at key (cond (text_eq key (key_of write)) (written_by write) left) writes
+          ≡ left_at key (cond (text_eq key (key_of write)) (written_by write) other) writes
+    by (inl same) _ _ =
+        let is = ap (text_eq key) (sym same) ∙ is_equal_itself key in
+        ap (λ is. left_at key (cond is (written_by write) left) writes) is
+        ∙ sym (ap (λ is. left_at key (cond is (written_by write) other) writes) is)
+    by (inr apart) _ (inl same) = absurd (apart same)
+    by (inr apart) inner (inr has) = inner (without_has (key_of write) key (keys_of writes) has).0
+
+stays : (key : Key) (writes : List Write) (left : Option Block) → ¬ (Has (keys_of writes) key) → left_at key left writes ≡ left
+stays key [] left hasnt = refl
+stays key (write ∷ writes) left hasnt =
+    let apart : key ≢ key_of write = λ same. hasnt (inl same) in
+    ap (λ is. left_at key (cond is (written_by write) left) writes) (isnt_equal key (key_of write) apart)
+    ∙ stays key writes left λ has. hasnt (inr (has_without (key_of write) key (keys_of writes) has apart))
+
+pub is_later : (last : Head) (rev : List ℕ) → IsPicked (some last) rev → text_cmp last.rev rev ≡ Less
+is_later last rev (before, now, next, last_is, small, is_next, rev_is) =
+    ap (λ last. text_cmp last rev) last_is ∙ ap (text_cmp (text before)) rev_is ∙ (comes_after before now next small is_next).2
+
+-- ---- One commit
+
+-- The next one's store has the tree that this one leaves.
+abbrev pub StartsAt : Option Head → Records → List Step → Type 0
+StartsAt _ _ [] = Unit {0}
+StartsAt head old (step ∷ _) = IsBefore step.store head old
+
+abbrev HasContents : (was : Key → Option Block) → (Got : Block → Type 0) → Records → Type 0
+HasContents was Got records =
+  (key : Key) (value : Cid) → find key records ≡ some value → (content : List ℕ) × Got (value, content) × (was key ≡ some (value, content))
+
+mod _ {secret : Secret} {did : List ℕ} (did_is : IsText did) where
+
+  mod _ (head : Option Head) (old : Records) (step : Step) (are : AreRecords old) (is_before : IsBefore step.store head old)
+      (rev_is : IsText step.rev) (all : Did step.store secret did step.rev head step.writes old step.it)
+      (now : Records) (are_done : perform_all step.writes old ≡ some now) where
+
+    pub is_now : all.new ≡ now
+    is_now = cc only (sym all.are_done ∙ are_done)
+
+    pub starts : (rest : List Step) → IsKept step now rest → StartsAt (some (head_after step)) now rest
+    starts [] kept = tt
+    starts (next ∷ rest) kept =
+        (all.is_root ∙ ap root is_now, λ one has. kept one has (all.is_enough one (subst (λ now. Has (blocks (tree now)) one) (sym is_now) has)))
+
+    pub truly : after step.it.its_ops old ≡ now
+    truly =
+        ap (λ its_ops. after its_ops old) all.are_ops
+        ∙ listener.done_to_old (ops step.writes old all.new) old all.new are all.are_records
+          (ops_are_the_difference step.writes old all.new are all.are_done)
+        ∙ is_now
+
+    -- What the listener learns, whatever it was told.
+    abbrev Learns : (key : Public) (its_ops : List Op) (car : List ℕ) → Type 0
+    Learns key its_ops car =
+      (read : Checks car did key (root old) its_ops)
+      → AreApart step.store (step.it.new_nodes ++ read.sent ++ blocks read.accepts.accepts.before ++ started head)
+      → (after its_ops old ≡ now) × ((one : Block) → IsWritten step.writes one → Has read.sent one)
+
+    learns : (key : Public) (its_ops : List Op) (car : List ℕ) → car ≡ step.it.car → Learns key its_ops car
+    learns key its_ops car is =
+        subst (Learns key its_ops) (sym is) λ read apart.
+          ((listener.knows head are is_before did_is rev_is all read apart).records ∙ is_now,
+            listener.written_was_sent head are is_before did_is rev_is all read apart)
+
+    contents_now : (was : Key → Option Block) (Got : Block → Type 0) (sent : List Block)
+        → HasContents was Got old
+        → ((one : Block) → IsWritten step.writes one → Has sent one)
+        → HasContents (λ key. left_at key (was key) step.writes) (λ one. Got one ⊎ Has sent one) now
+    contents_now was Got sent contents were_sent key value is = by (decide_has (keys_of step.writes) key)
+      where
+        from : (left : Option Block) → cid_left left ≡ some value → (content : List ℕ) × (left ≡ some (value, content))
+        from none e = absurd (cc only e)
+        from (some it) e = (it.1, ap (λ name. some (name, it.1)) (cc only e))
+        by : Has (keys_of step.writes) key ⊎ ¬ (Has (keys_of step.writes) key)
+            → (content : List ℕ) × (Got (value, content) ⊎ Has sent (value, content))
+              × (left_at key (was key) step.writes ≡ some (value, content))
+        by (inl has) =
+            let its = from (left_at key none step.writes) (sym (found_is_left key step.writes old now none are are_done has) ∙ is) in
+            (its.0, inr (were_sent (value, its.0) (key, its.1)), is_forgotten key step.writes (was key) none has ∙ its.1)
+        by (inr hasnt) =
+            let its = contents key value (sym ((all_performed step.writes old now are are_done).1 key hasnt) ∙ is) in
+            (its.0, inl its.1, stays key step.writes (was key) hasnt ∙ its.2)
+
+  -- ---- One after another
+
+  all_done : (head : Option Head) (old : Records) (steps : List Step) (new : Records)
+      → IsHistory secret did head old steps new → perform_all (all_writes steps) old ≡ some new
+  all_done head old [] new is = ap some is
+  all_done head old (step ∷ rest) new (_, _, now, are_done, _, others) =
+      performed_after step.writes (all_writes rest) old now new are_done (all_done (some (head_after step)) now rest new others)
+
+  can_be_followed : (head : Option Head) (old : Records) (steps : List Step) (new : Records)
+      → AreRecords old
+      → StartsAt head old steps
+      → IsHistory secret did head old steps new
+      → SignaturesPass secret did steps
+      → Follows did (public_of secret) old (map ours steps) new
+  can_be_followed head old [] new are starts_at is good = is
+  can_be_followed head old (step ∷ rest) new are starts_at (rev_is, applied, now, are_done, kept, others) good =
+      let all = applied old are starts_at in
+      (listener.passes head are starts_at did_is rev_is all good.0,
+        subst (λ now. Follows did (public_of secret) now (map ours rest) new)
+          (sym (truly head old step are starts_at rev_is all now are_done))
+          (can_be_followed (some (head_after step)) now rest new (all_performed step.writes old now are are_done).0
+            (starts head old step are starts_at rev_is all now are_done rest kept) others good.1))
+
+  abbrev AllRise : Option Head → (revs : List (List ℕ)) → Type 0
+  AllRise none revs = Rise revs
+  AllRise (some head) revs = Rise (head.rev ∷ revs)
+
+  they_rise : (head : Option Head) (old : Records) (steps : List Step) (new : Records)
+      → AreRecords old
+      → StartsAt head old steps
+      → IsHistory secret did head old steps new
+      → ArePicked head steps
+      → AllRise head (map (λ step. step.it.rev) steps)
+  they_rise none old [] new are starts_at is picked = tt
+  they_rise (some _) old [] new are starts_at is picked = tt
+  they_rise head old (step ∷ rest) new are starts_at (rev_is, applied, now, are_done, kept, others) picked =
+      let all = applied old are starts_at in
+      by head picked.0 all.is_rev
+        (they_rise (some (head_after step)) now rest new (all_performed step.writes old now are are_done).0
+          (starts head old step are starts_at rev_is all now are_done rest kept) others picked.1)
+    where
+      by : (head : Option Head) → IsPicked head step.rev → step.it.rev ≡ step.rev
+          → AllRise (some (head_after step)) (map (λ step. step.it.rev) rest)
+          → AllRise head (step.it.rev ∷ map (λ step. step.it.rev) rest)
+      by none _ _ later = later
+      by (some last) is same later =
+          (subst (λ rev. text_cmp last.rev rev ≡ Less) (sym same) (is_later last step.rev is), later)
+
+  mod _ {key : Public} where
+    abbrev Facts : (steps : List Step) (new : Records) → Option Head → (was : Key → Option Block)
+        → (Got : Block → Type 0) → Records → Type 0
+    Facts steps new head was Got old =
+      AreRecords old × StartsAt head old steps × IsHistory secret did head old steps new × HasContents was Got old
+
+    followed : (steps : List Step) (heard : List Heard) (new last : Records) (head : Option Head) (was : Key → Option Block)
+        (Got : Block → Type 0) (old : Records)
+        → Facts steps new head was Got old
+        → map (λ one. one.car) heard ≡ map (λ step. step.it.car) steps
+        → (follows : Follows did key old heard last)
+        → AreAllApart head steps heard follows
+        → (last ≡ new)
+          × HasContents (λ key. left_at key (was key) (all_writes steps)) (λ one. Got one ⊎ Has (all_sent heard follows) one) new
+    followed [] [] new last head was Got old (are, starts_at, is, contents) same follows apart =
+        (sym follows ∙ is, λ key value found.
+          let its = contents key value (ap (find key) is ∙ found) in (its.0, inl its.1, its.2))
+    followed [] (_ ∷ _) new last head was Got old facts same follows apart = absurd (cc only same)
+    followed (_ ∷ _) [] new last head was Got old facts same follows apart = absurd (cc only same)
+    followed (step ∷ steps) (one ∷ heard) new last head was Got old
+        (are, starts_at, (rev_is, applied, now, are_done, kept, others), contents) same (read, follows) apart =
+        let all = applied old are starts_at in
+        let learnt = learns head old step are starts_at rev_is all now are_done key one.its_ops one.car (cc only same) read apart.0 in
+        let was' : Key → Option Block = λ key. left_at key (was key) step.writes in
+        let Got' : Block → Type 0 = λ one. Got one ⊎ Has read.sent one in
+        let facts : Facts steps new (some (head_after step)) was' Got' now =
+          ((all_performed step.writes old now are are_done).0,
+            starts head old step are starts_at rev_is all now are_done steps kept,
+            others,
+            contents_now head old step are starts_at rev_is all now are_done was Got read.sent contents learnt.1) in
+        let its =
+          followed steps heard new last (some (head_after step)) was' Got' (after one.its_ops old)
+            (subst (Facts steps new (some (head_after step)) was' Got') (sym learnt.0) facts) (cc only same) follows apart.1 in
+        (its.0, λ key value found.
+          let content = its.1 key value found in
+          (content.0,
+            elim content.1 [
+                inl got ↦ elim got [ inl got ↦ inl got | inr has ↦ inr (in_first read.sent (all_sent heard follows) _ has) ]
+              | inr has ↦ inr (in_second read.sent (all_sent heard follows) _ has) ],
+            left_after key (was key) step.writes (all_writes steps) ∙ content.2))
+
+pub history_is_understood : HistoryIsUnderstood
+history_is_understood secret did steps new did_is is =
+    let starts_at = begin steps in
+    record {
+      are_asked = all_done did_is none [] steps new is;
+      passes = can_be_followed did_is none [] steps new tt starts_at is;
+      revs_rise = they_rise did_is none [] steps new tt starts_at is;
+      shows = λ key heard last same follows apart.
+          let its = followed did_is steps heard new last none (λ _. none) (λ _. ⊥) []
+                (tt, starts_at, is, λ key value e. absurd (cc only e)) same follows apart in
+          record {
+            same = its.0;
+            contents = λ key value found.
+                let content = its.1 key value (sym (ap (find key) its.0) ∙ found) in
+                (content.0, elim content.1 [ inl got ↦ absurd got | inr has ↦ has ], content.2)
+          }
+    }
+  where
+    begin : (steps : List Step) → StartsAt none [] steps
+    begin [] = tt
+    begin (step ∷ _) = refl

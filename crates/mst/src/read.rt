@@ -1,0 +1,285 @@
+//! Nodes from a store.
+//!
+//! What a store gives has the CID that was asked for, but it may still come from someone else's repository, so a node is
+//! checked before it is used: that its block is what `encode` writes, which also puts its keys in order, that it isn't
+//! empty, and that a node at layer 0 has none below it. So no chain of nodes is longer than there are layers, whoever made
+//! it. Only a strict `Walk` checks that each key is allowed and lies in the node's layer, since that takes a hash for each.
+
+use crate::key::layer_of;
+use crate::node::{Block, Child, Node, Passed, Place, decode, first_key, locate, no_child};
+use cbor::Cid;
+use core::mem;
+
+ghost { from Rattle.mst.specs.Memory use Child as AnyChild };
+ghost { from Rattle.mst.specs.Parts use Store };
+ghost { from Rattle.mst.specs.Records use Records };
+ghost { from Rattle.mst.specs.Tree use Tree };
+
+/// Why a store didn't give a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockError {
+    Missing,
+    /// It is only on disk, and the caller said not to wait for one.
+    Cold,
+    Failed,
+}
+
+/// Where blocks come from. `holds` says which bytes there are under a CID, and `get` gives no others. `fails` says when it
+/// may give an error instead. In the contracts of what takes a `B: Blocks`, `store` is a function that has at least what
+/// `holds` says (`specs.Answers`).
+///
+/// It may read files, so it has no mark. This crate's functions that take a `B: Blocks` are total if its `get` is, and
+/// panic only if that does, which is what `#![total]` says of them.
+pub trait Blocks {
+    ghost holds: { Self → specs.Cid → List ℕ → Type 0 };
+    ghost fails: { Self → specs.Cid → types.read-BlockError → Type 0 };
+
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError>
+        ensures {
+            elim result [
+              | Ok bytes ↦ holds self.now (specs.cid_data cid.now) bytes
+              | Err error ↦ fails self.now (specs.cid_data cid.now) error
+            ]
+        };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MstError {
+    /// What the caller gave isn't a key.
+    Key,
+    /// The store didn't give this block.
+    Block(BlockError, Cid),
+    /// This block isn't a node.
+    Malformed(Cid),
+    /// This node can't be where it is.
+    Misplaced(Cid),
+    /// The key at that point of a walk doesn't come after the one before it.
+    Unordered,
+}
+
+pub fn fetch<B: Blocks>(blocks: &B, cid: Cid) -> Result<Vec<u8>, MstError>
+    ensures { (bytes : List ℕ) → result ≡ Ok bytes → B-Blocks.holds blocks.now (specs.cid_data cid) bytes }
+    ensures fails { specs.Blames (B-Blocks.fails blocks.now) result }
+    ensures asked { elim result [ Ok _ ↦ ⊤ | Err error ↦ (its : _) × (error ≡ types.Block its cid) ] }
+{
+    match blocks.get(&cid) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(MstError::Block(error, cid)),
+    }
+}
+
+/// The node with this block, wherever it is in a tree.
+pub fn parse(cid: Cid, bytes: Vec<u8>) -> Result<Node, MstError>
+    ensures {
+        elim result [
+          | Ok it ↦ specs.IsParsed (specs.cid_data cid) bytes (specs.node_data it)
+          | Err error ↦ (error ≡ types.Malformed cid) × specs.IsDecoded bytes None
+        ]
+    }
+{
+    let Some((items, children)) = decode(&bytes) else { return Err(MstError::Malformed(cid)) };
+    Ok(Node { items, children, read: Some(Block { cid, bytes }) })
+}
+
+pub fn read<B: Blocks>(blocks: &B, cid: Cid) -> Result<Node, MstError>
+    ensures {
+        (it : _) → result ≡ Ok it
+          → (bytes : List ℕ) × B-Blocks.holds blocks.now (specs.cid_data cid) bytes × specs.IsParsed (specs.cid_data cid) bytes (specs.node_data it)
+    }
+    ensures refuses {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err error ↦ ((its : _) × (error ≡ types.Block its cid))
+              ⊎ ((error ≡ types.Malformed cid)
+                × ((bytes : List ℕ) × B-Blocks.holds blocks.now (specs.cid_data cid) bytes × specs.IsDecoded bytes None))
+        ]
+    }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    parse(cid, fetch(blocks, cid)?)
+}
+
+/// Whether the node may lie at `layer`, below another, as far as one sees without hashing its keys.
+pub fn fits(node: &Node, layer: u8) -> bool
+    ensures {
+        result ≡ (not (specs.is_bare (specs.node_items node.now) (specs.node_children node.now)) && (ltb 0 layer || specs.no_child (specs.node_children node.now)))
+    }
+{
+    !node.is_bare() && (layer > 0 || no_child(&node.children))
+}
+
+/// The layer of the root with this block, which its first key gives. An empty tree's root has none, and lies at 0.
+pub fn root_layer(bytes: &[u8]) -> u8
+    ensures {
+        (items : Records) (kids : List Tree) → specs.IsNode items kids → bytes.now ≡ specs.block (specs.row_of items kids)
+          → result ≡ specs.top (specs.node (specs.row_of items kids))
+    }
+{
+    match first_key(bytes) {
+        Some(key) => layer_of(key),
+        None => 0,
+    }
+}
+
+/// The root with this block, whose layer is `root_layer`'s.
+pub fn parse_root(cid: Cid, bytes: Vec<u8>, layer: u8) -> Result<Node, MstError>
+    ensures {
+        elim result [
+          | Ok it ↦ specs.IsParsed (specs.cid_data cid) bytes (specs.node_data it) × specs.IsWithin layer (specs.node_data it)
+          | Err error ↦ ((error ≡ types.Malformed cid) ⊎ (error ≡ types.Misplaced cid))
+              × ((items : Records) (kids : List Tree) → specs.IsNode items kids → bytes ≡ specs.block (specs.row_of items kids)
+                  → (layer ≡ 0) × ¬ (specs.AreEmpty kids))
+        ]
+    }
+{
+    let node = parse(cid, bytes)?;
+    if !node.is_bare() && !fits(&node, layer) {
+        return Err(MstError::Misplaced(cid));
+    }
+    Ok(node)
+}
+
+/// The node at `child` in full. `layer` is that of a node there.
+pub fn open<'a, B: Blocks>(blocks: &B, child: &'a mut Child, layer: u8) -> Result<Option<&'a mut Node>, MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures {
+        (after : AnyChild)
+          → elim result [
+              | Ok (Some it) ↦ after ≡ specs.node_data it.old
+              | Ok None ↦ after ≡ specs.child_data child.old
+              | Err _ ↦ after ≡ specs.child_data child.old
+            ]
+          → specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) after (specs.ended result)
+    }
+    ensures within {
+        elim result [
+          | Ok (Some it) ↦ specs.IsWithin layer (specs.node_data it.old) × (child.new ≡ types.Open it.new)
+          | Ok None ↦ (child.old ≡ types.Empty) × (child.new ≡ types.Empty)
+          | Err _ ↦ child.new ≡ child.old
+        ]
+    }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    match child {
+        Child::Empty => {}
+        Child::Stored(cid) => {
+            let cid = *cid;
+            let node = read(blocks, cid)?;
+            if !fits(&node, layer) {
+                return Err(MstError::Misplaced(cid));
+            }
+            *child = Child::Open(Box::new(node));
+        }
+        Child::Passed(_) => {
+            let Child::Passed(node) = mem::replace(child, Child::Empty) else { unreachable!() };
+            *child = Child::Open(Box::new(unpass(*node)));
+        }
+        Child::Open(_) => {}
+    }
+    match child {
+        Child::Open(node) => Ok(Some(node)),
+        Child::Empty => Ok(None),
+        Child::Stored(_) => Ok(None),
+        Child::Passed(_) => Ok(None),
+    }
+}
+
+fn unpass(node: Passed) -> Node
+    requires { (it : Tree) × specs.Shows specs.Any (specs.passed_data node) it }
+    ensures {
+        (store : Store) (it : Tree) → specs.Shows (specs.IsHeld store) (specs.passed_data node) it
+          → specs.Shows (specs.IsHeld store) (specs.node_data result) it
+    }
+    ensures changed { (it : Tree) → specs.changed (specs.node_data result) it ≡ specs.changed (specs.passed_data node) it }
+    ensures within { (layer : ℕ) → specs.IsWithin layer (specs.passed_data node) → specs.IsWithin layer (specs.node_data result) }
+    ensures clean { specs.IsClean (specs.passed_data node) → specs.IsClean (specs.node_data result) }
+{
+    let Passed { bytes, cid, index, at: _, child } = node;
+    let Some((items, mut children)) = decode(&bytes) else { unreachable!() };
+    children[index] = child;
+    let read = match cid {
+        Some(cid) => Some(Block { cid, bytes }),
+        None => None,
+    };
+    Node { items, children, read }
+}
+
+/// Reads the node at `child` if it isn't in memory, for a search for `key`, which lies in the layer `own`. An edit of that
+/// key changes no more than a link in the nodes above `own`, so those are only passed.
+pub fn approach<B: Blocks>(
+    blocks: &B,
+    child: &mut Child,
+    layer: u8,
+    key: &[u8],
+    own: u8,
+) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures {
+        specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result)
+    }
+    ensures near { elim result [ Ok _ ↦ specs.IsNear own key.now layer (specs.child_data child.new) | Err _ ↦ ⊤ ] }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    if layer <= own {
+        open(blocks, child, layer)?;
+        return Ok(());
+    }
+    match child {
+        Child::Empty => {}
+        Child::Stored(cid) => {
+            let cid = *cid;
+            *child = pass(cid, fetch(blocks, cid)?, key)?;
+        }
+        Child::Passed(node) => {
+            if !leads(node, key) {
+                open(blocks, child, layer)?;
+            }
+        }
+        Child::Open(_) => {}
+    }
+    Ok(())
+}
+
+/// The node with this block, above layer 0, as one that is passed on the way to `key`. If it has no keys, or has this
+/// one, it can't be.
+pub fn pass(cid: Cid, bytes: Vec<u8>, key: &[u8]) -> Result<Child, MstError>
+    ensures {
+        elim result [
+          | Ok it ↦ specs.IsRead (specs.cid_data cid) bytes (specs.child_data it) × ¬ (specs.IsBareBlock bytes)
+          | Err error ↦ ((error ≡ types.Malformed cid) ⊎ (error ≡ types.Misplaced cid))
+              × (specs.IsDecoded bytes None ⊎ specs.IsBareBlock bytes)
+        ]
+    }
+    ensures unchanged { elim result [ Ok it ↦ specs.IsUnchanged (specs.child_data it) | Err _ ↦ ⊤ ] }
+    ensures within {
+        (it : _) (layer own : ℕ) → result ≡ Ok it → own < layer
+          → specs.IsWithin layer (specs.child_data it) × specs.IsNear own key.now layer (specs.child_data it)
+    }
+{
+    let Some(place) = locate(&bytes, key) else { return Err(MstError::Malformed(cid)) };
+    if place.is_between {
+        let Place { index, child, at, is_between: _ } = place;
+        return Ok(Child::Passed(Box::new(Passed { bytes, cid: Some(cid), index, at, child })));
+    }
+    let node = parse(cid, bytes)?;
+    if node.is_bare() {
+        return Err(MstError::Misplaced(cid));
+    }
+    Ok(Child::Open(Box::new(node)))
+}
+
+/// Whether the way to `key` goes through the same child.
+pub fn leads(node: &Passed, key: &[u8]) -> bool
+    ensures {
+        (items : Records) (kids : List Tree)
+          → specs.IsNode items kids
+          → specs.passed_bytes node.now ≡ specs.block (specs.row_of items kids)
+          → (result ≡ true) ↔ specs.leads key.now (specs.passed_index node.now) items
+    }
+{
+    match locate(&node.bytes, key) {
+        Some(place) => place.is_between && place.index == node.index,
+        None => false,
+    }
+}

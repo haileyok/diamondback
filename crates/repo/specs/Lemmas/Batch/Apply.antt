@@ -1,0 +1,225 @@
+-- `apply`: from what the functions that it calls promise, that it gives what `Applies` says.
+--
+-- The invariant to use for its loop is `Reached`. `apply_starts` says that it holds before the loop, and `apply_turn` that a write that can
+-- be done keeps it. `reached_all` is for after the loop. The others are for the places where it returns: `apply_stops` in the loop,
+-- `apply_not_given` if `covering` gives an error, `apply_too_big`, and `apply_is_done`.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.car.specs use file
+from Rattle.cbor.specs.Data use Cid
+from Rattle.curve.specs.Ecdsa use IsSignature
+from Rattle.curve.specs.Keys use Secret, parameters
+from Rattle.mst.specs.Blocks use Block, Has, Holds, blocks, root
+from Rattle.mst.specs.Covering use Op, cover
+from Rattle.mst.specs.Keys use Key
+from Rattle.mst.specs.Memory use Covers, Finishes, IsTreeOf, Loaded, changed
+use Rattle.mst.specs.Memory as memory
+from Rattle.mst.specs.Parts use Store
+from Rattle.mst.specs.Records use AreRecords, Records
+from Rattle.mst.specs.Tree use tree
+from Rattle.repo.specs.Batch use
+    AppliesTo, Head, IsBefore, Outcome, Stops, absent, bad_key, changes_for, commit_of, done, exists, most_in_slice, no_tree, not_given,
+    too_big
+from Rattle.repo.specs.Commit use commit_block, commit_cid, signed_digest
+from Rattle.repo.specs.Event use IsSlice
+from Rattle.repo.specs.Lemmas.Batch.Note use note_starts
+from Rattle.repo.specs.Lemmas.Batch.Sent use is_slice
+from Rattle.repo.specs.Lemmas.Batch.Write use WritesOne
+from Rattle.repo.specs.Steps use AddsNoneTwice, IsNoted, Noted, StopsAt, left_written
+from Rattle.repo.specs.Writes use Write, cid_written_by, keys_of, ops, perform, perform_all
+from native.List use get_elem?, length, take, take-length, take_left
+from std.List use List, Perm, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One write after the others
+
+one_more : (passed : List Write) (write : Write) (old now after : Records)
+    → perform_all passed old ≡ some now
+    → perform write now ≡ some after
+    → perform_all (passed ++ [ write ]) old ≡ some after
+one_more [] write old now after is e =
+    let first : perform write old ≡ some after =
+        ap (λ found. elim found [ none ↦ perform write old | some now ↦ perform write now ]) is ∙ e in
+    ap (λ found. elim found [ none ↦ none | some after ↦ perform_all [] after ]) first
+one_more (first ∷ passed) write old now after is e = by (perform first old) (λ next. one_more passed write next now after) is
+  where
+    by : (next : Option Records)
+        → ((next : Records) → perform_all passed next ≡ some now → perform write now ≡ some after
+            → perform_all (passed ++ [ write ]) next ≡ some after)
+        → elim next [ none ↦ none | some next ↦ perform_all passed next ] ≡ some now
+        → elim next [ none ↦ none | some next ↦ perform_all (passed ++ [ write ]) next ] ≡ some after
+    by none _ is = absurd (cc only is)
+    by (some next) rest is = rest next is e
+
+cids_with : (passed : List Write) (write : Write)
+    → map cid_written_by (passed ++ [ write ]) ≡ map cid_written_by passed ++ [ cid_written_by write ]
+cids_with [] write = refl
+cids_with (one ∷ passed) write = ap (λ rest. cid_written_by one ∷ rest) (cids_with passed write)
+
+at_length : (passed rest : List Write) (write : Write) → get_elem? (passed ++ write ∷ rest) (length passed) ≡ some write
+at_length [] rest write = refl
+at_length (_ ∷ passed) rest write = at_length passed rest write
+
+-- ---- The loop
+
+-- The writes in `passed` are done, and those in `rest` are left.
+pub record Reached (store : Store) (writes : List Write) (old : Records) (passed rest : List Write)
+    (it : Loaded) (noted : Noted) (cids : List (Option Cid)) : Type 0 where
+  pub are_all : passed ++ rest ≡ writes
+  pub now : Records
+  pub are_done : perform_all passed old ≡ some now
+  pub are_records : AreRecords now
+  pub is_tree : IsTreeOf store it now
+  pub is_noted : IsNoted passed old noted
+  pub are_cids : cids ≡ map cid_written_by passed
+
+-- What `Tree::open` and `Tree::empty` promise of the tree at the head.
+abbrev pub OpensAt : Option Head → Loaded → Type 0
+OpensAt none it = (store : Store) → IsTreeOf store it []
+OpensAt (some head) it =
+    (store : Store) (records : Records) → AreRecords records → head.root ≡ root records
+    → Holds store (tree records) → IsTreeOf store it records
+
+mod _ (store : Store) (secret : Secret) (did rev : List ℕ) (head : Option Head) (writes : List Write)
+    (old : Records) (are : AreRecords old) where
+  pub apply_starts : (it : Loaded)
+      → IsBefore store head old → OpensAt head it → Reached store writes old [] writes it (record { nets = []; keys = []; places = [] }) []
+  apply_starts it before opens = record {
+      are_all =
+          refl; now = old; are_done = refl; are_records = are; is_tree = by head before opens; is_noted = note_starts old; are_cids = refl }
+    where
+      by : (head : Option Head) → IsBefore store head old → OpensAt head it → IsTreeOf store it old
+      by none before opens = subst (IsTreeOf store it) (sym before) (opens store)
+      by (some head) before opens = opens store old are before.0 before.1
+
+  mod _ (passed rest : List Write) (write : Write) (it : Loaded) (noted : Noted) (cids : List (Option Cid))
+      (so_far : Reached store writes old passed (write ∷ rest) it noted cids) (new_tree : Loaded) (new_noted : Noted) where
+    -- The index of a write is how many came before it.
+    pub apply_turn : (cid : Option Cid)
+        → WritesOne store (length passed) write it new_tree noted new_noted (inl cid)
+        → Reached store writes old (passed ++ [ write ]) rest new_tree new_noted (cids ++ [ cid ])
+    apply_turn cid writes_one =
+        let its = writes_one passed old so_far.now are so_far.are_records so_far.are_done so_far.is_tree so_far.is_noted in
+        record {
+          are_all = append_assoc passed [ write ] rest ∙ so_far.are_all;
+          now = its.0;
+          are_done = one_more passed write old so_far.now its.0 so_far.are_done its.1;
+          are_records = its.2;
+          is_tree = its.3;
+          is_noted = its.4;
+          are_cids = (λ i. so_far.are_cids i ++ [ its.5 i ]) ∙ sym (cids_with passed write)
+        }
+
+    until_here : perform_all (take (length passed) writes) old ≡ some so_far.now
+    until_here =
+        ap (λ them. perform_all them old) (ap (take (length passed)) (sym so_far.are_all) ∙ take_left passed (write ∷ rest))
+        ∙ so_far.are_done
+
+    stops : (Why : Write → Records → Type 0) (index : ℕ) → (index ≡ length passed) × Why write so_far.now → Stops writes old index Why
+    stops Why index why = subst (λ index. Stops writes old index Why) (sym why.0) (record {
+        until = so_far.now;
+        write = write;
+        are_done = until_here;
+        is_next = ap (λ them. get_elem? them (length passed)) (sym so_far.are_all) ∙ at_length passed rest write;
+        why = why.1
+      })
+
+    pub apply_stops : (error : Outcome)
+        → WritesOne store (length passed) write it new_tree noted new_noted (inr error)
+        → AppliesTo store secret did rev head writes old error
+    apply_stops error writes_none =
+        by error (writes_none passed old so_far.now are so_far.are_records so_far.are_done so_far.is_tree so_far.is_noted)
+      where
+        by : (error : Outcome) → StopsAt (length passed) write so_far.now error → AppliesTo store secret did rev head writes old error
+        by (done _) why = absurd why
+        by (bad_key index) why = stops _ index why
+        by (exists index) why = stops _ index why
+        by (absent index) why = stops _ index why
+        by too_big why = absurd why
+        by (not_given name) why = (length passed, so_far.now, until_here, why)
+        by no_tree why = absurd why
+
+  pub reached_all : (passed : List Write) (it : Loaded) (noted : Noted) (cids : List (Option Cid))
+      → Reached store writes old passed [] it noted cids
+      → Reached store writes old writes [] it noted cids
+  reached_all passed it noted cids so_far =
+      subst (λ passed. Reached store writes old passed [] it noted cids) (sym (append-nil passed) ∙ so_far.are_all) so_far
+
+  -- ---- After the loop
+
+  mod _ (it : Loaded) (noted : Noted) (cids : List (Option Cid))
+      (so_far : Reached store writes old writes [] it noted cids) (after : Loaded) (others : List Block) where
+    pub apply_not_given : (name : Cid)
+        → Covers noted.keys store it after others (memory.not_given name)
+        → AppliesTo store secret did rev head writes old (not_given name)
+    apply_not_given name covers =
+        (length writes, so_far.now, ap (λ them. perform_all them old) (take-length writes) ∙ so_far.are_done,
+          (covers so_far.now so_far.are_records so_far.is_tree).1)
+
+    -- It gives no other error.
+    pub covering_gives : (outcome : memory.Outcome (Unit {0})) → Covers noted.keys store it after others outcome
+        → (outcome ≡ memory.done tt) ⊎ ((name : Cid) × (outcome ≡ memory.not_given name))
+    covering_gives (memory.done _) covers = inl refl
+    covering_gives memory.no_key covers = absurd (covers so_far.now so_far.are_records so_far.is_tree).1
+    covering_gives (memory.not_given name) covers = inr (name, refl)
+    covering_gives memory.no_tree covers = absurd (covers so_far.now so_far.are_records so_far.is_tree).1
+
+    mod _ (covers : Covers noted.keys store it after others (memory.done tt))
+        (new_nodes : List Block) (new_root : Cid) (last : Loaded) (finishes : Finishes after last new_nodes new_root)
+        -- What `sign_commit` promises.
+        (signature : List ℕ) (its_cid : Cid) (block : List ℕ)
+        (is_signed : IsSignature (parameters secret.curve) secret.bytes (signed_digest (commit_of did rev new_root)) signature)
+        (is_cid : its_cid ≡ commit_cid (commit_of did rev new_root) signature)
+        (is_block : block ≡ commit_block (commit_of did rev new_root) signature)
+        -- What `slice_of` promises.
+        (slice records : List Block)
+        (is_whole : slice ≡ new_nodes ++ records ++ (its_cid, block) ∷ others)
+        (are_written : (one : Block) → Has records one → Has (left_written noted.nets) one)
+        (are_all : (writes : List Write) (old : Records) (one : Block) → IsNoted writes old noted → Has (left_written noted.nets) one
+          → Has slice one)
+        (are_new : AddsNoneTwice records (new_nodes ++ (its_cid, block) ∷ others)) where
+      its : (its : IsTreeOf store after so_far.now)
+          × ((blocks (cover noted.keys its.shown) ≡ blocks (cover noted.keys (tree so_far.now)))
+            × Perm (blocks (cover noted.keys (tree so_far.now))) (others ++ changed after.root (cover noted.keys its.shown)))
+      its = covers so_far.now so_far.are_records so_far.is_tree
+
+      ended : (new_root ≡ root so_far.now)
+          × (last.root ≡ memory.Stored new_root)
+          × (new_nodes ≡ changed after.root its.0.shown)
+          × ((one : Block) → Has (blocks (tree so_far.now)) one → (store one.0 ≡ some one.1) ⊎ Has new_nodes one)
+      ended = finishes store so_far.now so_far.are_records its.0
+
+      slice_is : IsSlice slice writes so_far.now (its_cid, block)
+      slice_is =
+          subst (λ slice. IsSlice slice writes so_far.now (its_cid, block)) (sym is_whole)
+            (is_slice writes old so_far.now so_far.are_records noted so_far.is_noted store after its.0 others
+              new_nodes its.1.0 its.1.1 ended.2
+              (its_cid, block) records are_written (λ one has. subst (λ slice. Has slice one) is_whole
+                (are_all writes old one so_far.is_noted has))
+              are_new (commit_of did rev new_root) signature is_block)
+
+      pub apply_too_big : most_in_slice < length (file [ its_cid ] slice) → AppliesTo store secret did rev head writes old too_big
+      apply_too_big is_big = (so_far.now, so_far.are_done, slice, (its_cid, block), slice_is, is_big)
+
+      -- `its_ops` and `changes` are what `results_of` promises, for the nets that are noted, and `car` is what `car_of` does.
+      pub apply_is_done : (its_ops : List Op) (changes : List (Key × Option Block)) (car : List ℕ)
+          → its_ops ≡ ops writes old so_far.now
+          → changes ≡ changes_for writes old (keys_of writes)
+          → car ≡ file [ its_cid ] slice
+          → ¬ (most_in_slice < length car)
+          → AppliesTo store secret did rev head writes old (done (record {
+              its_cid = its_cid; block = block; rev = rev; root = new_root;
+              prev = elim head [ none ↦ none | some head ↦ some head.cid ];
+              since = elim head [ none ↦ none | some head ↦ some head.rev ];
+              prev_root = elim head [ none ↦ none | some head ↦ some head.root ];
+              changes = changes; new_nodes = new_nodes; its_ops = its_ops; cids = cids; car = car }))
+      apply_is_done its_ops changes car are_ops are_changes is_car isnt_big = record {
+          new = so_far.now; signature = signature; slice = slice;
+          are_done = so_far.are_done; are_records = so_far.are_records;
+          is_root = ended.0; is_rev = refl; is_signed = is_signed; is_block = is_block; is_cid = is_cid;
+          is_prev = refl; is_since = refl; is_prev_root = refl;
+          are_ops = are_ops; are_changes = are_changes; are_cids = so_far.are_cids;
+          is_enough = ended.3; is_car = is_car; is_slice = slice_is; is_small = omega isnt_big
+        }

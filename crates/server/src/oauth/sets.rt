@@ -1,0 +1,238 @@
+//! Permission sets: an app names one, `include:<set>`, and gets what the lexicon of that name lists. The lexicon is a record in the repository of whoever has
+//! the domain that the name starts with, and it counts with the proof that it is there (atproto.com/specs/lexicon).
+//!
+//! **Strangers choose the names, and so whom we ask**: a domain's name server, whoever has the document of the DID that this names, and the server that the
+//! document names. `Limits` counts that together with apps' metadata.
+
+use crate::did::{self, Document, Resolved};
+use crate::fault::Fault;
+use crate::limits;
+use crate::oauth::{clients, refuse};
+use crate::turn::{Failure, Fetched, Need, Question, Stop, Turn};
+use car::Reader;
+use cbor::{Cid, Codec, Limits, Value, decode, encode};
+use curve::PublicKey;
+use hash::sha256;
+use mst::{BlockError, Blocks, Tree};
+use oauth::{Set, domain_of, read_https, sets_in};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::Arc;
+
+const COLLECTION: &str = "com.atproto.lexicon.schema";
+/// The longest proof that we read. It has a commit, a node for each layer of the tree and the record, of which the largest that Bluesky publishes has 4 KB.
+const LONGEST: usize = 128 * 1024;
+const TIMEOUT: u64 = 5000;
+/// Who has the name's domain, where they are, and what they say.
+const QUESTIONS: u32 = 3;
+/// The same at a refresh, and after how long that begins with no other question. So it takes 3 seconds at most, or 4 if the document of a did:web is what takes long.
+const SHORT: u64 = 2000;
+const ENOUGH: u64 = 1000;
+const COMMIT: Limits = Limits { depth: 4, items: 16 };
+const RECORD: Limits = Limits { depth: 16, items: 1 << 14 };
+
+/// What an app may do that asks for these scopes: the same ones, with what its sets list in their place.
+pub fn expand(turn: &mut Turn, app: &str, scope: &str) -> Result<String, Stop> {
+    let mut known = Vec::new();
+    for id in sets_in(scope) {
+        let set = find(turn, app, &id)?;
+        known.push((id, set));
+    }
+    oauth::expand(scope, &known).ok_or_else(|| refuse("invalid_scope", "The permission sets list too much"))
+}
+
+/// The same for an app that somebody has let in before. If a set can't be had now, the app goes on with what it had for that one, as the specification asks.
+///
+/// Nobody watches this, and an app may give up soon and ask again with the same token, which would end its grant. So a refresh waits for nobody else who is looking for a set, begins with no
+/// question once `ENOUGH` has passed, and no question lasts long. What it didn't get to is for the next refresh. For a set whose server is slower than that they ask once a minute, all of them
+/// together (`Limits::was_slow`).
+pub fn renew(turn: &mut Turn, app: &str, scope: &str, before: &str) -> Result<String, Stop> {
+    turn.facts.renews_since.get_or_insert(turn.now);
+    let mut known = Vec::new();
+    for id in sets_in(scope) {
+        match find(turn, app, &id) {
+            Ok(set) => known.push((id, set)),
+            Err(Stop::Need(Need::Join(_)) | Stop::Fault(_)) => {}
+            Err(Stop::Need(_)) if is_late(turn) => turn.is_found(&clients::name_of_set(&id)),
+            Err(stop) => return Err(stop),
+        }
+    }
+    Ok(oauth::renew(scope, &known, before))
+}
+
+fn is_late(turn: &Turn) -> bool {
+    turn.facts.renews_since.is_some_and(|since| turn.now >= since + ENOUGH)
+}
+
+/// An app had a request with these sets that was right.
+pub fn served(turn: &Turn, app: &str, scope: &str) {
+    for id in sets_in(scope) {
+        turn.server.apps.clients.served_set(app, &id);
+    }
+}
+
+fn find(turn: &mut Turn, app: &str, id: &str) -> Result<Arc<Set>, Stop> {
+    let found = look_or_ask(turn, app, id);
+    // One set takes several questions, and others wait for the end of the last. But whoever goes on with something else keeps nobody waiting: that may be another set, whose finder waits for this one.
+    if !matches!(found, Err(Stop::Need(Need::Fetch(_)) | Stop::Cold)) {
+        turn.is_found(&clients::name_of_set(id));
+    }
+    found
+}
+
+fn look_or_ask(turn: &mut Turn, app: &str, id: &str) -> Result<Arc<Set>, Stop> {
+    let known = &turn.server.apps.clients;
+    match turn.facts.sets.iter().find(|(name, _)| name == id).map(|(_, found)| found.clone()) {
+        Some(Some(set)) => return Ok(set),
+        // This job was sent to ask.
+        Some(None) => {}
+        None => {
+            let (now, is_late) = (turn.now, is_late(turn));
+            let look = || known.set(app, id, now);
+            let found = if is_late { Some(look().ok_or_else(Fault::busy)?) } else { turn.seek(&clients::name_of_set(id), look)? };
+            if let Some(found) = found {
+                return found.map_err(|why| refuse("invalid_scope", &why));
+            }
+            let counts = &turn.server.limits;
+            let is_fine = turn.facts.renews_since.is_none() || counts.may_renew_set(id, now);
+            if !is_fine || !clients::may_ask(turn, app, None, &clients::name_of_set(id), QUESTIONS)? {
+                return known.old_set(app, id, turn.now).ok_or_else(|| limits::exceeded().into());
+            }
+            known.asks_set(app, id, turn.now);
+            turn.facts.sets.push((id.to_string(), None));
+        }
+    }
+    let got = fetch(turn, id)?;
+    let found = match got {
+        // One text for all reasons: what we find in the network isn't for a stranger to learn from us.
+        Got::Nothing => known.put_set(app, id, Err(format!("Unable to resolve the permission set \"{}\"", id)), turn.client, turn.now).map_err(|why| refuse("invalid_scope", &why)),
+        Got::Set(set, came) => known.put_set(app, id, Ok(set), turn.client, came).map_err(|why| refuse("invalid_scope", &why)),
+        // That says nothing about the set, so nobody else hears of it.
+        Got::Later => known.old_set(app, id, turn.now).ok_or_else(|| limits::exceeded().into()),
+    };
+    clients::keep_set(turn, app, id);
+    let found = found?;
+    for (name, set) in turn.facts.sets.iter_mut() {
+        if name == id {
+            *set = Some(found.clone());
+        }
+    }
+    Ok(found)
+}
+
+enum Got {
+    /// And when it came.
+    Set(Set, u64),
+    Nothing,
+    /// The server that has it was asked too often, or a refresh gave it too little time.
+    Later,
+}
+
+/// Asks who has the name's domain, where they are, and what they say.
+fn fetch(turn: &Turn, id: &str) -> Result<Got, Stop> {
+    let most = if turn.facts.renews_since.is_some() { SHORT } else { TIMEOUT };
+    let mut names = Question::get(format!("http://egress/dns/txt?name=_lexicon.{}", domain_of(id)));
+    names.timeout_ms = names.timeout_ms.min(most);
+    let names = turn.fetch(names)?;
+    if is_cut(turn, id, &names) {
+        return Ok(Got::Later);
+    }
+    let Some(did) = did::named_in(names)?.filter(|did| did::is_atproto(did)) else { return Ok(Got::Nothing) };
+    let Resolved::Found(document) = did::resolve(turn, &did, false)? else { return Ok(Got::Nothing) };
+    let Some((key, host)) = owner(&document, &did).filter(|(_, host)| !clients::is_spared(&turn.server.config, host)) else { return Ok(Got::Nothing) };
+    let mut question = Question::get(format!("https://{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}", host, did, COLLECTION, id));
+    question.most = LONGEST;
+    question.timeout_ms = most;
+    if turn.known(&question).is_none() {
+        if clients::to_count(turn, Some(&host)).is_some_and(|host| !turn.server.limits.may_ask_host(host, turn.now)) {
+            return Ok(Got::Later);
+        }
+    }
+    let answer = turn.fetch(question)?;
+    if is_cut(turn, id, &answer) {
+        return Ok(Got::Later);
+    }
+    let Some(answer) = answer.ok().filter(|answer| answer.status == 200) else { return Ok(Got::Nothing) };
+    let Some(record) = read(&answer.body, &did, id) else { return Ok(Got::Nothing) };
+    if !record.is_by(&key) {
+        // They may have another key since we asked for their document. Then this job begins again, and has the new document above.
+        if did::may_ask_again(turn, &did) {
+            did::resolve(turn, &did, true)?;
+        }
+        return Ok(Got::Nothing);
+    }
+    Ok(Set::read(id, &record.content).map_or(Got::Nothing, |set| Got::Set(set, answer.at)))
+}
+
+/// Whether there may only be no answer because this is a refresh. Whoever has more time could get one, so it isn't for them to hear that there is none.
+/// Other refreshes don't ask for a while then.
+fn is_cut(turn: &Turn, id: &str, answer: &Result<Fetched, Failure>) -> bool {
+    let is_cut = turn.facts.renews_since.is_some() && matches!(answer, Err(Failure::Other));
+    if is_cut {
+        turn.server.limits.was_slow(id, turn.now);
+    }
+    is_cut
+}
+
+/// The key of a repository, and the host that has it. Not at a port of the document's choice.
+fn owner(document: &Document, did: &str) -> Option<(PublicKey, String)> {
+    let home = read_https(document.home(did)?).filter(|url| url.port.is_none())?;
+    Some((document.key(did, "atproto")?, home.host.to_string()))
+}
+
+/// A record out of somebody's repository, and what they signed for that.
+struct Proven {
+    content: Value,
+    digest: [u8; 32],
+    signature: [u8; 64],
+}
+
+impl Proven {
+    fn is_by(&self, key: &PublicKey) -> bool {
+        key.verify(&self.digest, &self.signature)
+    }
+}
+
+/// The record as the CAR file has it, if all that leads there is right: from the commit of this DID's repository by the tree to the record. Only whether the
+/// signature is theirs is left to be asked.
+fn read(file: &[u8], did: &str, id: &str) -> Option<Proven> {
+    let mut reader = Reader::new(file).ok()?;
+    let &[root] = reader.roots() else { return None };
+    let mut sent = Sent(HashMap::with_hasher(RandomState::new()));
+    // The reader has compared each block with its CID.
+    while let Some((cid, content)) = reader.next().ok()? {
+        sent.0.insert(cid.digest, content);
+    }
+    let commit = decode(sent.0.get(&root.digest)?, &COMMIT).ok()?;
+    let (Some(Value::Text(owner)), Some(Value::Int(3)), Some(Value::Link(data)), Some(Value::Bytes(signature))) =
+        (commit.get("did"), commit.get("version"), commit.get("data"), commit.get("sig"))
+    else {
+        return None;
+    };
+    let signature = <[u8; 64]>::try_from(signature.as_slice()).ok()?;
+    if owner != did {
+        return None;
+    }
+    let cid = Tree::open(*data).get(&sent, format!("{}/{}", COLLECTION, id).as_bytes()).ok()??;
+    let content = decode(sent.0.get(&cid.digest).filter(|_| cid.codec == Codec::DagCbor)?, &RECORD).ok()?;
+    if !matches!(content.get("$type"), Some(Value::Text(kind)) if kind == COLLECTION) {
+        return None;
+    }
+    // What they signed is the same without the signature.
+    let Value::Map(members) = commit else { return None };
+    let mut signed = Vec::new();
+    encode(&Value::Map(members.into_iter().filter(|(name, _)| name != "sig").collect()), &mut signed);
+    Some(Proven { content, digest: sha256(&signed), signature })
+}
+
+struct Sent<'a>(HashMap<[u8; 32], &'a [u8], RandomState>);
+
+// Nothing is promised: this crate has no contracts.
+impl Blocks for Sent<'_> {
+    ghost holds = { λ _ _ _. ⊤ };
+    ghost fails = { λ _ _ _. ⊤ };
+
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        self.0.get(&cid.digest).map(|bytes| bytes.to_vec()).ok_or(BlockError::Missing)
+    }
+}

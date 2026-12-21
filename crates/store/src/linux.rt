@@ -1,0 +1,208 @@
+//! The store's folder on Linux.
+
+#![dialect(Rust)]
+
+use crate::disk::{Disk, DiskFile, OpenError};
+use crate::types::{ReadError, Reads};
+use std::env;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, IoSliceMut, read_vectored_with};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const NOT_FOUND: isize = -2;
+
+/// `RWF_NOWAIT`: a read that has to wait fails with `EAGAIN`, or gives what it has.
+const NO_WAIT: u32 = 8;
+
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`
+const OPEN: u64 = 0x8_0102;
+
+/// `RESOLVE_CACHED`: an open that has to wait fails with `EAGAIN`.
+const IN_MEMORY: u64 = 0x20;
+
+/// `AT_FDCWD`
+const HERE: u32 = -100i32 as u32;
+
+/// `SYNC_FILE_RANGE_WRITE`
+const START: u32 = 2;
+
+pub struct Linux {
+    folder: PathBuf,
+    lock: Mutex<Option<File>>,
+}
+
+impl Linux {
+    pub fn new(folder: PathBuf) -> Linux {
+        Linux { folder, lock: Mutex::new(None) }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.folder.join(path)
+    }
+}
+
+pub struct LinuxFile {
+    file: File,
+    /// Set once the file system has said that it can't read without waiting, or doesn't know the question.
+    always_waits: AtomicBool,
+}
+
+impl LinuxFile {
+    fn new(file: File) -> LinuxFile {
+        LinuxFile { file, always_waits: AtomicBool::new(false) }
+    }
+
+    fn number(&self) -> u32 {
+        self.file.as_raw_fd() as u32
+    }
+}
+
+impl Disk for Linux {
+    type File = LinuxFile;
+
+    fn above(&self) -> Option<Linux> {
+        let above = self.folder.parent()?;
+        // A relative path begins in the folder where the process runs, and that one is in others too.
+        let above = if above.as_os_str().is_empty() { env::current_dir().ok()? } else { above.to_path_buf() };
+        Some(Linux::new(above))
+    }
+
+    fn is_there(&self) -> io::Result<bool> {
+        fs::exists(&self.folder)
+    }
+
+    fn create_folder(&self, folder: &str) -> io::Result<()> {
+        match fs::create_dir(self.path(folder)) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn lock(&self) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.path("LOCK"))?;
+        if file.try_lock().is_err() {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "another process has the store open"));
+        }
+        *self.lock.lock().unwrap() = Some(file);
+        Ok(())
+    }
+
+    fn unlock(&self) {
+        // Closing it is what gives the lock back.
+        *self.lock.lock().unwrap() = None;
+    }
+
+    fn random(&self) -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        if linux::getrandom(&mut bytes, 0) != 8 {
+            return Err(io::Error::other("Linux gives no random numbers"));
+        }
+        Ok(u64::from_ne_bytes(bytes))
+    }
+
+    fn list(&self, folder: &str) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(self.path(folder)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            // A name that isn't text isn't ours.
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn create(&self, path: &str) -> io::Result<LinuxFile> {
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(self.path(path))?;
+        Ok(LinuxFile::new(file))
+    }
+
+    fn open(&self, path: &str, reads: Reads) -> Result<LinuxFile, OpenError> {
+        let path = self.path(path);
+        if reads == Reads::Wait {
+            return match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => Ok(LinuxFile::new(file)),
+                Err(error) if error.kind() == ErrorKind::NotFound => Err(OpenError::Missing),
+                Err(error) => Err(OpenError::Failed(error)),
+            };
+        }
+        let name = CString::new(path.into_os_string().into_encoded_bytes()).map_err(|error| OpenError::Failed(error.into()))?;
+        let name = name.as_bytes_with_nul();
+        // Linux takes no longer path.
+        if name.len() > 4096 {
+            return Err(OpenError::Failed(ErrorKind::InvalidInput.into()));
+        }
+        let mut how = [0; 24];
+        how[..8].copy_from_slice(&OPEN.to_ne_bytes());
+        how[16..].copy_from_slice(&IN_MEMORY.to_ne_bytes());
+        let answer = linux::openat2(HERE, name, &how, 24);
+        if answer >= 0 {
+            // `openat2` has just made it for this call, so nothing else owns or closes it.
+            return Ok(LinuxFile::new(unsafe { File::from_raw_fd(answer as i32) }));
+        }
+        // Whatever it is, somebody who may wait finds out.
+        Err(if answer == NOT_FOUND { OpenError::Missing } else { OpenError::Cold })
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.path(from), self.path(to))
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        fs::remove_file(self.path(path))
+    }
+
+    fn sync_folder(&self, folder: &str) -> io::Result<()> {
+        File::open(self.path(folder))?.sync_all()
+    }
+}
+
+impl DiskFile for LinuxFile {
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read(&self, at: u64, buffer: &mut [u8], reads: Reads) -> Result<(), ReadError> {
+        if reads == Reads::Wait {
+            return self.file.read_exact_at(buffer, at).map_err(|_| ReadError::Failed);
+        }
+        if self.always_waits.load(Ordering::Relaxed) {
+            return Err(ReadError::Cold);
+        }
+        let wanted = buffer.len();
+        match read_vectored_with(self.number(), &mut [IoSliceMut::new(buffer)], at as usize, NO_WAIT) {
+            Ok(count) if count == wanted => Ok(()),
+            // A part of it is in memory, or the file ends here. Who waits finds out.
+            Ok(_) => Err(ReadError::Cold),
+            Err(error) => {
+                // `EOPNOTSUPP`, `ENOSYS` and `EINVAL`
+                if matches!(error.0, 95 | 38 | 22) {
+                    self.always_waits.store(true, Ordering::Relaxed);
+                }
+                Err(ReadError::Cold)
+            }
+        }
+    }
+
+    fn write(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(bytes, at)
+    }
+
+    fn begin_sync(&self) {
+        linux::sync_file_range(self.number(), 0, 0, START);
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+}

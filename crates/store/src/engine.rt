@@ -1,0 +1,703 @@
+//! The store itself: submitting batches, the thread that syncs them, events, and what the housekeeper needs.
+//!
+//! The locks, in the order in which they are taken: `state`, then `feed`, then the log's own queue or an account's map. None of them is held
+//! while the disk works, and no callback runs under one.
+
+#![dialect(Rust)]
+
+ghost { from Rattle.store.specs.Types use Same, maps_then, says };
+
+use crate::batch::{self, EVENT_HEAD, Files, estimate};
+use crate::disk::Disk;
+use crate::events::{Cursor, Feed, Look, Note, Unsynced};
+use crate::housekeeper::{self, Housekeeper};
+use crate::index::{Index, Ready, check_shape};
+use crate::kept::OpenFiles;
+use crate::linux::Linux;
+use crate::log::{Log, Segments, Use, Written, failed};
+use crate::names;
+use crate::options::Options;
+use crate::pen::Synced;
+use crate::policy::{Figures, Need};
+use crate::recovery::{self, MarkFile};
+use crate::rows::Rows;
+use crate::types::{Batch, Events, Position, ReadError, Reads, SubmitError, Ticket};
+use crate::view::View;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// How many bytes the parts of one batch may have together.
+const LARGEST: usize = 32 << 20;
+
+/// For how many microseconds the feed is left to others by one who needs it many times.
+const LEFT: u64 = 50;
+
+/// Of how many places that can't be read the owner hears until the next start.
+const DAMAGES: usize = 1000;
+
+type Done = Box<dyn FnOnce(io::Result<()>) + Send>;
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+/// Who waits for which position, and in which order they came.
+struct Waiting {
+    count: u64,
+    list: BTreeMap<(u64, u64), Done>,
+}
+
+/// What wakes the housekeeper.
+struct Calls {
+    is_called: bool,
+    is_closed: bool,
+}
+
+pub struct Shared<D: Disk> {
+    pub(crate) disk: D,
+    pub(crate) options: Options,
+    pub(crate) log: Log<D::File>,
+    pub(crate) open: OpenFiles<D::File>,
+    pub(crate) rows: Rows,
+    pub(crate) state: Mutex<Index<D::File>>,
+    pub(crate) feed: Mutex<Feed>,
+    waiting: Mutex<Waiting>,
+    /// Everything before it is durable, and its events can be read. The sync thread says so for each group, some time after the log does.
+    announced: AtomicU64,
+    wakes: Mutex<Vec<Arc<Wake>>>,
+    mark: Mutex<MarkFile<D::File>>,
+    calls: Mutex<Calls>,
+    called: Condvar,
+    /// The files that the index named when the store was opened. The housekeeper takes them to find what is left over.
+    named: Mutex<Vec<(u32, u64, u64)>>,
+    /// Places that couldn't be read, and that the owner has heard of.
+    damages: Mutex<BTreeSet<String>>,
+    /// Where an event stands that a consumer couldn't read, the first one since the housekeeper took care of the last. `u64::MAX`: there is none.
+    unread: AtomicU64,
+}
+
+/// A store in the folder of a disk.
+pub struct Engine<D: Disk> {
+    pub(crate) shared: Arc<Shared<D>>,
+    /// Until somebody closes it.
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// For a caller who does without threads.
+    keeper: Mutex<Option<Housekeeper<D>>>,
+}
+
+pub type Store = Engine<Linux>;
+
+impl Engine<Linux> {
+    /// Opens the store in this folder, or makes a new one there. It comes back as the last group left it that was whole.
+    pub fn open(directory: &Path, options: &Options) -> io::Result<Store> {
+        Engine::open_on(Linux::new(directory.to_path_buf()), options)
+    }
+}
+
+impl<D: Disk> Engine<D> {
+    pub fn open_on(disk: D, options: &Options) -> io::Result<Engine<D>> {
+        let opened = match recovery::open(&disk, options) {
+            Ok(opened) => opened,
+            Err(error) => {
+                disk.unlock();
+                return Err(error);
+            }
+        };
+        let index = opened.index;
+        let named = index.accounts().iter().map(|(number, named)| (number, &named.kept));
+        let named = named.filter(|(_, account)| account.top.is_some() || account.base.is_some());
+        let named = named.map(|(number, account)| {
+            let position = |kept: &Option<Arc<crate::kept::Kept<D::File>>>| kept.as_ref().map_or(0, |kept| kept.position);
+            (*number, position(&account.top), position(&account.base))
+        });
+        let named = named.collect();
+        let announced = AtomicU64::new(opened.log.durable());
+        let shared = Arc::new(Shared {
+            disk,
+            options: options.clone(),
+            log: opened.log,
+            open: OpenFiles::new(options.open_files),
+            rows: Rows::new(options.row_bytes),
+            state: Mutex::new(index),
+            feed: Mutex::new(opened.feed),
+            waiting: Mutex::new(Waiting { count: 0, list: BTreeMap::new() }),
+            announced,
+            wakes: Mutex::new(Vec::new()),
+            mark: Mutex::new(opened.mark),
+            calls: Mutex::new(Calls { is_called: false, is_closed: false }),
+            called: Condvar::new(),
+            named: Mutex::new(named),
+            damages: Mutex::new(BTreeSet::new()),
+            unread: AtomicU64::new(u64::MAX),
+        });
+        let mut threads = Vec::new();
+        let mut keeper = None;
+        if options.by_hand {
+            keeper = Some(Housekeeper::new(shared.clone()));
+        } else {
+            let sync = shared.clone();
+            threads.push(thread::Builder::new().name("store-sync".to_string()).spawn(move || while sync.sync(true) {})?);
+            let keep = shared.clone();
+            threads.push(thread::Builder::new().name("store-keep".to_string()).spawn(move || housekeeper::run(keep))?);
+        }
+        Ok(Engine { shared, threads: Mutex::new(threads), keeper: Mutex::new(keeper) })
+    }
+
+    /// Checks a batch, makes it happen in memory, and leaves it to the sync thread. Nobody waits for the disk here.
+    pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
+        self.shared.submit(batch)
+    }
+
+    /// Calls `done` once everything up to the ticket is durable and its events can be read, or the store has failed. That is on the sync thread, or here
+    /// and now if there is nothing to wait for.
+    pub fn when_durable(&self, ticket: Ticket, done: Done) {
+        let mut waiting = self.shared.waiting.lock().unwrap();
+        // The sync thread first says how far it is, and then takes this lock to look who waits for that.
+        let is_durable = ticket.0 <= self.shared.announced.load(Ordering::Acquire);
+        if is_durable || self.shared.log.has_failed() {
+            drop(waiting);
+            return done(if is_durable { Ok(()) } else { Err(failed()) });
+        }
+        waiting.count += 1;
+        let place = (ticket.0, waiting.count);
+        waiting.list.insert(place, done);
+    }
+
+    /// The ticket of everything that was submitted so far. For an answer that rests on what it read, which somebody else may have submitted.
+    pub fn now(&self) -> Ticket {
+        Ticket(self.shared.state.lock().unwrap().applied())
+    }
+
+    /// Calls `wake` after each group with events, on the sync thread. Those who asked before are called too.
+    pub fn on_events(&self, wake: Wake) {
+        self.shared.wakes.lock().unwrap().push(Arc::new(wake));
+    }
+
+    pub fn reserve_account(&self) -> u32 {
+        let number = self.shared.state.lock().unwrap().reserve();
+        number.expect("there are no more numbers for accounts")
+    }
+
+    pub fn account(&self, did: &str) -> Option<u32> {
+        self.shared.state.lock().unwrap().accounts().number(did)
+    }
+
+    /// In the order of their numbers.
+    pub fn accounts_after(&self, account: Option<u32>, limit: usize) -> Vec<(u32, String)> {
+        let first = account.unwrap_or(0).saturating_add(1);
+        let state = self.shared.state.lock().unwrap();
+        state.accounts().from(first).take(limit).map(|(number, named)| (*number, named.did.clone())).collect()
+    }
+
+    pub fn view(&self, owner: u32, reads: Reads) -> Option<View<D>> {
+        self.shared.view(owner, reads)
+    }
+
+    /// The durable events behind `position`: as many as fit in `max_bytes`, but at least one if there is any.
+    pub fn events_after(&self, position: Position, max_bytes: usize, reads: Reads) -> Result<Events, ReadError> {
+        let shared = &self.shared;
+        let mut from = Cursor::new(position.0);
+        loop {
+            let (found, segments) = shared.ask(from, max_bytes);
+            match found {
+                Look::Answer(answer) => return answer.read(|note| shared.read_event(&segments, note, reads)),
+                // It would take as long as the disk.
+                Look::Further(_) if reads == Reads::Cached => return Err(ReadError::Cold),
+                Look::Further(next) => from = next,
+            }
+            leave_to_others();
+        }
+    }
+
+    /// The last durable event that there ever was, also if it is hidden by now.
+    pub fn last_event(&self) -> Option<Position> {
+        self.shared.feed.lock().unwrap().last().map(Position)
+    }
+
+    /// Where the log began when this store was made, also if nothing is left of that. A position before it, but for 0, is from an earlier life of this host, which lost its
+    /// data and began anew.
+    pub fn log_start(&self) -> Position {
+        Position(self.shared.log.origin)
+    }
+
+    /// Where the durable events begin that are still there and aren't older than this. It is the first of them, or, if thousands come first whose accounts are
+    /// gone, one of these. That one isn't older either.
+    pub fn first_event_since(&self, time_ms: u64) -> Option<Position> {
+        self.shared.feed.lock().unwrap().first_since(time_ms).map(Position)
+    }
+
+    /// Takes no more batches, waits until those that there are have been written and everybody who waits was called, and notes that the store was
+    /// closed. An error says that the disk failed, now or earlier. Views stay usable. A second call gives the same answer.
+    pub fn close(&self) -> io::Result<()> {
+        // Whoever comes second waits for the first.
+        let mut threads = self.threads.lock().unwrap();
+        self.shared.log.close();
+        self.shared.stop_calls();
+        for thread in threads.drain(..) {
+            thread.join().map_err(|_| io::Error::other("a thread of the store panicked"))?;
+        }
+        if self.keeper.lock().unwrap().take().is_some() {
+            while self.shared.sync(false) {}
+        }
+        self.shared.finish()
+    }
+
+    /// Writes and syncs the group that waits, if there is one. Only for a store without threads, see `Options::by_hand`.
+    pub fn sync(&self) -> bool {
+        self.shared.sync(false)
+    }
+
+    /// Lets the housekeeper do what is due, and gives how many milliseconds it would pause then. Only for a store without threads.
+    pub fn keep(&self) -> u64 {
+        self.keeper.lock().unwrap().as_mut().map_or(u64::MAX, |keeper| keeper.round())
+    }
+
+    /// How much the log and the tail have. For who watches over the store.
+    pub fn figures(&self) -> Figures {
+        self.shared.figures()
+    }
+}
+
+impl<D: Disk> Drop for Engine<D> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+impl<D: Disk> Shared<D> {
+    fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
+        if self.log.is_closed() {
+            return Err(SubmitError::Closed);
+        }
+        check_shape(&batch)?;
+        let most = Log::<D::File>::largest(&self.options.limits(), self.options.segment_bytes);
+        if size_of(&batch) > LARGEST || estimate(&batch) > most.max(LARGEST) {
+            return Err(SubmitError::Malformed);
+        }
+        let makes_room = batch.accounts.is_empty()
+            && batch.commits.is_empty()
+            && batch.meta.iter().all(|row| row.2.is_none())
+            && !batch.deletions.is_empty();
+        let kind = if makes_room { Use::Deletion } else { Use::Normal };
+        let mut ready = Ready::new(&self.log.secret, batch, None).ok_or(SubmitError::Malformed)?;
+        if ready.length() > most {
+            return Err(SubmitError::Malformed);
+        }
+
+        let mut state = self.state.lock().unwrap();
+        let checked = state.check(&mut ready)?;
+        if kind == Use::Normal && checked.tail() / 2 > self.options.tail_bytes {
+            return Err(SubmitError::Full);
+        }
+        let was_small = checked.tail() <= self.options.tail_bytes;
+        let told = checked.apply(&self.log, kind, &self.feed)?;
+        let is_large = state.tail() > self.options.tail_bytes;
+        drop(state);
+        if was_small && is_large {
+            self.call();
+        }
+        Ok(Ticket(told.end()))
+    }
+
+    fn view(self: &Arc<Self>, owner: u32, reads: Reads) -> Option<View<D>> {
+        let mut state = self.state.lock().unwrap();
+        self.view_in(&mut state, owner, reads)
+    }
+
+    fn view_in(self: &Arc<Self>, state: &mut Index<D::File>, owner: u32, reads: Reads) -> Option<View<D>>
+        ensures shows {
+            elim result [
+              | Some it ↦
+                  (it.owner ≡ owner) × (it.version ≡ state.old.applied) × (it.tail.version ≡ state.old.applied)
+                  × (says state.old.accounts owner ≡ Some (it.head, maps_then it.tail.maps))
+              | None ↦ says state.old.accounts owner ≡ None
+            ]
+        }
+        ensures same { Same (says state.old.accounts) (says state.new.accounts) × (state.new.applied ≡ state.old.applied) }
+    {
+        let version = state.applied();
+        let (tail, account) = state.show(owner)?;
+        Some(View {
+            shared: self.clone(),
+            owner,
+            version,
+            reads,
+            head: account.head,
+            top: account.top.clone(),
+            base: account.base.clone(),
+            tail,
+            segments: self.log.segments(),
+        })
+    }
+
+    /// The sync thread's work on one group. Whether to go on.
+    fn sync(&self, wait: bool) -> bool {
+        match self.log.write(&self.disk, wait) {
+            Written::Until(synced, began) => {
+                let end = synced.position();
+                // Whoever submitted a batch holds the state's lock until the feed has its events. So all events before `end` are there.
+                let has_events = {
+                    let _state = self.state.lock().unwrap();
+                    self.feed.lock().unwrap().announce(synced)
+                };
+                self.announced.store(end, Ordering::Release);
+                if began {
+                    self.call();
+                }
+                self.tell(end, false);
+                if has_events {
+                    let wakes = self.wakes.lock().unwrap().clone();
+                    for wake in wakes {
+                        (*wake)();
+                    }
+                }
+                true
+            }
+            Written::Failed(error) => {
+                self.report(&format!("the log can't be written any more, and the store is closed: {error}"));
+                self.tell(u64::MAX, true);
+                self.stop_calls();
+                false
+            }
+            Written::Done | Written::Nothing => false,
+        }
+    }
+
+    /// Calls everybody who waits for a position up to `end`.
+    fn tell(&self, end: u64, has_failed: bool) {
+        loop {
+            let done = {
+                let mut waiting = self.waiting.lock().unwrap();
+                let Some((&place, _)) = waiting.list.first_key_value() else { return };
+                if place.0 > end {
+                    return;
+                }
+                waiting.list.remove(&place)
+            };
+            if let Some(done) = done {
+                done(if has_failed { Err(failed()) } else { Ok(()) });
+            }
+        }
+    }
+
+    /// After all threads have ended.
+    fn finish(&self) -> io::Result<()> {
+        let result = if self.log.has_failed() {
+            Err(failed())
+        } else {
+            let mut mark = self.mark.lock().unwrap();
+            if mark.last.is_clean { Ok(()) } else { mark.write(&self.log.secret, self.log.synced(), true) }
+        };
+        self.disk.unlock();
+        result
+    }
+
+    // ---- For the housekeeper
+
+    pub(crate) fn disk(&self) -> &D {
+        &self.disk
+    }
+
+    pub(crate) fn options(&self) -> &Options {
+        &self.options
+    }
+
+    pub(crate) fn secret(&self) -> u64 {
+        self.log.secret.number()
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        (self.options.clock)()
+    }
+
+    pub(crate) fn report(&self, text: &str) {
+        (self.options.report)(text);
+    }
+
+    /// Tells the owner, once for each place, however often somebody asks for what was there.
+    pub(crate) fn damaged(&self, what: String) {
+        self.tell_once(format!("{what} can't be read, or isn't as it was written"));
+    }
+
+    /// Damage in the owner's words, once for each text, and of so many texts until the next start.
+    pub(crate) fn tell_once(&self, text: String) {
+        let text = {
+            let mut damages = self.damages.lock().unwrap();
+            if damages.len() > DAMAGES || damages.contains(&text) {
+                return;
+            }
+            let is_last = damages.len() == DAMAGES;
+            damages.insert(text.clone());
+            if is_last { "more can't be read, and until the next start nobody hears where".to_string() } else { text }
+        };
+        self.report(&text);
+    }
+
+    pub(crate) fn figures(&self) -> Figures {
+        let state = self.state.lock().unwrap();
+        Figures { durable: self.log.durable(), end: state.applied(), tail: state.tail() }
+    }
+
+    pub(crate) fn wants_next(&self) -> bool {
+        self.log.wants_next()
+    }
+
+    pub(crate) fn give_next(&self, file: D::File, length: u64) {
+        self.log.give_next(file, length);
+    }
+
+    pub(crate) fn refuse_next(&self) {
+        self.log.refuse_next();
+    }
+
+    /// Notes how far the log is durable, if that has changed.
+    pub(crate) fn sync_mark(&self) -> io::Result<()> {
+        let synced = self.log.synced();
+        let mut mark = self.mark.lock().unwrap();
+        if mark.last.synced.position() == synced.position() && !mark.last.is_clean {
+            return Ok(());
+        }
+        mark.write(&self.log.secret, synced, false)
+    }
+
+    /// Whether the disk takes something and syncs it: the log's mark once more. If a write of the log itself failed, that would be the end of the store.
+    pub(crate) fn can_write(&self) -> bool {
+        let synced = self.log.synced();
+        self.mark.lock().unwrap().write(&self.log.secret, synced, false).is_ok()
+    }
+
+    /// Begins a new segment, if the newest one says anything.
+    pub(crate) fn roll(&self) -> Result<(), SubmitError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(start) = self.log.roll()? {
+            state.go_to(start);
+        }
+        Ok(())
+    }
+
+    /// Moves the end of the log by a batch that does nothing.
+    pub(crate) fn touch(&self) -> Result<Ticket, SubmitError> {
+        let mut state = self.state.lock().unwrap();
+        let (start, _) = self.log.add(Vec::new(), &[], Use::Empty)?;
+        state.go_to(start);
+        Ok(Ticket(start))
+    }
+
+    /// Where each segment begins, and when that was, oldest first.
+    pub(crate) fn segments(&self) -> Vec<(u64, u64)> {
+        self.log.segments().iter().map(|segment| (segment.first, segment.begun_ms)).collect()
+    }
+
+    /// Lets the oldest segment go, if nobody needs it: no account's tail, no event that is kept, and no replay from `before`. Gives its path, to
+    /// be removed.
+    pub(crate) fn drop_segment(&self, before: u64) -> Option<String> {
+        let segments = self.segments();
+        let (_, next) = (segments.first()?, segments.get(1)?.0);
+        let events = self.feed.lock().unwrap().oldest().unwrap_or(u64::MAX);
+        if before.min(events) < next {
+            return None;
+        }
+        let end = self.figures().end;
+        if self.needs().iter().any(|need| need.from < next) {
+            return None;
+        }
+        // An account may have let go of it by a batch that a crash would undo.
+        self.wait_for(end).ok()?;
+        self.log.drop_before(next).map(names::segment)
+    }
+
+    /// The state of an account whose files are to be written. What comes from now on goes to another map.
+    pub(crate) fn begin_files(self: &Arc<Self>, account: u32) -> Option<View<D>> {
+        let mut state = self.state.lock().unwrap();
+        state.freeze(account);
+        self.view_in(&mut state, account, Reads::Wait)
+    }
+
+    pub(crate) fn submit_files(&self, files: &Files) -> Result<Ticket, SubmitError> {
+        let mut ready = Ready::new(&self.log.secret, Batch::empty(), Some(*files)).ok_or(SubmitError::Malformed)?;
+        let mut state = self.state.lock().unwrap();
+        Ok(Ticket(state.check(&mut ready)?.apply(&self.log, Use::Files, &self.feed)?.end()))
+    }
+
+    pub(crate) fn wait(&self, ticket: Ticket) -> io::Result<()> {
+        if self.options.by_hand {
+            while self.log.durable() < ticket.0 && self.sync(false) {}
+        }
+        self.log.wait(ticket.0)
+    }
+
+    pub(crate) fn wait_for(&self, position: u64) -> io::Result<Synced> {
+        self.wait(Ticket(position))?;
+        self.log.synced().back_to(position).ok_or_else(failed)
+    }
+
+    /// What the feed has for somebody who asks from there, and the segments of this moment: each comes before the first note of an event in it, and goes after the last
+    /// one.
+    pub(crate) fn ask(&self, from: Cursor, max_bytes: usize) -> (Look, Segments<D::File>) {
+        let feed = self.feed.lock().unwrap();
+        (feed.answer(from, max_bytes), self.log.segments())
+    }
+
+    /// An event as consumers get it, from the log.
+    fn read_event(&self, segments: &Segments<D::File>, note: &Note, reads: Reads) -> Result<Vec<u8>, ReadError> {
+        let event = self.event_at(segments, note.position, note.length as usize, reads);
+        if let Err(ReadError::Failed) = event {
+            self.damaged(format!("the event at {}", note.position));
+            if self.unread.fetch_min(note.position, Ordering::Relaxed) > note.position {
+                self.call();
+            }
+        }
+        event
+    }
+
+    /// The same, and nobody hears of it if it can't be read.
+    pub(crate) fn event_at(&self, segments: &Segments<D::File>, position: u64, length: usize, reads: Reads) -> Result<Vec<u8>, ReadError> {
+        let stored = self.log.read(segments, position - EVENT_HEAD as u64, EVENT_HEAD + length, reads)?;
+        batch::event(&self.log.secret, position, &stored).ok_or(ReadError::Failed)
+    }
+
+    /// Where a consumer couldn't read an event.
+    pub(crate) fn unread(&self) -> Option<u64> {
+        Some(self.unread.load(Ordering::Relaxed)).filter(|position| *position != u64::MAX)
+    }
+
+    /// That was taken care of. If somebody has come to one before it since, it stays.
+    pub(crate) fn has_tried(&self, position: u64) {
+        let _ = self.unread.compare_exchange(position, u64::MAX, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Everything that a checkpoint has besides the accounts.
+    pub(crate) fn outline(&self) -> Unsynced {
+        let state = self.state.lock().unwrap();
+        self.feed.lock().unwrap().outline(state.accounts().next(), state.applied())
+    }
+
+    /// The account after this one, as a checkpoint has it. `None`: the first one, which is 0.
+    pub(crate) fn image(&self, after: Option<u32>) -> Option<crate::checkpoint::Image> {
+        let from = match after {
+            Some(after) => after.checked_add(1)?,
+            None => 0,
+        };
+        self.state.lock().unwrap().image(from)
+    }
+
+    /// The accounts that have something in the log, or something to forget in their base.
+    pub(crate) fn needs(&self) -> Vec<Need> {
+        let mut needs = Vec::new();
+        let mut from = 0;
+        loop {
+            // A part at a time, so that nobody who submits waits for long.
+            let state = self.state.lock().unwrap();
+            let mut count = 0;
+            for (&number, named) in state.accounts().from(from).take(1024) {
+                let account = &named.kept;
+                count += 1;
+                from = number.saturating_add(1);
+                if !account.tail.is_empty() || account.forget > 0 {
+                    needs.push(Need { account: number, from: account.tail.from(), size: account.tail.size(), forget: account.forget });
+                }
+            }
+            if count < 1024 {
+                return needs;
+            }
+        }
+    }
+
+    /// Paths of files that nothing names any more, and that no view reads. They may go.
+    pub(crate) fn retired(&self) -> Vec<String> {
+        let durable = self.log.durable();
+        let mut free = Vec::new();
+        self.state.lock().unwrap().let_go(|end, kept| {
+            let is_free = end <= durable && Arc::strong_count(kept) == 1;
+            if is_free {
+                free.push(kept.path());
+            }
+            is_free
+        });
+        free
+    }
+
+    /// The account, the top's position and the base's, of each account that had files when the store was opened. Only the first call gets them.
+    pub(crate) fn named_at_start(&self) -> Vec<(u32, u64, u64)> {
+        std::mem::take(&mut *self.named.lock().unwrap())
+    }
+
+    pub(crate) fn did(&self, account: u32) -> Option<String> {
+        self.state.lock().unwrap().accounts().from(account).next().filter(|(number, _)| **number == account).map(|(_, named)| named.did.clone())
+    }
+
+    /// Forgets events from before this time, and gives the position of the oldest that is left.
+    pub(crate) fn forget_events(&self, before_ms: u64) -> Option<u64> {
+        loop {
+            let has_more = self.feed.lock().unwrap().forget(before_ms);
+            if !has_more {
+                break;
+            }
+            leave_to_others();
+        }
+        let mut account = 0;
+        loop {
+            let next = self.feed.lock().unwrap().tidy(account);
+            let Some(next) = next else { break };
+            account = next;
+            leave_to_others();
+        }
+        while self.feed.lock().unwrap().tidy_lost() {
+            leave_to_others();
+        }
+        self.feed.lock().unwrap().oldest()
+    }
+
+    /// Sleeps for some time, or until there is something to do. False: the store is closed, so come to an end.
+    pub(crate) fn pause(&self, ms: u64) -> bool {
+        let mut calls = self.calls.lock().unwrap();
+        if !calls.is_called && !calls.is_closed {
+            calls = self.called.wait_timeout(calls, Duration::from_millis(ms)).unwrap().0;
+        }
+        calls.is_called = false;
+        !calls.is_closed
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.calls.lock().unwrap().is_closed
+    }
+
+    fn call(&self) {
+        self.calls.lock().unwrap().is_called = true;
+        self.called.notify_all();
+    }
+
+    fn stop_calls(&self) {
+        self.calls.lock().unwrap().is_closed = true;
+        self.called.notify_all();
+    }
+}
+
+/// Whoever waits for the feed gets it now. Without a pause this thread would mostly have the lock again before they are awake.
+pub(crate) fn leave_to_others() {
+    thread::sleep(Duration::from_micros(LEFT));
+}
+
+/// The bytes that the caller gave.
+fn size_of(batch: &Batch) -> usize {
+    let mut size = 0usize;
+    let mut add = |bytes: usize| size = size.saturating_add(bytes);
+    for commit in &batch.commits {
+        add(commit.commit_block.len());
+        for change in &commit.changes {
+            add(change.key.len() + change.record.as_ref().map_or(0, |record| record.1.len()));
+        }
+        for node in &commit.new_nodes {
+            add(node.1.len());
+        }
+    }
+    for (_, key, value) in &batch.meta {
+        add(key.len() + value.as_ref().map_or(0, Vec::len));
+    }
+    for event in &batch.events {
+        add(event.bytes.len());
+    }
+    size
+}

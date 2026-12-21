@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Starts the sandbox: relay, egress proxy, server. Nobody outside this machine can reach it, and nobody on it but Docker.
+#
+#   deploy/start             all but the tunnel
+#   deploy/start --public    also cloudflared, which puts the server on the internet. After docs/PUBLIC.md's list
+#   TAG=... deploy/start     an older build
+. "$(dirname "$0")/common.sh"
+load_settings
+[[ ${1:-} == "" || ${1:-} == --public ]] || die "unknown argument $1"
+TAG=${TAG:-$(cat "$STATE/tag")}
+check_plc
+check_passing
+running "$NAME-server" && die "it runs already: deploy/stop first, or deploy/update"
+
+"$here/stop" --quiet --remove
+for volume in data secrets in out tunnel; do docker volume create "$NAME-$volume" >/dev/null; done
+docker network inspect "$NAME-egress" >/dev/null 2>&1 || docker network create "$NAME-egress" >/dev/null
+trap '[[ $? == 0 ]] || { echo "start failed, stopping what there is" >&2; "$here/stop" --quiet; }' EXIT
+
+say "secrets"
+docker run --rm --name "$NAME-init" "${walls[@]}" --network none --memory 128m --pids-limit 64 \
+	--mount "type=volume,src=$NAME-secrets,dst=/secrets" --mount "type=volume,src=$(data_volume),dst=/data,readonly" \
+	--entrypoint /tools "$IMAGES-tools:$TAG" init /secrets /data
+
+# Before the relay, whose ceiling goes by the server's, if this server has one. An older one than the last build may go without what it doesn't know.
+newest=$(cat "$STATE/tag")
+server_settings $([[ $TAG == "$newest" ]] || echo "$newest")
+for one in "${remarks[@]}"; do say "$one"; done
+
+# It has the network that the server joins: loopback and nothing else. --dns: without it the file /etc/resolv.conf would
+# name the home's name servers and the tailnet.
+say "relay"
+relay_limits "$(relay_most)"
+docker run --detach --name "$NAME-relay" "${walls[@]}" --network none --hostname diamondback --dns 127.0.0.1 --dns-search . \
+	--memory "$relay_memory" --memory-swap "$relay_memory" --cpus 2 --pids-limit 128 --ulimit nofile=65536 \
+	--mount "type=volume,src=$NAME-in,dst=/in" --mount "type=volume,src=$NAME-out,dst=/out" --group-add 10013 \
+	"$IMAGES-relay:$TAG" \
+	-cpus "$CPU_LIST" -filter go -sockets /in -listen 2584 -connect 2583 \
+	-- /relay -in /in/http.sock=127.0.0.1:2583 "${relay_switches[@]}" -out 127.0.0.1:2584=/out/egress.sock >/dev/null
+wait_for "$NAME-relay" "relay: ready"
+
+say "egress proxy, and its fence"
+egress_run
+
+say "server"
+server_run server >/dev/null
+for _ in $(seq 60); do
+	ask GET http://127.0.0.1:2583/xrpc/_health >/dev/null 2>&1 && break
+	running "$NAME-server" || { docker logs "$NAME-server" 2>&1 | tail -5; die "the server ended"; }
+	sleep 0.25
+done
+ask GET http://127.0.0.1:2583/xrpc/_health | tail -2
+
+if [[ ${1:-} == --public ]]; then
+	"$here/tunnel-up"
+else
+	say "it runs, and only this machine can reach it: deploy/ask GET /xrpc/_health"
+fi

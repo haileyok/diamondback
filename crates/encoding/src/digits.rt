@@ -1,0 +1,246 @@
+//! RFC 4648: bytes as digits of 4, 5 or 6 bits each. One pair of loops serves every alphabet. Base32, in which every CID is
+//! written, goes through eight digits at a time first.
+
+use core::simd::prelude::*;
+
+/// An alphabet's symbols, and the digit that each byte is. A byte that is no symbol has the digit `NONE`.
+struct Alphabet<const N: usize> {
+    symbols: [u8; N],
+    digits: [u8; 256],
+}
+
+const NONE: u8 = 255;
+
+const fn alphabet<const N: usize>(symbols: &[u8; N]) -> Alphabet<N>
+    requires { specs.AreSymbols symbols.now }
+    ensures { specs.IsReverse symbols.now result.digits × (result.symbols ≡ symbols.now) }
+{
+    let mut digits = [NONE; 256];
+    let mut digit = 0;
+    while digit < N {
+        digits[symbols[digit] as usize] = digit as u8;
+        digit += 1;
+    }
+    Alphabet {
+        symbols: *symbols,
+        digits,
+    }
+}
+
+const HEX: Alphabet<16> = alphabet(b"0123456789abcdef");
+const BASE32: Alphabet<32> = alphabet(b"abcdefghijklmnopqrstuvwxyz234567");
+const BASE64: Alphabet<64> = alphabet(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+const BASE64URL: Alphabet<64> = alphabet(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+
+// ---- The public functions
+
+pub fn hex_encode(bytes: &[u8]) -> String
+    ensures { result ≡ specs.hex bytes.now }
+{
+    to_text(bytes, 4, &HEX.symbols)
+}
+
+/// It takes no capitals.
+pub fn hex_decode(text: &str) -> Option<Vec<u8>>
+    ensures { specs.Decodes specs.AreBytes specs.hex text.now result }
+{
+    read_all(text.as_bytes(), 4, &HEX.digits)
+}
+
+/// Lower case, with no padding.
+pub fn base32_encode(bytes: &[u8]) -> String
+    ensures { result ≡ specs.base32 bytes.now }
+{
+    let mut out = Vec::with_capacity(bytes.len() / 5 * 8 + 8);
+    base32_write(bytes, &mut out);
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+pub fn base32_decode(text: &str) -> Option<Vec<u8>>
+    ensures { specs.Decodes specs.AreBytes specs.base32 text.now result }
+{
+    let (blocks, rest) = text.as_bytes().as_chunks::<8>();
+    let mut out = Vec::with_capacity(blocks.len() * 5 + 5);
+    'blocks: for block in blocks {
+        out.extend_from_slice(&five_bytes(block)?);
+    }
+    read(rest, 5, &BASE32.digits, out)
+}
+
+/// The standard alphabet, with no padding.
+pub fn base64_encode(bytes: &[u8]) -> String
+    ensures { result ≡ specs.base64 bytes.now }
+{
+    to_text(bytes, 6, &BASE64.symbols)
+}
+
+/// It takes the text with its padding and without.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>>
+    ensures { specs.DecodesPadded text.now result }
+{
+    read_all(unpadded(text.as_bytes()), 6, &BASE64.digits)
+}
+
+/// The alphabet for URLs, with no padding.
+pub fn base64url_encode(bytes: &[u8]) -> String
+    ensures { result ≡ specs.base64url bytes.now }
+{
+    to_text(bytes, 6, &BASE64URL.symbols)
+}
+
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>>
+    ensures { specs.Decodes specs.AreBytes specs.base64url text.now result }
+{
+    read_all(text.as_bytes(), 6, &BASE64URL.digits)
+}
+
+// ---- The same, but appended to what the caller has, so that writing a CID into JSON allocates nothing
+
+pub fn hex_write(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.hex bytes.now }
+{
+    write(bytes, 4, &HEX.symbols, out);
+}
+
+pub fn base32_write(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.base32 bytes.now }
+{
+    let (blocks, rest) = bytes.as_chunks::<5>();
+    'blocks: for block in blocks {
+        out.extend_from_slice(&eight_symbols(block));
+    }
+    write(rest, 5, &BASE32.symbols, out);
+}
+
+pub fn base64_write(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.base64 bytes.now }
+{
+    write(bytes, 6, &BASE64.symbols, out);
+}
+
+// ---- Base32 in blocks: five bytes are eight digits, so nothing waits from one block to the next
+
+/// How far each of the eight digits is from the lowest bit
+const PLACES: [u64; 8] = [35, 30, 25, 20, 15, 10, 5, 0];
+
+#[inline]
+fn eight_symbols(block: &[u8; 5]) -> [u8; 8]
+    ensures { result ≡ specs.base32 block.now }
+{
+    let &[a, b, c, d, e] = block;
+    let word = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+    let digits: u8x8 = (u64x8::splat(word) >> u64x8::from_array(PLACES) & u64x8::splat(31)).cast();
+    let (letters, numbers) = (digits + u8x8::splat(b'a'), digits + u8x8::splat(b'2' - 26));
+    digits.simd_lt(u8x8::splat(26)).select(letters, numbers).to_array()
+}
+
+#[inline]
+fn five_bytes(block: &[u8; 8]) -> Option<[u8; 5]>
+    ensures { specs.Decodes specs.AreBytes specs.base32 block.now result }
+{
+    let symbols = u8x8::from_array(*block);
+    // What isn't a letter wraps to 26 or more here, and what isn't a number to 6 or more.
+    let (letters, numbers) = (symbols - u8x8::splat(b'a'), symbols - u8x8::splat(b'2'));
+    let are_letters = letters.simd_lt(u8x8::splat(26));
+    if !(are_letters | numbers.simd_lt(u8x8::splat(6))).all() {
+        return None;
+    }
+    let digits: u64x8 = are_letters.select(letters, numbers + u8x8::splat(26)).cast();
+    let word = (digits << u64x8::from_array(PLACES)).reduce_sum();
+    let [_, _, _, bytes @ ..] = word.to_be_bytes();
+    Some(bytes)
+}
+
+// ---- The loops
+
+fn to_text(bytes: &[u8], width: u32, symbols: &[u8]) -> String
+    requires width { 4 ≤ width × width ≤ 6 }
+    requires symbols { specs.AreAscii symbols.now × (length symbols.now ≡ 2 ^ width) }
+    ensures { result ≡ specs.spell symbols.now (specs.digits width bytes.now) }
+{
+    // Every `width` bytes are 8 digits, and fewer are at most 7. A slice has fewer than 2^63 bytes, so this can't overflow.
+    let mut out = Vec::with_capacity(bytes.len() / width as usize * 8 + 7);
+    write(bytes, width, symbols, &mut out);
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// `held` bits are waiting in `waiting`, fewer than a digit's after each byte.
+fn write(bytes: &[u8], width: u32, symbols: &[u8], out: &mut Vec<u8>)
+    requires width { 1 ≤ width × width ≤ 6 }
+    requires symbols { length symbols.now ≡ 2 ^ width }
+    ensures { out.new ≡ out.old ++ specs.spell symbols.now (specs.digits width bytes.now) }
+{
+    let mut waiting = 0u32;
+    let mut held = 0;
+    'bytes: for &byte in bytes {
+        waiting = waiting * 256 + byte as u32;
+        held += 8;
+        'digits: while held >= width {
+            held -= width;
+            out.push(symbols[(waiting >> held) as usize]);
+            waiting %= 1 << held;
+        }
+    }
+    if held > 0 {
+        out.push(symbols[(waiting << (width - held)) as usize]);
+    }
+}
+
+fn read_all(text: &[u8], width: u32, digits: &[u8; 256]) -> Option<Vec<u8>>
+    ghost symbols: { List ℕ }
+    requires width { 1 ≤ width × width ≤ 6 }
+    requires digits { specs.IsReverse symbols digits.now × (length symbols ≡ 2 ^ width) }
+    ensures { specs.Decodes specs.AreBytes (λ bytes. specs.spell symbols (specs.digits width bytes)) text.now result }
+{
+    read(text, width, digits, Vec::with_capacity(text.len() / 8 * width as usize + 6))
+}
+
+/// It appends to `out`. `held` bits are waiting in `waiting`, fewer than a byte's after each symbol.
+fn read(text: &[u8], width: u32, digits: &[u8; 256], mut out: Vec<u8>) -> Option<Vec<u8>>
+    ghost symbols: { List ℕ }
+    requires width { 1 ≤ width × width ≤ 6 }
+    requires digits { specs.IsReverse symbols digits.now × (length symbols ≡ 2 ^ width) }
+    ensures {
+        let Reads : Option (List ℕ) → Type 0 =
+          specs.Decodes specs.AreBytes (λ bytes. specs.spell symbols (specs.digits width bytes)) text.now in
+        elim result [
+          | Some all ↦ (them : List ℕ) × (all ≡ out ++ them) × Reads (Some them)
+          | None ↦ Reads None
+        ]
+    }
+{
+    let mut waiting = 0u32;
+    let mut held = 0;
+    'symbols: for &symbol in text {
+        let digit = digits[symbol as usize];
+        if digit == NONE {
+            return None;
+        }
+        waiting = (waiting << width) + digit as u32;
+        held += width;
+        if held >= 8 {
+            held -= 8;
+            out.push((waiting >> held) as u8);
+            waiting %= 1 << held;
+        }
+    }
+
+    // What is left has to be the zeros that filled up the last digit.
+    if held >= width || waiting != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Without the `=`s that make a text's length a multiple of four, of which there are at most two.
+fn unpadded(text: &[u8]) -> &[u8]
+    ensures { specs.IsBare text.now result.now }
+{
+    if text.len() % 4 != 0 {
+        return text;
+    }
+    match text {
+        [front @ .., b'=', b'='] | [front @ .., b'='] => front,
+        _ => text,
+    }
+}

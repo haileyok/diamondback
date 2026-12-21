@@ -1,0 +1,601 @@
+//! The way through to other servers, for every method that isn't ours. `DESIGN.md` says what has to hold before anything goes
+//! out, and why.
+
+use crate::account::Found;
+use crate::after::Watch;
+use crate::answer;
+use crate::auth;
+use crate::config::{Config, Service};
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::obj::{Obj, text_of};
+use crate::pace;
+use crate::packing;
+use crate::service;
+use crate::tokens::Scope;
+use crate::shares::Passing;
+use crate::turn::{Done, Stop, Turn};
+use cbor::Limits;
+use http::{Body, ClientError, ClientLimits, ClientRequest, Head, Headers, Method, Next, Response, Source, Waker};
+use json::Json;
+use oauth::Need;
+use std::sync::Arc;
+use std::time::Duration;
+use syntax::is_did;
+
+/// How long another server may take until it answers. One that gets a body has to read that first.
+const PATIENCE: u64 = 10_000;
+const PATIENCE_WITH_BODY: u64 = 60_000;
+/// And how long it may pause within its answer, if the client takes that as it comes.
+const PAUSE: u64 = 30_000;
+/// The end of it all, from the start of the request to the last byte of the answer, whoever is slow. Without it a client that sends a
+/// byte from time to time, or reads none, would keep a place for as long as it likes.
+const WHOLE: u64 = 120_000;
+/// How long it has a place. By then the connection to the egress proxy is closed.
+pub const PLACE: Duration = Duration::from_millis(WHOLE + 5_000);
+/// The longest answer that is passed on.
+pub const MOST: usize = 10 << 20;
+/// The longest error that is read.
+const LONGEST_ERROR: usize = 256 * 1024;
+/// How deep and how large an error may be to be understood.
+const ERROR: Limits = Limits { depth: 32, items: 10_000 };
+
+/// What a client says about its question that is meant for whoever answers it.
+const ASKED: [&str; 3] = ["accept-language", "atproto-accept-labelers", "x-bsky-topics"];
+/// What says how to read the body, either way.
+const OF_BODY: [&str; 3] = ["content-type", "content-encoding", "content-length"];
+/// What a server says about its answer that is meant for the client.
+const ANSWERED: [&str; 3] = ["atproto-repo-rev", "atproto-content-labelers", "retry-after"];
+
+const CREATE_REPORT: &str = "com.atproto.moderation.createReport";
+/// What an account that is taken down can use to object.
+const INBOX: &str = "tools.ozone.inbox.";
+
+/// What a moderation service answers. Other methods below tools.ozone go to the AppView, as in the reference.
+const OZONE: [&str; 30] = [
+    "tools.ozone.communication.createTemplate",
+    "tools.ozone.communication.deleteTemplate",
+    "tools.ozone.communication.listTemplates",
+    "tools.ozone.communication.updateTemplate",
+    "tools.ozone.inbox.appealActionedSubject",
+    "tools.ozone.moderation.cancelScheduledActions",
+    "tools.ozone.moderation.emitEvent",
+    "tools.ozone.moderation.emitEvents",
+    "tools.ozone.moderation.getAccountTimeline",
+    "tools.ozone.moderation.getEvent",
+    "tools.ozone.moderation.getRecord",
+    "tools.ozone.moderation.getRepo",
+    "tools.ozone.moderation.listScheduledActions",
+    "tools.ozone.moderation.queryEvents",
+    "tools.ozone.moderation.queryStatuses",
+    "tools.ozone.moderation.scheduleAction",
+    "tools.ozone.moderation.searchRepos",
+    "tools.ozone.safelink.addRule",
+    "tools.ozone.safelink.queryEvents",
+    "tools.ozone.safelink.queryRules",
+    "tools.ozone.safelink.removeRule",
+    "tools.ozone.safelink.syncSource",
+    "tools.ozone.safelink.updateRule",
+    "tools.ozone.team.addMember",
+    "tools.ozone.team.deleteMember",
+    "tools.ozone.team.listMembers",
+    "tools.ozone.team.updateMember",
+    "tools.ozone.verification.grantVerifications",
+    "tools.ozone.verification.listVerifications",
+    "tools.ozone.verification.revokeVerifications",
+];
+
+/// The client's request as another server gets it.
+pub struct Passage {
+    /// Whose request it is, if it came with a session.
+    pub account: Option<String>,
+    method: Method,
+    url: String,
+    headers: Headers,
+    /// If it isn't the client's own.
+    body: Option<Vec<u8>>,
+    /// Whether the client only hears that it went well, or what went wrong.
+    pub is_silent: bool,
+    /// If the answer may lack what the account has just written.
+    pub watch: Option<Watch>,
+}
+
+/// Any method that isn't ours.
+pub fn pass(turn: &mut Turn) -> Result<Done, Stop> {
+    let method = answer::method_of(answer::path_of(turn.head)).unwrap_or("").to_string();
+    pass_as(turn, &method, method.starts_with(INBOX))
+}
+
+/// com.atproto.moderation.createReport
+pub fn report(turn: &mut Turn) -> Result<Done, Stop> {
+    pass_as(turn, CREATE_REPORT, true)
+}
+
+/// Whether the client wants the answer of another server than our AppView to a method that we answer in its place. Without an AppView
+/// there is nobody whose place we could take.
+pub fn is_elsewhere(turn: &Turn) -> bool {
+    let Some(appview) = &turn.server.config.appview else { return true };
+    let headers = &turn.head.headers;
+    match headers.bytes("atproto-proxy") {
+        None | Some(b"") => false,
+        Some(named) => headers.count("atproto-proxy") > 1 || named != format!("{}#bsky_appview", appview.did).as_bytes(),
+    }
+}
+
+/// `is_for_all`: also for who is taken down.
+pub fn pass_as(turn: &mut Turn, method: &str, is_for_all: bool) -> Result<Done, Stop> {
+    pass_with(turn, method, is_for_all, None)
+}
+
+/// The same for an answer into which after.rt puts what the account has just written. `has_missing`: also into an error that says that a post
+/// isn't there.
+pub fn pass_watched(turn: &mut Turn, method: &str, has_missing: bool) -> Result<Done, Stop> {
+    let (mut passage, found) = make(turn, method, false, None)?;
+    if turn.server.config.appview.is_some() && turn.head.method == Method::Get {
+        passage.watch = Some(Watch { account: found.number, has_missing });
+        // It has to be something that we can read, too.
+        passage.headers.set("Accept-Encoding", if packing::is_wanted(turn.head) { "gzip" } else { "identity" });
+    }
+    Err(Stop::Pass(Box::new(passage)))
+}
+
+/// The request goes on with a token of the account's, which is for the service that gets it and for this method, or else for whom and for
+/// what `token_for` says.
+pub fn pass_with(turn: &mut Turn, method: &str, is_for_all: bool, token_for: Option<(&str, &str)>) -> Result<Done, Stop> {
+    let (passage, _) = make(turn, method, is_for_all, token_for)?;
+    Err(Stop::Pass(Box::new(passage)))
+}
+
+/// The service that a request is for, and what an app needs to be allowed there: this method, or both. Nobody is asked anything.
+pub fn may_ask(turn: &Turn, method: &str, also: Option<&str>) -> Result<Target, Fault> {
+    let target = target(turn, method)?;
+    for method in Some(method).into_iter().chain(also) {
+        turn.who.ask(&Need::Rpc { method, service: &target.name })?;
+    }
+    Ok(target)
+}
+
+/// The name of that service alone.
+pub fn service_of(turn: &Turn, method: &str) -> Result<String, Fault> {
+    Ok(target(turn, method)?.name)
+}
+
+fn make(turn: &mut Turn, method: &str, is_for_all: bool, token_for: Option<(&str, &str)>) -> Result<(Passage, Found), Stop> {
+    let refused = || Fault::named("InvalidToken", "Bad token method");
+    if service::is_protected(method) {
+        return Err(refused().into());
+    }
+    let (found, scope) = service::asker(turn, is_for_all)?;
+    if scope.is_some_and(|scope| service::is_privileged(method) && !service::has_privilege(scope)) {
+        return Err(refused().into());
+    }
+    // If it doesn't say how long it is, pace.rt counts.
+    if turn.head.content_length().is_some_and(|length| length > turn.server.config.pass_limit) {
+        return Err(pace::too_long().into());
+    }
+    // Only now, or strangers could make us ask for whatever DIDs they like.
+    let target = may_ask(turn, method, token_for.map(|(_, called)| called))?;
+    let service = locate(turn, target)?;
+    let mut passage = passage(turn.head, &service, Some(found.did.clone()))?;
+    let (aud, called) = token_for.unwrap_or((service.did.as_str(), method));
+    // That could only be this very server, if somebody has given it a document.
+    if service::is_moderators(turn.server, aud, called) && scope != Some(Scope::Access) {
+        return Err(refused().into());
+    }
+    sign(turn, &mut passage, &found, aud, called)?;
+    Ok((passage, found))
+}
+
+fn sign(turn: &mut Turn, passage: &mut Passage, found: &Found, aud: &str, method: &str) -> Result<(), Stop> {
+    let key = found.signing_key()?;
+    let expires = service::usual_end(turn);
+    let token = service::sign(turn, &key, found, aud, Some(method), expires);
+    passage.headers.set("Authorization", &format!("Bearer {}", token));
+    Ok(())
+}
+
+/// The body that the client sent goes to a service that it names there. Nothing else of its request does, and it hears nothing of the
+/// answer unless that is an error.
+pub fn tell(turn: &mut Turn, service: &Service, method: &str) -> Result<Done, Stop> {
+    let (found, _) = service::asker(turn, false)?;
+    let Some(origin) = origin_of(&service.url) else { return Err(unreachable().into()) };
+    let mut headers = Headers::new();
+    headers.add("Content-Type", "application/json");
+    let mut body = Vec::new();
+    json::write(turn.input, &mut body);
+    let url = format!("{}/xrpc/{}", origin, method);
+    let account = Some(found.did.clone());
+    let mut passage = Passage { account, method: Method::Post, url, headers, body: Some(body), is_silent: true, watch: None };
+    sign(turn, &mut passage, &found, &service.did, method)?;
+    Err(Stop::Pass(Box::new(passage)))
+}
+
+/// A record of a repository that isn't here. That takes no session, so the client doesn't get to choose who is asked, and the
+/// AppView doesn't hear for whom.
+pub fn get_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let missing = || Fault::invalid("Could not locate record");
+    let Some(appview) = &turn.server.config.appview else { return Err(missing().into()) };
+    if !auth::may_look_elsewhere(turn, "com.atproto.repo.getRecord")? {
+        return Err(missing().into());
+    }
+    let passage = passage(turn.head, appview, None)?;
+    Err(Stop::Pass(Box::new(passage)))
+}
+
+fn passage(head: &Head, service: &Service, account: Option<String>) -> Result<Passage, Fault> {
+    let Some(origin) = origin_of(&service.url) else { return Err(unreachable()) };
+    Ok(Passage {
+        account,
+        method: head.method,
+        url: format!("{}{}", origin, head.target),
+        headers: headers_of(head),
+        body: None,
+        is_silent: false,
+        watch: None,
+    })
+}
+
+/// What goes along from the client's own headers. All others are left behind, and above all Authorization and Cookie, which are
+/// for us alone.
+fn headers_of(head: &Head) -> Headers {
+    let mut headers = Headers::new();
+    for i in 0..head.headers.len() {
+        let (name, value) = head.headers.at(i);
+        let Ok(name) = std::str::from_utf8(name) else { continue };
+        let name = name.to_ascii_lowercase();
+        let is_wanted = ASKED.contains(&name.as_str())
+            || name.starts_with("x-atproto-")
+            || head.method == Method::Post && OF_BODY.contains(&name.as_str());
+        if is_wanted {
+            headers.add_bytes(name.as_bytes(), value);
+        }
+    }
+    let accepted = head.headers.get("accept-encoding").unwrap_or("");
+    headers.set("Accept-Encoding", if accepted.is_empty() { "identity" } else { accepted });
+    headers
+}
+
+/// The service that a request goes to.
+pub struct Target {
+    /// Its DID, with a `#` and which of that DID's services it is. An app's permissions have it like this.
+    name: String,
+    /// It is in the settings.
+    known: Option<Service>,
+}
+
+/// The one that `atproto-proxy` names, or else the one for the method.
+fn target(turn: &Turn, method: &str) -> Result<Target, Fault> {
+    let config = &turn.server.config;
+    let named = turn.head.headers.bytes("atproto-proxy").unwrap_or(b"");
+    if named.is_empty() {
+        let (usual, name) = if method == CREATE_REPORT {
+            (&config.reports, "atproto_labeler")
+        } else if OZONE.contains(&method) {
+            (&config.moderation, "atproto_labeler")
+        } else {
+            (&config.appview, "bsky_appview")
+        };
+        return match usual {
+            Some(service) => Ok(Target { name: format!("{}#{}", service.did, name), known: Some(service.clone()) }),
+            None => Err(Fault::invalid(&format!("No service configured for {}", method))),
+        };
+    }
+    let Ok(named) = std::str::from_utf8(named) else { return Err(unresolved()) };
+    let (did, name) = named.split_once('#').unwrap_or((named, ""));
+    let problem = if did.is_empty() {
+        "no did specified in proxy header"
+    } else if name.is_empty() {
+        "no service id specified in proxy header"
+    } else if name.contains('#') {
+        "invalid proxy header format"
+    } else if named.contains(' ') || turn.head.headers.count("atproto-proxy") > 1 {
+        // Node makes one of several, with a space between them.
+        "proxy header cannot contain spaces"
+    } else {
+        ""
+    };
+    if !problem.is_empty() {
+        return Err(Fault::invalid(problem));
+    }
+    let known = config.appview.as_ref().filter(|appview| did == appview.did && name == "bsky_appview").cloned();
+    if known.is_none() {
+        if !is_did(did.as_bytes()) {
+            return Err(unresolved());
+        }
+        may_name(config, did)?;
+    }
+    Ok(Target { name: named.to_string(), known })
+}
+
+fn unresolved() -> Fault {
+    Fault::invalid("could not resolve proxy did")
+}
+
+/// Where it is. For one that isn't in the settings that takes its DID's document.
+fn locate(turn: &Turn, target: Target) -> Result<Service, Stop> {
+    if let Some(service) = target.known {
+        return Ok(service);
+    }
+    let (did, name) = target.name.split_once('#').unwrap_or((&target.name, ""));
+    let document = match did::resolve(turn, did, false)? {
+        Resolved::Found(document) => document,
+        // It may be a good DID, and whoever sent it should try again.
+        Resolved::Failed(reason) if did::may_pass(reason) => {
+            return Err(Fault::internal(&format!("could not resolve a service's DID {}: {}", did, reason)).into());
+        }
+        Resolved::Missing | Resolved::Failed(_) => return Err(unresolved().into()),
+    };
+    match document.service(did, name) {
+        Some(url) => Ok(Service { did: did.to_string(), url: url.to_string() }),
+        None => Err(Fault::invalid("could not resolve proxy did service url").into()),
+    }
+}
+
+/// Whether this is a question to the AppView that nobody may have us ask without a session (`Turn::fetch`). Strangers name hosts, and an app's whole URL. What the AppView's
+/// host says of itself, in `/.well-known/`, isn't meant.
+pub fn is_for_accounts(config: &Config, url: &str) -> bool {
+    let Some(appview) = &config.appview else { return false };
+    let ((place, path), (theirs, _)) = (split(url), split(&appview.url));
+    config.lookups_accounts_only && place.eq_ignore_ascii_case(theirs) && !path.starts_with("/.well-known/")
+}
+
+/// The host in an `https://` URL, with its port if that isn't the usual one, and what follows.
+fn split(url: &str) -> (&str, &str) {
+    let rest = url.strip_prefix("https://").unwrap_or("");
+    let (place, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    (place.strip_suffix(":443").unwrap_or(place), path)
+}
+
+/// Whether a client may name this service: the settings have to, or say that any will do.
+pub fn may_name(config: &Config, did: &str) -> Result<(), Fault> {
+    let is_known = [&config.appview, &config.moderation, &config.reports].iter().any(|one| match one {
+        Some(service) => service.did == did,
+        None => false,
+    });
+    if is_known || config.any_service {
+        return Ok(());
+    }
+    Err(Fault::invalid("this server doesn't pass requests on to that service"))
+}
+
+/// What a service's URL has to be, or `None`: `https://` and the name of a host, with or without a port. The path of the method is all
+/// that follows, so nobody's document can lead it anywhere else. An address in place of a name is refused, and so is a name without
+/// a dot, which only our own network could know. That the name doesn't lead there either is the egress proxy's part.
+pub fn origin_of(url: &str) -> Option<String> {
+    let host = url.strip_prefix("https://")?;
+    let host = host.strip_suffix('/').unwrap_or(host);
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let is_name = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
+    let (_, last) = name.rsplit_once('.')?;
+    let is_public = last.bytes().next().is_some_and(|first| first.is_ascii_alphabetic()) && !last.eq_ignore_ascii_case("localhost");
+    let has_port = match port {
+        Some(port) => !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit()),
+        None => true,
+    };
+    if is_name && is_public && has_port { Some(format!("https://{}", host)) } else { None }
+}
+
+impl Passage {
+    /// For the egress proxy, which refuses what isn't on the public internet, and follows no redirect. `body` is the client's.
+    pub fn request(self, body: Body) -> (ClientRequest, ClientLimits) {
+        let Passage { method, url, mut headers, body: own, .. } = self;
+        let body = match own {
+            Some(own) => Body::Bytes(own),
+            None => body,
+        };
+        let has_body = method == Method::Post && !matches!(body, Body::Empty);
+        let patience = if has_body { PATIENCE_WITH_BODY } else { PATIENCE };
+        headers.set("Egress-Timeout-Ms", &patience.to_string());
+        headers.set("Egress-Max-Body", &MOST.to_string());
+        headers.set("Egress-Redirects", "0");
+        let body = if has_body { body } else { Body::Empty };
+        let limits = ClientLimits { head_ms: patience + 2000, pause_ms: PAUSE, whole_ms: Some(WHOLE), gather: None };
+        (ClientRequest { method, url, headers, body }, limits)
+    }
+}
+
+// ---- Answers
+
+pub fn unreachable() -> Fault {
+    Fault::new(502, "UpstreamFailure", "Upstream service unreachable")
+}
+
+fn copy(from: &Headers, to: &mut Headers, names: &[&str]) {
+    for name in names {
+        if let Some(value) = from.bytes(name) {
+            to.add_bytes(name.as_bytes(), value);
+        }
+    }
+}
+
+/// What the client gets. `is_silent` is the passage's.
+pub fn answer_of(result: Result<Response, ClientError>, is_silent: bool) -> Response {
+    let mut answer = chosen(result, is_silent);
+    answer::wall_off(&mut answer);
+    answer
+}
+
+fn chosen(result: Result<Response, ClientError>, is_silent: bool) -> Response {
+    let response = match result {
+        // Why it failed would tell the client what our network looks like.
+        Ok(response) if response.headers.bytes("egress-error").is_none() => response,
+        Ok(_) | Err(_) => return unreachable().response(),
+    };
+    if response.status >= 400 {
+        return error_of(response);
+    }
+    if is_silent {
+        return if response.status >= 200 && response.status < 300 { Response::new(200, Body::Empty) } else { unreachable().response() };
+    }
+    // What isn't listed is left out, such as Set-Cookie and Location.
+    let mut answer = Response::new(response.status, response.body);
+    copy(&response.headers, &mut answer.headers, &OF_BODY);
+    copy(&response.headers, &mut answer.headers, &["content-language"]);
+    copy(&response.headers, &mut answer.headers, &ANSWERED);
+    if let Body::Bytes(_) | Body::Shared(_) = &answer.body {
+        answer.headers.remove("content-length");
+    }
+    answer
+}
+
+/// The answer in place of another server's error, of which only the status, the name and the message go to the client.
+fn error_of(response: Response) -> Response {
+    let Response { status, headers, body } = response;
+    let status = shown(status);
+    let coding = coding_of(&headers);
+    let body = match body {
+        Body::Bytes(bytes) if is_json(&headers) => Body::Bytes(explain(status, &coding, &bytes)),
+        Body::Shared(bytes) if is_json(&headers) => Body::Bytes(explain(status, &coding, &bytes)),
+        Body::Stream(source) if is_json(&headers) => {
+            Body::Stream(Box::new(Explained { source: Some(source), bytes: Vec::new(), status, coding }))
+        }
+        _ => Body::Bytes(explain(status, "", b"")),
+    };
+    json_error(status, body)
+}
+
+/// The same for an error that came whole, to a question of our own.
+pub fn error_from(status: u16, body: &[u8]) -> Response {
+    let status = shown(status);
+    json_error(status, Body::Bytes(explain(status, "", body)))
+}
+
+fn json_error(status: u16, body: Body) -> Response {
+    let mut answer = Response::new(status, body);
+    answer.headers.add("Content-Type", "application/json; charset=utf-8");
+    answer
+}
+
+/// The status that the client gets for another server's error. A 500 would say that the mistake is ours.
+fn shown(status: u16) -> u16 {
+    if status == 500 || status > 599 { 502 } else { status }
+}
+
+/// Whether a body is worth reading. If nobody says what it is, it may be.
+pub fn is_json(headers: &Headers) -> bool {
+    let Some(kind) = headers.bytes("content-type") else { return true };
+    let kind = String::from_utf8_lossy(kind).to_ascii_lowercase();
+    // `application/json`, or with something and a `+` before it
+    kind.split("application/").skip(1).any(|rest| {
+        let word = rest.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
+        rest.starts_with("json") || word > 0 && rest[word..].starts_with("+json")
+    })
+}
+
+/// The body of our answer, from the error's. What can't be read counts as an error without a name and a message.
+fn explain(status: u16, coding: &str, body: &[u8]) -> Vec<u8> {
+    let json = read_json(coding, body, LONGEST_ERROR, &ERROR).unwrap_or(Json::Null);
+    let said = |name: &str| text_of(&json, name).filter(|text| !text.is_empty());
+    let (usual_name, usual_message) = usual(status);
+    let answer = Obj::new()
+        .text("error", &said("error").unwrap_or(usual_name.to_string()))
+        .text("message", &said("message").unwrap_or(usual_message.to_string()));
+    let mut out = Vec::new();
+    json::write(&answer.done(), &mut out);
+    out
+}
+
+/// How a body is compressed.
+pub fn coding_of(headers: &Headers) -> String {
+    String::from_utf8_lossy(headers.bytes("content-encoding").unwrap_or(b"")).trim().to_ascii_lowercase()
+}
+
+/// `None` if it isn't JSON, goes beyond the limits, is longer than `most` when it is unpacked, or is compressed in a way that we don't
+/// know.
+pub fn read_json(coding: &str, body: &[u8], most: usize, limits: &Limits) -> Option<Json> {
+    match coding {
+        "" | "identity" if body.len() <= most => json::parse(body, limits).ok(),
+        "gzip" | "x-gzip" => json::parse(&gzip::gunzip(body, most).ok()?, limits).ok(),
+        _ => None,
+    }
+}
+
+/// What an error is called that doesn't say it.
+fn usual(status: u16) -> (&'static str, &'static str) {
+    match status {
+        401 => ("AuthenticationRequired", "Authentication Required"),
+        403 => ("Forbidden", "Forbidden"),
+        404 => ("XRPCNotSupported", "XRPC Not Supported"),
+        406 => ("NotAcceptable", "Not Acceptable"),
+        413 => ("PayloadTooLarge", "Payload Too Large"),
+        415 => ("UnsupportedMediaType", "Unsupported Media Type"),
+        429 => ("RateLimitExceeded", "Rate Limit Exceeded"),
+        501 => ("MethodNotImplemented", "Method Not Implemented"),
+        503 => ("NotEnoughResources", "Not Enough Resources"),
+        504 => ("UpstreamTimeout", "Upstream Timeout"),
+        _ if status < 500 => ("InvalidRequest", "Invalid Request"),
+        _ => ("UpstreamFailure", "Upstream Failure"),
+    }
+}
+
+/// An error that comes in pieces. The client gets nothing of it before its end, and then what `explain` makes of it.
+struct Explained {
+    /// `None` once the answer has gone out.
+    source: Option<Box<dyn Source + Send>>,
+    bytes: Vec<u8>,
+    status: u16,
+    coding: String,
+}
+
+impl Source for Explained {
+    fn start(&mut self, waker: Waker) {
+        if let Some(source) = &mut self.source {
+            source.start(waker);
+        }
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        loop {
+            let Some(source) = &mut self.source else { return Next::End };
+            match source.next(room) {
+                Next::Data(bytes) if self.bytes.len() + bytes.len() <= LONGEST_ERROR => self.bytes.extend_from_slice(&bytes),
+                Next::Wait => return Next::Wait,
+                Next::End => break,
+                Next::Data(_) | Next::Fail => {
+                    self.bytes = Vec::new();
+                    break;
+                }
+            }
+        }
+        self.source = None;
+        let bytes = std::mem::take(&mut self.bytes);
+        Next::Data(Arc::new(explain(self.status, &self.coding, &bytes)))
+    }
+
+    fn held(&self) -> usize {
+        self.bytes.capacity() + self.source.as_ref().map_or(0, |source| source.held())
+    }
+}
+
+/// An answer that is still under way keeps its request's place among those that are passed on.
+pub fn keep(place: Passing, response: Response) -> Response {
+    let Response { status, headers, body } = response;
+    let body = match body {
+        Body::Stream(source) => Body::Stream(Box::new(Placed { source, _place: place })),
+        other => other,
+    };
+    Response { status, headers, body }
+}
+
+struct Placed {
+    source: Box<dyn Source + Send>,
+    /// Given back when the answer has ended or its client has left.
+    _place: Passing,
+}
+
+impl Source for Placed {
+    fn start(&mut self, waker: Waker) {
+        self.source.start(waker);
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        self.source.next(room)
+    }
+
+    fn held(&self) -> usize {
+        self.source.held()
+    }
+}

@@ -1,0 +1,136 @@
+-- The firehose's messages about a commit. Each is two DAG-CBOR values, a header and a body.
+
+from Prim.Native.Nat use ℕ
+from Rattle.car.specs use file
+from Rattle.cbor.specs.Data use
+    Array, Bool, Bytes, Cid, Entries, Int, Link, Map, Null, Text, Value, Values, encode, entry_then, no_entries, no_values,
+    value_then
+from Rattle.mst.specs.Blocks use Block, Has, NoCollision, blocks
+from Rattle.mst.specs.Covering use Op, cover
+from Rattle.mst.specs.Keys use Key
+from Rattle.mst.specs.Records use Records
+from Rattle.mst.specs.Tree use tree
+from Rattle.repo.specs.Commit use Commit, commit_block, commit_cid
+from Rattle.repo.specs.Writes use Write, keys_of, left_at
+from RattleIntegers.Integer use pos
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub action : (prev cid : Option Cid) → List ℕ
+action none _ = bytes "create"
+action (some _) none = bytes "delete"
+action (some _) (some _) = bytes "update"
+
+abbrev pub optional_link : Option Cid → Value
+optional_link none = Null
+optional_link (some cid) = Link cid
+
+-- `prev` is there only if there was a record.
+abbrev pub prev_entry : Option Cid → Entries → Entries
+prev_entry none rest = rest
+prev_entry (some cid) rest = entry_then (bytes "prev") (Link cid) rest
+
+abbrev pub op_value : Op → Value
+op_value op =
+    Map
+      (entry_then (bytes "cid") (optional_link op.cid)
+        (entry_then (bytes "path") (Text op.key)
+          (prev_entry op.prev (entry_then (bytes "action") (Text (action op.prev op.cid)) no_entries))))
+
+abbrev pub op_values : List Op → Values
+op_values [] = no_values
+op_values (op ∷ rest) = value_then (op_value op) (op_values rest)
+
+abbrev pub since_value : Option (List ℕ) → Value
+since_value none = Null
+since_value (some rev) = Text rev
+
+abbrev pub prev_data_entry : Option Cid → Entries
+prev_data_entry none = no_entries
+prev_data_entry (some root) = entry_then (bytes "prevData") (Link root) no_entries
+
+abbrev pub message : (kind : List ℕ) → (body : Entries) → List ℕ
+message kind body =
+    encode (Map (entry_then (bytes "t") (Text kind) (entry_then (bytes "op") (Int (pos 1)) no_entries))) ++ encode (Map body)
+
+-- What a #commit message says of a commit: when, whose and which it is, what it did, and its CAR.
+pub record Message : Type 0 where
+  pub seq : ℕ
+  pub time : List ℕ
+  pub did : List ℕ
+  pub rev : List ℕ
+  -- The `rev` of the commit before, and the root of its tree, if there was one.
+  pub since : Option (List ℕ)
+  pub prev_root : Option Cid
+  pub commit : Cid
+  pub its_ops : List Op
+  pub car : List ℕ
+
+abbrev pub body : Message → Entries
+body it =
+    entry_then (bytes "ops") (Array (op_values it.its_ops))
+      (entry_then (bytes "rev") (Text it.rev)
+        (entry_then (bytes "seq") (Int (pos it.seq))
+          (entry_then (bytes "repo") (Text it.did)
+            (entry_then (bytes "time") (Text it.time)
+              (entry_then (bytes "blobs") (Array no_values)
+                (entry_then (bytes "since") (since_value it.since)
+                  (entry_then (bytes "blocks") (Bytes it.car)
+                    (entry_then (bytes "commit") (Link it.commit)
+                      (entry_then (bytes "rebase") (Bool false)
+                        (entry_then (bytes "tooBig") (Bool false) (prev_data_entry it.prev_root)))))))))))
+
+-- ITS BYTES.
+abbrev pub frame : Message → List ℕ
+frame it = message (bytes "#commit") (body it)
+
+-- The message of the commit `it`. `slice` is what its CAR has besides the root's name.
+abbrev pub commit_event :
+    (seq : ℕ) (time : List ℕ) (before : Option Commit) (it : Commit) (signature : List ℕ) (its_ops : List Op) (slice : List Block)
+    → List ℕ
+commit_event seq time before it signature its_ops slice =
+    frame (record {
+        seq = seq;
+        time = time;
+        did = it.did;
+        rev = it.rev;
+        since = elim before [ none ↦ none | some one ↦ some one.rev ];
+        prev_root = elim before [ none ↦ none | some one ↦ some one.root ];
+        commit = commit_cid it signature;
+        its_ops = its_ops;
+        car = file [ commit_cid it signature ] slice;
+      })
+
+-- That a repository is at a commit, whatever it was at before.
+abbrev pub sync_event : (seq : ℕ) (time : List ℕ) (it : Commit) (signature : List ℕ) → List ℕ
+sync_event seq time it signature =
+    message (bytes "#sync")
+      (entry_then (bytes "did") (Text it.did)
+        (entry_then (bytes "rev") (Text it.rev)
+          (entry_then (bytes "seq") (Int (pos seq))
+            (entry_then (bytes "time") (Text time)
+              (entry_then (bytes "blocks")
+                (Bytes (file [ commit_cid it signature ] [ (commit_cid it signature, commit_block it signature) ])) no_entries)))))
+
+-- ---- What the CAR of a commit's event has, and nothing twice
+
+-- The block that the last write to some key left there.
+abbrev pub IsWritten : (writes : List Write) → Block → Type 0
+IsWritten writes it = (key : Key) × (left_at key none writes ≡ some it)
+
+abbrev pub Differ : List Block → Type 0
+Differ [] = Unit {0}
+Differ (it ∷ rest) = ((other : Block) → Has rest other → ¬ (it.0 ≡ other.0)) × Differ rest
+
+pub record IsSlice (slice : List Block) (writes : List Write) (new : Records) (commit : Block) : Type 0 where
+  pub has_nodes : (it : Block) → Has (blocks (cover (keys_of writes) (tree new))) it → Has slice it
+  pub has_records : (it : Block) → IsWritten writes it → Has slice it
+  pub has_commit : Has slice commit
+  -- Besides the covering proof there may be other nodes of the new tree that the batch changed.
+  pub no_more : (it : Block) → Has slice it → Has (blocks (tree new)) it ⊎ IsWritten writes it ⊎ (it ≡ commit)
+  -- Two nodes have the same block only if those below them collide, which needn't be in the slice.
+  pub differ : NoCollision (blocks (tree new) ++ slice) → Differ slice

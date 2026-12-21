@@ -1,0 +1,222 @@
+//! What is wrong with a document, in the words that the reference gives to clients.
+
+use crate::text::{lossy, utf16_len};
+
+ghost { from Rattle.json.types use Data, Syntax, TooDeep, TooMany };
+
+/// Each is a message of V8's `JSON.parse`, the JavaScript engine that the reference runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Syntax {
+    /// The document ends, or has a character, a text or a number where that can't be.
+    Unexpected,
+    /// A body that isn't an object or an array, which the reference's web framework refuses before it parses.
+    NotContainer,
+    /// A digit after a leading zero.
+    Number,
+    AfterJson,
+    PropertyName,
+    QuotedPropertyName,
+    Colon,
+    CommaOrBrace,
+    CommaOrBracket,
+    ControlCharacter,
+    EscapedCharacter,
+    UnicodeEscape,
+    UnterminatedText,
+    AfterMinus,
+    Fraction,
+    Exponent,
+}
+
+#[derive(Clone, Drop, PartialEq)]
+pub enum JsonError {
+    /// The byte is a place in the source, or in what it becomes when U+FFFD replaces what isn't UTF-8.
+    Syntax(Syntax, usize),
+    /// Containers are nested deeper than the limit.
+    TooDeep,
+    /// The containers have more items than the limit.
+    TooMany,
+    /// It is JSON, but not atproto's data model. This is the whole message.
+    Data(String),
+}
+
+impl JsonError {
+    /// The message that the reference's client gets. `source` is what was parsed.
+    pub fn message(&self, source: &[u8]) -> String
+        ensures {
+            elim self.now [
+              | Syntax _ _ ↦ ⊤
+              | TooDeep ↦ result ≡ specs.bytes "Input is too deeply nested"
+              | TooMany ↦ result ≡ specs.bytes "Input has too many values"
+              | Data message ↦ result ≡ message
+            ]
+        }
+    {
+        match self {
+            JsonError::Syntax(kind, at) => syntax_message(*kind, *at, source),
+            JsonError::TooDeep => String::from("Input is too deeply nested"),
+            // This limit is ours, and so are the words.
+            JsonError::TooMany => String::from("Input has too many values"),
+            JsonError::Data(message) => message.clone(),
+        }
+    }
+}
+
+fn syntax_message(kind: Syntax, at: usize, source: &[u8]) -> String {
+    let replaced = lossy(source);
+    let text = replaced.as_bytes();
+    let at = if at <= text.len() { at } else { text.len() };
+    let words = match kind {
+        Syntax::Unexpected => {
+            if at == text.len() {
+                return String::from("Unexpected end of JSON input");
+            }
+            if text[at] == b'"' {
+                "Unexpected string in JSON"
+            } else if text[at] == b'-' || text[at].is_ascii_digit() {
+                "Unexpected number in JSON"
+            } else {
+                return unexpected_token(text, at, true);
+            }
+        }
+        Syntax::NotContainer => return unexpected_token(text, at, false),
+        Syntax::Number => "Unexpected number in JSON",
+        Syntax::AfterJson => "Unexpected non-whitespace character after JSON",
+        Syntax::PropertyName => "Expected property name or '}' in JSON",
+        Syntax::QuotedPropertyName => "Expected double-quoted property name in JSON",
+        Syntax::Colon => "Expected ':' after property name in JSON",
+        Syntax::CommaOrBrace => "Expected ',' or '}' after property value in JSON",
+        Syntax::CommaOrBracket => "Expected ',' or ']' after array element in JSON",
+        Syntax::ControlCharacter => "Bad control character in string literal in JSON",
+        Syntax::EscapedCharacter => "Bad escaped character in JSON",
+        Syntax::UnicodeEscape => "Bad Unicode escape in JSON",
+        Syntax::UnterminatedText => "Unterminated string in JSON",
+        Syntax::AfterMinus => "No number after minus sign in JSON",
+        Syntax::Fraction => "Unterminated fractional number in JSON",
+        Syntax::Exponent => "Exponent part is missing a number in JSON",
+    };
+    let place = place(text, at);
+    let mut message = String::from(words);
+    message.push_str(" at position ");
+    message.push_str(place.units.to_string().as_str());
+    message.push_str(" (line ");
+    message.push_str(place.line.to_string().as_str());
+    message.push_str(" column ");
+    message.push_str(place.column.to_string().as_str());
+    message.push(')');
+    message
+}
+
+/// Counted in UTF-16's units. Lines and columns start at 1, and a carriage return with a line feed ends one line.
+#[derive(Clone, Copy)]
+struct Place {
+    units: usize,
+    line: usize,
+    column: usize,
+}
+
+fn place(text: &[u8], end: usize) -> Place
+    requires { end ≤ length text.now }
+    ensures { result.units ≤ 2 * end }
+{
+    let mut place = Place { units: 0, line: 1, column: 1 };
+    let mut at = 0;
+    while at < end {
+        let c = text[at];
+        at += 1;
+        let units = units_of(c);
+        place.units += units;
+        place.column += units;
+        if c == b'\n' || (c == b'\r' && !(at < end && text[at] == b'\n')) {
+            place.line += 1;
+            place.column = 1;
+        }
+    }
+    place
+}
+
+/// How many UTF-16 units the character has that starts with this byte, and 0 for a byte inside one.
+#[inline]
+fn units_of(byte: u8) -> usize
+    ensures { result ≤ 2 }
+{
+    if byte >= 0xf0 {
+        2
+    } else if byte >= 0x80 && byte < 0xc0 {
+        0
+    } else {
+        1
+    }
+}
+
+/// A token that no JSON has, with up to ten UTF-16 units around it. `names_values` is for V8's special case of a text that
+/// JavaScript makes from something that isn't JSON.
+fn unexpected_token(text: &[u8], at: usize, names_values: bool) -> String
+    requires { at ≤ length text.now }
+{
+    if at == text.len() {
+        return String::from("Unexpected end of JSON input");
+    }
+    let whole = text;
+    let named = whole == b"undefined" || whole == b"NaN" || whole == b"Infinity" || whole == b"[object Object]";
+    let mut message = Vec::new();
+    if names_values && named {
+        message.push(b'"');
+        message.extend_from_slice(whole);
+        message.extend_from_slice(b"\" is not valid JSON");
+        return into_text(message);
+    }
+
+    let units = utf16_len(text);
+    let position = place(text, at).units;
+    message.extend_from_slice(b"Unexpected token '");
+    push_units(text, position, position + 1, &mut message);
+    message.extend_from_slice(b"', ");
+    let is_long = units > 20;
+    let mut start = 0;
+    let mut end = units;
+    if is_long && position >= 10 {
+        start = position - 10;
+        message.extend_from_slice(b"...");
+    }
+    if is_long && position < units - 10 {
+        end = position + 10;
+    }
+    message.push(b'"');
+    push_units(text, start, end, &mut message);
+    message.push(b'"');
+    if end < units {
+        message.extend_from_slice(b"...");
+    }
+    message.extend_from_slice(b" is not valid JSON");
+    into_text(message)
+}
+
+/// The text's UTF-16 units from `start` up to `end`. V8 may cut a character of two units in half, which gives U+FFFD here.
+fn push_units(text: &[u8], start: usize, end: usize, out: &mut Vec<u8>) {
+    let mut units = 0;
+    let mut at = 0;
+    while at < text.len() && units < end {
+        let first = at;
+        let width = units_of(text[at]);
+        at += 1;
+        while at < text.len() && units_of(text[at]) == 0 {
+            at += 1;
+        }
+        if units >= start && units + width <= end {
+            out.extend_from_slice(text.split_at(at).0.split_at(first).1);
+        } else if units + width > start {
+            out.extend_from_slice("\u{fffd}".as_bytes());
+        }
+        units += width;
+    }
+}
+
+fn into_text(bytes: Vec<u8>) -> String
+    ensures { result ≡ specs.text_of (specs.decoded bytes) }
+{
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => lossy(error.into_bytes().as_slice()),
+    }
+}

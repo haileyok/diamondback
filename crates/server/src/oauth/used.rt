@@ -1,0 +1,149 @@
+//! DPoP proofs and assertions that were used. Each counts once, and is forgotten when it is too old to be taken at all.
+
+use crate::clock::MINUTE;
+use oauth::Nonces;
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::sync::Mutex;
+
+/// So many proofs for each minute's nonce: what a table of 2^19 places takes before it doubles. That is 7,600 requests a second, by those
+/// who have a right proof.
+pub const PROOFS: usize = 458_752;
+/// So many assertions for each minute in which they end: 2^17 places, and 1,900 requests a second by apps that sign.
+pub const ASSERTIONS: usize = 114_688;
+
+pub struct Used {
+    /// So many for each minute.
+    most: usize,
+    tables: Mutex<Tables>,
+}
+
+struct Tables {
+    /// By the minute of their nonces, or by the one before their end. There are three at most, as nothing is good for longer. Whoever makes a
+    /// proof can work out its mark at home, and so could choose many that fall into one place if the tables hadn't keys that nobody knows.
+    minutes: Vec<(u64, HashSet<[u8; 16], RandomState>)>,
+    /// The newest minute that was forgotten.
+    gone: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Mark {
+    New,
+    /// The proof was used before.
+    Old,
+    /// It is too old by a clock that somebody else has read since, and all of that minute are forgotten. So nobody can say.
+    Late,
+    /// Nobody can say, since there is no room to remember it. Whoever takes it anyway would take it twice.
+    Full,
+}
+
+impl Used {
+    pub fn new(most: usize) -> Used {
+        Used { most, tables: Mutex::new(Tables { minutes: Vec::new(), gone: None }) }
+    }
+
+    /// Remembers one. Only for proofs that are right otherwise, or strangers could fill this for nothing. If the grant isn't in memory when a request begins, nobody knows
+    /// yet whose key it has to be (`access::greet`). Then somebody who has only a token can add some, but each counts among the requests of its address.
+    pub fn add(&self, minute: u64, mark: [u8; 16], now: u64) -> Mark {
+        let Tables { minutes, gone } = &mut *self.tables.lock().unwrap();
+        minutes.retain(|(minute, _)| {
+            let is_past = Nonces::is_past(*minute, now);
+            if is_past {
+                *gone = (*gone).max(Some(*minute));
+            }
+            !is_past
+        });
+        // Then every nonce that is good now would be too old, so somebody has set the clock back, and no app would get in before it is there again. It's better to
+        // take a proof of that time twice.
+        if *gone > Some(now / MINUTE) {
+            *gone = None;
+        }
+        if Some(minute) <= *gone {
+            return Mark::Late;
+        }
+        let at = match minutes.iter().position(|one| one.0 == minute) {
+            Some(at) => at,
+            None => {
+                minutes.push((minute, HashSet::with_hasher(RandomState::new())));
+                minutes.len() - 1
+            }
+        };
+        let marks = &mut minutes[at].1;
+        if marks.contains(&mark) {
+            Mark::Old
+        } else if marks.len() >= self.most {
+            Mark::Full
+        } else {
+            marks.insert(mark);
+            Mark::New
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: u64 = 60_000;
+
+    #[test]
+    fn a_mark_counts_once() {
+        let used = Used::new(PROOFS);
+        let now = 100 * MINUTE;
+        assert_eq!(used.add(100, [1; 16], now), Mark::New);
+        assert_eq!(used.add(100, [1; 16], now), Mark::Old);
+        assert_eq!(used.add(100, [2; 16], now), Mark::New);
+        // As long as its nonce is good: one of minute 100 is until the end of minute 101.
+        assert_eq!(used.add(101, [3; 16], 102 * MINUTE - 1), Mark::New);
+        assert_eq!(used.add(100, [1; 16], 102 * MINUTE - 1), Mark::Old);
+        assert_eq!(used.tables.lock().unwrap().minutes.len(), 2);
+        // And then it is gone, with all others of that minute.
+        assert_eq!(used.add(101, [3; 16], 102 * MINUTE), Mark::Old);
+        assert_eq!(used.tables.lock().unwrap().minutes.len(), 1);
+    }
+
+    /// Between somebody's look at the clock and the table there is a signature to check, and others may be faster.
+    #[test]
+    fn what_was_forgotten_is_too_old_for_everybody() {
+        let used = Used::new(PROOFS);
+        assert_eq!(used.add(100, [1; 16], 100 * MINUTE), Mark::New);
+        assert_eq!(used.add(102, [2; 16], 102 * MINUTE), Mark::New);
+        assert_eq!(used.add(100, [1; 16], 102 * MINUTE - 1), Mark::Late);
+        assert_eq!(used.add(100, [3; 16], 102 * MINUTE - 1), Mark::Late);
+        // The minutes after it are still there.
+        assert_eq!(used.add(102, [2; 16], 102 * MINUTE - 1), Mark::Old);
+        assert_eq!(used.add(101, [1; 16], 102 * MINUTE - 1), Mark::New);
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back() {
+        let used = Used::new(PROOFS);
+        assert_eq!(used.add(100, [1; 16], 100 * MINUTE), Mark::New);
+        assert_eq!(used.add(160, [1; 16], 160 * MINUTE), Mark::New);
+        // By two minutes, or by less: the nonce that we give out then is good.
+        assert_eq!(used.add(162, [1; 16], 162 * MINUTE), Mark::New);
+        assert_eq!(used.add(160, [1; 16], 160 * MINUTE), Mark::Late);
+        assert_eq!(used.add(161, [1; 16], 160 * MINUTE), Mark::New);
+        // By an hour: apps get in at once, and each proof counts once again.
+        assert_eq!(used.add(101, [2; 16], 101 * MINUTE), Mark::New);
+        assert_eq!(used.add(101, [2; 16], 101 * MINUTE), Mark::Old);
+    }
+
+    #[test]
+    fn it_never_takes_more_than_there_is_room_for() {
+        let used = Used::new(PROOFS);
+        let mark = |number: usize| {
+            let mut mark = [0; 16];
+            mark[..8].copy_from_slice(&number.to_be_bytes());
+            mark
+        };
+        for number in 0..PROOFS {
+            assert_eq!(used.add(5, mark(number), 5 * MINUTE), Mark::New);
+        }
+        assert_eq!(used.add(5, mark(PROOFS), 5 * MINUTE), Mark::Full);
+        // Those that are there are still known, and other minutes have room of their own.
+        assert_eq!(used.add(5, mark(7), 5 * MINUTE), Mark::Old);
+        assert_eq!(used.add(6, mark(PROOFS), 5 * MINUTE), Mark::New);
+        assert!(used.tables.lock().unwrap().minutes[0].1.capacity() <= 1 << 19);
+    }
+}

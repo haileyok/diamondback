@@ -1,0 +1,1031 @@
+-- The reader of chunked bodies takes the bodies that the grammar writes, within its limit, and no others.
+--
+--     takes   What `write_chunks` and `write_ending` write, it reads to the end, and finds the payloads.
+--     finds   What it reads to the end, they write, with the data that it found. By `finds-it` no other body is there.
+--     split   A run over `xs ++ ys` is the run over `ys` from where the run over `xs` got to.
+--
+-- A contract on `step` says which run a call made. With `old` and `new` for the reader before and after it, `old` not at
+-- `Done`, and `go` for `run limit old.state old.spare`:
+--
+--     More             go (drop from bytes) ≡ reached new.state new.spare []
+--     Data start end   go (piece bytes from end) ≡ reached new.state new.spare (piece bytes start end)
+--     Done end         go (piece bytes from end) ≡ reached Done new.spare []
+--     Refused          (go (drop from bytes)).state ≡ Refused
+--
+-- and that `IsSmall` holds of the state before and after. In the loop, `goes-on` adds a byte to what was read, by `turns` or
+-- `turns-away`, or data, by `take-some-data` or `take-all-data`. `stays-small` keeps the size within its 64 bits.
+-- The caller joins its calls by `goes-on` too, and has `read limit` of all that came. Of that speak `takes` and `finds`, and
+-- before the end `waits` (no body is whole yet) and `refuses` (none will be).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.http_wire.specs.Bytes use
+    all_are, hex_digit, hex_value, hexadecimal, is_empty, is_hex, is_token, is_value, number_from
+from Rattle.http_wire.specs.Lemmas.OneReading use chunks-settled
+from Rattle.http_wire.specs.Machine use
+    AreWithin, Data, DataCr, DataLf, Done, EndsWith, Extension, IsSmall, LastLf, Outcome, Refused, Size, SizeEnd, State,
+    Trailer, TrailerLf, TrailerName, TrailerValue, after, behind, is_between, payloads, reached, read, run, spare_after
+from Rattle.http_wire.specs.Request use
+    AreChunks, AreFields, Chunk, Ending, Field, IsEnding, IsField, IsSize, crlf, is_extension, write_chunks, write_ending,
+    write_fields, write_size
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length, length-append
+from native.Nat use le_trans, pow-le-pow_right
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Splitting
+
+-- The run over `bytes` from where another ended. If that was at the body's end, they only follow what it left.
+abbrev pub onward : (limit : ℕ) → Outcome → (bytes : List ℕ) → Outcome
+onward limit it bytes = behind it.payload (run limit it.state it.spare (it.rest ++ bytes))
+
+pub stays-refused :
+    (limit spare : ℕ) (bytes : List ℕ)
+    → run limit Refused spare bytes ≡ reached Refused spare []
+unfolding run after spare_after
+stays-refused limit spare [] = refl
+stays-refused limit zero (_ ∷ _) = refl
+stays-refused limit (suc spare) (_ ∷ bytes) = stays-refused limit (suc spare) bytes
+
+pub split :
+    (limit : ℕ) (state : State) (spare : ℕ) (xs ys : List ℕ)
+    → run limit state spare (xs ++ ys) ≡ onward limit (run limit state spare xs) ys
+unfolding run
+split limit state spare [] ys = refl
+split limit Done spare (x ∷ xs) ys = refl
+split limit (Data zero) spare (x ∷ xs) ys = sym (stays-refused limit spare ys)
+split limit (Data (suc zero)) spare (x ∷ xs) ys =
+    ap (behind [ x ]) (split limit DataCr limit xs ys)
+split limit (Data (suc (suc left))) spare (x ∷ xs) ys =
+    ap (behind [ x ]) (split limit (Data (suc left)) spare xs ys)
+split limit state zero (x ∷ xs) ys = sym (stays-refused limit 0 ys)
+split limit state (suc spare) (x ∷ xs) ys =
+    split limit (after state x) (spare_after (after state x) spare) xs ys
+
+-- So if one run used up its bytes, the next one starts from its state.
+pub goes-on :
+    (limit : ℕ) (state : State) (spare : ℕ) (xs ys : List ℕ) {state' : State} {spare' : ℕ} {payload : List ℕ}
+    → run limit state spare xs ≡ reached state' spare' payload
+    → run limit state spare (xs ++ ys) ≡ behind payload (run limit state' spare' ys)
+goes-on limit state spare xs ys p = split limit state spare xs ys ∙ ap (λ it. onward limit it ys) p
+
+-- ---- One turn of the loop in `step`
+
+pub turns :
+    (limit : ℕ) (state : State) (spare byte : ℕ) (bytes : List ℕ)
+    → is_between state ≡ true
+    → run limit state (suc spare) (byte ∷ bytes)
+      ≡ run limit (after state byte) (spare_after (after state byte) spare) bytes
+unfolding run
+turns limit (Data _) spare byte bytes between = absurd grind
+turns limit Done spare byte bytes between = absurd grind
+turns limit _ spare byte bytes _ = refl
+
+pub turns-away :
+    (limit : ℕ) (state : State) (byte : ℕ) (bytes : List ℕ)
+    → is_between state ≡ true
+    → run limit state 0 (byte ∷ bytes) ≡ reached Refused 0 []
+unfolding run
+turns-away limit (Data _) byte bytes between = absurd grind
+turns-away limit Done byte bytes between = absurd grind
+turns-away limit _ byte bytes _ = refl
+
+-- ---- Tests
+
+and-true : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true ok = grind_qf
+
+-- ---- Digits
+
+pub digit-of-hex : (byte : ℕ) → is_hex byte ≡ true → hex_digit byte ≡ some (hex_value byte)
+digit-of-hex byte ok = grind_qf
+
+pub no-digit : (byte : ℕ) → is_hex byte ≡ false → hex_digit byte ≡ none
+no-digit byte ok = grind_qf
+
+pub hex-of-digit : (byte digit : ℕ) → hex_digit byte ≡ some digit → (is_hex byte ≡ true) × (hex_value byte ≡ digit)
+hex-of-digit byte digit found = grind_qf
+
+pub hex-of-none : (byte : ℕ) → hex_digit byte ≡ none → is_hex byte ≡ false
+hex-of-none byte found = grind_qf
+
+-- ---- One byte
+
+after-hex :
+    (value digits byte : ℕ)
+    → is_hex byte ≡ true
+    → digits < 8
+    → after (Size value digits) byte ≡ Size (value * 16 + hex_value byte) (suc digits)
+unfolding after
+after-hex value digits byte ok few = rw (digit-of-hex byte ok) grind_qf
+
+after-size : (value digits : ℕ) → 0 < digits → after (Size value digits) 13 ≡ SizeEnd value
+unfolding after
+after-size value digits some' = grind_qf
+
+after-semicolon : (value digits : ℕ) → 0 < digits → after (Size value digits) 59 ≡ Extension value
+unfolding after
+after-semicolon value digits some' = grind_qf
+
+after-extension : (value byte : ℕ) → is_value byte ≡ true → after (Extension value) byte ≡ Extension value
+unfolding after
+after-extension value byte ok = grind_qf
+
+after-name : (byte : ℕ) → is_token byte ≡ true → after TrailerName byte ≡ TrailerName
+unfolding after
+after-name byte ok = grind_qf
+
+after-value : (byte : ℕ) → is_value byte ≡ true → after TrailerValue byte ≡ TrailerValue
+unfolding after
+after-value byte ok = grind_qf
+
+after-first : (byte : ℕ) → is_token byte ≡ true → after Trailer byte ≡ TrailerName
+unfolding after
+after-first byte ok = grind_qf
+
+-- ---- What the grammar writes, the machine takes
+
+-- A stretch of one class, in a state that such a byte doesn't change
+walk :
+    (test : ℕ → Bool) (limit : ℕ) (state : State)
+    → ((spare byte : ℕ) (bytes : List ℕ)
+        → test byte ≡ true
+        → run limit state (suc spare) (byte ∷ bytes) ≡ run limit state spare bytes)
+    → (xs tail : List ℕ) (spare left : ℕ)
+    → all_are test xs ≡ true
+    → spare ≡ length xs + left
+    → run limit state spare (xs ++ tail) ≡ run limit state left tail
+walk test limit state turn [] tail spare left _ enough = ap (λ n. run limit state n tail) omega
+walk test limit state turn (x ∷ xs) tail zero left _ enough = absurd omega
+walk test limit state turn (x ∷ xs) tail (suc spare) left ok enough =
+    turn spare x (xs ++ tail) (and-true ok).0 ∙ walk test limit state turn xs tail spare left (and-true ok).1 omega
+
+walk-extension :
+    (limit value : ℕ) (xs tail : List ℕ) (spare left : ℕ)
+    → all_are is_value xs ≡ true
+    → spare ≡ length xs + left
+    → run limit (Extension value) spare (xs ++ tail) ≡ run limit (Extension value) left tail
+unfolding run spare_after
+walk-extension limit value =
+    walk is_value limit (Extension value) λ spare byte bytes ok. rw (after-extension value byte ok) refl
+
+walk-name :
+    (limit : ℕ) (xs tail : List ℕ) (spare left : ℕ)
+    → all_are is_token xs ≡ true
+    → spare ≡ length xs + left
+    → run limit TrailerName spare (xs ++ tail) ≡ run limit TrailerName left tail
+unfolding run spare_after
+walk-name limit = walk is_token limit TrailerName λ spare byte bytes ok. rw (after-name byte ok) refl
+
+walk-value :
+    (limit : ℕ) (xs tail : List ℕ) (spare left : ℕ)
+    → all_are is_value xs ≡ true
+    → spare ≡ length xs + left
+    → run limit TrailerValue spare (xs ++ tail) ≡ run limit TrailerValue left tail
+unfolding run spare_after
+walk-value limit = walk is_value limit TrailerValue λ spare byte bytes ok. rw (after-value byte ok) refl
+
+walk-size :
+    (limit value digits : ℕ) (xs tail : List ℕ) (spare left most : ℕ)
+    → all_are is_hex xs ≡ true
+    → most ≡ digits + length xs
+    → most ≤ 8
+    → spare ≡ length xs + left
+    → run limit (Size value digits) spare (xs ++ tail)
+      ≡ run limit (Size (number_from 16 hex_value value xs) most) left tail
+unfolding run spare_after
+walk-size limit value digits [] tail spare left most _ all few enough =
+    λ i. run limit (Size value (same i)) (same' i) tail
+  where
+    same : digits ≡ most
+    same = omega
+    same' : spare ≡ left
+    same' = omega
+walk-size limit value digits (x ∷ xs) tail zero left most _ _ _ enough = absurd omega
+walk-size limit value digits (x ∷ xs) tail (suc spare) left most ok all few enough =
+    rw (after-hex value digits x (and-true ok).0 omega)
+      (walk-size limit (value * 16 + hex_value x) (suc digits) xs tail spare left most (and-true ok).1 omega few omega)
+
+-- The state after a size's line
+opened : (value : ℕ) → State
+opened zero = Trailer
+opened (suc value) = Data (suc value)
+
+not-zero : (n : ℕ) → eqb (suc n) 0 ≡ false
+not-zero n = grind_qf
+
+take-size-end :
+    (limit value left : ℕ) (tail : List ℕ)
+    → run limit (SizeEnd value) (suc left) (10 ∷ tail) ≡ run limit (opened value) left tail
+unfolding run after spare_after opened
+take-size-end limit zero left tail = refl
+take-size-end limit (suc value) left tail = rw (not-zero value) refl
+
+take-size-cr :
+    (limit value digits left : ℕ) (tail : List ℕ)
+    → 0 < digits
+    → run limit (Size value digits) (suc left) (13 ∷ tail) ≡ run limit (SizeEnd value) left tail
+unfolding run spare_after
+take-size-cr limit value digits left tail some' = rw (after-size value digits some') refl
+
+take-semicolon :
+    (limit value digits left : ℕ) (tail : List ℕ)
+    → 0 < digits
+    → run limit (Size value digits) (suc left) (59 ∷ tail) ≡ run limit (Extension value) left tail
+unfolding run spare_after
+take-semicolon limit value digits left tail some' = rw (after-semicolon value digits some') refl
+
+take-extension-cr :
+    (limit value left : ℕ) (tail : List ℕ)
+    → run limit (Extension value) (suc left) (13 ∷ tail) ≡ run limit (SizeEnd value) left tail
+unfolding run after spare_after
+take-extension-cr limit value left tail = refl
+
+take-extension :
+    (limit value digits : ℕ) (extension tail : List ℕ) (spare left : ℕ)
+    → 0 < digits
+    → is_extension extension ≡ true
+    → spare ≡ length extension + suc (suc left)
+    → run limit (Size value digits) spare (extension ++ 13 ∷ 10 ∷ tail) ≡ run limit (opened value) left tail
+take-extension limit value digits [] tail spare left some' _ enough =
+    ap (λ n. run limit (Size value digits) n (13 ∷ 10 ∷ tail)) omega
+      ∙ take-size-cr limit value digits (suc left) (10 ∷ tail) some'
+      ∙ take-size-end limit value left tail
+take-extension limit value digits (byte ∷ xs) tail zero left some' _ enough = absurd omega
+take-extension limit value digits (byte ∷ xs) tail (suc spare) left some' ok enough =
+    ap (λ it. run limit (Size value digits) (suc spare) (it ∷ (xs ++ 13 ∷ 10 ∷ tail))) semicolon
+      ∙ take-semicolon limit value digits spare (xs ++ 13 ∷ 10 ∷ tail) some'
+      ∙ walk-extension limit value xs (13 ∷ 10 ∷ tail) spare (suc (suc left)) (and-true {a = eqb byte 59} ok).1 omega
+      ∙ take-extension-cr limit value (suc left) (10 ∷ tail)
+      ∙ take-size-end limit value left tail
+  where
+    semicolon : byte ≡ 59
+    semicolon = let q : eqb byte 59 ≡ true = (and-true {a = eqb byte 59} ok).0 in grind
+
+line-length : (size extension : List ℕ) → length (write_size size extension) ≡ length size + (length extension + 2)
+line-length size extension = omega (length-append (size ++ extension) crlf, length-append size extension)
+
+line-opens :
+    (size extension tail : List ℕ) → write_size size extension ++ tail ≡ size ++ (extension ++ 13 ∷ 10 ∷ tail)
+line-opens size extension tail = simp append_assoc
+
+take-size :
+    (limit value : ℕ) (size extension tail : List ℕ) (spare left : ℕ)
+    → IsSize size extension value
+    → spare ≡ length (write_size size extension) + left
+    → run limit (Size 0 0) spare (write_size size extension ++ tail) ≡ run limit (opened value) left tail
+take-size limit value size extension tail spare left ok enough =
+    ap (run limit (Size 0 0) spare) (line-opens size extension tail)
+      ∙ walk-size limit 0 0 size (extension ++ 13 ∷ 10 ∷ tail) spare (length extension + suc (suc left)) (length size) ok.0
+          omega ok.2 (omega (line-length size extension))
+      ∙ ap (λ n. run limit (Size n (length size)) (length extension + suc (suc left)) (extension ++ 13 ∷ 10 ∷ tail)) ok.3
+      ∙ take-extension limit value (length size) extension tail (length extension + suc (suc left)) left ok.1 ok.4 refl
+
+ends-as :
+    {payload rest : List ℕ} {it other : Outcome} → it ≡ other → EndsWith payload rest other → EndsWith payload rest it
+ends-as p (state, found, left) = (ap (λ o. o.state) p ∙ state, ap (λ o. o.payload) p ∙ found, ap (λ o. o.rest) p ∙ left)
+
+ends-behind :
+    (xs : List ℕ) {payload rest : List ℕ} (it : Outcome)
+    → EndsWith payload rest it
+    → EndsWith (xs ++ payload) rest (behind xs it)
+ends-behind xs it (state, found, left) = (state, ap (λ ys. xs ++ ys) found, left)
+
+field-length :
+    (field : Field) (fields : List Field)
+    → length (write_fields (field ∷ fields)) ≡ length field.name + (length field.text + (3 + length (write_fields fields)))
+field-length field fields =
+    omega
+      (length-append (field.name ++ b':' ∷ field.text ++ crlf) (write_fields fields),
+        length-append (field.name ++ b':' ∷ field.text) crlf,
+        length-append field.name (b':' ∷ field.text))
+
+field-opens :
+    (field : Field) (fields : List Field) (tail : List ℕ)
+    → write_fields (field ∷ fields) ++ tail
+      ≡ field.name ++ (58 ∷ field.text ++ (13 ∷ 10 ∷ write_fields fields ++ tail))
+field-opens field fields tail = simp append_assoc
+
+take-field-end :
+    (limit left : ℕ) (tail : List ℕ)
+    → run limit TrailerValue (suc (suc left)) (13 ∷ 10 ∷ tail) ≡ run limit Trailer left tail
+unfolding run after spare_after
+take-field-end limit left tail = refl
+
+take-colon :
+    (limit left : ℕ) (tail : List ℕ) → run limit TrailerName (suc left) (58 ∷ tail) ≡ run limit TrailerValue left tail
+unfolding run after spare_after
+take-colon limit left tail = refl
+
+take-first :
+    (limit left byte : ℕ) (tail : List ℕ)
+    → is_token byte ≡ true
+    → run limit Trailer (suc left) (byte ∷ tail) ≡ run limit TrailerName left tail
+unfolding run spare_after
+take-first limit left byte tail ok = rw (after-first byte ok) refl
+
+take-name :
+    (limit : ℕ) (name tail : List ℕ) (spare left : ℕ)
+    → all_are is_token name ≡ true
+    → is_empty name ≡ false
+    → spare ≡ length name + left
+    → run limit Trailer spare (name ++ tail) ≡ run limit TrailerName left tail
+take-name limit [] tail spare left _ some' _ = grind
+take-name limit (byte ∷ name) tail zero left _ _ enough = absurd omega
+take-name limit (byte ∷ name) tail (suc spare) left ok _ enough =
+    take-first limit spare byte (name ++ tail) (and-true ok).0 ∙ walk-name limit name tail spare left (and-true ok).1 omega
+
+take-field :
+    (limit : ℕ) (field : Field) (tail : List ℕ) (spare left : ℕ)
+    → IsField field
+    → spare ≡ length field.name + (length field.text + (3 + left))
+    → run limit Trailer spare (field.name ++ (58 ∷ field.text ++ (13 ∷ 10 ∷ tail))) ≡ run limit Trailer left tail
+take-field limit field tail spare left ok enough =
+    take-name limit field.name (58 ∷ field.text ++ (13 ∷ 10 ∷ tail)) spare (suc (length field.text + suc (suc left))) ok.0
+        ok.1 omega
+      ∙ take-colon limit (length field.text + suc (suc left)) (field.text ++ (13 ∷ 10 ∷ tail))
+      ∙ walk-value limit field.text (13 ∷ 10 ∷ tail) (length field.text + suc (suc left)) (suc (suc left)) ok.2 refl
+      ∙ take-field-end limit left tail
+
+take-last-line :
+    (limit left : ℕ) (rest : List ℕ) → EndsWith [] rest (run limit Trailer (suc (suc left)) (13 ∷ 10 ∷ rest))
+unfolding run after spare_after
+take-last-line limit left [] = (refl, refl, refl)
+take-last-line limit left (_ ∷ _) = (refl, refl, refl)
+
+take-fields :
+    (limit spare : ℕ) (fields : List Field) (rest : List ℕ)
+    → AreFields fields
+    → length (write_fields fields) ≤ spare
+    → EndsWith [] rest (run limit Trailer spare (write_fields fields ++ rest))
+take-fields limit zero [] rest _ enough = absurd omega
+take-fields limit (suc zero) [] rest _ enough = absurd omega
+take-fields limit (suc (suc spare)) [] rest _ enough = take-last-line limit spare rest
+take-fields limit spare (field ∷ fields) rest (ok, more) enough =
+    ends-as
+      (ap (run limit Trailer spare) (field-opens field fields rest)
+        ∙ take-field limit field (write_fields fields ++ rest) spare left ok (omega (field-length field fields)))
+      (take-fields limit left fields rest more (omega (field-length field fields)))
+  where
+    left : ℕ
+    left = spare - (length field.name + (length field.text + 3))
+
+-- Data that is whole in the bytes at hand
+pub take-data :
+    (limit spare : ℕ) (payload tail : List ℕ)
+    → 0 < length payload
+    → run limit (Data (length payload)) spare (payload ++ tail) ≡ behind payload (run limit DataCr limit tail)
+unfolding run
+take-data limit spare [] tail some' = absurd omega
+take-data limit spare (byte ∷ []) tail _ = refl
+take-data limit spare (byte ∷ next ∷ payload) tail _ =
+    ap (behind [ byte ]) (take-data limit spare (next ∷ payload) tail omega)
+
+-- And data that goes on behind them
+pub take-some-data :
+    (limit spare left : ℕ) (bytes : List ℕ)
+    → length bytes < left
+    → run limit (Data left) spare bytes ≡ reached (Data (left - length bytes)) spare bytes
+unfolding run
+take-some-data limit spare left [] more = λ i. reached (Data (same i)) spare []
+  where
+    same : left ≡ left - 0
+    same = omega
+take-some-data limit spare zero (byte ∷ bytes) more = absurd omega
+take-some-data limit spare (suc zero) (byte ∷ bytes) more = absurd omega
+take-some-data limit spare (suc (suc left)) (byte ∷ bytes) more =
+    ap (behind [ byte ]) (take-some-data limit spare (suc left) bytes omega)
+      ∙ λ i. reached (Data (same i)) spare (byte ∷ bytes)
+  where
+    same : suc left - length bytes ≡ suc (suc left) - suc (length bytes)
+    same = omega
+
+pub take-all-data :
+    (limit spare : ℕ) (payload : List ℕ)
+    → 0 < length payload
+    → run limit (Data (length payload)) spare payload ≡ reached DataCr limit payload
+unfolding run
+take-all-data limit spare payload some' =
+    ap (run limit (Data (length payload)) spare) (sym (append-nil payload))
+      ∙ take-data limit spare payload [] some'
+      ∙ ap (reached DataCr limit) (append-nil payload)
+
+take-data-end :
+    (limit spare left : ℕ) (tail : List ℕ)
+    → spare ≡ 2 + left
+    → run limit DataCr spare (13 ∷ 10 ∷ tail) ≡ run limit (Size 0 0) left tail
+unfolding run after spare_after
+take-data-end limit zero left tail enough = absurd omega
+take-data-end limit (suc zero) left tail enough = absurd omega
+take-data-end limit (suc (suc spare)) left tail enough = ap (λ n. run limit (Size 0 0) n tail) omega
+
+opened-data : (count : ℕ) → 0 < count → opened count ≡ Data count
+unfolding opened
+opened-data zero some' = absurd omega
+opened-data (suc count) _ = refl
+
+opened-end : opened 0 ≡ Trailer
+unfolding opened
+opened-end = refl
+
+chunk-opens :
+    (chunk : Chunk) (more rest : List ℕ)
+    → (write_size chunk.size chunk.extension ++ chunk.payload ++ crlf ++ more) ++ rest
+      ≡ write_size chunk.size chunk.extension ++ (chunk.payload ++ (13 ∷ 10 ∷ more ++ rest))
+chunk-opens chunk more rest = simp append_assoc
+
+enough-for-two :
+    (limit before : ℕ) (chunks : List Chunk) (ending : Ending) → AreWithin limit before chunks ending → before ≤ limit
+enough-for-two limit before [] ending fits = omega
+enough-for-two limit before (_ ∷ _) ending (fits, _) = omega
+
+take-chunks :
+    (limit before spare : ℕ) (chunks : List Chunk) (ending : Ending) (rest : List ℕ)
+    → AreChunks chunks
+    → IsEnding ending
+    → AreWithin limit before chunks ending
+    → limit ≡ before + spare
+    → EndsWith (payloads chunks) rest (run limit (Size 0 0) spare (write_chunks chunks (write_ending ending) ++ rest))
+take-chunks limit before spare [] ending rest _ (line, fields) fits enough =
+    ends-as
+      (ap (run limit (Size 0 0) spare)
+          (append_assoc (write_size ending.size ending.extension) (write_fields ending.trailers) rest)
+        ∙ take-size limit 0 ending.size ending.extension (write_fields ending.trailers ++ rest) spare left line
+          (omega ending-length)
+        ∙ ap (λ state. run limit state left (write_fields ending.trailers ++ rest)) opened-end)
+      (take-fields limit left ending.trailers rest fields (omega ending-length))
+  where
+    ending-length :
+        length (write_ending ending)
+        ≡ length (write_size ending.size ending.extension) + length (write_fields ending.trailers)
+    ending-length = length-append (write_size ending.size ending.extension) (write_fields ending.trailers)
+    left : ℕ
+    left = spare - length (write_size ending.size ending.extension)
+take-chunks limit before spare (chunk ∷ chunks) ending rest ((line, some'), more) end (fits, others) enough =
+    ends-as
+      (ap (run limit (Size 0 0) spare) (chunk-opens chunk next rest)
+        ∙ take-size limit (length chunk.payload) chunk.size chunk.extension (chunk.payload ++ (13 ∷ 10 ∷ next ++ rest))
+          spare left line omega
+        ∙ ap (λ state. run limit state left (chunk.payload ++ (13 ∷ 10 ∷ next ++ rest)))
+          (opened-data (length chunk.payload) some')
+        ∙ take-data limit left chunk.payload (13 ∷ 10 ∷ next ++ rest) some'
+        ∙ ap (behind chunk.payload) (take-data-end limit limit (limit - 2) (next ++ rest) (omega room)))
+      (ends-behind chunk.payload (run limit (Size 0 0) (limit - 2) (next ++ rest))
+        (take-chunks limit 2 (limit - 2) chunks ending rest more end others (omega room)))
+  where
+    room : 2 ≤ limit
+    room = enough-for-two limit 2 chunks ending others
+    next : List ℕ
+    next = write_chunks chunks (write_ending ending)
+    left : ℕ
+    left = spare - length (write_size chunk.size chunk.extension)
+
+-- The reader takes every body whose stretches are within the limit. It finds its data, and ends right before what follows.
+pub takes :
+    (limit : ℕ) (chunks : List Chunk) (ending : Ending) (rest : List ℕ)
+    → AreChunks chunks
+    → IsEnding ending
+    → AreWithin limit 0 chunks ending
+    → EndsWith (payloads chunks) rest (read limit (write_chunks chunks (write_ending ending) ++ rest))
+takes limit chunks ending rest ok end fits = take-chunks limit 0 limit chunks ending rest ok end fits omega
+
+-- ---- What the machine takes, the grammar writes
+
+-- What a byte did, if it wasn't refused
+size-turns :
+    (value digits byte : ℕ)
+    → (after (Size value digits) byte ≡ Refused)
+      ⊎ ((is_hex byte ≡ true)
+        × digits < 8
+        × (after (Size value digits) byte ≡ Size (value * 16 + hex_value byte) (suc digits)))
+      ⊎ (0 < digits × (byte ≡ 13) × (after (Size value digits) byte ≡ SizeEnd value))
+      ⊎ (0 < digits × (byte ≡ 59) × (after (Size value digits) byte ≡ Extension value))
+unfolding after
+size-turns value digits byte = grind_qf
+
+extension-turns :
+    (value byte : ℕ)
+    → (after (Extension value) byte ≡ Refused)
+      ⊎ ((byte ≡ 13) × (after (Extension value) byte ≡ SizeEnd value))
+      ⊎ ((is_value byte ≡ true) × (after (Extension value) byte ≡ Extension value))
+unfolding after
+extension-turns value byte = grind_qf
+
+size-end-turns :
+    (value byte : ℕ)
+    → (after (SizeEnd value) byte ≡ Refused) ⊎ ((byte ≡ 10) × (after (SizeEnd value) byte ≡ opened value))
+unfolding after opened
+size-end-turns zero byte = grind_qf
+size-end-turns (suc value) byte = grind_qf
+
+data-cr-turns : (byte : ℕ) → (after DataCr byte ≡ Refused) ⊎ ((byte ≡ 13) × (after DataCr byte ≡ DataLf))
+unfolding after
+data-cr-turns byte = grind_qf
+
+data-lf-turns : (byte : ℕ) → (after DataLf byte ≡ Refused) ⊎ ((byte ≡ 10) × (after DataLf byte ≡ Size 0 0))
+unfolding after
+data-lf-turns byte = grind_qf
+
+trailer-turns :
+    (byte : ℕ)
+    → (after Trailer byte ≡ Refused)
+      ⊎ ((byte ≡ 13) × (after Trailer byte ≡ LastLf))
+      ⊎ ((is_token byte ≡ true) × (after Trailer byte ≡ TrailerName))
+unfolding after
+trailer-turns byte = grind_qf
+
+name-turns :
+    (byte : ℕ)
+    → (after TrailerName byte ≡ Refused)
+      ⊎ ((byte ≡ 58) × (after TrailerName byte ≡ TrailerValue))
+      ⊎ ((is_token byte ≡ true) × (after TrailerName byte ≡ TrailerName))
+unfolding after
+name-turns byte = grind_qf
+
+value-turns :
+    (byte : ℕ)
+    → (after TrailerValue byte ≡ Refused)
+      ⊎ ((byte ≡ 13) × (after TrailerValue byte ≡ TrailerLf))
+      ⊎ ((is_value byte ≡ true) × (after TrailerValue byte ≡ TrailerValue))
+unfolding after
+value-turns byte = grind_qf
+
+trailer-lf-turns : (byte : ℕ) → (after TrailerLf byte ≡ Refused) ⊎ ((byte ≡ 10) × (after TrailerLf byte ≡ Trailer))
+unfolding after
+trailer-lf-turns byte = grind_qf
+
+last-lf-turns : (byte : ℕ) → (after LastLf byte ≡ Refused) ⊎ ((byte ≡ 10) × (after LastLf byte ≡ Done))
+unfolding after
+last-lf-turns byte = grind_qf
+
+-- What the bytes from here to the body's end are, if a trailing line starts here,
+abbrev Trailing : (limit before : ℕ) (bytes payload rest : List ℕ) → Type 0
+Trailing limit before bytes payload rest =
+    (fields : List Field)
+    × AreFields fields
+    × before + length (write_fields fields) ≤ limit
+    × (bytes ≡ write_fields fields ++ rest)
+    × (payload ≡ [])
+
+-- if a size does,
+abbrev Body : (limit before : ℕ) (bytes payload rest : List ℕ) → Type 0
+Body limit before bytes payload rest =
+    (chunks : List Chunk)
+    × (ending : Ending)
+    × AreChunks chunks
+    × IsEnding ending
+    × AreWithin limit before chunks ending
+    × (bytes ≡ write_chunks chunks (write_ending ending) ++ rest)
+    × (payload ≡ payloads chunks)
+
+-- if so much data does,
+abbrev Loaded : (limit left : ℕ) (bytes payload rest : List ℕ) → Type 0
+Loaded limit left bytes payload rest =
+    (own tail others : List ℕ)
+    × (length own ≡ left)
+    × 0 < left
+    × (bytes ≡ own ++ 13 ∷ 10 ∷ tail)
+    × (payload ≡ own ++ others)
+    × Body limit 2 tail others rest
+
+-- and if a size's line ended here.
+abbrev AfterSize : (limit value before : ℕ) (bytes payload rest : List ℕ) → Type 0
+AfterSize limit zero before bytes payload rest = Trailing limit before bytes payload rest
+AfterSize limit (suc value) before bytes payload rest = before ≤ limit × Loaded limit (suc value) bytes payload rest
+
+-- The same for every state. `before` counts the bytes of this stretch that came.
+abbrev Remains : (limit : ℕ) → State → (before : ℕ) (bytes payload rest : List ℕ) → Type 0
+Remains limit (Size value digits) before bytes payload rest =
+    (size extension tail : List ℕ)
+    × (all_are is_hex size ≡ true)
+    × 0 < digits + length size
+    × length size ≤ 8 - digits
+    × (is_extension extension ≡ true)
+    × (bytes ≡ size ++ (extension ++ 13 ∷ 10 ∷ tail))
+    × AfterSize limit (number_from 16 hex_value value size) (before + (length size + (length extension + 2))) tail payload
+      rest
+Remains limit (Extension value) before bytes payload rest =
+    (text tail : List ℕ)
+    × (all_are is_value text ≡ true)
+    × (bytes ≡ text ++ 13 ∷ 10 ∷ tail)
+    × AfterSize limit value (before + (length text + 2)) tail payload rest
+Remains limit (SizeEnd value) before bytes payload rest =
+    (tail : List ℕ) × (bytes ≡ 10 ∷ tail) × AfterSize limit value (before + 1) tail payload rest
+Remains limit (Data left) before bytes payload rest = Loaded limit left bytes payload rest
+Remains limit DataCr before bytes payload rest =
+    (tail : List ℕ) × (bytes ≡ 13 ∷ 10 ∷ tail) × Body limit (before + 2) tail payload rest
+Remains limit DataLf before bytes payload rest =
+    (tail : List ℕ) × (bytes ≡ 10 ∷ tail) × Body limit (before + 1) tail payload rest
+Remains limit Trailer before bytes payload rest = Trailing limit before bytes payload rest
+Remains limit TrailerName before bytes payload rest =
+    (name text tail : List ℕ)
+    × (all_are is_token name ≡ true)
+    × (all_are is_value text ≡ true)
+    × (bytes ≡ name ++ (58 ∷ text ++ (13 ∷ 10 ∷ tail)))
+    × Trailing limit (before + (length name + (length text + 3))) tail payload rest
+Remains limit TrailerValue before bytes payload rest =
+    (text tail : List ℕ)
+    × (all_are is_value text ≡ true)
+    × (bytes ≡ text ++ 13 ∷ 10 ∷ tail)
+    × Trailing limit (before + (length text + 2)) tail payload rest
+Remains limit TrailerLf before bytes payload rest =
+    (tail : List ℕ) × (bytes ≡ 10 ∷ tail) × Trailing limit (before + 1) tail payload rest
+Remains limit LastLf before bytes payload rest = before < limit × (bytes ≡ 10 ∷ rest) × (payload ≡ [])
+Remains limit Done before bytes payload rest = (bytes ≡ rest) × (payload ≡ [])
+Remains limit Refused before bytes payload rest = ⊥
+
+-- Another count of the same bytes
+move :
+    (limit : ℕ) (value : ℕ) {before other : ℕ} {bytes payload rest : List ℕ}
+    → before ≡ other
+    → AfterSize limit value before bytes payload rest
+    → AfterSize limit value other bytes payload rest
+move limit value {bytes = bytes} {payload = payload} {rest = rest} p =
+    subst (λ n. AfterSize limit value n bytes payload rest) p
+
+move-trailing :
+    (limit : ℕ) {before other : ℕ} {bytes payload rest : List ℕ}
+    → before ≡ other
+    → Trailing limit before bytes payload rest
+    → Trailing limit other bytes payload rest
+move-trailing limit {bytes = bytes} {payload = payload} {rest = rest} p = subst (λ n. Trailing limit n bytes payload rest) p
+
+move-body :
+    (limit : ℕ) {before other : ℕ} {bytes payload rest : List ℕ}
+    → before ≡ other
+    → Body limit before bytes payload rest
+    → Body limit other bytes payload rest
+move-body limit {bytes = bytes} {payload = payload} {rest = rest} p = subst (λ n. Body limit n bytes payload rest) p
+
+-- A size's line and what comes after it are a chunk or the ending.
+whole-line :
+    (limit before : ℕ) (bytes payload rest : List ℕ)
+    → Remains limit (Size 0 0) before bytes payload rest
+    → Body limit before bytes payload rest
+whole-line limit before bytes payload rest (size, extension, tail, hex, some', few, good, opens, after') =
+    by_value (hexadecimal size) refl after'
+  where
+    by_value :
+        (value : ℕ)
+        → hexadecimal size ≡ value
+        → AfterSize limit value (before + (length size + (length extension + 2))) tail payload rest
+        → Body limit before bytes payload rest
+    by_value zero is_it (fields, are, fits, same, none') =
+        ([], record { size = size; extension = extension; trailers = fields }, tt,
+          ((hex, omega, omega, is_it, good), are),
+          omega (line-length size extension, length-append (write_size size extension) (write_fields fields)),
+          opens ∙ sym (line-opens size extension tail) ∙ ap (λ it. write_size size extension ++ it) same
+            ∙ sym (append_assoc (write_size size extension) (write_fields fields) rest),
+          none')
+    by_value (suc value) is_it (fits, (own, next, others, long, _, same, found, more)) =
+        let (chunks, ending, are, end, within, tail', found') = more in
+        (chunk ∷ chunks, ending,
+          (((hex, omega, omega, is_it ∙ sym long, good), omega), are),
+          end,
+          (omega (line-length size extension), within),
+          opens ∙ sym (line-opens size extension tail)
+            ∙ ap (λ it. write_size size extension ++ it) (same ∙ ap (λ it. own ++ 13 ∷ 10 ∷ it) tail')
+            ∙ sym (chunk-opens chunk (write_chunks chunks (write_ending ending)) rest),
+          found ∙ ap (λ it. own ++ it) found')
+      where
+        chunk : Chunk
+        chunk = record { size = size; extension = extension; payload = own }
+
+moved :
+    (limit before : ℕ) (bytes payload rest : List ℕ) {state other : State}
+    → Remains limit state before bytes payload rest
+    → state ≡ other
+    → Remains limit other before bytes payload rest
+moved limit before bytes payload rest it p = subst (λ state. Remains limit state before bytes payload rest) p it
+
+join : {a b : ℕ} {xs ys : List ℕ} → a ≡ b → xs ≡ ys → a ∷ xs ≡ b ∷ ys
+join p q = λ i. p i ∷ q i
+
+both : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both p q = cc
+
+data-refuses : {left byte : ℕ} → after (Data left) byte ≡ Refused
+unfolding after
+data-refuses = refl
+
+done-refuses : {byte : ℕ} → after Done byte ≡ Refused
+unfolding after
+done-refuses = refl
+
+refused-refuses : {byte : ℕ} → after Refused byte ≡ Refused
+unfolding after
+refused-refuses = refl
+
+refused-is-not-done : ¬ (Refused ≡ Done)
+refused-is-not-done p = cc
+
+after-end :
+    (limit before value : ℕ) (bytes payload rest : List ℕ)
+    → before < limit
+    → Remains limit (opened value) (suc before) bytes payload rest
+    → AfterSize limit value (before + 1) bytes payload rest
+unfolding opened
+after-end limit before zero bytes payload rest room it = move-trailing limit omega it
+after-end limit before (suc value) bytes payload rest room it = (omega, it)
+
+whole-field :
+    (limit before : ℕ) (name text tail : List ℕ) (fields : List Field) (rest : List ℕ) {bytes payload : List ℕ}
+    → all_are is_token name ≡ true
+    → is_empty name ≡ false
+    → all_are is_value text ≡ true
+    → AreFields fields
+    → before + (length name + (length text + 3)) + length (write_fields fields) ≤ limit
+    → bytes ≡ name ++ (58 ∷ text ++ (13 ∷ 10 ∷ tail))
+    → tail ≡ write_fields fields ++ rest
+    → payload ≡ []
+    → Trailing limit before bytes payload rest
+whole-field limit before name text tail fields rest names some' values are fits opens same none' =
+    (field ∷ fields, ((names, some', values), are), omega (field-length field fields),
+      opens ∙ ap (λ it. name ++ (58 ∷ text ++ (13 ∷ 10 ∷ it))) same ∙ sym (field-opens field fields rest), none')
+  where
+    field : Field
+    field = record { name = name; text = text }
+
+-- What it did with one byte, seen from the end
+grow :
+    (limit before byte : ℕ) (state : State) (bytes payload rest : List ℕ)
+    → before < limit
+    → Remains limit (after state byte) (suc before) bytes payload rest
+    → Remains limit state before (byte ∷ bytes) payload rest
+grow limit before byte (Size value digits) bytes payload rest room it =
+    elim (size-turns value digits byte) [
+      inl p ↦ absurd (into p)
+    | inr (inl (hex, few, p)) ↦
+        let (size, extension, tail, hexes, some', few', good, opens, after') = into p in
+        (byte ∷ size, extension, tail, both hex hexes, omega, omega few', good, join refl opens,
+          move limit (number_from 16 hex_value (value * 16 + hex_value byte) size) omega after')
+    | inr (inr (inl (some', is_cr, p))) ↦
+        let (tail, opens, after') = into p in
+        ([], [], tail, refl, omega, omega, refl, join is_cr opens, move limit value omega after')
+    | inr (inr (inr (some', is_semicolon, p))) ↦
+        let (text, tail, good, opens, after') = into p in
+        ([], byte ∷ text, tail, refl, omega, omega, both ((eqb-eq-true_iff byte 59).1 is_semicolon) good,
+          join refl opens, move limit value omega after') ]
+  where
+    into : {state : State} → after (Size value digits) byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte (Extension value) bytes payload rest room it =
+    elim (extension-turns value byte) [
+      inl p ↦ absurd (into p)
+    | inr (inl (is_cr, p)) ↦
+        let (tail, opens, after') = into p in ([], tail, refl, join is_cr opens, move limit value omega after')
+    | inr (inr (good, p)) ↦
+        let (text, tail, goods, opens, after') = into p in
+        (byte ∷ text, tail, both good goods, join refl opens, move limit value omega after') ]
+  where
+    into : {state : State} → after (Extension value) byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte (SizeEnd value) bytes payload rest room it =
+    elim (size-end-turns value byte) [
+      inl p ↦ absurd (into p)
+    | inr (is_lf, p) ↦ (bytes, join is_lf refl, after-end limit before value bytes payload rest room (into p)) ]
+  where
+    into : {state : State} → after (SizeEnd value) byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte (Data left) bytes payload rest room it =
+    absurd (moved limit (suc before) bytes payload rest it data-refuses)
+grow limit before byte DataCr bytes payload rest room it =
+    elim (data-cr-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (is_cr, p) ↦
+        let (tail, opens, body) = into p in (tail, join is_cr opens, move-body limit omega body) ]
+  where
+    into : {state : State} → after DataCr byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte DataLf bytes payload rest room it =
+    elim (data-lf-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (is_lf, p) ↦
+        (bytes, join is_lf refl, move-body limit omega (whole-line limit (suc before) bytes payload rest (into p))) ]
+  where
+    into : {state : State} → after DataLf byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte Trailer bytes payload rest room it =
+    elim (trailer-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (inl (is_cr, p)) ↦
+        let (room', opens, none') = into p in ([], tt, omega room', join is_cr opens, none')
+    | inr (inr (good, p)) ↦
+        let (name, text, tail, goods, values, opens, (fields, are, fits, same, none')) = into p in
+        whole-field limit before (byte ∷ name) text tail fields rest (both good goods) refl values are
+          (omega fits) (join refl opens) same none' ]
+  where
+    into : {state : State} → after Trailer byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte TrailerName bytes payload rest room it =
+    elim (name-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (inl (is_colon, p)) ↦
+        let (text, tail, values, opens, after') = into p in
+        ([], text, tail, refl, values, join is_colon opens, move-trailing limit omega after')
+    | inr (inr (good, p)) ↦
+        let (name, text, tail, goods, values, opens, after') = into p in
+        (byte ∷ name, text, tail, both good goods, values, join refl opens, move-trailing limit omega after') ]
+  where
+    into : {state : State} → after TrailerName byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte TrailerValue bytes payload rest room it =
+    elim (value-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (inl (is_cr, p)) ↦
+        let (tail, opens, after') = into p in ([], tail, refl, join is_cr opens, move-trailing limit omega after')
+    | inr (inr (good, p)) ↦
+        let (text, tail, goods, opens, after') = into p in
+        (byte ∷ text, tail, both good goods, join refl opens, move-trailing limit omega after') ]
+  where
+    into : {state : State} → after TrailerValue byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte TrailerLf bytes payload rest room it =
+    elim (trailer-lf-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (is_lf, p) ↦ (bytes, join is_lf refl, move-trailing limit omega (into p)) ]
+  where
+    into : {state : State} → after TrailerLf byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte LastLf bytes payload rest room it =
+    elim (last-lf-turns byte) [
+      inl p ↦ absurd (into p)
+    | inr (is_lf, p) ↦ let (opens, none') = into p in (room, join is_lf opens, none') ]
+  where
+    into : {state : State} → after LastLf byte ≡ state → Remains limit state (suc before) bytes payload rest
+    into p = moved limit (suc before) bytes payload rest it p
+grow limit before byte Done bytes payload rest room it =
+    absurd (moved limit (suc before) bytes payload rest it done-refuses)
+grow limit before byte Refused bytes payload rest room it =
+    absurd (moved limit (suc before) bytes payload rest it refused-refuses)
+
+data-remains :
+    (limit left byte : ℕ) (bytes payload rest : List ℕ)
+    → Loaded limit (suc left) bytes payload rest
+    → Loaded limit (suc (suc left)) (byte ∷ bytes) (byte ∷ payload) rest
+data-remains limit left byte bytes payload rest (own, tail, others, long, some', opens, found, body) =
+    (byte ∷ own, tail, others, ap suc long, omega, join refl opens, join refl found, body)
+
+data-starts :
+    (limit byte : ℕ) (bytes payload rest : List ℕ)
+    → Remains limit DataCr 0 bytes payload rest
+    → Loaded limit 1 (byte ∷ bytes) (byte ∷ payload) rest
+data-starts limit byte bytes payload rest (tail, opens, body) =
+    ([ byte ], tail, payload, refl, omega, join refl opens, refl, move-body limit refl body)
+
+-- `spare` counts down from the limit, but not where the run is over.
+abbrev Counts : (limit : ℕ) → State → (before spare : ℕ) → Type 0
+Counts limit Done before spare = Unit
+Counts limit Refused before spare = Unit
+Counts limit _ before spare = limit ≡ before + spare
+
+counts-on :
+    (limit before spare : ℕ) (state : State)
+    → limit ≡ before + suc spare
+    → Counts limit state (suc before) (spare_after state spare)
+unfolding spare_after
+counts-on limit before spare Done enough = tt
+counts-on limit before spare Refused enough = tt
+counts-on limit before spare _ enough = omega
+
+remains :
+    (limit before spare : ℕ) (state : State) (bytes payload rest : List ℕ)
+    → Counts limit state before spare
+    → EndsWith payload rest (run limit state spare bytes)
+    → Remains limit state before bytes payload rest
+unfolding run
+remains limit before spare Done [] payload rest _ (_, found, left) = (left, sym found)
+remains limit before spare state [] payload rest _ (is_done, found, left) =
+    moved limit before [] payload rest {state = Done} (left, sym found) (sym is_done)
+remains limit before spare Done (byte ∷ bytes) payload rest _ (_, found, left) = (left, sym found)
+remains limit before spare (Data zero) (byte ∷ bytes) payload rest _ (is_done, _, _) = absurd (refused-is-not-done is_done)
+remains limit before spare (Data (suc zero)) (byte ∷ bytes) payload rest _ (is_done, found, left) =
+    subst (λ it. Loaded limit 1 (byte ∷ bytes) it rest) found
+      (data-starts limit byte bytes _ rest (remains limit 0 limit DataCr bytes _ rest omega (is_done, refl, left)))
+remains limit before spare (Data (suc (suc left))) (byte ∷ bytes) payload rest enough (is_done, found, left') =
+    subst (λ it. Loaded limit (suc (suc left)) (byte ∷ bytes) it rest) found
+      (data-remains limit left byte bytes _ rest
+        (remains limit before spare (Data (suc left)) bytes _ rest enough (is_done, refl, left')))
+remains limit before spare Refused (byte ∷ bytes) payload rest _ (is_done, _, _) =
+    absurd (refused-is-not-done (ap (λ it. it.state) (sym (stays-refused limit spare (byte ∷ bytes))) ∙ is_done))
+remains limit before zero state (byte ∷ bytes) payload rest _ (is_done, _, _) = absurd (refused-is-not-done is_done)
+remains limit before (suc spare) state (byte ∷ bytes) payload rest enough ends =
+    grow limit before byte state bytes payload rest omega
+      (remains limit (suc before) (spare_after (after state byte) spare) (after state byte) bytes payload rest
+        (counts-on limit before spare (after state byte) enough) ends)
+
+-- And it takes nothing else: if a run ends, the bytes up to there are a body within the limit, with the data that it found.
+pub finds :
+    (limit : ℕ) (bytes payload rest : List ℕ)
+    → EndsWith payload rest (read limit bytes)
+    → (chunks : List Chunk)
+      × (ending : Ending)
+      × AreChunks chunks
+      × IsEnding ending
+      × AreWithin limit 0 chunks ending
+      × (bytes ≡ write_chunks chunks (write_ending ending) ++ rest)
+      × (payload ≡ payloads chunks)
+finds limit bytes payload rest ends =
+    whole-line limit 0 bytes payload rest (remains limit 0 limit (Size 0 0) bytes payload rest omega ends)
+
+-- With `chunks-settled`: whichever body the bytes start with, the run found that one.
+pub finds-it :
+    (limit : ℕ) (bytes payload rest : List ℕ) (chunks : List Chunk) (ending : Ending) (others : List ℕ)
+    → EndsWith payload rest (read limit bytes)
+    → AreChunks chunks
+    → IsEnding ending
+    → bytes ≡ write_chunks chunks (write_ending ending) ++ others
+    → (payload ≡ payloads chunks) × (rest ≡ others)
+finds-it limit bytes payload rest chunks ending others ends ok end same =
+    let (chunks', ending', ok', end', _, same', found) = finds limit bytes payload rest ends in
+    let one : (chunks' ≡ chunks) × (ending' ≡ ending) × (rest ≡ others) =
+          chunks-settled chunks' chunks ending' ending rest others ok' ok end' end (sym same' ∙ same)
+    in (found ∙ ap payloads one.0, one.2)
+
+-- Bytes that it refused start no body within the limit, whatever comes after them.
+pub refuses :
+    (limit : ℕ) (bytes more : List ℕ) (chunks : List Chunk) (ending : Ending) (rest : List ℕ)
+    → (read limit bytes).state ≡ Refused
+    → AreChunks chunks
+    → IsEnding ending
+    → AreWithin limit 0 chunks ending
+    → ¬ (bytes ++ more ≡ write_chunks chunks (write_ending ending) ++ rest)
+refuses limit bytes more chunks ending rest refused ok end fits same = refused-is-not-done (sym stays ∙ ends)
+  where
+    ends : (read limit (bytes ++ more)).state ≡ Done
+    ends = ap (λ it. (read limit it).state) same ∙ (takes limit chunks ending rest ok end fits).0
+    here : Outcome
+    here = read limit bytes
+    stays : (read limit (bytes ++ more)).state ≡ Refused
+    stays =
+        ap (λ it. it.state) (split limit (Size 0 0) limit bytes more)
+          ∙ ap (λ state. (run limit state here.spare (here.rest ++ more)).state) refused
+          ∙ ap (λ it. it.state) (stays-refused limit here.spare (here.rest ++ more))
+
+-- And while it hasn't ended, no body within the limit is whole.
+pub waits :
+    (limit : ℕ) (bytes : List ℕ) (chunks : List Chunk) (ending : Ending) (rest : List ℕ)
+    → ¬ ((read limit bytes).state ≡ Done)
+    → AreChunks chunks
+    → IsEnding ending
+    → AreWithin limit 0 chunks ending
+    → ¬ (bytes ≡ write_chunks chunks (write_ending ending) ++ rest)
+waits limit bytes chunks ending rest open' ok end fits same =
+    open' (ap (λ it. (read limit it).state) same ∙ (takes limit chunks ending rest ok end fits).0)
+
+-- ---- Sizes
+
+small-digit : (byte : ℕ) → is_hex byte ≡ true → hex_value byte < 16
+small-digit byte ok = grind_qf
+
+one-more-digit :
+    (value digit digits : ℕ) → value < 16 ^ digits → digit < 16 → value * 16 + digit < 16 ^ suc digits
+one-more-digit value digit digits small less = omega
+
+small-size : (value digits : ℕ) → digits ≤ 8 → value < 16 ^ digits → value < 16 ^ 8
+small-size value digits few small = le_trans small (pow-le-pow_right {n = 16} omega few)
+
+pub starts-small : IsSmall (Size 0 0)
+starts-small = (omega, omega)
+
+pub stays-small : (state : State) (byte : ℕ) → IsSmall state → IsSmall (after state byte)
+unfolding after
+stays-small (Size value digits) byte (few, small) =
+    elim (size-turns value digits byte) [
+      inl p ↦ to p tt
+    | inr (inl (hex, fewer, p)) ↦ to p (fewer, one-more-digit value (hex_value byte) digits small (small-digit byte hex))
+    | inr (inr (inl (_, _, p))) ↦ to p (small-size value digits few small)
+    | inr (inr (inr (_, _, p))) ↦ to p (small-size value digits few small) ]
+  where
+    to : {state : State} → after (Size value digits) byte ≡ state → IsSmall state → IsSmall (after (Size value digits) byte)
+    to p = subst IsSmall (sym p)
+stays-small (Extension value) byte small = grind_qf
+stays-small (SizeEnd value) byte small = grind_qf
+stays-small (Data left) byte small = tt
+stays-small DataCr byte small = grind_qf
+stays-small DataLf byte small = grind_qf
+stays-small Trailer byte small = grind_qf
+stays-small TrailerName byte small = grind_qf
+stays-small TrailerValue byte small = grind_qf
+stays-small TrailerLf byte small = grind_qf
+stays-small LastLf byte small = grind_qf
+stays-small Done byte small = tt
+stays-small Refused byte small = tt
+
+pub runs-small :
+    (limit : ℕ) (state : State) (spare : ℕ) (bytes : List ℕ)
+    → IsSmall state
+    → IsSmall (run limit state spare bytes).state
+unfolding run
+runs-small limit state spare [] small = small
+runs-small limit Done spare (byte ∷ bytes) small = tt
+runs-small limit (Data zero) spare (byte ∷ bytes) small = tt
+runs-small limit (Data (suc zero)) spare (byte ∷ bytes) small = runs-small limit DataCr limit bytes tt
+runs-small limit (Data (suc (suc left))) spare (byte ∷ bytes) small =
+    runs-small limit (Data (suc left)) spare bytes (omega, omega small)
+runs-small limit state zero (byte ∷ bytes) small = tt
+runs-small limit state (suc spare) (byte ∷ bytes) small =
+    runs-small limit (after state byte) (spare_after (after state byte) spare) bytes (stays-small state byte small)

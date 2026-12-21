@@ -1,0 +1,338 @@
+-- What `from_cbor` reads: what a stored value starts with, that its encoding shows where it ends, and what the ways out of its functions
+-- have found then.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cbor.specs.Data use Array, Bool, Bytes, Cid, Decodes, Int, IsCid, Link, Map, Null, Text, byte_string, cid_bytes, head
+from Rattle.cbor.specs.Items use ReadsNumber
+from Rattle.cbor.specs.Lemmas.Cursor use cid_size, front_parts, is_head, number_once
+from Rattle.cbor.specs.Lemmas.Head use big_endian_shows
+from Rattle.cbor.specs.Lemmas.Items use body, first_item, inside, item_is_some, kind, number, value_starts
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii, utf8_append, utf8_empty, utf8_encode
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Numbers.F64 use from_bits
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.json.specs.Number use float_text, is_finite
+from Rattle.json.specs.Parts use between, is_simple
+from Rattle.json.specs.Sending use HasNoHead, HeadIs, ReadsKey, Sends, SendsLink, SendsText
+from Rattle.json.specs.Text use decoded_from, encoded, escape, flat, needs_escape, quoted
+from Rattle.json.specs.Written use
+    Array, CanSend, Double, Map, Scalar, Stored, named_bytes, named_count, several_bytes, several_count, stored_bytes,
+    written_link
+from Rattle.syntax.specs.Characters use all
+from RattleIntegers.Integer use negsuc, pos
+from native.List use
+    drop, drop-drop, drop-take, length, length-append, length-drop, length-take_of_le, take, take-append-drop, take_left
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, head-eq_of_cons-eq, tail-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Texts of plain characters are written as they are
+
+mod _ where
+  small : (byte : ℕ) → is_simple byte ≡ true → byte < 0x80
+  small byte is = grind only is
+
+  codes_same : (bits previous : ℕ) (text : List ℕ) → all is_simple text ≡ true → decoded_from true 0 bits previous text ≡ text
+  codes_same bits previous [] are = refl
+  codes_same bits previous (byte ∷ rest) are = grind (small byte, codes_same 0 byte rest)
+
+  written_same : (text : List ℕ)
+      → all is_simple text ≡ true
+      → flat (λ code. cond (needs_escape code) (escape code) (encoded code)) text ≡ text
+  written_same [] are = refl
+  written_same (byte ∷ rest) are = ap₂ (λ one others. one ++ others) (one byte (grind are)) (written_same rest (grind are))
+    where
+      one : (byte : ℕ) → is_simple byte ≡ true → cond (needs_escape byte) (escape byte) (encoded byte) ≡ [ byte ]
+      one byte is = grind
+
+  is_utf8 : (text : List ℕ) → all is_simple text ≡ true → IsUtf8 text
+  is_utf8 [] are = utf8_empty
+  is_utf8 (byte ∷ rest) are =
+      utf8_append {front = [ byte ]} {back = rest}
+        (subst IsUtf8 (encode_ascii (small byte (grind are))) (utf8_encode byte (inl (omega (small byte (grind are))))))
+        (is_utf8 rest (grind are))
+
+pub simple-sent : (text before : List ℕ) → all is_simple text ≡ true → SendsText text before (before ++ [ 34 ] ++ text ++ [ 34 ]) true
+simple-sent text before are = (is_utf8 text are, append_assoc (before ++ [ 34 ]) text [ 34 ] ∙ append_assoc before [ 34 ] (text ++ [ 34 ]) ∙ ap (λ it. before ++ it) (sym same))
+  where
+    same : quoted text ≡ [ 34 ] ++ (text ++ [ 34 ])
+    same =
+        ap (λ codes. 34 ∷ flat (λ code. cond (needs_escape code) (escape code) (encoded code)) codes ++ [ 34 ]) (codes_same 0 0 text are)
+        ∙ ap (λ it. 34 ∷ it ++ [ 34 ]) (written_same text are)
+
+-- ---- What a stored value starts with
+
+abbrev pub kind_of : Stored → ℕ
+kind_of (Scalar value) = kind (first_item value)
+kind_of (Double _) = 7
+kind_of (Array _) = 4
+kind_of (Map _) = 5
+
+abbrev pub number_of : Stored → ℕ
+number_of (Scalar value) = number (first_item value)
+number_of (Double bits) = bits
+number_of (Array them) = several_count them
+number_of (Map them) = named_count them
+
+-- What follows the head, up to the end of the input
+abbrev pub after_head : Stored → (rest : List ℕ) → List ℕ
+after_head (Scalar value) rest = body (first_item value) ++ (inside value ++ rest)
+after_head (Double _) rest = rest
+after_head (Array them) rest = several_bytes them ++ rest
+after_head (Map them) rest = named_bytes them ++ rest
+
+abbrev pub IsHeadOf : (it : Stored) (first : ℕ) (after rest : List ℕ) → Type 0
+IsHeadOf (Double bits) first after rest = (first ≡ 0xfb) × (after ≡ big_endian 8 bits ++ rest)
+IsHeadOf it first after rest = (kind_of it ≡ first / 32) × ReadsNumber (first % 32) after (some (number_of it, after_head it rest))
+
+head_is : (kind n : ℕ) (rest : List ℕ) (first : ℕ) (after : List ℕ)
+    → kind < 8
+    → first ∷ after ≡ head kind n ++ rest
+    → (kind ≡ first / 32) × (first % 32 ∷ after ≡ head 0 n ++ rest)
+head_is kind n rest first after small same = grind
+
+pub is_head_of : (depth : ℕ) (it : Stored) (first : ℕ) (after rest : List ℕ)
+    → CanSend depth it
+    → first ∷ after ≡ stored_bytes it ++ rest
+    → IsHeadOf it first after rest
+is_head_of depth (Scalar value) first after rest can same =
+    let is = value_starts 0 value rest can in front_parts first after (first_item value) (inside value ++ rest) (is.0, same ∙ is.1)
+is_head_of depth (Double bits) first after rest can same = (head-eq_of_cons-eq same, tail-eq_of_cons-eq same)
+is_head_of zero (Array them) first after rest can same = absurd can
+is_head_of (suc depth) (Array them) first after rest can same =
+    let is = head_is 4 (several_count them) (several_bytes them ++ rest) first after omega
+      (same ∙ append_assoc (head 4 (several_count them)) (several_bytes them) rest) in
+    (is.0, (can.0, is.1))
+is_head_of zero (Map them) first after rest can same = absurd can
+is_head_of (suc depth) (Map them) first after rest can same =
+    let is = head_is 5 (named_count them) (named_bytes them ++ rest) first after omega
+      (same ∙ append_assoc (head 5 (named_count them)) (named_bytes them) rest) in
+    (is.0, (can.0, is.1))
+
+head_is_some : (kind n : ℕ) (rest : List ℕ) → [] ≢ head kind n ++ rest
+head_is_some kind n rest same = grind
+
+pub stored_is_some : (depth : ℕ) (it : Stored) (rest : List ℕ) → CanSend depth it → [] ≢ stored_bytes it ++ rest
+stored_is_some depth (Scalar value) rest can same =
+    let is = value_starts 0 value rest can in
+    absurd (grind (item_is_some (first_item value) (inside value ++ rest), ap length (same ∙ is.1)))
+stored_is_some depth (Double bits) rest can same = grind only same
+stored_is_some depth (Array them) rest can same =
+    head_is_some 4 (several_count them) (several_bytes them ++ rest) (same ∙ append_assoc (head 4 (several_count them)) (several_bytes them) rest)
+stored_is_some depth (Map them) rest can same =
+    head_is_some 5 (named_count them) (named_bytes them ++ rest) (same ∙ append_assoc (head 5 (named_count them)) (named_bytes them) rest)
+
+pub no-head-sends : {depth : ℕ} {input : List ℕ} → HasNoHead input → Sends depth input [] [] none
+no-head-sends {depth} {input = []} no_head it rest can same = stored_is_some depth it rest can same
+no-head-sends {depth} {input = first ∷ after} no_head it rest can same = refuse it can (is_head_of depth it first after rest can same)
+  where
+    refuse : (it : Stored) → CanSend depth it → IsHeadOf it first after rest → ⊥
+    refuse (Scalar value) can is = no_head.0 _ _ is.1.0 is.1.1
+    refuse (Array them) can is = no_head.0 _ _ is.1.0 is.1.1
+    refuse (Map them) can is = no_head.0 _ _ is.1.0 is.1.1
+    refuse (Double bits) can is =
+        omega (no_head.1 is.0, ap length is.1, length-append (big_endian 8 bits) rest, eight)
+      where
+        eight : length (big_endian 8 bits) ≡ 8
+        eight = refl
+
+-- What any value there has, when the head isn't one of a simple value
+pub head_gives : {depth kind number : ℕ} {input rest' : List ℕ} (it : Stored) (rest : List ℕ)
+    → HeadIs input kind number rest'
+    → kind < 7
+    → CanSend depth it
+    → input ≡ stored_bytes it ++ rest
+    → (kind_of it ≡ kind) × (number_of it ≡ number) × (after_head it rest ≡ rest')
+head_gives {input = []} it rest is low can same = absurd is
+head_gives {depth} {kind} {number} {input = first ∷ after} {rest'} it rest is low can same = by_kind it (is_head_of depth it first after rest can same)
+  where
+    read : ReadsNumber (first % 32) after (some (number, rest'))
+    read = is.2 low
+
+    by_kind : (it : Stored)
+        → IsHeadOf it first after rest
+        → (kind_of it ≡ kind) × (number_of it ≡ number) × (after_head it rest ≡ rest')
+    by_kind (Scalar value) has = let once = number_once (first % 32) after _ number _ rest' has.1 read in (has.0 ∙ sym is.0, once.0, once.1)
+    by_kind (Array them) has = let once = number_once (first % 32) after _ number _ rest' has.1 read in (has.0 ∙ sym is.0, once.0, once.1)
+    by_kind (Map them) has = let once = number_once (first % 32) after _ number _ rest' has.1 read in (has.0 ∙ sym is.0, once.0, once.1)
+    by_kind (Double bits) has = absurd (omega (has.0, is.0, low))
+
+-- A way out with an error: no value of this kind and with this number goes on like this.
+pub refused-after-head : {depth kind number : ℕ} {input rest' : List ℕ}
+    → HeadIs input kind number rest'
+    → kind < 7
+    → ((it : Stored) (rest : List ℕ) → CanSend depth it → kind_of it ≡ kind → number_of it ≡ number → after_head it rest ≡ rest' → ⊥)
+    → Sends depth input [] [] none
+refused-after-head is low none_fits it rest can same = let has = head_gives it rest is low can same in none_fits it rest can has.0 has.1 has.2
+
+pub head-bytes : {kind number : ℕ} {input rest : List ℕ} → HeadIs input kind number rest → kind < 7 → input ≡ head kind number ++ rest
+head-bytes {input = []} is low = absurd is
+head-bytes {kind} {number} {input = first ∷ after} {rest} is low =
+    is_head first number after rest (is.2 low).1 ∙ ap (λ kind. head kind number ++ rest) (sym is.0)
+
+-- ---- `key`
+
+-- A part of the input, by its length
+pub part-is : (bytes : List ℕ) (start size end : ℕ)
+    → end ≡ start + size
+    → end ≤ length bytes
+    → (length (between start end bytes) ≡ size) × (drop start bytes ≡ between start end bytes ++ drop end bytes)
+part-is bytes start size end is within =
+    (ap length part ∙ length-take_of_le size (drop start bytes) (omega (length-drop start bytes, is, within)),
+      sym (take-append-drop size (drop start bytes))
+        ∙ ap₂ (λ one others. one ++ others) (sym part) (drop-drop size start bytes ∙ ap (λ n. drop n bytes) (sym is)))
+  where
+    some : end - start ≡ size
+    some = omega is
+
+    part : between start end bytes ≡ take size (drop start bytes)
+    part = drop-take start end bytes ∙ ap (λ n. take n (drop start bytes)) some
+
+pub part-in-rest : (bytes : List ℕ) (start one other : ℕ)
+    → between (start + one) (start + other) bytes ≡ take (other - one) (drop one (drop start bytes))
+part-in-rest bytes start one other =
+    drop-take (start + one) (start + other) bytes
+    ∙ ap₂ (λ size them. take size them) same (sym (drop-drop one start bytes))
+  where
+    same : (start + other) - (start + one) ≡ other - one
+    same = omega
+
+-- A key is refused where no text is.
+pub no-key : {input : List ℕ} → Sends 0 input [] [] none → ReadsKey input none
+no-key none_there key rest is same = none_there (Scalar (Text key)) rest is same
+
+pub key-read : {bytes : List ℕ} {at start size end : ℕ}
+    → HeadIs (drop at bytes) 3 size (drop start bytes)
+    → size < 2 ^ 64
+    → end ≡ start + size
+    → end ≤ length bytes
+    → ReadsKey (drop at bytes) (some (between start end bytes, drop end bytes))
+key-read {bytes} {at} {start} {size} {end} is small end_is within =
+    let part = part-is bytes start size end end_is within in
+    (subst (λ n. n < 2 ^ 64) (sym part.0) small,
+      head-bytes is omega
+        ∙ ap₂ (λ n them. head 3 n ++ them) (sym part.0) part.1
+        ∙ sym (append_assoc (head 3 (length (between start end bytes))) (between start end bytes) (drop end bytes)))
+
+-- ---- `link`
+
+link_bytes : (cid : Cid) (rest : List ℕ) → IsCid cid → byte_string (0 ∷ cid_bytes cid) ++ rest ≡ 88 ∷ 37 ∷ 0 ∷ (cid_bytes cid ++ rest)
+link_bytes cid rest is = ap (λ size. (head 2 size ++ (0 ∷ cid_bytes cid)) ++ rest) size
+  where
+    size : length (0 ∷ cid_bytes cid) ≡ 37
+    size = omega is.1
+
+pub no-link : {input : List ℕ} {one two three : ℕ}
+    → HasAt input 0 one
+    → (one ≢ 88) ⊎ ((HasAt input 1 two × (two ≢ 37)) ⊎ (HasAt input 2 three × (three ≢ 0)))
+    → SendsLink 42 input [] [] none
+no-link {input} {one} {two} {three} is differs cid rest fits _ same = refuse differs
+  where
+    starts : input ≡ 88 ∷ 37 ∷ 0 ∷ (cid_bytes cid ++ rest)
+    starts = same ∙ link_bytes cid rest fits
+
+    refuse : (one ≢ 88) ⊎ ((HasAt input 1 two × (two ≢ 37)) ⊎ (HasAt input 2 three × (three ≢ 0))) → ⊥
+    refuse (inl other) = other (grind only (subst (λ input. HasAt input 0 one) starts is))
+    refuse (inr (inl (there, other))) = other (grind only (subst (λ input. HasAt input 1 two) starts there))
+    refuse (inr (inr (there, other))) = other (grind only (subst (λ input. HasAt input 2 three) starts there))
+
+link_starts : {input : List ℕ} → HasAt input 0 88 → HasAt input 1 37 → HasAt input 2 0 → input ≡ 88 ∷ 37 ∷ 0 ∷ drop 3 input
+link_starts {input} one two three =
+    drop_at input 0 one ∙ ap (λ it. 88 ∷ it) (drop_at input 1 two) ∙ ap (λ it. 88 ∷ 37 ∷ it) (drop_at input 2 three)
+
+pub link-sends : {input before after : List ℕ} {number : ℕ} (found : Option Cid)
+    → number ≡ 42
+    → HasAt input 0 88
+    → HasAt input 1 37
+    → HasAt input 2 0
+    → Decodes IsCid cid_bytes (take 36 (drop 3 input)) found
+    → elim found [ some cid ↦ after ≡ before ++ written_link cid | none ↦ Unit {0} ]
+    → SendsLink number input before after (elim found [ some _ ↦ some (drop 39 input) | none ↦ none ])
+link-sends {input} (some cid) is one two three (fits, same) written =
+    (cid, fits, is,
+      link_starts one two three
+        ∙ ap (λ it. 88 ∷ 37 ∷ 0 ∷ it)
+            (sym (take-append-drop 36 (drop 3 input)) ∙ ap₂ (λ one others. one ++ others) same (drop-drop 36 3 input))
+        ∙ sym (link_bytes cid (drop 39 input) fits),
+      written)
+link-sends {input} none is one two three refused _ = λ cid rest fits _ same. refused cid fits (
+    ap (λ it. take 36 (drop 3 it)) (same ∙ link_bytes cid rest fits)
+    ∙ ap (λ size. take size (cid_bytes cid ++ rest)) (sym (cid_size cid fits))
+    ∙ take_left (cid_bytes cid) rest)
+
+-- ---- `simple`
+
+none_simple : {depth first : ℕ} {later : List ℕ}
+    → first / 32 ≡ 7
+    → first ≢ 0xf4
+    → first ≢ 0xf5
+    → first ≢ 0xf6
+    → (first ≡ 0xfb → (bits : ℕ) (rest : List ℕ) → bits < 2 ^ 64 → later ≡ big_endian 8 bits ++ rest → is_finite (from_bits bits) ≡ true → ⊥)
+    → Sends depth (first ∷ later) [] [] none
+none_simple {depth} {first} {later} high no_false no_true no_null no_float it rest can same = refuse it can same (is_head_of depth it first later rest can same)
+  where
+    refuse : (it : Stored) → CanSend depth it → first ∷ later ≡ stored_bytes it ++ rest → IsHeadOf it first later rest → ⊥
+    refuse (Double bits) can same has = no_float has.0 bits rest can.0 has.1 can.1
+    refuse (Array them) can same has = absurd (omega (has.0, high))
+    refuse (Map them) can same has = absurd (omega (has.0, high))
+    refuse (Scalar Null) can same has = no_null (head-eq_of_cons-eq same)
+    refuse (Scalar (Bool true)) can same has = no_true (head-eq_of_cons-eq same)
+    refuse (Scalar (Bool false)) can same has = no_false (head-eq_of_cons-eq same)
+    refuse (Scalar (Int (pos n))) can same has = absurd (omega (has.0, high))
+    refuse (Scalar (Int (negsuc n))) can same has = absurd (omega (has.0, high))
+    refuse (Scalar (Text it)) can same has = absurd (omega (has.0, high))
+    refuse (Scalar (Bytes it)) can same has = absurd (omega (has.0, high))
+    refuse (Scalar (Link it)) can same has = absurd (omega (has.0, high))
+    refuse (Scalar (Array it)) can same has = absurd can
+    refuse (Scalar (Map it)) can same has = absurd can
+
+pub unsupported-sends : {depth first number : ℕ} {later rest : List ℕ}
+    → HeadIs (first ∷ later) 7 number rest
+    → first ≢ 0xf4
+    → first ≢ 0xf5
+    → first ≢ 0xf6
+    → first ≢ 0xfb
+    → Sends depth (first ∷ later) [] [] none
+unsupported-sends is no_false no_true no_null no_float = none_simple (sym is.0) no_false no_true no_null λ float. absurd (no_float float)
+
+pub infinite-sends : {depth number : ℕ} {later rest : List ℕ}
+    → HeadIs (0xfb ∷ later) 7 number rest
+    → is_finite (from_bits number) ≡ false
+    → Sends depth (0xfb ∷ later) [] [] none
+infinite-sends {number} {later} {rest} is infinite =
+    none_simple refl (λ same. absurd (grind only same)) (λ same. absurd (grind only same)) (λ same. absurd (grind only same))
+      λ _ bits more small same finite.
+        no_bits bits (omega (small, is.1, (big_endian_shows 8 number bits rest more (sym (is.3 refl) ∙ same)).0)) finite
+  where
+    no_bits : (bits : ℕ) → bits ≡ number → is_finite (from_bits bits) ≡ true → ⊥
+    no_bits bits same finite = grind only (sym finite ∙ ap (λ bits. is_finite (from_bits bits)) same ∙ infinite)
+
+pub float-sends : {depth number : ℕ} {later rest before after : List ℕ}
+    → HeadIs (0xfb ∷ later) 7 number rest
+    → is_finite (from_bits number) ≡ true
+    → after ≡ before ++ float_text (from_bits number)
+    → Sends depth (0xfb ∷ later) before after (some rest)
+float-sends {number} is finite written = (Double number, (is.1, finite), ap (λ it. 0xfb ∷ it) (is.3 refl), written)
+
+pub false-sends : {depth number : ℕ} {later rest before after : List ℕ}
+    → HeadIs (0xf4 ∷ later) 7 number rest
+    → after ≡ before ++ bytes "false"
+    → Sends depth (0xf4 ∷ later) before after (some rest)
+false-sends is written = (Scalar (Bool false), tt, ap (λ it. 0xf4 ∷ it) (sym (is.4 omega omega)), written)
+
+pub true-sends : {depth number : ℕ} {later rest before after : List ℕ}
+    → HeadIs (0xf5 ∷ later) 7 number rest
+    → after ≡ before ++ bytes "true"
+    → Sends depth (0xf5 ∷ later) before after (some rest)
+true-sends is written = (Scalar (Bool true), tt, ap (λ it. 0xf5 ∷ it) (sym (is.4 omega omega)), written)
+
+pub null-sends : {depth number : ℕ} {later rest before after : List ℕ}
+    → HeadIs (0xf6 ∷ later) 7 number rest
+    → after ≡ before ++ bytes "null"
+    → Sends depth (0xf6 ∷ later) before after (some rest)
+null-sends is written = (Scalar Null, tt, ap (λ it. 0xf6 ∷ it) (sym (is.4 omega omega)), written)

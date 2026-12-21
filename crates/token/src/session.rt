@@ -1,0 +1,104 @@
+//! HS256 (RFC 7518, section 3.2): whoever checks these tokens has made them.
+
+use crate::TokenError;
+use crate::claims::names_algorithm;
+use crate::parts::{header, object, split, to_sign, with_signature};
+use hash::{HmacKey, hmac_sha256};
+use json::Json;
+use std::hint::black_box;
+
+ghost { from Rattle.hash.specs use IsKeyed };
+
+const HS256: &str = "HS256";
+
+/// The header of a session token, whose `typ` tells an access token (`at+jwt`) from a refresh token (`refresh+jwt`).
+pub fn hs256_header(kind: &str) -> Json
+    ensures { specs.json_data result ≡ specs.session_header kind.now }
+{
+    let mut members = Vec::new();
+    members.push((String::from("typ"), Json::Text(String::from(kind))));
+    members.push((String::from("alg"), Json::Text(String::from(HS256))));
+    Json::Object(members)
+}
+
+/// `verify_hs256` takes only what has a header that names HS256, as `hs256_header`'s does.
+pub fn sign_hs256(key: &[u8], header: &Json, claims: &Json) -> String
+    ensures {
+        specs.is_sound (specs.json_data header.now) ≡ true → specs.is_sound (specs.json_data claims.now) ≡ true
+        → result ≡ specs.session key.now (specs.written (specs.json_data header.now)) (specs.written (specs.json_data claims.now))
+    }
+{
+    let signed = to_sign(header, claims);
+    let mac = hmac_sha256(key, signed.as_bytes());
+    with_signature(signed, &mac)
+}
+
+/// The header and the claims of a token that was signed with this key. It doesn't look at the clock, nor at `typ`: see `has_type`
+/// and `milliseconds`.
+///
+/// The header and the claims are only read once the signature holds. So nobody without the key gets anything of theirs into
+/// the JSON parser, or gets `WrongAlgorithm`.
+///
+/// The key is made once with `HmacKey::new`, and then serves for every token.
+pub fn verify_hs256(key: &HmacKey, token: &str) -> Result<(Json, Json), TokenError>
+    ensures {
+        (secret : List ℕ) → IsKeyed key.now secret
+        → elim result [
+          | Ok it ↦ specs.Takes (specs.hs256 secret) token.now (specs.json_data it.0) (specs.json_data it.1)
+          | Err types.BadSignature ↦ (header claims : List ℕ) → ¬ specs.IsSigned (specs.hs256 secret) token.now header claims
+          | Err _ ↦ (header claims : _) → ¬ specs.Takes (specs.hs256 secret) token.now header claims
+        ]
+    }
+{
+    let parts = split(token)?;
+    let Ok(signature) = <[u8; 32]>::try_from(parts.signature.as_slice()) else { return Err(TokenError::BadSignature) };
+    if !is_same(&key.mac(parts.signed.as_bytes()), &signature) {
+        return Err(TokenError::BadSignature);
+    }
+    let header = match kind_of(parts.header) {
+        Some(kind) => hs256_header(kind),
+        None => {
+            let header = header(parts.header)?;
+            if !names_algorithm(&header, HS256) {
+                return Err(TokenError::WrongAlgorithm);
+            }
+            header
+        }
+    };
+    let claims = object(parts.claims)?;
+    Ok((header, claims))
+}
+
+/// The kind whose `hs256_header` this is, letter for letter, so that nobody has to decode and parse what we wrote. `None` says nothing about
+/// the header.
+fn kind_of(part: &str) -> Option<&'static str>
+    ensures {
+        elim result [
+          | Some kind ↦ specs.IsRead specs.read_header part.now (Some (specs.session_header kind.now))
+          | None ↦ ⊤
+        ]
+    }
+{
+    match part {
+        // {"typ":"at+jwt","alg":"HS256"}
+        "eyJ0eXAiOiJhdCtqd3QiLCJhbGciOiJIUzI1NiJ9" => Some("at+jwt"),
+        // {"typ":"refresh+jwt","alg":"HS256"}
+        "eyJ0eXAiOiJyZWZyZXNoK2p3dCIsImFsZyI6IkhTMjU2In0" => Some("refresh+jwt"),
+        _ => None,
+    }
+}
+
+/// This compares all 32 bytes, wherever the first difference is, so that the time says nothing about the right signature.
+/// That is about this text: Rattle promises nothing about time, and `black_box` is only a hint.
+#[inline(never)]
+fn is_same(expected: &[u8; 32], given: &[u8; 32]) -> bool
+    ensures { result ≡ true ↔ expected.now ≡ given.now }
+{
+    let mut difference = 0u8;
+    let mut i = 0;
+    while i < 32 {
+        difference |= black_box(expected[i] ^ given[i]);
+        i += 1;
+    }
+    difference == 0
+}

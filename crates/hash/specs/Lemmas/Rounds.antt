@@ -1,0 +1,91 @@
+-- SHA-256's rounds, one at a time and in rows of four, and what the vectors in src/sha256.rt do in each lane.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use rotate_right
+use Rattle.core.specs.Numbers.Simd as simd
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.hash.specs.Lemmas.Items use four_of
+from Rattle.hash.specs.Sha256 use plus, rotate, round, rounds, small_sigma0, small_sigma1
+from native.Bits use bit_or-mod-two-pow, bit_or_comm, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.List use length, replicate
+from native.Nat use div-lt_iff_lt-mul, mod-eq_of_lt, pow-add
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- FIPS 180-4 writes a rotation as two shifts and an or, and Rust's `rotate_right` is stated by a sum.
+pub turned : (n x : ℕ) → x < 2 ^ 32 → 0 < n → n < 32 → rotate_right 32 x n ≡ rotate n x
+turned n x small some less =
+    ap (λ down. (x * 2 ^ (32 - down) + x / 2 ^ down) % 2 ^ 32) (mod-eq_of_lt less)
+    ∙ sym (bit_or_comm (x / 2 ^ n) (x * 2 ^ (32 - n) % 2 ^ 32)
+      ∙ ap (bit_or (x * 2 ^ (32 - n) % 2 ^ 32)) (sym (mod-eq_of_lt under))
+      ∙ sym (bit_or-mod-two-pow 32 (x * 2 ^ (32 - n)) (x / 2 ^ n))
+      ∙ ap (λ it. it % 2 ^ 32) (mul-two-pow-bit_or (32 - n) x (x / 2 ^ n) top))
+  where
+    all : 2 ^ (32 - n) * 2 ^ n ≡ 2 ^ 32
+    all = sym (pow-add 2 (32 - n) n) ∙ ap (λ it. 2 ^ it) {y = 32} (omega only less)
+
+    top : x / 2 ^ n < 2 ^ (32 - n)
+    top = (div-lt_iff_lt-mul (two-pow-pos n)).1 (subst (λ it. x < it) (sym all) small)
+
+    under : x / 2 ^ n < 2 ^ 32
+    under = omega only (top, two-pow-le-two-pow (32 - n) 32 omega)
+
+-- ---- Rounds in rows
+
+pub rounds-append : (v ks ws ks' ws' : List ℕ)
+    → length ks ≡ length ws
+    → rounds v (ks ++ ks') (ws ++ ws') ≡ rounds (rounds v ks ws) ks' ws'
+rounds-append v [] [] _ _ _ = refl
+rounds-append v [] (_ ∷ _) _ _ clash = absurd (omega clash)
+rounds-append v (_ ∷ _) [] _ _ clash = absurd (omega clash)
+rounds-append v (k ∷ ks) (w ∷ ws) ks' ws' same =
+    rounds-append (round v (plus k w)) ks ws ks' ws' (omega same)
+
+-- `four_rounds`: the lanes of the sum are the four sums.
+pub four_are : (v k w : List ℕ) (s0 s1 s2 s3 : ℕ)
+    → length k ≡ 4
+    → length w ≡ 4
+    → zip_with simd.u32.add k w ≡ [ s0, s1, s2, s3 ]
+    → round (round (round (round v s0) s1) s2) s3 ≡ rounds v k w
+unfolding zip_with
+four_are v k w s0 s1 s2 s3 k_four w_four sums =
+    let (k0, k1, k2, k3, k_is) = four_of k k_four in
+    let (w0, w1, w2, w3, w_is) = four_of w w_four in
+    let same : [ plus k0 w0, plus k1 w1, plus k2 w2, plus k3 w3 ] ≡ [ s0, s1, s2, s3 ] =
+      sym (ap (λ it. zip_with simd.u32.add it w) k_is ∙ ap (zip_with simd.u32.add [ k0, k1, k2, k3 ]) w_is) ∙ sums
+    in rw (k_is, w_is) (cc same)
+
+pub sixteen_are : (v k0 k1 k2 k3 w0 w1 w2 w3 : List ℕ)
+    → length k0 ≡ 4 → length k1 ≡ 4 → length k2 ≡ 4 → length k3 ≡ 4
+    → length w0 ≡ 4 → length w1 ≡ 4 → length w2 ≡ 4 → length w3 ≡ 4
+    → rounds (rounds (rounds (rounds v k0 w0) k1 w1) k2 w2) k3 w3
+      ≡ rounds v (flattened [ k0, k1, k2, k3 ]) (flattened [ w0, w1, w2, w3 ])
+sixteen_are v k0 k1 k2 k3 w0 w1 w2 w3 k0_four k1_four k2_four k3_four w0_four w1_four w2_four w3_four =
+    sym (rounds-append v k0 w0 _ _ (k0_four ∙ sym w0_four)
+      ∙ rounds-append _ k1 w1 _ _ (k1_four ∙ sym w1_four)
+      ∙ rounds-append _ k2 w2 _ _ (k2_four ∙ sym w2_four)
+      ∙ rounds-append _ k3 w3 _ _ (k3_four ∙ sym w3_four))
+
+-- ---- The small sigmas, on four words at once
+
+pub sigma0_is : (x : List ℕ)
+    → length x ≡ 4
+    → zip_with simd.u32.xor
+        (zip_with simd.u32.xor
+          (zip_with simd.u32.or (zip_with simd.u32.shr x (replicate 4 7)) (zip_with simd.u32.shl x (replicate 4 25)))
+          (zip_with simd.u32.or (zip_with simd.u32.shr x (replicate 4 18)) (zip_with simd.u32.shl x (replicate 4 14))))
+        (zip_with simd.u32.shr x (replicate 4 3))
+      ≡ map small_sigma0 x
+unfolding replicate zip_with
+sigma0_is x four = let (a, b, c, d, is) = four_of x four in rw is refl
+
+pub sigma1_is : (x : List ℕ)
+    → length x ≡ 4
+    → zip_with simd.u32.xor
+        (zip_with simd.u32.xor
+          (zip_with simd.u32.or (zip_with simd.u32.shr x (replicate 4 17)) (zip_with simd.u32.shl x (replicate 4 15)))
+          (zip_with simd.u32.or (zip_with simd.u32.shr x (replicate 4 19)) (zip_with simd.u32.shl x (replicate 4 13))))
+        (zip_with simd.u32.shr x (replicate 4 10))
+      ≡ map small_sigma1 x
+unfolding replicate zip_with
+sigma1_is x four = let (a, b, c, d, is) = four_of x four in rw is refl

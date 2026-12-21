@@ -1,0 +1,218 @@
+//! `/oauth/token` and `/oauth/revoke`: an app gets its tokens for a code, others for its refresh token, and can give them back.
+//!
+//! A code or a refresh token that comes a second time has leaked, and so has a refresh token that another app or another key comes with. Then all
+//! ends that was given out for it, and the person is asked again.
+
+use crate::account;
+use crate::fault::Fault;
+use crate::oauth::authorize::CODE_LIVES;
+use crate::oauth::grants::{self, Held};
+use crate::oauth::{answer, check_proof, clients, error, refuse, sets, signers};
+use crate::obj::{Obj, text_of};
+use crate::pay::Payer;
+use crate::rows::{self, Allowed, Grant, Spent};
+use crate::turn::{Done, Stop, Turn};
+use encoding::hex_encode;
+use hash::sha256;
+use http::Response;
+use oauth::{Access, Code, Exchange, Given, Refresh, Refusal, client_of, is_answer};
+
+pub const TOKEN: &str = "/oauth/token";
+pub const REVOKE: &str = "/oauth/revoke";
+
+const INVALID_CODE: &str = "Invalid code";
+const INVALID_TOKEN: &str = "Invalid refresh token";
+const OTHER_APP: &str = "Token was not issued to this client";
+const OTHER_KEY: &str = "DPoP proof does not match the expected JKT";
+const OTHER_SIGNER: &str = "The session was initiated with a different key than the client assertion currently used";
+
+/// `POST /oauth/token`
+pub fn exchange(turn: &mut Turn) -> Result<Done, Stop> {
+    let asked = Exchange::read(turn.input).map_err(refused)?;
+    // It may have been let in before the settings said otherwise. What it was allowed stays as it is.
+    clients::may_come(&turn.server.config, &asked.client)?;
+    // Before the code is looked at. An app's first proof often lacks a nonce, and that mustn't cost it the code.
+    let key = check_proof(turn, None)?;
+    match &asked.given {
+        Given::Code { code, redirect, verifier } => begin(turn, &asked.client, &key, code, redirect, verifier),
+        Given::Refresh { token } => go_on(turn, &asked.client, &key, token),
+    }
+}
+
+/// For a code (RFC 6749, section 4.1.3). It is good once, for whoever asked for it.
+fn begin(turn: &mut Turn, client: &str, key: &str, code: &str, redirect: &str, verifier: &str) -> Result<Done, Stop> {
+    let apps = &turn.server.apps;
+    let Some(code) = Code::read(code) else { return Err(invalid(INVALID_CODE)) };
+    let Some(row) = turn.root.meta(&rows::allowed_key(&code.request))? else { return Err(invalid(INVALID_CODE)) };
+    if let Some(spent) = Spent::read(&row) {
+        // Its request can be read in the address of our page, so only the whole code shows that somebody had it.
+        let account = turn.server.store.account(&spent.did).filter(|_| code.is_by(&spent.did, &apps.code_key));
+        let held = match account {
+            Some(account) => grants::find_any(turn, account, spent.grant)?,
+            None => None,
+        };
+        return match held {
+            Some(held) => Ok(end(turn, &held, INVALID_CODE)),
+            None => Err(invalid(INVALID_CODE)),
+        };
+    }
+    let allowed = Allowed::read(&row).filter(|allowed| code.is_by(&allowed.did, &apps.code_key) && turn.now < allowed.at + CODE_LIVES);
+    let Some(allowed) = allowed else { return Err(invalid(INVALID_CODE)) };
+    // None of these uses it up: whoever has no more than the code can't keep it from the app that asked for it.
+    if allowed.client != hex_encode(&sha256(client.as_bytes())) {
+        return Err(invalid(OTHER_APP));
+    }
+    if allowed.key != key {
+        return Err(invalid(OTHER_KEY));
+    }
+    if allowed.redirect != redirect {
+        return Err(invalid("The redirect_uri parameter must match the one used in the authorization request"));
+    }
+    if !is_answer(&allowed.challenge, verifier) {
+        return Err(invalid("Invalid code_verifier"));
+    }
+    if turn.root.meta(&rows::challenge_key(&allowed.challenge))?.is_some() {
+        return Err(invalid("Code challenge already used"));
+    }
+    // A takedown or a new password in between ends this as it ends a session.
+    let found = account::find(turn, &allowed.did)?.filter(|found| found.number == allowed.account && found.account.still_has(allowed.epoch));
+    let Some(found) = found else { return Err(invalid(INVALID_CODE)) };
+    if !is_by_signer(turn, client, key, &allowed.signer)? {
+        return Err(invalid(OTHER_SIGNER));
+    }
+
+    let (id, part) = (eight(turn, "a grant's id"), eight(turn, "an access token's part"));
+    let grant = Grant {
+        did: found.did.clone(),
+        client: client.to_string(),
+        key: key.to_string(),
+        signer: allowed.signer.clone(),
+        scope: allowed.scope.clone(),
+        asked: allowed.asked.clone(),
+        created: turn.now,
+        refreshed: turn.now,
+        count: 0,
+        part,
+        ends: grants::token_ends(turn.now, turn.now, allowed.signer.is_some()),
+        epoch: found.account.epoch,
+    };
+    let batch = grants::begin(turn, &code.request, &allowed, &found, id, &grant)?;
+    // Not its own points, nor those of all apps: or some that were let in before could keep a new one out.
+    *turn.payer = Some(Payer::of_password(&found, None));
+    // Another one may have had to go for it, or was over (`grants::make_room`).
+    Ok(Done { ended: Some(found.number), ..Done::write(tokens(turn, found.number, id, &grant, allowed.refreshes), batch) })
+}
+
+/// For a refresh token (RFC 6749, section 6). The one that comes is good no more then, nor is the access token that came with it.
+fn go_on(turn: &mut Turn, client: &str, key: &str, token: &str) -> Result<Done, Stop> {
+    let Some(token) = Refresh::read(token, &turn.server.apps.refresh_key) else { return Err(invalid(INVALID_TOKEN)) };
+    let Some(held) = grants::find_any(turn, token.account, token.grant)? else { return Err(invalid(INVALID_TOKEN)) };
+    let grant = &held.grant;
+    if token.count != grant.count {
+        return Ok(end(turn, &held, "Refresh token replayed"));
+    }
+    if grant.client != client {
+        return Ok(end(turn, &held, OTHER_APP));
+    }
+    if grant.key != key {
+        return Ok(end(turn, &held, OTHER_KEY));
+    }
+    // A key that the app has no more, or doesn't show, ends nothing: this comes from somebody else, or the app has made a mistake that it can mend.
+    if !is_by_signer(turn, client, key, &grant.signer)? {
+        return Ok(end(turn, &held, OTHER_SIGNER));
+    }
+    let scope = match &grant.asked {
+        // Whoever has the set may have changed it.
+        Some(asked) => sets::renew(turn, client, asked, &grant.scope)?,
+        None => grant.scope.clone(),
+    };
+    *turn.payer = Some(Payer::of_grant(held.account, grant.epoch, &held.id));
+    let next = Grant {
+        scope,
+        refreshed: turn.now,
+        count: grant.count + 1,
+        part: eight(turn, "an access token's part"),
+        ends: grants::token_ends(grant.created, turn.now, grant.signer.is_some()),
+        ..grant.clone()
+    };
+    let batch = held.replace(turn, &next)?;
+    Ok(Done::write(tokens(turn, held.account, held.id, &next, true), batch))
+}
+
+/// Whether the app has signed this request with the same key as when it asked for the person, if it signed then. `Err`: it can't be said who sent it.
+fn is_by_signer(turn: &mut Turn, client: &str, proof: &str, signer: &Option<String>) -> Result<bool, Stop> {
+    if signer.is_none() {
+        return Ok(true);
+    }
+    let client = clients::load(turn, client)?;
+    Ok(signers::check(turn, &client, proof)? == *signer)
+}
+
+/// `POST /oauth/revoke` (RFC 7009), with either of the two tokens, new or old. The app hears nothing of whether there was anything to end.
+pub fn revoke(turn: &mut Turn) -> Result<Done, Stop> {
+    let client = client_of(turn.input).map_err(refused)?;
+    let token = text_of(turn.input, "token").filter(|token| !token.is_empty());
+    let Some(token) = token else { return Err(refuse("invalid_request", "Invalid request payload: Required at body.token")) };
+    let key = check_proof(turn, None)?;
+    let apps = &turn.server.apps;
+    let place = match Refresh::read(&token, &apps.refresh_key) {
+        Some(token) => Some((token.account, token.grant)),
+        None => Access::read(&token, &apps.access_key).and_then(|token| Some((turn.server.store.account(&token.did)?, token.grant))),
+    };
+    let held = match place {
+        Some((account, grant)) => grants::find_any(turn, account, grant)?,
+        None => None,
+    };
+    let done = answer(turn.server, 200, Obj::new());
+    Ok(match held {
+        Some(held) if held.grant.client == client && held.grant.key == key => {
+            *turn.payer = Some(Payer::of_end(held.account, held.grant.epoch));
+            held.end(done)
+        }
+        _ => Done::read(done),
+    })
+}
+
+/// What an app has from now on, once the batch is written.
+fn tokens(turn: &Turn, account: u32, id: [u8; 8], grant: &Grant, refreshes: bool) -> Response {
+    let (config, apps) = (&turn.server.config, &turn.server.apps);
+    let access = Access {
+        did: grant.did.clone(),
+        client: grant.client.clone(),
+        key: grant.key.clone(),
+        grant: id,
+        part: grant.part,
+        made: turn.now,
+        ends: grant.ends,
+    };
+    let refresh = Refresh { account, grant: id, count: grant.count };
+    let body = Obj::new()
+        .text("access_token", &access.text(&config.url, &config.did, &apps.access_secret))
+        .text("token_type", "DPoP")
+        .maybe("refresh_token", refreshes.then(|| refresh.text(&apps.refresh_key)).as_deref())
+        .text("scope", &grant.scope)
+        .number("expires_in", (grant.ends - turn.now) / 1000)
+        // So that the app can see whether this server is the account's (the profile, "Identity Authentication").
+        .text("sub", &grant.did);
+    answer(turn.server, 200, body)
+}
+
+/// Refuses, and ends what was given out before.
+fn end(turn: &mut Turn, held: &Held, why: &str) -> Done {
+    *turn.payer = Some(Payer::of_end(held.account, held.grant.epoch));
+    held.end(error(turn.server, &Fault::named("invalid_grant", why)))
+}
+
+fn invalid(why: &str) -> Stop {
+    refuse("invalid_grant", why)
+}
+
+fn refused(refusal: Refusal) -> Stop {
+    refuse(refusal.name, &refusal.why)
+}
+
+fn eight(turn: &mut Turn, name: &'static str) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&turn.draw(name, 8));
+    bytes
+}

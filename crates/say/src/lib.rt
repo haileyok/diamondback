@@ -1,0 +1,224 @@
+//! What the server has to tell whoever runs it: lines on standard error.
+//!
+//! `eprintln!` panics when it can't write, and a panic ends the server. So a full disk would have ended it, or a log's reader that
+//! has gone. And if that reader is only slow, a pipe fills up and a write waits, with everybody whom that event loop serves.
+//! `say!` takes the same arguments and loses the line instead.
+
+#![dialect(Rust)]
+
+use std::fs::{self, OpenOptions};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::linux;
+use std::os::unix::fs::OpenOptionsExt;
+use std::panic;
+use std::sync::Mutex;
+
+const STANDARD_ERROR: u32 = 2;
+
+/// `PIPE_BUF`: a pipe that has any room, as `poll` sees it, has room for as much, and doesn't mix it with what others write.
+const MOST_BYTES: usize = 4096;
+
+/// `POLLOUT`. Any other bit in an answer says that the reader has gone or that the file isn't open.
+const WRITABLE: u8 = 4;
+
+/// `F_GETFD`
+const FLAGS_OF: u32 = 1;
+
+/// `O_NONBLOCK`
+const NEVER_WAITS: i32 = 0x800;
+
+/// Whoever has this may ask for room and then use it. Nothing between the two can panic, as the panic's own line needs it too.
+static ROOM: Mutex<()> = Mutex::new(());
+
+/// Like `eprintln!`, but it never panics and never waits for a reader.
+#[macro_export]
+macro_rules! say {
+    ($($input:tt)*) => { $crate::line(&::std::format!($($input)*)) };
+}
+
+/// Writes one line, or loses it.
+pub fn line(text: &str) {
+    write(STANDARD_ERROR, &ready(text));
+}
+
+/// Comes first in `main`, before any other file is opened and any other thread runs.
+///
+/// From then on the numbers 0 to 2 can't become those of other files, and a panic ends the process also when nobody reads what it says.
+pub fn prepare() -> Result<(), String> {
+    open_first_three()?;
+    never_wait(STANDARD_ERROR);
+    panic::set_hook(Box::new(|info| line(&info.to_string())));
+    Ok(())
+}
+
+/// If the file is a pipe, a write to it fails from now on when the pipe is full.
+///
+/// `line` needs none of this. But when an index or a sum is out of bounds, Rattle's own code writes why, without any hook, and it would
+/// wait there instead of ending the process. The pipe as we got it may be another program's as well, so it keeps its flags: this opens it
+/// once more. Where a sandbox doesn't allow that, all stays as it was.
+fn never_wait(file: u32) {
+    let path = format!("/proc/self/fd/{}", file);
+    let is_pipe = fs::read_link(&path).is_ok_and(|what| what.to_string_lossy().starts_with("pipe:"));
+    if !is_pipe {
+        return;
+    }
+    if let Ok(own) = OpenOptions::new().write(true).custom_flags(NEVER_WAITS).open(&path) {
+        // No file of anybody's is closed by that but the old one, which is the same pipe.
+        unsafe { linux::dup2(own.as_raw_fd() as u32, file) };
+    }
+}
+
+/// Opens /dev/null as input, output and standard error where they are closed. Else the next file that is opened gets such a number, and
+/// if that is one of the store's, our lines go into it. Nobody else does this before `main`.
+fn open_first_three() -> Result<(), String> {
+    for number in 0..=STANDARD_ERROR {
+        if linux::fcntl_getfd(number, FLAGS_OF) >= 0 {
+            continue;
+        }
+        let null = OpenOptions::new().read(true).write(true).open("/dev/null");
+        // It gets the lowest number that is free. It stays open, as nothing owns it from here on.
+        let got = null.map_err(|error| format!("file {} is closed, and /dev/null doesn't open: {}", number, error))?.into_raw_fd();
+        if got != number as i32 {
+            return Err(format!("file {} is closed, and /dev/null got the number {}", number, got));
+        }
+    }
+    Ok(())
+}
+
+/// The text as one line. It may have parts that came from outside, so nothing in it can begin a line of its own or steer a terminal.
+fn ready(text: &str) -> Vec<u8> {
+    let mut line = String::new();
+    for c in text.chars() {
+        // With room for a character of four bytes, the dots and the end.
+        if line.len() > MOST_BYTES - 8 {
+            line.push_str("...");
+            break;
+        }
+        line.push(if c.is_control() { ' ' } else { c });
+    }
+    line.push('\n');
+    line.into_bytes()
+}
+
+fn write(file: u32, line: &[u8]) {
+    let [a, b, c, d] = file.to_le_bytes();
+    // The last two bytes are for the answer. `poll` requires that they are 0, and proofs/Safety.antt shows it.
+    let mut question = [a, b, c, d, WRITABLE, 0, 0, 0];
+    let Ok(_turn) = ROOM.lock() else { return };
+    // Answers below 1 are an error, or no room now.
+    if linux::poll(&mut question, 1, 0) == 1 && question[6] == WRITABLE && question[7] == 0 {
+        // Of a line that a full disk takes only in part the rest is lost, too.
+        linux::write(file, line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read, pipe};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn number(file: &impl AsRawFd) -> u32 {
+        file.as_raw_fd() as u32
+    }
+
+    #[test]
+    fn a_line_is_one_line() {
+        assert_eq!(ready("a\nb\r\tc\u{1b}[2J\u{9b}d é 語"), "a b  c [2J d é 語\n".as_bytes());
+        assert_eq!(ready(""), b"\n");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_between_characters() {
+        for start in ["", "a", "ab", "abc"] {
+            let line = ready(&format!("{start}{}", "\u{1f980}".repeat(5000)));
+            assert!(line.len() <= MOST_BYTES && line.len() > MOST_BYTES - 8, "{}", line.len());
+            assert!(std::str::from_utf8(&line).unwrap().ends_with("\u{1f980}...\n"));
+        }
+        let whole = "x".repeat(MOST_BYTES - 8);
+        assert_eq!(ready(&whole), format!("{whole}\n").as_bytes());
+    }
+
+    #[test]
+    fn lines_of_several_threads_stay_whole() {
+        let (reader, writer) = pipe().unwrap();
+        let writer = Arc::new(writer);
+        // Lines are lost while the reader is slower than they are, so they go on until it has enough.
+        let has_enough = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..4u8)
+            .map(|which| {
+                let (writer, has_enough) = (writer.clone(), has_enough.clone());
+                let line = ready(&char::from(b'a' + which).to_string().repeat(1000));
+                thread::spawn(move || {
+                    while !has_enough.load(Relaxed) {
+                        write(number(&*writer), &line);
+                    }
+                })
+            })
+            .collect();
+        drop(writer);
+        for (count, line) in BufReader::new(reader).lines().enumerate() {
+            let line = line.unwrap();
+            assert!(line.len() == 1000 && line.bytes().all(|byte| byte == line.as_bytes()[0]), "{line}");
+            has_enough.fetch_or(count > 200, Relaxed);
+        }
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_a_reader_that_is_gone_and_a_closed_file_lose_the_line() {
+        write(number(&File::options().write(true).open("/dev/full").unwrap()), b"lost\n");
+        let (reader, writer) = pipe().unwrap();
+        drop(reader);
+        write(number(&writer), b"lost\n");
+        write(1_000_000, b"lost\n");
+    }
+
+    #[test]
+    fn a_full_pipe_refuses_and_its_other_owner_does_not_notice() {
+        let (mut reader, writer) = pipe().unwrap();
+        let theirs = writer.try_clone().unwrap();
+        let flags = |file: u32| {
+            let info = fs::read_to_string(format!("/proc/self/fdinfo/{file}")).unwrap();
+            let octal = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap().trim().to_string();
+            i32::from_str_radix(&octal, 8).unwrap() & NEVER_WAITS
+        };
+        never_wait(number(&writer));
+        assert_eq!((flags(number(&writer)), flags(number(&theirs))), (NEVER_WAITS, 0));
+        // Without it, this loop doesn't end.
+        while linux::write(number(&writer), &[b'x'; 1000]) == 1000 {}
+        assert_eq!(linux::write(number(&writer), &[b'x'; 1000]), -11);
+        drop((writer, theirs));
+        assert!(reader.read_to_end(&mut Vec::new()).unwrap() >= 4000);
+    }
+
+    /// Several threads at once, as each alone could see the same room. Without `poll` the first of them waits for ever.
+    #[test]
+    fn a_reader_that_does_not_read_holds_up_nobody() {
+        let (mut reader, writer) = pipe().unwrap();
+        let writer = Arc::new(writer);
+        let began = Instant::now();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let writer = writer.clone();
+                thread::spawn(move || (0..500).for_each(|_| write(number(&*writer), &ready(&"x".repeat(4000)))))
+            })
+            .collect();
+        while !threads.iter().all(|thread| thread.is_finished()) {
+            assert!(began.elapsed() < Duration::from_secs(20), "somebody waits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // And once there is room again, lines arrive again.
+        assert!(reader.read(&mut [0; 40_000]).unwrap() > 0);
+        write(number(&writer), b"the last\n");
+        drop((writer, threads));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert!(rest.ends_with(b"the last\n"));
+    }
+}

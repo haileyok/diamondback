@@ -1,0 +1,446 @@
+-- What `src/lib.rt` reads, said of the spec: a part of the file, a block, the header's roots, and the start of a file. There
+-- is a lemma for each way out of a function, given what `varint_decode`, `Cursor::next` and `Cid::from_bytes` say.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.car.specs use
+    AreCids, CutsPart, IsHeader, IsPart, Opens, Reads, found_block, found_neither, framed,
+    header_value, links
+from Rattle.car.specs.Lemmas use framed_shows, roots_is, version_is
+from Rattle.cbor.specs use
+    Cid, IsCid, cid_bytes, cid_of, encode, encode_values, head, int, link, text_string, value_count
+from Rattle.cbor.specs.Items use IsFront, Item
+from Rattle.cbor.specs.Lemmas.Cursor use cid_size
+from Rattle.cbor.specs.Lemmas.Encode use cid_shows
+from Rattle.cbor.specs.Lemmas.Items use one_item, values_have_room
+from Rattle.cbor.specs.Lemmas.Loops use take_front
+from Rattle.encoding.specs use Decodes, DecodesFront, varint
+from Rattle.encoding.specs.Lemmas.Varint use varint_shows
+from RattleIntegers.Integer use pos
+from native.List use drop, length, length-append, length-take, take, take-append-drop
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- `part`
+
+abbrev pub Sizes : (input : List ℕ) → Option (ℕ × ℕ) → Type 0
+Sizes = DecodesFront (λ n. n < 2 ^ 63) varint
+
+starts : (size : ℕ) (input : List ℕ) (start : ℕ)
+    → take start input ≡ varint size
+    → input ≡ varint size ++ drop start input
+starts size input start same =
+    sym (take-append-drop start input) ∙ ap (λ it. it ++ drop start input) same
+
+pub part_cut : (input : List ℕ) (size start : ℕ)
+    → Sizes input (some (size, start))
+    → size ≤ length (drop start input)
+    → CutsPart input (some (take size (drop start input), drop size (drop start input)))
+part_cut input size start (small, within, same) enough = (omega (sized, small),
+    starts size input start same
+      ∙ ap (λ it. varint size ++ it) (sym (take-append-drop size (drop start input)))
+      ∙ ap (λ it. varint it ++ (take size (drop start input) ++ drop size (drop start input)))
+          (sym sized)
+      ∙ sym (
+          append_assoc (varint (length (take size (drop start input))))
+            (take size (drop start input)) (drop size (drop start input))))
+  where
+    sized : length (take size (drop start input)) ≡ size
+    sized = omega (length-take size (drop start input), enough)
+
+pub part_short : (input : List ℕ) (size start : ℕ)
+    → Sizes input (some (size, start))
+    → length (drop start input) < size
+    → CutsPart input none
+part_short input size start (small, within, same) few part rest fits whole =
+    let ends = varint_shows size (length part) (drop start input) (part ++ rest) small fits (
+      sym (starts size input start same) ∙ whole ∙ append_assoc (varint (length part)) part rest) in
+    omega (few, ends.0, ap length ends.1, length-append part rest)
+
+pub no_size : (input : List ℕ) → Sizes input none → CutsPart input none
+no_size input refused part rest fits whole =
+    refused (length part) (part ++ rest) fits
+      (whole ∙ append_assoc (varint (length part)) part rest)
+
+-- ---- `Reader::next`
+
+pub block_read : (input part rest : List ℕ) (cid : Cid) (content : List ℕ)
+    → CutsPart input (some (part, rest))
+    → IsCid cid
+    → part ≡ cid_bytes cid ++ content
+    → cid ≡ cid_of cid.codec content
+    → Reads input (found_block cid content) rest
+block_read input part rest cid content (fits, whole) is same own =
+    ((is, own, subst IsPart same fits), whole ∙ ap (λ it. framed it ++ rest) same)
+
+-- An error: the file goes on, but with no part, or with one that is no block.
+pub no_part :
+    (input rest : List ℕ) → input ≢ [] → CutsPart input none → Reads input found_neither rest
+no_part input rest some_left refused =
+    (some_left, λ cid content more is same. refused (cid_bytes cid ++ content) more is.2 same)
+
+pub no_block : (input part rest rest' : List ℕ)
+    → input ≢ []
+    → CutsPart input (some (part, rest))
+    → ((cid : Cid) (content : List ℕ)
+        → IsCid cid
+        → cid ≡ cid_of cid.codec content
+        → part ≢ cid_bytes cid ++ content)
+    → Reads input found_neither rest'
+no_block input part rest rest' some_left (fits, whole) refused = (some_left,
+    λ cid content more is same.
+      refused cid content is.0 is.1
+        (framed_shows part (cid_bytes cid ++ content) rest more fits is.2 (sym whole ∙ same)).0)
+
+-- Why `part` is no block: it has no CID at its front,
+pub no_cid_there : (part : List ℕ)
+    → Decodes IsCid cid_bytes (take 36 part) none
+    → (cid : Cid) (content : List ℕ) → IsCid cid
+    → cid ≡ cid_of cid.codec content
+    → part ≢ cid_bytes cid ++ content
+no_cid_there part refused cid content is own same = refused cid is (
+    ap (take 36) same
+    ∙ ap (λ size. take size (cid_bytes cid ++ content)) (sym (cid_size cid is))
+    ∙ take_front (cid_bytes cid) content)
+
+-- or one of other content.
+pub other_content : (part : List ℕ) (cid : Cid) (content : List ℕ)
+    → part ≡ cid_bytes cid ++ content
+    → IsCid cid
+    → cid ≢ cid_of cid.codec content
+    → (cid' : Cid) (content' : List ℕ) → IsCid cid'
+    → cid' ≡ cid_of cid'.codec content'
+    → part ≢ cid_bytes cid' ++ content'
+other_content part cid content whole is differs cid' content' is' own same =
+    let ends = cid_shows cid cid' content content' is is' (sym whole ∙ same) in
+    differs (ends.0 ∙ own ∙ λ i. cid_of (sym ends.0 i).codec (sym ends.1 i))
+
+-- ---- `roots_of`
+
+-- The items that a header has, one after the other
+abbrev pub Links : (input : List ℕ) (roots : List Cid) (rest : List ℕ) → Type 0
+Links input [] rest = input ≡ rest
+Links input (root ∷ roots) rest =
+    (middle : List ℕ) × IsFront input (Item.Link root) middle × Links middle roots rest
+
+pub links_joined : (input middle rest : List ℕ) (done : List Cid) (root : Cid)
+    → Links input done middle
+    → IsFront middle (Item.Link root) rest
+    → Links input (done ++ [ root ]) rest
+links_joined input middle rest [] root so_far is =
+    (rest, subst (λ it. IsFront it (Item.Link root) rest) (sym so_far) is, refl)
+links_joined input middle rest (first ∷ done) root (after, one, others) is =
+    (after, one, links_joined after middle rest done root others is)
+
+links_same : (input rest rest' : List ℕ) (done roots : List Cid)
+    → Links input done rest
+    → Links input roots rest'
+    → length done ≡ length roots
+    → (done ≡ roots) × (rest ≡ rest')
+links_same input rest rest' [] [] here there sizes = (refl, sym here ∙ there)
+links_same input rest rest' [] (root ∷ roots) here there sizes = absurd (omega sizes)
+links_same input rest rest' (root ∷ done) [] here there sizes = absurd (omega sizes)
+links_same input rest rest' (root ∷ done) (other ∷ roots) (middle, is, here) (middle', is', there)
+      sizes =
+    let first = one_item input (Item.Link root) (Item.Link other) middle middle' is is' in
+    let others =
+      links_same middle rest rest' done roots here
+        (subst (λ it. Links it roots rest') (sym first.1) there) (omega sizes) in
+    (λ i. same_link first.0 i ∷ others.0 i, others.1)
+  where
+    same_link : Item.Link root ≡ Item.Link other → root ≡ other
+    same_link same = cc same
+
+-- A header with more roots goes on with one of them.
+links_go_on : (input rest rest' : List ℕ) (done roots : List Cid)
+    → Links input done rest
+    → Links input roots rest'
+    → length done < length roots
+    → (root : Cid) × (middle : List ℕ) × IsFront rest (Item.Link root) middle
+links_go_on input rest rest' done [] here there fewer = absurd (omega fewer)
+links_go_on input rest rest' [] (root ∷ roots) here (middle, is, there) fewer =
+    (root, middle, subst (λ it. IsFront it (Item.Link root) middle) here is)
+links_go_on input rest rest' (root ∷ done) (other ∷ roots) (middle, is, here) (middle', is', there)
+      fewer =
+    let first = one_item input (Item.Link root) (Item.Link other) middle middle' is is' in
+    links_go_on middle rest rest' done roots here
+      (subst (λ it. Links it roots rest') (sym first.1) there) (omega fewer)
+
+-- All of a header, item by item
+abbrev pub Header : (part : List ℕ) (roots : List Cid) → Type 0
+Header part roots =
+    (entries : List ℕ) × (list : List ℕ) × (them : List ℕ) × (second : List ℕ) × (version : List ℕ)
+    × IsFront part (Item.Map 2) entries
+    × IsFront entries (Item.Text (bytes "roots")) list
+    × IsFront list (Item.Array (length roots)) them
+    × Links them roots second
+    × IsFront second (Item.Text (bytes "version")) version
+    × IsFront version (Item.Int (pos 1)) []
+
+links_encoded : (input rest : List ℕ) (roots : List Cid)
+    → Links input roots rest
+    → AreCids roots × (input ≡ encode_values (links roots) ++ rest)
+links_encoded input rest [] here = (tt, here)
+links_encoded input rest (root ∷ roots) (middle, (is, same), there) =
+    let others = links_encoded middle rest roots there in
+    ((is, others.0),
+      same
+        ∙ ap (λ it. link root ++ it) others.1
+        ∙ sym (append_assoc (link root) (encode_values (links roots)) rest))
+
+encoded_links : (rest : List ℕ) (roots : List Cid)
+    → AreCids roots
+    → Links (encode_values (links roots) ++ rest) roots rest
+encoded_links rest [] are = refl
+encoded_links rest (root ∷ roots) are = (encode_values (links roots) ++ rest,
+    (are.0, append_assoc (link root) (encode_values (links roots)) rest),
+    encoded_links rest roots are.1)
+
+pub links_counted : (roots : List Cid) → value_count (links roots) ≡ length roots
+links_counted [] = refl
+links_counted (root ∷ roots) = omega (links_counted roots)
+
+-- `++` groups to the left.
+groups : (a b c d e f : List ℕ)
+    → a ++ ((b ++ (c ++ d)) ++ ((e ++ f) ++ [])) ≡ a ++ (b ++ (c ++ (d ++ (e ++ (f ++ [])))))
+groups a b c d e f =
+    ap (λ it. a ++ it)
+      (append_assoc b (c ++ d) ((e ++ f) ++ [])
+        ∙ ap (λ it. b ++ it)
+            (append_assoc c d ((e ++ f) ++ []) ∙ ap (λ it. c ++ (d ++ it)) (append_assoc e f [])))
+
+abbrev list_size : List Cid → List ℕ
+list_size roots = head 4 (value_count (links roots))
+
+pub grouped : (roots : List Cid)
+    → encode (header_value roots)
+      ≡ head 5 2
+        ++ (text_string (bytes "roots")
+            ++ (list_size roots
+                ++ (encode_values (links roots)
+                    ++ (text_string (bytes "version") ++ (int (pos 1) ++ [])))))
+grouped roots =
+    groups (head 5 2) (text_string (bytes "roots")) (list_size roots) (encode_values (links roots))
+      (text_string (bytes "version")) (int (pos 1))
+
+pub header_encoded :
+    (part : List ℕ) (roots : List Cid) → Header part roots → IsHeader part (some roots)
+header_encoded part roots
+      (entries, list, them, second, version, map, key, array, those, key', one) =
+    let links_are = links_encoded them second roots those in
+    let them_are =
+      links_are.1
+      ∙ ap (λ it. encode_values (links roots) ++ it)
+          (key'.1 ∙ ap (λ it. text_string (bytes "version") ++ it) one.1) in
+    (links_are.0,
+      map.1
+        ∙ ap (λ it. head 5 2 ++ it)
+            (key.1
+              ∙ ap (λ it. text_string (bytes "roots") ++ it)
+                  (array.1 ∙ λ i. head 4 (sym (links_counted roots) i) ++ them_are i))
+        ∙ sym (grouped roots))
+
+pub encoded_header : (part : List ℕ) (roots : List Cid)
+    → length part < 2 ^ 64
+    → IsHeader part (some roots)
+    → Header part roots
+encoded_header part roots small (are, same) = (entries, list, them, second, version,
+    ((omega, omega (length-append (text_string (bytes "roots")) list)), same ∙ grouped roots),
+    ((roots_is, omega), refl),
+    ((omega (enough, short), enough), ap (λ it. head 4 it ++ them) (links_counted roots)),
+    encoded_links second roots are, ((version_is, omega), refl), (omega, refl))
+  where
+    version : List ℕ
+    version = int (pos 1) ++ []
+
+    second : List ℕ
+    second = text_string (bytes "version") ++ version
+
+    them : List ℕ
+    them = encode_values (links roots) ++ second
+
+    list : List ℕ
+    list = list_size roots ++ them
+
+    entries : List ℕ
+    entries = text_string (bytes "roots") ++ list
+
+    enough : length roots ≤ length them
+    enough = omega (values_have_room (links roots),
+        length-append (encode_values (links roots)) second, links_counted roots)
+
+    short : length them < 2 ^ 64
+    short = omega (ap length (same ∙ grouped roots), length-append (head 5 2) entries,
+        length-append (text_string (bytes "roots")) list, length-append (list_size roots) them,
+        small)
+
+-- ---- The ways out of `roots_of`, each with what was read before it. `header_encoded` is for its end.
+
+abbrev pub NoItem : (input : List ℕ) → Item → Type 0
+NoItem input item = (rest : List ℕ) → ¬ (IsFront input item rest)
+
+-- `next` read something else.
+pub other_item : (input left : List ℕ) (other item : Item)
+    → IsFront input other left
+    → other ≢ item
+    → NoItem input item
+other_item input left other item is differs rest is' =
+    differs (one_item input other item left rest is is').0
+
+-- What was read so far, and what is left after it
+abbrev pub ReadKey : (part list : List ℕ) → Type 0
+ReadKey part list =
+    (entries : List ℕ) × IsFront part (Item.Map 2) entries
+    × IsFront entries (Item.Text (bytes "roots")) list
+
+abbrev pub ReadLinks : (part : List ℕ) (count : ℕ) (done : List Cid) (rest : List ℕ) → Type 0
+ReadLinks part count done rest =
+    (list : List ℕ) × (them : List ℕ) × ReadKey part list
+    × IsFront list (Item.Array count) them
+    × Links them done rest
+
+abbrev pub ReadVersion : (part : List ℕ) (done : List Cid) (version : List ℕ) → Type 0
+ReadVersion part done version =
+    (second : List ℕ) × ReadLinks part (length done) done second
+    × IsFront second (Item.Text (bytes "version")) version
+
+-- A header with these roots reads the same, so far.
+key_agrees : (part list : List ℕ) (roots : List Cid)
+    → ReadKey part list
+    → (is : Header part roots) → is.1 ≡ list
+key_agrees part list roots (entries, map, key) is =
+    let first = one_item part (Item.Map 2) (Item.Map 2) is.0 entries is.5 map in
+    (one_item entries (Item.Text (bytes "roots")) (Item.Text (bytes "roots")) is.1 list
+      (subst (λ it. IsFront it (Item.Text (bytes "roots")) is.1) first.1 is.6) key).1
+
+links_agree : (part : List ℕ) (count : ℕ) (done : List Cid) (rest : List ℕ) (roots : List Cid)
+    → ReadLinks part count done rest
+    → (is : Header part roots)
+    → (count ≡ length roots) × ((them : List ℕ) × Links them done rest × Links them roots is.3)
+links_agree part count done rest roots (list, them, before, array, those) is =
+    let same_list = key_agrees part list roots before is in
+    let same =
+      one_item list (Item.Array count) (Item.Array (length roots)) them is.2 array
+        (subst (λ it. IsFront it (Item.Array (length roots)) is.2) same_list is.7) in
+    (same_count same.0, (them, those, subst (λ it. Links it roots is.3) (sym same.1) is.8))
+  where
+    same_count : {n m : ℕ} → Item.Array n ≡ Item.Array m → n ≡ m
+    same_count same = grind only same
+
+pub no_map : (part : List ℕ) → length part < 2 ^ 64 → NoItem part (Item.Map 2) → IsHeader part none
+no_map part small refused roots are same =
+    let is = encoded_header part roots small (are, same) in refused is.0 is.5
+
+pub no_roots_key : (part entries : List ℕ)
+    → length part < 2 ^ 64
+    → IsFront part (Item.Map 2) entries
+    → NoItem entries (Item.Text (bytes "roots"))
+    → IsHeader part none
+no_roots_key part entries small map refused roots are same =
+    let is = encoded_header part roots small (are, same) in
+    refused is.1 (
+      subst (λ it. IsFront it (Item.Text (bytes "roots")) is.1)
+        (one_item part (Item.Map 2) (Item.Map 2) is.0 entries is.5 map).1 is.6)
+
+pub no_list : (part list : List ℕ)
+    → length part < 2 ^ 64
+    → ReadKey part list
+    → ((count : ℕ) → NoItem list (Item.Array count))
+    → IsHeader part none
+no_list part list small before refused roots are same =
+    let is = encoded_header part roots small (are, same) in
+    refused (length roots) is.2 (
+      subst (λ it. IsFront it (Item.Array (length roots)) is.2)
+        (key_agrees part list roots before is) is.7)
+
+-- `'roots`: too few links
+pub no_link_there : (part : List ℕ) (count : ℕ) (done : List Cid) (rest : List ℕ)
+    → length part < 2 ^ 64
+    → ReadLinks part count done rest
+    → length done < count
+    → ((root : Cid) → NoItem rest (Item.Link root))
+    → IsHeader part none
+no_link_there part count done rest small before fewer refused roots are same =
+    let is = encoded_header part roots small (are, same) in
+    let both = links_agree part count done rest roots before is in
+    let more =
+      links_go_on both.1.0 rest is.3 done roots both.1.1 both.1.2 (omega (fewer, both.0)) in
+    refused more.0 more.1 more.2
+
+pub no_version_key : (part : List ℕ) (done : List Cid) (rest : List ℕ)
+    → length part < 2 ^ 64
+    → ReadLinks part (length done) done rest
+    → NoItem rest (Item.Text (bytes "version"))
+    → IsHeader part none
+no_version_key part done rest small before refused roots are same =
+    let is = encoded_header part roots small (are, same) in
+    let both = links_agree part (length done) done rest roots before is in
+    refused is.4 (
+      subst (λ it. IsFront it (Item.Text (bytes "version")) is.4)
+        (sym (links_same both.1.0 rest is.3 done roots both.1.1 both.1.2 both.0).1) is.9)
+
+version_agrees : (part : List ℕ) (done : List Cid) (version : List ℕ) (roots : List Cid)
+    → ReadVersion part done version
+    → (is : Header part roots) → is.4 ≡ version
+version_agrees part done version roots (second, before, key) is =
+    let both = links_agree part (length done) done second roots before is in
+    (one_item second (Item.Text (bytes "version")) (Item.Text (bytes "version")) is.4 version
+      (subst (λ it. IsFront it (Item.Text (bytes "version")) is.4)
+        (sym (links_same both.1.0 second is.3 done roots both.1.1 both.1.2 both.0).1) is.9)
+      key).1
+
+pub no_version_1 : (part : List ℕ) (done : List Cid) (version : List ℕ)
+    → length part < 2 ^ 64
+    → ReadVersion part done version
+    → NoItem version (Item.Int (pos 1))
+    → IsHeader part none
+no_version_1 part done version small before refused roots are same =
+    let is = encoded_header part roots small (are, same) in
+    refused [] (
+      subst (λ it. IsFront it (Item.Int (pos 1)) [])
+        (version_agrees part done version roots before is) is.10)
+
+pub more_in_header : (part : List ℕ) (done : List Cid) (version left : List ℕ)
+    → length part < 2 ^ 64
+    → ReadVersion part done version
+    → IsFront version (Item.Int (pos 1)) left
+    → left ≢ []
+    → IsHeader part none
+more_in_header part done version left small before one some_left roots are same =
+    let is = encoded_header part roots small (are, same) in
+    some_left
+      (one_item version (Item.Int (pos 1)) (Item.Int (pos 1)) left [] one (
+        subst (λ it. IsFront it (Item.Int (pos 1)) [])
+          (version_agrees part done version roots before is) is.10)).1
+
+pub all_of_header : (part : List ℕ) (done : List Cid) (version : List ℕ)
+    → ReadVersion part done version
+    → IsFront version (Item.Int (pos 1)) []
+    → IsHeader part (some done)
+all_of_header part done version (second, (list, them, (entries, map, key), array, those), key')
+      one =
+    header_encoded part done
+      (entries, list, them, second, version, map, key, array, those, key', one)
+
+-- ---- `Reader::new`
+
+pub opened : (input part rest : List ℕ) (roots : List Cid)
+    → CutsPart input (some (part, rest))
+    → IsHeader part (some roots)
+    → Opens input (some (roots, rest))
+opened input part rest roots (fits, whole) (are, same) =
+    ((are, subst IsPart same fits), whole ∙ ap (λ it. framed it ++ rest) same)
+
+pub no_header : (input part rest : List ℕ)
+    → CutsPart input (some (part, rest))
+    → IsHeader part none
+    → Opens input none
+no_header input part rest (fits, whole) refused roots more are same =
+    refused roots are.0
+      (framed_shows part (encode (header_value roots)) rest more fits are.1 (sym whole ∙ same)).0
+
+pub no_header_part : (input : List ℕ) → CutsPart input none → Opens input none
+no_header_part input refused roots more are same =
+    refused (encode (header_value roots)) more are.1 same

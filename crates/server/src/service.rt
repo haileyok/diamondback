@@ -1,0 +1,253 @@
+//! Tokens by which other servers know our accounts, and what nobody gets one for. `DESIGN.md`, "The way through to other
+//! servers", has the whole list of checks.
+
+use crate::account::{self, Found};
+use crate::auth::{Auth, Who};
+use crate::clock::{HOUR, MINUTE};
+use crate::did;
+use crate::fault::Fault;
+use crate::obj::{Obj, number_param, text_param};
+use crate::route::{ROUTES, Route};
+use crate::tokens::Scope;
+use crate::turn::{Done, Server, Stop, Turn};
+use curve::SecretKey;
+use encoding::hex_encode;
+use hash::sha256;
+use oauth::Need;
+
+/// These manage an account, so they are for whoever has a session here. Another server must never get to call one as somebody.
+const PROTECTED: [&str; 16] = [
+    "com.atproto.admin.sendEmail",
+    "com.atproto.identity.requestPlcOperationSignature",
+    "com.atproto.identity.signPlcOperation",
+    "com.atproto.identity.updateHandle",
+    "com.atproto.server.activateAccount",
+    "com.atproto.server.confirmEmail",
+    "com.atproto.server.createAppPassword",
+    "com.atproto.server.deactivateAccount",
+    "com.atproto.server.getAccountInviteCodes",
+    "com.atproto.server.getSession",
+    "com.atproto.server.listAppPasswords",
+    "com.atproto.server.requestAccountDelete",
+    "com.atproto.server.requestEmailConfirmation",
+    "com.atproto.server.requestEmailUpdate",
+    "com.atproto.server.revokeAppPassword",
+    "com.atproto.server.updateEmail",
+];
+
+/// With this an account can be made for the DID elsewhere.
+const CREATE_ACCOUNT: &str = "com.atproto.server.createAccount";
+/// The messages of an account.
+const CHAT: &str = "chat.bsky.";
+/// Everybody else's accounts, if this one is the moderator that a server listens to.
+const ADMIN: &str = "com.atproto.admin.";
+const GET_SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
+
+pub fn is_protected(method: &str) -> bool {
+    PROTECTED.iter().any(|one| one.eq_ignore_ascii_case(method))
+}
+
+/// Whether an app password has to be a privileged one for this method.
+pub fn is_privileged(method: &str) -> bool {
+    method.eq_ignore_ascii_case(CREATE_ACCOUNT) || method.to_ascii_lowercase().starts_with(CHAT)
+}
+
+/// Whether whoever has a token for this method of `aud` may be a moderator there, so an app password can't have it at all. The moderation service may have its account here, and at each
+/// of these methods this server takes its word. What another one takes only it knows, but the operators' methods have a name of their own.
+pub fn is_moderators(server: &Server, aud: &str, method: &str) -> bool {
+    let takes_it = |route: &Route| route.nsid.eq_ignore_ascii_case(method) && matches!(route.auth, Auth::Moderator | Auth::AccessOrModerator { .. });
+    method.to_ascii_lowercase().starts_with(ADMIN) || aud == server.config.did && ROUTES.iter().any(takes_it)
+}
+
+pub fn has_privilege(scope: Scope) -> bool {
+    match scope {
+        Scope::Access | Scope::AppPassPrivileged => true,
+        Scope::AppPass | Scope::Refresh | Scope::SignupQueued | Scope::Takendown => false,
+    }
+}
+
+/// The account that a session belongs to, and its scope. An access token outlives its session, and may outlive its account. An app has no scope of
+/// this kind: `Who::ask` says what it may do.
+///
+/// One that is taken down can do nothing elsewhere either, unless `is_for_all`. Its sessions say so in their scope, and `auth::verify` takes none from before. The
+/// look at the account itself is a second wall. Its apps can't either way, as leaving and objecting are for people.
+pub fn asker(turn: &Turn, is_for_all: bool) -> Result<(Found, Option<Scope>), Stop> {
+    let (did, scope) = match &turn.who {
+        Who::User { did, scope, .. } => (did, Some(*scope)),
+        Who::App(app) => (&app.did, None),
+        _ => return Err(Fault::internal("a method that needs a session ran without one").into()),
+    };
+    let Some(found) = account::find(turn, did)? else {
+        return Err(Fault::named("AccountNotFound", "Account not found").into());
+    };
+    if !is_for_all || scope.is_none() {
+        if scope == Some(Scope::Takendown) {
+            return Err(Fault::named("InvalidToken", "Bad token scope").into());
+        }
+        if found.account.takedown.is_some() {
+            return Err(account::taken_down().into());
+        }
+    }
+    Ok((found, scope))
+}
+
+/// Lets its holder act as the account for one method of the service `aud`, until `expires`, in seconds. Without a method it is good
+/// for all of them.
+///
+/// One for this server ends with the account's sessions, as an access token does. So it has the epoch of the session that asks, which `auth::proven` looks at. `found` may have the
+/// next one by now, if the account got a new password since `auth::access` looked. If a program asked for it, it ends with what that has, too, and names it. All of this means
+/// nothing to any other server, and to those it doesn't go.
+pub fn sign(turn: &mut Turn, key: &SecretKey, found: &Found, aud: &str, method: Option<&str>, expires: u64) -> String {
+    let id = turn.draw("a service token's ID", 16);
+    // With `#..` behind it we don't take it for ours either.
+    let is_ours = aud == turn.server.config.did;
+    let by = match &turn.who {
+        Who::User { app: Some(mark), .. } => Some(("app", mark.clone())),
+        Who::App(app) => Some(("grant", hex_encode(&app.grant))),
+        _ => None,
+    };
+    // An app's token names its grant, which ends at each new epoch.
+    let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+    let bound = if is_ours { Bound { epoch, by } } else { Bound { epoch: 0, by: None } };
+    write_token(key, &found.did, aud, method, (turn.now, expires), &bound, &id)
+}
+
+/// The same for a question that we ask for the account. It is part of the question, so every run has to make the same: it goes by the time
+/// `at`, and `about` tells its ID from those of the job's other tokens.
+pub fn sign_question(turn: &mut Turn, key: &SecretKey, did: &str, aud: &str, method: &str, at: u64, about: &str) -> String {
+    let mut seed = turn.draw("the IDs of the tokens for questions", 32);
+    seed.extend_from_slice(about.as_bytes());
+    let id = sha256(&seed);
+    write_token(key, did, aud, Some(method), (at, (at + MINUTE) / 1000), &Bound { epoch: 0, by: None }, &id[..16])
+}
+
+/// What ends a token before its time.
+struct Bound {
+    /// 0 if there is nothing to say.
+    epoch: u64,
+    /// The program that had it made, and the claim that says so: `app` has an app password's mark, and `grant` what an app was allowed (OAuth).
+    by: Option<(&'static str, String)>,
+}
+
+/// `times`: now, and in seconds when it runs out.
+fn write_token(key: &SecretKey, did: &str, aud: &str, method: Option<&str>, times: (u64, u64), bound: &Bound, id: &[u8]) -> String {
+    let (at, expires) = times;
+    let mut claims = Obj::new()
+        .number("iat", at / 1000)
+        .text("iss", did)
+        .text("aud", aud)
+        .number("exp", expires)
+        .maybe("lxm", method)
+        .text("jti", &hex_encode(id));
+    if bound.epoch > 0 {
+        claims = claims.number("epoch", bound.epoch);
+    }
+    if let Some((claim, which)) = &bound.by {
+        claims = claims.text(claim, which);
+    }
+    token::sign_service(key, &claims.done())
+}
+
+/// When a token runs out for which nobody said it.
+pub fn usual_end(turn: &Turn) -> u64 {
+    (turn.now + MINUTE) / 1000
+}
+
+/// A DID of atproto's two methods, or one with the ID of a service in its document.
+fn is_audience(text: &str) -> bool {
+    match text.split_once('#') {
+        Some((did, name)) => did::is_atproto(did) && is_fragment(name),
+        None => did::is_atproto(text),
+    }
+}
+
+/// What may follow a `#` (RFC 3986, section 3.5), but not nothing.
+fn is_fragment(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            if at + 2 >= bytes.len() || !bytes[at + 1].is_ascii_hexdigit() || !bytes[at + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            at += 3;
+        } else if bytes[at].is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&bytes[at]) {
+            at += 1;
+        } else {
+            return false;
+        }
+    }
+    at > 0
+}
+
+/// com.atproto.server.getServiceAuth
+pub fn get_auth(turn: &mut Turn) -> Result<Done, Stop> {
+    let aud = text_param(turn.params, "aud").unwrap_or("").to_string();
+    let method = text_param(turn.params, "lxm").map(|method| method.to_string());
+    let method = method.as_deref();
+    if !is_audience(&aud) {
+        return Err(Fault::invalid("aud must be a valid atproto DID or did#serviceId reference").into());
+    }
+    turn.who.ask(&Need::Rpc { method: method.unwrap_or("*"), service: &aud })?;
+    // Whoever is taken down may still leave.
+    let (found, scope) = asker(turn, method == Some(CREATE_ACCOUNT))?;
+    let is_refused = match scope {
+        // An app has a permission for the method by now. But for these, and for all methods at once, a token is good for more than anybody
+        // would think who allowed it.
+        None => method.is_none_or(|method| is_moderators(turn.server, &aud, method) || method.eq_ignore_ascii_case(CREATE_ACCOUNT)),
+        Some(scope) => {
+            // The second comes with the account's own password only.
+            let is_whole = has_privilege(scope) || scope == Scope::Takendown;
+            match method {
+                Some(method) => is_privileged(method) && !is_whole || is_moderators(turn.server, &aud, method) && scope != Scope::Access,
+                // It would be good for those too, so it takes the account's own password.
+                None => scope != Scope::Access,
+            }
+        }
+    };
+    if is_refused {
+        let what = match method {
+            Some(method) => format!("the following method: {}", method),
+            None => "every method. lxm must name one".to_string(),
+        };
+        return Err(Fault::invalid(&format!("insufficient access to request a service auth token for {}", what)).into());
+    }
+    let expires = match number_param(turn.params, "exp") {
+        None => usual_end(turn),
+        // As in the reference this passes, and makes a token that nobody accepts.
+        Some(0) => 0,
+        Some(at) => end(turn.now, at, method.is_some())?,
+    };
+    if let Some(method) = method {
+        if is_protected(method) {
+            let message = format!("cannot request a service auth token for the following protected method: {}", method);
+            return Err(Fault::invalid(&message).into());
+        }
+        if method.eq_ignore_ascii_case(GET_SERVICE_AUTH) {
+            return Err(Fault::invalid("may not generate auth tokens recursively").into());
+        }
+        let service = aud.split('#').next().unwrap_or("");
+        if method.eq_ignore_ascii_case(CREATE_ACCOUNT) && service == turn.server.config.did {
+            return Err(Fault::invalid("may not generate createAccount tokens for this server").into());
+        }
+    }
+    let key = found.signing_key()?;
+    let token = sign(turn, &key, &found, &aud, method, expires);
+    Ok(Done::read(Obj::new().text("token", &token).response()))
+}
+
+/// When a token is to run out, if a client may ask for that.
+fn end(now: u64, at: i64, has_method: bool) -> Result<u64, Fault> {
+    let refused = |message: &str| Err(Fault::named("BadExpiration", message));
+    let left = i128::from(at) * 1000 - i128::from(now);
+    if left < 0 {
+        return refused("expiration is in past");
+    }
+    if left > i128::from(HOUR) {
+        return refused("cannot request a token with an expiration more than an hour in the future");
+    }
+    if !has_method && left > i128::from(MINUTE) {
+        return refused("cannot request a method-less token with an expiration more than a minute in the future");
+    }
+    Ok(at as u64)
+}

@@ -1,0 +1,205 @@
+//! What an app gets for a person's "allow": a code, and for that an access token and a refresh token. Each of these texts says where its row is,
+//! under a MAC of ours. So nobody can make one up, and no table has to find them.
+
+use encoding::{base64url_encode, hex_decode, hex_encode};
+use hash::{HmacKey, sha256};
+use json::Json;
+use token::{has_type, hs256_header, milliseconds, sign_hs256, verify_hs256};
+
+const CODE: &str = "cod-";
+const REFRESH: &str = "ref-";
+const TOKEN: &str = "tok-";
+const TICKET: &str = "own-";
+/// What codes and refresh tokens have for a length, here and in the reference.
+pub const LETTERS: usize = 68;
+
+/// A code that somebody sent. Whether it is one of ours shows only with the account that its request was allowed by.
+#[derive(Debug, PartialEq)]
+pub struct Code {
+    pub request: [u8; 16],
+    mac: [u8; 16],
+}
+
+impl Code {
+    /// The one that this account gives an app for this request. It isn't random, so whoever presses "allow" twice sends the app the same one twice.
+    /// To anybody else it is as good as random, though they may have seen the request.
+    pub fn of(request: [u8; 16], did: &str, key: &HmacKey) -> Code {
+        let mut bytes = request.to_vec();
+        bytes.extend_from_slice(did.as_bytes());
+        Code { request, mac: half(&key.mac(&bytes)) }
+    }
+
+    pub fn text(&self) -> String {
+        format!("{CODE}{}{}", hex_encode(&self.request), hex_encode(&self.mac))
+    }
+
+    pub fn read(text: &str) -> Option<Code> {
+        let (request, mac) = halves(text, CODE)?;
+        Some(Code { request, mac })
+    }
+
+    pub fn is_by(&self, did: &str, key: &HmacKey) -> bool {
+        is_same(&self.mac, &Code::of(self.request, did, key).mac)
+    }
+}
+
+/// A refresh token. Its grant counts how often it was refreshed, so an old one can be told from the one that is good now.
+#[derive(Debug, PartialEq)]
+pub struct Refresh {
+    /// The number of the account.
+    pub account: u32,
+    pub grant: [u8; 8],
+    pub count: u32,
+}
+
+impl Refresh {
+    pub fn text(&self, key: &HmacKey) -> String {
+        let bytes = self.bytes();
+        format!("{REFRESH}{}{}", hex_encode(&bytes), hex_encode(&half(&key.mac(&bytes))))
+    }
+
+    /// `None`: we never gave that to anybody.
+    pub fn read(text: &str, key: &HmacKey) -> Option<Refresh> {
+        let (bytes, mac) = halves(text, REFRESH)?;
+        if !is_same(&half(&key.mac(&bytes)), &mac) {
+            return None;
+        }
+        let (mut account, mut grant, mut count) = ([0; 4], [0; 8], [0; 4]);
+        account.copy_from_slice(&bytes[..4]);
+        grant.copy_from_slice(&bytes[4..12]);
+        count.copy_from_slice(&bytes[12..]);
+        Some(Refresh { account: u32::from_be_bytes(account), grant, count: u32::from_be_bytes(count) })
+    }
+
+    fn bytes(&self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&self.account.to_be_bytes());
+        bytes[4..12].copy_from_slice(&self.grant);
+        bytes[12..].copy_from_slice(&self.count.to_be_bytes());
+        bytes
+    }
+}
+
+/// An access token (RFC 9068), with the claims that the reference has. Only we have to read it.
+#[derive(Debug, PartialEq)]
+pub struct Access {
+    /// Whose account.
+    pub did: String,
+    /// The app's `client_id`.
+    pub client: String,
+    /// The thumbprint of the key that has to make the proofs for it.
+    pub key: String,
+    pub grant: [u8; 8],
+    /// What tells it from the others that its grant had.
+    pub part: [u8; 8],
+    /// In milliseconds, of whole seconds.
+    pub made: u64,
+    pub ends: u64,
+}
+
+impl Access {
+    /// `issuer` is our URL, and `audience` our DID.
+    pub fn text(&self, issuer: &str, audience: &str, secret: &[u8]) -> String {
+        let text = |name: &str, value: &str| (name.to_string(), Json::Text(value.to_string()));
+        let seconds = |name: &str, ms: u64| (name.to_string(), Json::Number((ms / 1000).to_string()));
+        let claims = vec![
+            text("jti", &format!("{TOKEN}{}{}", hex_encode(&self.grant), hex_encode(&self.part))),
+            text("iss", issuer),
+            text("aud", audience),
+            text("sub", &self.did),
+            seconds("iat", self.made),
+            seconds("exp", self.ends),
+            ("cnf".to_string(), Json::Object(vec![text("jkt", &self.key)])),
+            text("client_id", &self.client),
+        ];
+        sign_hs256(secret, &hs256_header("at+jwt"), &Json::Object(claims))
+    }
+
+    /// `None`: we never made that. Whether it is still good only its grant can say.
+    pub fn read(text: &str, key: &HmacKey) -> Option<Access> {
+        let (header, claims) = verify_hs256(key, text).ok()?;
+        if !has_type(&header, "at+jwt") {
+            return None;
+        }
+        let of = |name: &str| claims.get(name).and_then(Json::text).map(str::to_string);
+        let id = hex_decode(of("jti")?.strip_prefix(TOKEN)?)?;
+        let (grant, part) = id.split_first_chunk::<8>()?;
+        Some(Access {
+            did: of("sub")?,
+            client: of("client_id")?,
+            key: claims.get("cnf")?.get("jkt")?.text()?.to_string(),
+            grant: *grant,
+            part: part.try_into().ok()?,
+            made: milliseconds(claims.get("iat")?)?,
+            ends: milliseconds(claims.get("exp")?)?,
+        })
+    }
+}
+
+/// What somebody gets with the list of their apps, so that they needn't give their password for each that they end. It is in that page and nowhere else,
+/// and good for nothing but the list.
+#[derive(Debug, PartialEq)]
+pub struct Ticket {
+    /// The number of the account.
+    pub account: u32,
+    /// The account's, so a new password ends this too.
+    pub epoch: u64,
+    /// In milliseconds.
+    pub made: u64,
+}
+
+impl Ticket {
+    pub fn text(&self, key: &HmacKey) -> String {
+        let bytes = self.bytes();
+        format!("{TICKET}{}{}", hex_encode(&bytes), hex_encode(&half(&key.mac(&bytes))))
+    }
+
+    /// `None`: we never gave that to anybody, or not within the last `lives` milliseconds.
+    pub fn read(text: &str, key: &HmacKey, lives: u64, now: u64) -> Option<Ticket> {
+        let bytes = hex_decode(text.strip_prefix(TICKET)?)?;
+        let (sent, mac) = bytes.split_first_chunk::<20>()?;
+        if !is_same(&half(&key.mac(sent)), &mac.try_into().ok()?) {
+            return None;
+        }
+        let (mut account, mut epoch, mut made) = ([0; 4], [0; 8], [0; 8]);
+        account.copy_from_slice(&sent[..4]);
+        epoch.copy_from_slice(&sent[4..12]);
+        made.copy_from_slice(&sent[12..]);
+        let ticket = Ticket { account: u32::from_be_bytes(account), epoch: u64::from_be_bytes(epoch), made: u64::from_be_bytes(made) };
+        if now < ticket.made.saturating_add(lives) { Some(ticket) } else { None }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        [&self.account.to_be_bytes()[..], &self.epoch.to_be_bytes(), &self.made.to_be_bytes()].concat()
+    }
+}
+
+/// Whether this is what the challenge was made of (RFC 7636, section 4.6). Only whoever asked for the code can know it.
+pub fn is_answer(challenge: &str, verifier: &str) -> bool {
+    base64url_encode(&sha256(verifier.as_bytes())) == challenge
+}
+
+/// The two halves of what stands behind the prefix.
+fn halves(text: &str, prefix: &str) -> Option<([u8; 16], [u8; 16])> {
+    if text.len() != LETTERS {
+        return None;
+    }
+    let bytes = hex_decode(text.strip_prefix(prefix)?)?;
+    let (first, second) = bytes.split_first_chunk::<16>()?;
+    Some((*first, second.try_into().ok()?))
+}
+
+fn half(mac: &[u8; 32]) -> [u8; 16] {
+    let mut half = [0; 16];
+    half.copy_from_slice(&mac[..16]);
+    half
+}
+
+/// It takes as long whether they differ or not, and wherever.
+fn is_same(one: &[u8; 16], other: &[u8; 16]) -> bool {
+    let mut difference = 0;
+    for i in 0..16 {
+        difference |= one[i] ^ other[i];
+    }
+    difference == 0
+}

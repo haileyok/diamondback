@@ -1,0 +1,423 @@
+-- What the functions of `src/group.rt` know when they answer, and that the answer is the spec's. `Reading`, `Walking` and `Tails` have the arguments behind it.
+
+from Prim.Native.Nat use suc, zero, ◌-◌
+from Rattle.store.specs.Lemmas.Reading use
+    IsRead, asked, batches_in, behind, behind-in_front, encoded, exact, found-is, found-some, found_at, halves-joined, if_so, in_front, length-unsummed, sized, sizes-fit, sizes_at,
+    sum_in, two-halves, unsummed, zeros
+from Rattle.store.specs.Lemmas.Walking use Walked, behind_at, behind-next, walked-end
+from Rattle.store.specs.Lemmas.Texts use below-drop
+from Rattle.store.specs.Log use
+    Group, Scan, any_group, damaged, encode, fine, is_some, join, little, log, page, pages, read, recover, scan, value
+from Rattle.store.specs.Lemmas.Scans use Covers, scan-covers
+from Rattle.store.specs.Lemmas.Steps use fold-fits, fold-pieces, power-found
+from Rattle.store.specs.Lemmas.Tails use AreEnds, ArePagePowers, added, ends-fit, powers-fit, sum-of
+from Rattle.store.specs.Sum use Below, checksum, prime, words
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, length, ltb, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop-drop, drop-take, get_elem?, get_or, length-append, length-drop, length-take, replicate, take-take, take_left, take_of_length-le
+from std.List use append-nil
+from std.Option use map as option_map
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+-- ---- bytes
+
+pub below-items : (bytes : List ℕ)
+    → ((i item : ℕ) → get_elem? bytes i ≡ Some item → item < 2 ^ 8)
+    → Below 256 bytes
+below-items [] each = tt
+below-items (byte ∷ rest) each = (each 0 byte refl, below-items rest λ i item is. each (suc i) item is)
+
+-- `u64_at`, from its halves.
+pub eight-at : (bytes : List ℕ) (at low high : ℕ)
+    → at + 8 ≤ length bytes
+    → low < 2 ^ 32
+    → high < 2 ^ 32
+    → low ≡ value (take 4 (drop at bytes))
+    → high ≡ value (take 4 (drop (at + 4) bytes))
+    → bit_or low (high * 2 ^ 32 % 2 ^ 64) ≡ value (take 8 (drop at bytes))
+eight-at bytes at low high inside low_small high_small low_is high_is =
+    halves-joined low high low_small high_small
+    ∙ ap₂ (λ a b. a + 2 ^ 32 * b) low_is (high_is ∙ ap (λ r. value (take 4 r)) (sym (drop-drop 4 at bytes)))
+    ∙ sym (two-halves (drop at bytes) (omega (length-drop at bytes)))
+
+-- ---- the sum of a group
+
+-- It is taken in two pieces, one on each side of its own place.
+pub two-pieces : (secret state : ℕ) (group head rest : List ℕ)
+    → 32 ≤ length group
+    → head ≡ take 24 group
+    → rest ≡ drop 32 group
+    → state ≡ added secret 0 head
+    → added secret state rest ≡ checksum secret (take 24 group ++ drop 32 group)
+two-pieces secret state group head rest long head_is rest_is is =
+    ap₂ (added secret) (is ∙ ap (added secret 0) head_is) rest_is
+    ∙ fold-pieces secret 0 (take 24 group) (drop 32 group) (omega (length-take 24 group))
+
+-- ---- the batches
+
+-- Each batch takes 4 bytes at least, so a group that isn't too large hasn't too many.
+pub count-small : (group : Group) → 4 * length group ≤ length (join group)
+count-small [] = omega
+count-small (batch ∷ rest) = omega (count-small rest, length-append batch (join rest))
+
+no-batches : (b : Bool) → if_so {A = Group} b None ≡ None
+no-batches true = refl
+no-batches false = refl
+
+pub batches-if : (taken : ℕ) (group : List ℕ) (found : Option Group) (b : Bool)
+    → exact (value (take 4 (drop 4 group))) (drop 32 (take (32 + taken) group)) ≡ found
+    → zeros (drop (32 + taken) group) ≡ b
+    → batches_in taken group ≡ if_so b found
+batches-if taken group found b is padded =
+    ap₂ if_so padded
+      (ap (exact (value (take 4 (drop 4 group))))
+          (ap (λ n. take n (drop 32 group)) omega ∙ sym (drop-take 32 (32 + taken) group))
+        ∙ is)
+
+pub batches-none : (taken : ℕ) (group : List ℕ)
+    → exact (value (take 4 (drop 4 group))) (drop 32 (take (32 + taken) group)) ≡ None
+    → batches_in taken group ≡ None
+batches-none taken group is =
+    batches-if taken group None (zeros (drop (32 + taken) group)) is refl ∙ no-batches (zeros (drop (32 + taken) group))
+
+-- One turn of the loop in `split`: a batch behind its length, and `left` of them from there on.
+pub split-next : (bytes : List ℕ) (done : Group) (at left size : ℕ)
+    → 0 < left
+    → at + 4 + size ≤ length bytes
+    → size ≡ value (take 4 (drop at bytes))
+    → behind (done ++ [ drop (at + 4) (take (at + 4 + size) bytes) ]) (exact (left - 1) (drop (at + 4 + size) bytes))
+      ≡ behind done (exact left (drop at bytes))
+split-next bytes done at zero size some inside is = absurd omega
+split-next bytes done at (suc left) size some inside is =
+    ap (λ n. behind (done ++ [ drop (at + 4) (take (at + 4 + size) bytes) ]) (exact n (drop (at + 4 + size) bytes))) one_less
+    ∙ ap₂ (λ batch rest. behind (done ++ [ batch ]) (exact left rest)) batch_is (sym rest_is)
+    ∙ sym (behind-in_front done (take size (drop 4 here)) (exact left (drop (4 + size) here)))
+    ∙ sym (ap (λ b. behind done (cond b None (in_front (take size (drop 4 here)) (exact left (drop (4 + size) here))))) room)
+    ∙ ap
+        (λ n.
+          behind done (
+            cond (ltb (length here) 4 || ltb (length (drop 4 here)) n) None
+              (in_front (take n (drop 4 here)) (exact left (drop (4 + n) here)))))
+        is
+  where
+    here : List ℕ
+    here = drop at bytes
+
+    one_less : suc left - 1 ≡ left
+    one_less = omega
+
+    batch_is : drop (at + 4) (take (at + 4 + size) bytes) ≡ take size (drop 4 here)
+    batch_is =
+        drop-take (at + 4) (at + 4 + size) bytes ∙ ap₂ take omega (sym (drop-drop 4 at bytes))
+
+    rest_is : drop (4 + size) here ≡ drop (at + 4 + size) bytes
+    rest_is = drop-drop (4 + size) at bytes ∙ ap (λ n. drop n bytes) omega
+
+    room : (ltb (length here) 4 || ltb (length (drop 4 here)) size) ≡ false
+    room = grind (length-drop at bytes, length-drop 4 here)
+
+-- And its end: all of them were taken, and just the bytes.
+pub split-end : (bytes : List ℕ) (done : Group) (at left : ℕ)
+    → left ≤ 0
+    → (at < length bytes → behind done (exact left (drop at bytes)) ≡ None)
+      × (length bytes ≤ at → behind done (exact left (drop at bytes)) ≡ Some done)
+split-end bytes done at (suc left) none = absurd omega
+split-end bytes done at zero none = (more, all)
+  where
+    judged : (b : Bool)
+        → eqb (length (drop at bytes)) 0 ≡ b
+        → behind done (exact 0 (drop at bytes)) ≡ behind done (cond b (Some []) None)
+    judged b is = ap (λ c. behind done (cond c (Some []) None)) is
+
+    more : at < length bytes → behind done (exact 0 (drop at bytes)) ≡ None
+    more less = judged false (grind (length-drop at bytes))
+
+    all : length bytes ≤ at → behind done (exact 0 (drop at bytes)) ≡ Some done
+    all enough = judged true (grind (length-drop at bytes)) ∙ ap Some (append-nil done)
+
+-- ---- a group
+
+-- The code's own numbers for the two sums that `found-if` compares.
+pub same-sums : (sum : List ℕ → ℕ) (size : ℕ) (bytes group : List ℕ) (summed written : ℕ) (b : Bool)
+    → group ≡ take size bytes
+    → summed ≡ sum (take 24 group ++ drop 32 group)
+    → written ≡ value (take 8 (drop 24 bytes))
+    → eqb summed written ≡ b
+    → eqb (sum_in sum size bytes) (value (take 8 (drop 24 bytes))) ≡ b
+same-sums sum size bytes group summed written b group_is summed_is written_is is =
+    ap₂ eqb (sym (summed_is ∙ ap (λ g. sum (take 24 g ++ drop 32 g)) group_is)) (sym written_is) ∙ is
+
+mod _ (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) where
+  -- What the code asks after the header.
+  pub found-if : (taken size : ℕ) (b : Bool) (found : Option Group)
+      → sizes_at position bytes ≡ Some (taken, size)
+      → eqb (sum_in sum size bytes) (value (take 8 (drop 24 bytes))) ≡ b
+      → batches_in taken (take size bytes) ≡ found
+      → found_at sum position bytes ≡ if_so b (sized size found)
+  found-if taken size b found sizes sums batches =
+      ap (asked sum bytes) sizes ∙ ap₂ (λ c f. if_so c (sized size f)) sums batches
+
+  pub no-header : sizes_at position bytes ≡ None → found_at sum position bytes ≡ None
+  no-header none = ap (asked sum bytes) none
+
+  mod _ (below : Below 256 bytes) (here_small : position < 2 ^ 64) (sum_small : (text : List ℕ) → sum text < 2 ^ 64) where
+    pub read-none : found_at sum position bytes ≡ None → None ≡ read sum position bytes
+    read-none none = (subst (IsRead sum position bytes) none (found-is sum position bytes below here_small sum_small)).0
+
+    pub read-some : (group : Group) (size : ℕ)
+        → found_at sum position bytes ≡ Some (group, size)
+        → (Some (group, drop size bytes) ≡ read sum position bytes)
+          × (size ≡ length (encode sum position group)) × (0 < size) × (size ≤ length bytes)
+    read-some group size is =
+        let all : IsRead sum position bytes (Some (group, size)) =
+          subst (IsRead sum position bytes) is (found-is sum position bytes below here_small sum_small) in
+        let more = all.1 group size refl in
+        (all.0, more.0, more.1, more.2)
+
+    -- The same from what the code has when it answers with a group.
+    pub read-whole : (taken size : ℕ) (text : List ℕ) (summed written : ℕ) (group : Group)
+        → sizes_at position bytes ≡ Some (taken, size)
+        → text ≡ take size bytes
+        → summed ≡ sum (take 24 text ++ drop 32 text)
+        → written ≡ value (take 8 (drop 24 bytes))
+        → summed ≡ written
+        → batches_in taken text ≡ Some group
+        → (Some (group, drop size bytes) ≡ read sum position bytes)
+          × (size ≡ length (encode sum position group)) × (0 < size) × (size ≤ length bytes)
+    read-whole taken size text summed written group sizes text_is summed_is written_is same batches =
+        read-some group size
+          (found-if taken size true (Some group) sizes
+            (same-sums sum size bytes text summed written true text_is summed_is written_is grind)
+            (ap (batches_in taken) (sym text_is) ∙ batches))
+
+-- ---- a group as it is written
+
+-- What `encode` returns, from the buffer as the loop leaves it.
+pub written-group : (sum : List ℕ → ℕ) (position : ℕ) (group : Group) (out all new : List ℕ) (long size : ℕ)
+    → out ++ [] ≡ unsummed position group
+    → long ≡ length (join group)
+    → size ≡ page * pages (32 + long)
+    → all ≡ take size out ++ replicate (size - length out) 0
+    → new ≡ take 24 (take 32 all) ++ little 8 (sum (take 24 all ++ drop 32 all)) ++ drop 32 all
+    → new ≡ encode sum position group
+written-group sum position group out all new long size out_is long_is size_is all_is new_is =
+    new_is
+    ∙ ap (λ head. head ++ little 8 (sum (take 24 all ++ drop 32 all)) ++ drop 32 all) (take-take 24 32 all)
+    ∙ ap (λ it. take 24 it ++ little 8 (sum (take 24 it ++ drop 32 it)) ++ drop 32 it) whole
+    ∙ encoded sum position group
+  where
+    is : out ≡ unsummed position group
+    is = sym (append-nil out) ∙ out_is
+
+    size_is_ : size ≡ page * pages (32 + length (join group))
+    size_is_ = size_is ∙ ap (λ n. page * pages (32 + n)) long_is
+
+    fits : length out ≤ size
+    fits = omega (ap length is, length-unsummed position group, size_is_)
+
+    whole :
+        all ≡
+          unsummed position group
+          ++ replicate (page * pages (32 + length (join group)) - length (unsummed position group)) 0
+    whole =
+        all_is
+        ∙ ap (λ it. it ++ replicate (size - length out) 0) (take_of_length-le out fits)
+        ∙ ap₂ (λ it n. it ++ replicate (n - length it) 0) is size_is_
+
+-- ---- the log
+
+mod _ (sum : List ℕ → ℕ) (floor position : ℕ) (bytes : List ℕ) (groups : List Group) (at : ℕ)
+    (walked : Walked sum position bytes groups at) (none : read sum (position + at) (drop at bytes) ≡ None) where
+  judged : (b : Bool)
+      → ltb (position + at) floor || behind_at sum position bytes at ≡ b
+      → recover sum floor position bytes ≡ cond b (damaged (position + at)) (fine groups (position + at))
+  judged b is =
+      walked-end sum floor position bytes groups at walked none
+      ∙ ap (λ c. cond c (damaged (position + at)) (fine groups (position + at))) is
+
+  pub is-damaged :
+      (position + at < floor) ⊎ (behind_at sum position bytes at ≡ true)
+      → damaged (position + at) ≡ recover sum floor position bytes
+  is-damaged why = sym (judged true (either why))
+    where
+      either : (position + at < floor) ⊎ (behind_at sum position bytes at ≡ true)
+          → ltb (position + at) floor || behind_at sum position bytes at ≡ true
+      either (inl short) = grind
+      either (inr more) = grind
+
+  pub is-fine :
+      floor ≤ position + at
+      → behind_at sum position bytes at ≡ false
+      → fine groups (position + at) ≡ recover sum floor position bytes
+  is-fine long nothing_more = sym (judged false grind)
+
+-- What a file is known to hold when it is fine: its groups are there, one after the other, and the end is behind them.
+pub fine-is : (sum : List ℕ → ℕ) (floor position : ℕ) (bytes : List ℕ) (groups : List Group) (end : ℕ)
+    → recover sum floor position bytes ≡ fine groups end
+    → (position ≤ end) × (end - position ≤ length bytes) × (take (end - position) bytes ≡ log sum position groups)
+fine-is sum floor position bytes groups end is =
+    (omega end_is, omega (end_is, ap length bytes_is, length-append text found.rest),
+      ap₂ take long bytes_is ∙ take_left text found.rest)
+  where
+    found : Scan
+    found = scan sum (length bytes) position bytes
+
+    text : List ℕ
+    text = log sum position groups
+
+    same : (b : Bool)
+        → cond b (damaged found.end) (fine found.groups found.end) ≡ fine groups end
+        → (found.groups ≡ groups) × (found.end ≡ end)
+    same true e = absurd (cc e)
+    same false e = (cc e, cc e)
+
+    these : (found.groups ≡ groups) × (found.end ≡ end)
+    these =
+        same (ltb found.end floor || any_group sum (length found.rest) (found.end + page) (drop page found.rest)) is
+
+    covers : Covers sum position bytes found
+    covers = scan-covers sum (length bytes) position bytes
+
+    bytes_is : bytes ≡ text ++ found.rest
+    bytes_is = covers.0 ∙ ap (λ it. log sum position it ++ found.rest) these.0
+
+    end_is : end ≡ position + length text
+    end_is = sym these.1 ∙ covers.1 ∙ ap (λ it. position + length (log sum position it)) these.0
+
+    long : end - position ≡ length text
+    long = omega end_is
+
+-- ---- the pages behind
+
+mod _ (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (at : ℕ) (inside : at + page < length bytes) where
+  -- What the code finds at the next page, and what that says of all pages from here on.
+  pub next-page : (found : Bool)
+      → is_some (read sum (position + (at + page)) (drop (at + page) bytes)) ≡ found
+      → behind_at sum position bytes at ≡ (found || behind_at sum position bytes (at + page))
+  next-page found is =
+      behind-next sum position bytes at omega ∙ ap (λ b. b || behind_at sum position bytes (at + page)) is
+
+-- The code gives the tail its pages by number, and a group's size in pages.
+pub by-pages : (sum : List ℕ → ℕ) (bytes : List ℕ) (from at size : ℕ)
+    → from ≤ at
+    → (at - from) % 4096 ≡ 0
+    → size % 4096 ≡ 0
+    → sum_in sum (page * (size / 4096)) (drop (page * ((at - from) / 4096)) (drop from bytes)) ≡ sum_in sum size (drop at bytes)
+by-pages sum bytes from at size after whole pages =
+    ap₂ (sum_in sum) omega (drop-drop (page * ((at - from) / 4096)) from bytes ∙ ap (λ n. drop n bytes) omega)
+
+-- Whether a group stands at a page, from what the code asks there. `b` is whether the two sums are the same.
+pub stands-at : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (taken size : ℕ) (b : Bool) (found : Option Group)
+    → Below 256 bytes
+    → position < 2 ^ 64
+    → ((text : List ℕ) → sum text < 2 ^ 64)
+    → sizes_at position bytes ≡ Some (taken, size)
+    → eqb (sum_in sum size bytes) (value (take 8 (drop 24 bytes))) ≡ b
+    → batches_in taken (take size bytes) ≡ found
+    → is_some (read sum position bytes) ≡ is_some (if_so b (sized size found))
+stands-at sum position bytes taken size b found below here_small sum_small sizes sums batches =
+    sym (found-some sum position bytes below here_small sum_small)
+    ∙ ap is_some (found-if sum position bytes taken size b found sizes sums batches)
+
+pub no-stand : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ)
+    → Below 256 bytes
+    → position < 2 ^ 64
+    → ((text : List ℕ) → sum text < 2 ^ 64)
+    → sizes_at position bytes ≡ None
+    → is_some (read sum position bytes) ≡ false
+no-stand sum position bytes below here_small sum_small none =
+    sym (found-some sum position bytes below here_small sum_small) ∙ ap is_some (no-header sum position bytes none)
+
+-- The sum that the tail gives is the one that the header at this page is asked for.
+pub tail-sum : (sum : List ℕ → ℕ) (bytes tail : List ℕ) (position from at taken size : ℕ)
+    → tail ≡ drop from bytes
+    → from ≤ at
+    → (at - from) % 4096 ≡ 0
+    → sizes_at position (drop at bytes) ≡ Some (taken, size)
+    → sum_in sum (page * (size / 4096)) (drop (page * ((at - from) / 4096)) tail) ≡ sum_in sum size (drop at bytes)
+tail-sum sum bytes tail position from at taken size tail_is after whole sizes =
+    ap (λ it. sum_in sum (page * (size / 4096)) (drop (page * ((at - from) / 4096)) it)) tail_is
+    ∙ by-pages sum bytes from at size after whole
+        (omega ((sizes-fit position (drop at bytes) taken size sizes).1))
+
+-- And with all of that in the code's own terms: `here` are the bytes from `at` on, and `tail` those that the tail begins with.
+pub asked-at : (sum : List ℕ → ℕ) (position : ℕ) (bytes here tail : List ℕ) (from at taken size summed written : ℕ) (b : Bool) (found : Option Group)
+    → Below 256 bytes
+    → position + at < 2 ^ 64
+    → ((text : List ℕ) → sum text < 2 ^ 64)
+    → here ≡ drop at bytes
+    → tail ≡ drop from bytes
+    → from ≤ at
+    → (at - from) % 4096 ≡ 0
+    → sizes_at (position + at) here ≡ Some (taken, size)
+    → summed ≡ sum_in sum (page * (size / 4096)) (drop (page * ((at - from) / 4096)) tail)
+    → written ≡ value (take 8 (drop 24 here))
+    → eqb summed written ≡ b
+    → batches_in taken (take size here) ≡ found
+    → is_some (read sum (position + at) (drop at bytes)) ≡ is_some (if_so b (sized size found))
+asked-at sum position bytes here tail from at taken size summed written b found below small sum_small here_is tail_is after whole sizes
+      summed_is written_is same batches =
+    stands-at sum (position + at) (drop at bytes) taken size b found (below-drop at bytes below) small sum_small header
+      (ap₂ eqb
+          (sym (summed_is ∙ tail-sum sum bytes tail (position + at) from at taken size tail_is after whole header))
+          (sym (written_is ∙ ap (λ it. value (take 8 (drop 24 it))) here_is))
+        ∙ same)
+      (ap (λ it. batches_in taken (take size it)) (sym here_is) ∙ batches)
+  where
+    header : sizes_at (position + at) (drop at bytes) ≡ Some (taken, size)
+    header = ap (sizes_at (position + at)) (sym here_is) ∙ sizes
+
+-- Whether the batches were there doesn't depend on how they are looked at.
+pub some-same : {A : Type 0} (view : A → Group) (size : ℕ) (found : Option A)
+    → is_some (sized size (option_map view found)) ≡ is_some found
+some-same view size None = refl
+some-same view size (Some it) = refl
+
+-- ---- the tail's lists
+
+-- An element that the code has read.
+pub element-is : (text list : List ℕ) (i place found : ℕ)
+    → text ≡ list
+    → i ≡ place
+    → place < length list
+    → get_elem? text i ≡ Some found
+    → found ≡ get_or list place 0
+element-is text list i place found same here inside is =
+    power-found list place found inside (ap₂ get_elem? (sym same) (sym here) ∙ is)
+
+-- What the code has when it puts a group's sum together: the state behind the group, the one behind the head as it was summed, and as it is wanted,
+-- and what the zeros make of 1.
+abbrev pub AreParts :
+    (secret : ℕ) (bytes ends powers : List ℕ) (from pages_ whole was wanted power : ℕ) → Type 0
+AreParts secret bytes ends powers from pages_ whole was wanted power =
+    let group = drop (from * 4096) bytes in
+    (whole ≡ get_or ends (from + pages_) 0)
+    × (was ≡ added secret (get_or ends from 0) (take 32 group))
+    × (wanted ≡ added secret 0 (take 24 group))
+    × (power ≡ get_or powers (pages_ - 1) 0)
+
+mod _ (secret : ℕ) (bytes ends powers : List ℕ) (from pages_ whole was wanted power : ℕ)
+    (ends_are : AreEnds secret bytes ends) (powers_are : ArePagePowers secret powers) (some : 0 < pages_)
+    (ends_long : from + pages_ < length ends) (powers_long : pages_ ≤ length powers)
+    (parts : AreParts secret bytes ends powers from pages_ whole was wanted power) where
+  pub parts-fit : (whole < prime) × (was < prime) × (wanted < prime) × (power < prime)
+  parts-fit =
+      let group = drop (from * 4096) bytes in
+      (omega (parts.0, ends-fit secret bytes ends ends_are (from + pages_) ends_long),
+        omega (parts.1,
+          fold-fits secret (get_or ends from 0) (words (length (take 32 group) / 4) (take 32 group))
+            (ends-fit secret bytes ends ends_are from omega)),
+        omega (parts.2, fold-fits secret 0 (words (length (take 24 group) / 4) (take 24 group)) omega),
+        omega (parts.3, powers-fit secret powers powers_are (pages_ - 1) omega))
+
+  pub parts-sum :
+      4096 * (from + pages_) ≤ length bytes
+      → (whole + (wanted + (prime - was)) * power) % prime
+        ≡ sum_in (checksum secret) (4096 * pages_) (drop (4096 * from) bytes)
+  parts-sum inside =
+      let group = drop (from * 4096) bytes in
+      ap₂ (λ whole power. (whole + (wanted + (prime - was)) * power) % prime) parts.0 parts.3
+      ∙ ap₂ (λ wanted was. (get_or ends (from + pages_) 0 + (wanted + (prime - was)) * get_or powers (pages_ - 1) 0) % prime)
+          parts.2 parts.1
+      ∙ sum-of secret bytes ends powers from pages_ ends_are powers_are some inside ends_long powers_long

@@ -1,0 +1,160 @@
+//! Records as JSON.
+
+use crate::account;
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_param, number_param, raw_response, text_param, texts};
+use crate::proxy;
+use crate::rows;
+use crate::turn::{Done, Stop, Turn};
+use store::{Listed, Reads, Record};
+
+/// The records in a page of listRecords have at most so many bytes of JSON, unless it is a single one. Whoever reads slowly
+/// keeps the answer in our memory, and there are 512 MiB of that for everybody's.
+const MOST_IN_PAGE: usize = 1 << 20;
+/// What listRecords reads for a page at most, with the records that are taken down and so aren't in it.
+const MOST_READ: usize = 4 << 20;
+const MOST_LOOKED_AT: usize = 300;
+/// How many collections describeRepo names. Each has at most 317 characters.
+const MOST_COLLECTIONS: usize = 2000;
+/// How many of them an event loop looks for. Over that, the work moves to another thread.
+const MANY_COLLECTIONS: usize = 500;
+
+/// Appends `{"uri": .., "cid": .., "value": ..}`. The URI is in bytes, as keys are.
+fn write_record(uri: &[u8], record: &Record, out: &mut Vec<u8>) -> Result<(), Stop> {
+    out.extend_from_slice(b"{\"uri\":");
+    json::write_text(uri, out);
+    out.extend_from_slice(b",\"cid\":\"");
+    record.cid.write_text(out);
+    out.extend_from_slice(b"\",\"value\":");
+    if json::cbor_to_json(&record.bytes, out).is_err() {
+        return Err(Fault::internal(&format!("{} can't be read", String::from_utf8_lossy(uri))).into());
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+/// com.atproto.repo.describeRepo
+pub fn describe_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::available(turn, text_param(turn.params, "repo").unwrap_or(""))?;
+    let failed = |why: &str| Fault::invalid(&format!("Could not resolve DID: Error: {}", why));
+    let document = match did::resolve(turn, &found.did, false)? {
+        Resolved::Found(document) => document,
+        Resolved::Missing => return Err(failed(&format!("Could not resolve DID: {}", found.did)).into()),
+        Resolved::Failed(why) => return Err(failed(why).into()),
+    };
+    // From the first record of one collection to that of the next
+    let mut collections: Vec<String> = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    while collections.len() < MOST_COLLECTIONS
+        && let Some((key, _)) = found.view.list(&[], after.as_deref(), 1, 1, false)?.records.pop()
+    {
+        let key = String::from_utf8_lossy(&key).into_owned();
+        let collection = key.split('/').next().unwrap_or("").to_string();
+        // No key of a record has a character as large as this.
+        after = Some(format!("{}/\x7f", collection).into_bytes());
+        collections.push(collection);
+        if collections.len() > MANY_COLLECTIONS && turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+    }
+    // `a.b.c.d/` comes before `a.b.c/` there.
+    collections.sort();
+    let handle = &found.account.handle;
+    let answer = Obj::new()
+        .text("handle", handle)
+        .text("did", &found.did)
+        .put("didDoc", document.json().clone())
+        .put("collections", texts(&collections))
+        .flag("handleIsCorrect", document.handle() == Some(handle.as_str()));
+    Ok(Done::read(answer.response()))
+}
+
+/// com.atproto.repo.getRecord
+pub fn get_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some(found) = account::find_active(turn, text_param(turn.params, "repo").unwrap_or(""))? else {
+        return proxy::get_record(turn);
+    };
+    let collection = text_param(turn.params, "collection").unwrap_or("");
+    let key = format!("{}/{}", collection, text_param(turn.params, "rkey").unwrap_or(""));
+    let uri = format!("at://{}/{}", found.did, key);
+    let missing = || Fault::named("RecordNotFound", &format!("Could not locate record: {}", uri));
+    let Some(record) = found.view.record(key.as_bytes())? else { return Err(missing().into()) };
+    if let Some(cid) = text_param(turn.params, "cid")
+        && cid != record.cid.to_text()
+    {
+        return Err(missing().into());
+    }
+    if found.view.meta(&rows::taken_key(key.as_bytes()))?.is_some() {
+        return Err(missing().into());
+    }
+    let mut out = Vec::with_capacity(record.bytes.len() * 2 + 256);
+    write_record(uri.as_bytes(), &record, &mut out)?;
+    Ok(Done::read(raw_response(out)))
+}
+
+/// com.atproto.repo.listRecords
+pub fn list_records(turn: &mut Turn) -> Result<Done, Stop> {
+    let repo = text_param(turn.params, "repo").unwrap_or("");
+    let Some(found) = account::find_active(turn, repo)? else {
+        return Err(Fault::invalid(&format!("Could not find repo: {}", repo)).into());
+    };
+    let start = format!("{}/", text_param(turn.params, "collection").unwrap_or(""));
+    let most = number_param(turn.params, "limit").unwrap_or(50) as usize;
+    let is_down = flag_param(turn.params, "reverse") != Some(true);
+    let mut after = text_param(turn.params, "cursor").map(|cursor| format!("{}{}", start, cursor).into_bytes());
+    let has_taken = !found.view.scan_meta(&rows::taken_key(start.as_bytes()), None, 1)?.is_empty();
+
+    let mut out = b"{\"records\":[".to_vec();
+    let mut uri = format!("at://{}/", found.did).into_bytes();
+    let before_key = uri.len();
+    let mut count = 0;
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut read = 0;
+    let mut looked_at = 0;
+    let mut is_done = false;
+    while !is_done && count < most && out.len() < MOST_IN_PAGE {
+        if read >= MOST_READ || looked_at >= MOST_LOOKED_AT {
+            // Most of these are taken down. The client goes on from here, though it got less than it asked for.
+            cursor = after;
+            break;
+        }
+        let limit = (most - count).min(MOST_LOOKED_AT - looked_at);
+        // JSON is hardly ever shorter than the CBOR that it is made from, so more than this wouldn't fit.
+        let bytes = (MOST_IN_PAGE - out.len()).min(MOST_READ - read);
+        let Listed { records, is_full } = found.view.list(start.as_bytes(), after.as_deref(), limit, bytes, is_down)?;
+        is_done = !is_full;
+        looked_at += records.len();
+        after = records.last().map(|last| last.0.clone());
+        for (key, record) in records {
+            read += record.bytes.len();
+            if has_taken && found.view.meta(&rows::taken_key(&key))?.is_some() {
+                continue;
+            }
+            let end = out.len();
+            if count > 0 {
+                out.push(b',');
+            }
+            uri.truncate(before_key);
+            uri.extend_from_slice(&key);
+            write_record(&uri, &record, &mut out)?;
+            if count > 0 && out.len() > MOST_IN_PAGE {
+                // It is the first of the next page.
+                out.truncate(end);
+                is_done = true;
+                break;
+            }
+            count += 1;
+            cursor = Some(key);
+        }
+    }
+    out.push(b']');
+    if let Some(key) = cursor {
+        out.extend_from_slice(b",\"cursor\":");
+        json::write_text(&key[start.len()..], &mut out);
+    }
+    out.push(b'}');
+    // What didn't fit may have made it much larger than it is.
+    out.shrink_to_fit();
+    Ok(Done::read(raw_response(out)))
+}

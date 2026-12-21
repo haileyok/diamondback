@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Makes the first account of deploy/quick's instance, without the PLC directory: its DID is did:web:NAME, and its handle is NAME,
+# where NAME is a second quick tunnel's. That leads to a server of its own with two small files and nothing else. It opens
+# that tunnel.
+#
+#   deploy/first-account                      handle and password go into $DIAMONDBACK_STATE/diamondback-quick/account
+#   deploy/first-account --gone               that account is over: the server deletes it and tells everybody who listens, then its DID has no document any more
+#   deploy/first-account --gone --unheard     the same if nobody listens. Only for a connected instance whose relay has never come, as whoever has heard of the account won't hear of its end
+#   deploy/first-account --plc FOLDER         an account with a did:plc, only on an instance that is connected (docs/PUBLIC.md, section 9). It has the same handle, so the
+#                                             other one has to be gone. Prepares two entries for the PLC directory, shows them, and sends nothing. FOLDER is outside every
+#                                             checkout and every instance: it gets the key that can end the DID (tools/directory.go)
+#   deploy/first-account --plc FOLDER --send-for-good URL     the same, and writes them into the directory at URL. That can never be taken back
+#   deploy/first-account --gone --plc FOLDER [--send-for-good URL]     the same for this account. With the last, the DID ends too, for good
+#
+#   deploy/first-account --up                 only brings back the second name's server and tunnel if they have ended: deploy/quick mend does that
+#
+#   deploy/first-account --ask METHOD PATH [JSON]     a request by that account, through the tunnel as an app would send it. In PATH and JSON, DID stands for its DID, and NOW for the time
+#
+# It may take two or three minutes, as Cloudflare doesn't know a new name everywhere at once. If it was cut off somewhere, the same command goes on from there.
+#
+# The account lasts as long as both names do. deploy/tools/account.go says how it is made.
+export NAME=${NAME:-diamondback-quick}
+. "$(dirname "$0")/common.sh"
+instance
+
+# publish FILE: for tools account. Comes back when everybody can read it.
+if [[ ${1:-} == publish ]]; then
+	TAG=$(cat "$STATE/tag")
+	text=$(cat)
+	printf %s "$text" | docker run --rm -i "${walls[@]}" --network none --user 10002:10012 --mount "type=volume,src=$NAME-identity,dst=/in" \
+		--entrypoint /tools "$IMAGES-tools:$TAG" put "/in/$2"
+	from=()
+	[[ -z ${EDGE_STANDIN:-} ]] || from=(--unix-socket "$EDGE_STANDIN/$NAME-identity-cloudflared.sock")
+	for try in $(seq 150); do
+		[[ $try != 5 ]] || say "not everybody can read it yet. That can take some minutes"
+		[[ $(curl -s --max-time 10 "${from[@]}" "$(cat "$STATE/identity.url")/.well-known/$2") != "$text" ]] || exit 0
+		sleep 2
+	done
+	die "$2 doesn't show at $(cat "$STATE/identity") after five minutes"
+fi
+
+# The password stays in its file, and the token here.
+if [[ ${1:-} == --ask ]]; then
+	[[ $# == 3 || $# == 4 ]] || die "--ask wants METHOD PATH [JSON]"
+	[[ -e $STATE/name && ! -e $STATE/over ]] || die "there is no instance: deploy/quick open"
+	account=$STATE/account from=() url=https://$(cat "$STATE/name")
+	[[ ! -s $STATE/account-plc ]] || account=$STATE/account-plc
+	[[ -s $account ]] || die "there is no account: deploy/first-account"
+	[[ -z ${EDGE_STANDIN:-} ]] || { from=(-H "Host: $(cat "$STATE/name")") && url=http://$EDGE_STANDIN_VISITORS; }
+	line() { sed -n "s/^$1 *//p" "$account"; }
+	did=$(line did)
+	token=$(jq -n --arg who "$did" --arg password "$(line password)" '{identifier: $who, password: $password}' |
+		curl -sS --fail-with-body --max-time 60 "${from[@]}" -H 'Content-Type: application/json' -d @- "$url/xrpc/com.atproto.server.createSession" | jq -er .accessJwt) || die "$did can't sign in"
+	fill() { sed "s/\bDID\b/$did/g; s/\bNOW\b/$(date -u +%FT%T.000Z)/g" <<<"$1"; }
+	body=()
+	[[ -z ${4:-} ]] || body=(-H 'Content-Type: application/json' -d "$(fill "$4")")
+	# The token goes by a file descriptor, so that no list of processes shows it.
+	exec curl -sS --fail-with-body --compressed --max-time 130 "${from[@]}" -H @<(echo "Authorization: Bearer $token") -X "$2" "${body[@]}" -w '\n' "$url$(fill "$3")"
+fi
+
+gone= unheard= up= folder= send=()
+while (($#)); do
+	case $1 in
+	--gone) gone=1 && shift ;;
+	--unheard) unheard=1 && shift ;;
+	--up) up=1 && shift ;;
+	--plc) [[ ${2:-} == /* ]] || die "--plc wants the whole path of a folder"; folder=$2 && shift 2 ;;
+	--send-for-good) [[ ${2:-} == https://* ]] || die "--send-for-good wants the directory's address"; send=(-send-for-good "$2") && shift 2 ;;
+	*) die "unknown argument $1" ;;
+	esac
+done
+[[ -n $folder || ${#send[@]} == 0 ]] || die "--send-for-good is only for --plc"
+# deploy/quick forget deletes it.
+[[ -z $folder || $(realpath -m "$folder")/ != "$(realpath "$QUICK_BUILD")"/* ]] || die "$folder is in the folder of this build, which goes away one day, and the key has to stay"
+
+[[ -e $STATE/name && ! -e $STATE/over ]] || die "there is no instance: deploy/quick open"
+load_settings
+check_plc
+TAG=$(cat "$STATE/tag")
+# From outside, through the tunnel, as everybody who comes later.
+server=https://$HOSTNAME_PUBLIC directory=(-directory "$PLC_URL")
+[[ -z ${EDGE_STANDIN:-} ]] || server=http://$EDGE_STANDIN_VISITORS directory+=(-standin "$EDGE_STANDIN/world.sock")
+account=$STATE/account invite=$STATE/invite
+[[ -z $folder ]] || account=$STATE/account-plc invite=$STATE/invite-plc
+in_identity() { docker run --rm "${walls[@]}" --network none --user 10002:10012 --mount "type=volume,src=$NAME-identity,dst=/in" --entrypoint /tools "$IMAGES-tools:$TAG" "$@"; }
+
+# An account that is over has to look like one. The server says so in its firehose, where relays and the AppView hear it, and only after that its DID loses its document:
+# whoever hears of the end looks the DID up first.
+if [[ -n $gone ]]; then
+	[[ -s $account ]] || { [[ -s $account.gone ]] && say "$(sed -n 's/^did *//p' "$account.gone") is gone already"; } || die "there is no such account"
+	if [[ -s $account ]]; then
+		did=$(sed -n 's/^did *//p' "$account")
+		if [[ -e $STATE/is-connected && -z $unheard && ! -s $STATE/gone.answer && $(under_way "$NAME-cloudflared") == 0 ]]; then
+			die "nobody reads this server's firehose now, so nobody would hear of the end, and there is no second time. Have the relay come back first (docs/PUBLIC.md, section 9, step 4). If it has never come: --gone --unheard"
+		fi
+		# 200, or 400 if a run before this one was cut off after it.
+		if ! "$here/ask" --admin POST /xrpc/com.atproto.admin.deleteAccount "{\"did\":\"$did\"}" >"$STATE/gone.answer" && ! grep -qi "not found" "$STATE/gone.answer"; then
+			said=$(tail -1 "$STATE/gone.answer")
+			rm -f "$STATE/gone.answer"
+			die "the server hasn't said that it has deleted it. It may have all the same, or do so in a moment. So look at deploy/quick state, and then the same command again: $said"
+		fi
+		say "the server has deleted $did, and says so to everybody who listens"
+		if [[ -e $STATE/is-connected ]]; then
+			say "whoever hears it needs a moment. The DID's documents go in a minute"
+			sleep 60
+		fi
+		in_identity drop /in/did.json /in/atproto-did
+		mv "$account" "$account.gone"
+		rm -f "$STATE/gone.answer"
+		say "$(cat "$STATE/identity") says nothing about it any more"
+	fi
+	[[ -z $folder ]] || exec "$STATE/context/tools" end-did -plc "$folder" "${directory[@]}" "${send[@]}"
+	exit
+fi
+if [[ -n $folder ]]; then
+	[[ $CONNECTED == yes ]] || die "this instance isn't connected, so its server can't read any directory: deploy/quick open --connected"
+	[[ ! -s $STATE/account ]] || die "its handle is $(cat "$STATE/identity" 2>/dev/null)'s first account's: deploy/first-account --gone first"
+elif [[ -s $STATE/account-plc && -z $up ]]; then
+	die "there is the account with the did:plc, and it has the handle: deploy/first-account --plc FOLDER for that one, or --gone --plc FOLDER first"
+fi
+[[ -z $up || -s $STATE/identity.url ]] || die "there is no second name yet"
+# Each step is left out if a run before this one has done it.
+if [[ ! -s $STATE/identity.url ]]; then
+	name=$(quick_tunnel "$STATE/identity-credentials.json")
+	echo "$name" >"$STATE/identity"
+	scheme=https
+	[[ -z ${EDGE_STANDIN:-} ]] || scheme=http
+	echo "$scheme://$name" >"$STATE/identity.url"
+	say "$name is ours, for two files"
+fi
+name=$(cat "$STATE/identity")
+# The watcher must not see one that has ended and isn't removed yet, or it calls the instance over.
+away() { flock -o -w 60 "$STATE/lock" docker rm -f "$@" >/dev/null 2>&1 || true; }
+if ! begun "$NAME-identity"; then
+	away "$NAME-identity"
+	docker volume create "$NAME-identity" >/dev/null
+	docker run --detach --name "$NAME-identity" "${walls[@]}" --network none --user 10002:10012 --hostname identity --memory 256m --memory-swap 256m --cpus 1 \
+		--pids-limit 64 --ulimit nofile=4096 --mount "type=volume,src=$NAME-identity,dst=/in" \
+		"$IMAGES-tools:$TAG" -cpus "$CPU_LIST" -filter go -sockets /in -ro /in -- /tools identity /in >/dev/null
+fi
+wait_for "$NAME-identity" "tools: ready"
+if [[ $(connections "$NAME-identity-cloudflared") == 0 ]] || ! begun "$NAME-identity-cloudflared"{,-door}; then
+	away "$NAME-identity-cloudflared" "$NAME-identity-cloudflared-door"
+	tunnel_config "$(jq -r .TunnelID "$STATE/identity-credentials.json")" "$name" | put "$NAME-identity-tunnel" config.yml
+	tunnel "$NAME-identity-cloudflared" "$NAME-identity-tunnel" "$NAME-identity" "$STATE/identity-credentials.json" 1
+fi
+# What a connected instance lets out names it, so now there is one more name.
+check_plc
+if ! egress_fits; then
+	# Its log knows which DIDs have been written, if it writes any.
+	[[ ! -e $STATE/plc ]] || "$here/quick" plc >/dev/null
+	away "$NAME-egress"
+	# -o: what it starts doesn't get the lock. In a rehearsal the world's gate stays, and would hold it for as long as it runs.
+	flock -o -w 60 "$STATE/lock" bash -c '. "$0/common.sh" && load_settings && check_plc && TAG=$1 && egress_run' "$here" "$TAG"
+	say "the egress proxy lets out the questions for $name now"
+fi
+# Nobody may ask for the name before it leads somewhere, or the answer "there is none" is remembered.
+for _ in $(seq 60); do [[ $(connections "$NAME-identity-cloudflared") == 0 ]] || break; sleep 0.5; done
+[[ -z $up ]] || exit 0
+
+# One for all runs, as each would leave another one that works.
+[[ -s $invite ]] || (umask 077 && "$here/ask" --admin POST /xrpc/com.atproto.server.createInviteCode '{"useCount":1}' | tail -1 | jq -er .code >"$invite")
+publish=$STATE/publish
+printf '#!/bin/sh\nexec %q publish "$1"\n' "$here/first-account" >"$publish"
+chmod 700 "$publish"
+plc=()
+if [[ -n $folder ]]; then
+	# The public half of the key that the server has for its accounts' DIDs. It has to be in the list, or the server doesn't take the account for one of its own.
+	rotation=$(docker run --rm "${walls[@]}" --network none --user 10001:10001 --mount "type=volume,src=$NAME-secrets,dst=/secrets,readonly" --entrypoint /tools "$IMAGES-tools:$TAG" public /secrets/rotation-key)
+	plc=(-plc "$folder" -rotation "$rotation" "${directory[@]}" "${send[@]}")
+fi
+"$STATE/context/tools" account -server "$server" -host "$HOSTNAME_PUBLIC" -identity "$name" -publish "$publish" -invite "$(cat "$invite")" ${CONTACT_EMAIL:+-email "$CONTACT_EMAIL"} "${plc[@]}" -o "$account"

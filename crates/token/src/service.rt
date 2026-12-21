@@ -1,0 +1,143 @@
+//! ES256K (RFC 8812) and ES256 (RFC 7518, section 3.4): an account's key signs, and any server can check it.
+
+use crate::TokenError;
+use crate::claims::{has_type, is_text, is_text_or_nothing, milliseconds, names_algorithm};
+use crate::parts::{header, object, split, to_sign, with_signature};
+use curve::{PublicKey, SecretKey};
+use hash::sha256;
+use json::Json;
+
+/// A service token whose signature nobody has looked at yet. **Until `verify` says `Ok`, everything in it is only claimed.**
+#[derive(Clone, Drop)]
+pub struct ServiceToken {
+    pub(crate) header: Json,
+    pub(crate) claims: Json,
+    /// SHA-256 of what is signed.
+    pub(crate) digest: [u8; 32],
+    pub(crate) signature: Vec<u8>,
+}
+
+/// Reads a token without checking it. The header and the claims are objects, and `alg` is a text. What the claims have to have is for
+/// `has_service_claims`, so that a caller can say first that this is a session token: those have no `iss`. `verify` asks for both.
+pub fn parse_service(token: &str) -> Result<ServiceToken, TokenError>
+    ensures {
+        elim result [
+          | Ok it ↦ specs.IsParsed token.now (specs.service_data it)
+          | Err error ↦ (error ≡ types.Malformed)
+              × ((key header claims : _) → ¬ specs.Takes (specs.es256 key) token.now header claims)
+        ]
+    }
+{
+    let parts = split(token)?;
+    let header = header(parts.header)?;
+    let claims = object(parts.claims)?;
+    if !is_text(header.get("alg")) {
+        return Err(TokenError::Malformed);
+    }
+    Ok(ServiceToken { header, claims, digest: sha256(parts.signed.as_bytes()), signature: parts.signature })
+}
+
+impl ServiceToken {
+    pub fn header(&self) -> &Json
+        ensures { result.now ≡ self.now.header }
+    {
+        &self.header
+    }
+
+    pub fn claims(&self) -> &Json
+        ensures { result.now ≡ self.now.claims }
+    {
+        &self.claims
+    }
+
+    /// Whether the claims have a text `iss`, a text `aud` and a number `exp`, and as `lxm` and `nonce` a text or something like `null`.
+    /// The reference asks for the same, after it has looked at `typ`. `verify` refuses a token without them as `Malformed`.
+    pub fn has_service_claims(&self) -> bool
+        ensures { result ≡ specs.has_service_claims (specs.service_data self.now).claims }
+    {
+        let claims = &self.claims;
+        let has_issuer = match claims.get("iss") {
+            // A text with half of a surrogate pair is no DID either, and `issuer` couldn't return it.
+            Some(Json::Text(_)) => true,
+            _ => false,
+        };
+        let has_expiry = match claims.get("exp") {
+            Some(Json::Number(_)) => true,
+            _ => false,
+        };
+        has_issuer
+            && has_expiry
+            && is_text(claims.get("aud"))
+            && is_text_or_nothing(claims.get("lxm"))
+            && is_text_or_nothing(claims.get("nonce"))
+    }
+
+    /// Whose key to look for: `iss`, a DID that may have a `#service` behind it. It may still be any text, and is empty if there is none.
+    pub fn issuer(&self) -> &str
+        ensures {
+            (issuer : List ℕ) → specs.issuer_in (specs.service_data self.now).claims ≡ Some issuer → result.now ≡ issuer
+        }
+    {
+        match self.claims.get("iss") {
+            Some(Json::Text(issuer)) => issuer.as_str(),
+            _ => "",
+        }
+    }
+
+    /// `exp` in milliseconds, as `milliseconds` has it. The token has expired once the clock is past it. It is 0 if there is none.
+    pub fn expires(&self) -> u64 {
+        match self.claims.get("exp") {
+            Some(expiry) => milliseconds(expiry).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// The header's `typ`, if it says that this is an OAuth access token, a refresh token or a DPoP proof. `verify` refuses those as
+    /// `Malformed`. The reference has an error of its own for this, and looks before it looks at the claims.
+    pub fn other_type(&self) -> Option<&str>
+        ensures { (result ≡ None) ↔ (specs.has_other_type (specs.service_data self.now).header ≡ false) }
+    {
+        if !has_type(&self.header, "at+jwt") && !has_type(&self.header, "refresh+jwt") && !has_type(&self.header, "dpop+jwt") {
+            return None;
+        }
+        match self.header.get("typ") {
+            Some(Json::Text(name)) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether this key signed the token, with the key's own algorithm.
+    pub fn verify(&self, key: &PublicKey) -> Result<(), TokenError>
+        ensures { (result ≡ Ok tt) ↔ specs.Passes key.now (specs.service_data self.now) }
+    {
+        if self.other_type().is_some() || !self.has_service_claims() {
+            return Err(TokenError::Malformed);
+        }
+        if !names_algorithm(&self.header, key.curve().jwt_algorithm()) {
+            return Err(TokenError::WrongAlgorithm);
+        }
+        if !key.verify_malleable(&self.digest, self.signature.as_slice()) {
+            return Err(TokenError::BadSignature);
+        }
+        Ok(())
+    }
+}
+
+/// The header is `{"typ":"JWT","alg":..}`, with the key's algorithm.
+///
+/// Like `SecretKey::sign`, this isn't total: nobody can prove that the search for a nonce ends.
+#[partial]
+pub fn sign_service(key: &SecretKey, claims: &Json) -> String
+    ensures {
+        specs.is_sound (specs.json_data claims.now) ≡ true
+        → specs.IsMade key.now (specs.written (specs.json_data claims.now)) result
+    }
+    panics_only_if { ⊥ }
+{
+    let mut members = Vec::new();
+    members.push((String::from("typ"), Json::Text(String::from("JWT"))));
+    members.push((String::from("alg"), Json::Text(String::from(key.curve().jwt_algorithm()))));
+    let signed = to_sign(&Json::Object(members), claims);
+    let signature = key.sign(&sha256(signed.as_bytes()));
+    with_signature(signed, &signature)
+}

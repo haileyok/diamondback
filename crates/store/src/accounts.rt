@@ -1,0 +1,563 @@
+//! Which accounts there are, and whom each DID leads to. What else an account has is up to index.rt. The contracts say it in the words of
+//! specs/Replay.antt, where it is proved that a start gives what the history gives.
+
+#![dialect(Rattle)]
+
+ghost { from Rattle.store.specs.Accounts use AreSteps, Below, Keeps, Knows, code };
+ghost { from Rattle.store.specs.Lemmas.Allowing use Allow };
+ghost { from Rattle.store.specs.Log use is_some };
+ghost { use Rattle.store.specs.Replay as model };
+ghost { from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp };
+ghost { from Rattle.std.specs.Collections.BTree use Ascends, has };
+ghost { from Rattle.std.specs.Collections.KeyRanges use not_below };
+ghost { from Rattle.store.specs.Types use Answers, Fits, Makes, StepsTo, about, as_step, feed_after, indexed, is_event, kept_at, option_map, reserved_in, seen_in, started, taken_in, there_in, unknown_in, wishes };
+
+use crate::batch::Part;
+use crate::types::{Batch, SubmitError};
+use std::collections::btree_map::{Iter, Range};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Drop)]
+pub struct Named<T> {
+    pub did: String,
+    pub kept: T,
+}
+
+#[derive(Drop)]
+pub struct Accounts<T> {
+    /// Also 0, the server itself, which has no DID.
+    all: BTreeMap<u32, Named<T>>,
+    dids: BTreeMap<String, u32>,
+    /// Numbers that somebody has asked for and not used yet.
+    reserved: BTreeSet<u32>,
+    /// No account ever had this number or a higher one.
+    next: u32,
+    // So it is with any of the library's maps, but the contract of a look-up doesn't say so.
+    ghost sorted: { Ascends nat_cmp all × Ascends (list_cmp nat_cmp) dids × Ascends nat_cmp reserved },
+}
+
+/// Whom a part of a batch is about, once `step` has done to the accounts what the part says.
+#[derive(Drop)]
+pub enum Whom<'a, T> {
+    /// It's an event, and those are up to the feed.
+    Told,
+    Made,
+    /// For what the part changes in it.
+    Found(&'a mut T),
+    Gone(T),
+    /// No account has the number.
+    Nobody,
+}
+
+/// The accounts of a checkpoint, while they come in. `log` ends that, so none can come once the log is read.
+#[derive(Drop)]
+pub struct Images<T> {
+    accounts: Accounts<T>,
+    replay: Replay,
+}
+
+/// The accounts while a start does again what the log says. A DID leads to nobody yet and no number can be given, so neither can be asked for before `finish`.
+#[derive(Drop)]
+pub struct Start<T> {
+    accounts: Accounts<T>,
+    replay: Replay,
+}
+
+/// What a start knows about a batch that it reads from the log.
+#[derive(Drop)]
+struct Replay {
+    /// How far an account from the checkpoint is ahead of the replay.
+    seen: BTreeMap<u32, u64>,
+    /// The checkpoint has all events and deletions up to here.
+    end: u64,
+    /// Accounts that the log speaks of and nobody has made. They were deleted while the checkpoint was written, so that is still to come.
+    unknown: BTreeSet<u32>,
+    ghost sorted: { Ascends nat_cmp seen × Ascends nat_cmp unknown },
+}
+
+impl Replay {
+    /// `end`: that of the checkpoint, or 0 if there is none.
+    #[total]
+    fn new(end: u64) -> Replay
+        ensures { (result.end ≡ end) × ((number : ℕ) → (seen_in result number ≡ None) × (unknown_in result number ≡ false)) }
+    {
+        Replay { seen: BTreeMap::new(), end, unknown: BTreeSet::new() }
+    }
+
+    /// The checkpoint has all that was done to this account up to `end`.
+    #[total]
+    fn has_seen(&mut self, number: u32, end: u64)
+        ensures {
+            (self.new.end ≡ self.old.end) × (self.new.unknown ≡ self.old.unknown)
+            × (seen_in self.new ≡ model.put (seen_in self.old) number (Some end))
+        }
+    {
+        self.seen.insert(number, end);
+    }
+
+    /// One that the log speaks of and nobody has made. If there is one after the last batch, something is missing.
+    #[total]
+    fn unknown(&self) -> Option<u32>
+        ensures { result ≡ None → (number : ℕ) → unknown_in self.now number ≡ false }
+    {
+        self.unknown.first().copied()
+    }
+}
+
+// In the contracts, `feed` is the model's index with the events and the deletions, which are in events.rt. The accounts in it don't count.
+impl<T: Drop> Accounts<T> {
+    #[total]
+    pub fn new(server: T) -> Accounts<T>
+        ensures empty { indexed result (model.empty server) ≡ model.empty server }
+        ensures keeps { Keeps (reserved_in result) (indexed result (model.empty server)) }
+    {
+        let mut all = BTreeMap::new();
+        all.insert(0, Named { did: String::new(), kept: server });
+        Accounts { all, dids: BTreeMap::new(), reserved: BTreeSet::new(), next: 1 }
+    }
+
+    #[total]
+    pub fn next(&self) -> u32
+        ensures { result ≡ self.now.next }
+    {
+        self.next
+    }
+
+    /// A checkpoint says that no account ever had `next` or a higher number.
+    #[total]
+    fn skip_to(&mut self, next: u32)
+        ensures skips { (feed : model.Index T) → indexed self.new feed ≡ record (indexed self.old feed) { next_account = max self.old.next next } }
+        ensures reserved { (number : ℕ) → reserved_in self.new number ≡ reserved_in self.old number }
+    {
+        self.next = self.next.max(next);
+    }
+
+    /// A number for an account that will be made. `None`: there are no more.
+    #[total]
+    pub fn reserve(&mut self) -> Option<u32>
+        ensures gives {
+            elim result [
+              | Some number ↦
+                  (number ≡ self.old.next) × (reserved_in self.new number ≡ true)
+                  × ((feed : model.Index T) → indexed self.new feed ≡ record (indexed self.old feed) { next_account = self.old.next + 1 })
+                  × ((feed : model.Index T) → Keeps (reserved_in self.old) (indexed self.old feed) → Keeps (reserved_in self.new) (indexed self.new feed))
+              | None ↦ self.new ≡ self.old
+            ]
+        }
+        ensures same { self.new.all ≡ self.old.all }
+    {
+        let number = self.next;
+        self.next = number.checked_add(1)?;
+        self.reserved.insert(number);
+        Some(number)
+    }
+
+    #[total]
+    pub fn number(&self, did: &str) -> Option<u32>
+        ensures { (feed : model.Index T) → result ≡ (indexed self.now feed).dids (code did.now) }
+    {
+        self.dids.get(did).copied()
+    }
+
+    #[total]
+    pub fn has(&self, number: u32) -> bool
+        ensures { (feed : model.Index T) → result ≡ is_some ((indexed self.now feed).accounts number) }
+    {
+        self.all.contains_key(&number)
+    }
+
+    #[total]
+    pub fn get(&self, number: u32) -> Option<&T>
+        ensures {
+            (feed : model.Index T)
+            → option_map (λ it. it.now) result ≡ option_map (λ it. it.kept) ((indexed self.now feed).accounts number)
+        }
+    {
+        Some(&self.all.get(&number)?.kept)
+    }
+
+    /// For a change to one account that no batch asks for. What a batch changes is up to `step`.
+    #[total]
+    pub fn get_mut(&mut self, number: u32) -> Option<&mut T>
+        ensures leads {
+            elim result [
+              | Some it ↦ (kept_at self.old number ≡ Some it.old) × (kept_at self.new ≡ model.put (kept_at self.old) number (Some it.new))
+              | None ↦ (kept_at self.old number ≡ None) × (self.new ≡ self.old)
+            ]
+        }
+        ensures gives {
+            elim result [
+              | Some it ↦
+                  (start end : ℕ) (act : T → T) (feed : model.Index T)
+                  → act it.old ≡ it.new
+                  → (option_map (λ it. it.kept) ((indexed self.old feed).accounts number) ≡ Some it.old)
+                    × (indexed self.new feed
+                      ≡ model.apply it.old (record { start = start; end = end; part = model.changed number act }) (indexed self.old feed))
+              | None ↦ ((feed : model.Index T) → (indexed self.old feed).accounts number ≡ None) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        Some(&mut self.all.get_mut(&number)?.kept)
+    }
+
+    /// All of them, in the order of their numbers.
+    #[total]
+    pub fn iter(&self) -> Iter<'_, u32, Named<T>> {
+        self.all.iter()
+    }
+
+    /// Those with this number or a higher one.
+    #[total]
+    pub fn from(&self, number: u32) -> Range<'_, u32, Named<T>>
+        ensures { result ≡ not_below (nat_cmp number) self.now.all }
+    {
+        self.all.range(number..)
+    }
+
+    // ---- What the parts of a batch do
+
+    /// Does to the accounts what `part` says, and tells whom it is about. Nothing else makes an account or deletes one. `new`: what the account has
+    /// that the part makes, if it does.
+    #[total]
+    pub fn step(&mut self, part: &Part, new: T) -> Whom<'_, T>
+        // Whatever the caller makes of the account that it is given, that is the part's change to it. `at` is where the batch starts.
+        ensures steps {
+            (act : types.batch-Part → T → T) (at end : ℕ) (feed : model.Index T)
+            → Fits part.now
+            → Makes (act part.now) result
+            → indexed self.new (feed_after at part.now feed) ≡ model.apply new (as_step act at end part.now) (indexed self.old feed)
+        }
+        ensures answers { (feed : model.Index T) → Answers part.now (option_map (λ it. it.kept) ((indexed self.old feed).accounts (about part.now))) result }
+        ensures leads { StepsTo part.now new (kept_at self.old) (kept_at self.new) result }
+    {
+        let account = match part {
+            Part::Account { number, did } => {
+                self.make(*number, did.clone(), new);
+                return Whom::Made;
+            }
+            Part::Event { .. } => return Whom::Told,
+            Part::Deletion { account } => {
+                return match self.delete(*account) {
+                    Some(gone) => Whom::Gone(gone),
+                    None => Whom::Nobody,
+                };
+            }
+            Part::Commit { account, .. } | Part::Row { owner: account, .. } => *account,
+            Part::Files(files) => files.account,
+        };
+        match self.get_mut(account) {
+            Some(it) => Whom::Found(it),
+            None => Whom::Nobody,
+        }
+    }
+
+    /// `reserve` never gives the last number that there is, so it isn't one that a batch uses.
+    #[total]
+    fn make(&mut self, number: u32, did: String, kept: T)
+        ensures makes {
+            (start end : ℕ) (feed : model.Index T)
+            → number + 1 < 2 ^ 32
+            → indexed self.new feed
+              ≡ model.apply kept (record { start = start; end = end; part = model.made number (code did) }) (indexed self.old feed)
+        }
+        ensures keeps {
+            (feed : model.Index T)
+            → number + 1 < 2 ^ 32
+            → Keeps (reserved_in self.old) (indexed self.old feed)
+            → Keeps (reserved_in self.new) (indexed self.new feed)
+        }
+        ensures leads { kept_at self.new ≡ model.put (kept_at self.old) number (Some kept) }
+    {
+        self.reserved.remove(&number);
+        self.next = self.next.max(number.saturating_add(1));
+        self.dids.insert(did.clone(), number);
+        self.all.insert(number, Named { did, kept });
+    }
+
+    /// Gives what the account had. Its DID leads to nobody any more. The feed has to hide its events, also if there is no such account.
+    #[total]
+    fn delete(&mut self, number: u32) -> Option<T>
+        ensures deletes {
+            (start end : ℕ) (kept : T) (feed : model.Index T)
+            → indexed self.new (record feed { deletions = model.put feed.deletions number (Some start) })
+              ≡ model.apply kept (record { start = start; end = end; part = model.deleted number }) (indexed self.old feed)
+        }
+        ensures gives { (feed : model.Index T) → result ≡ option_map (λ it. it.kept) ((indexed self.old feed).accounts number) }
+        ensures reserved { self.new.reserved ≡ self.old.reserved }
+        ensures leads { kept_at self.new ≡ model.put (kept_at self.old) number None }
+    {
+        let gone = self.all.remove(&number)?;
+        self.dids.remove(gone.did.as_str());
+        Some(gone.kept)
+    }
+
+    /// Whether the batch can use the accounts, the numbers and the DIDs as it does. What it expects of the state, and its commits, are up to index.rt.
+    /// The contract says that it lets nothing through that would make two accounts of one DID, or give a number twice. It may refuse more.
+    #[total]
+    pub fn check(&self, batch: &Batch) -> Result<(), SubmitError>
+        ensures accepts {
+            result ≡ Ok tt
+            → (kept : T) (feed : model.Index T) (at start end : ℕ) (steps : List (model.Step T))
+            → at ≤ end
+            → Keeps (reserved_in self.now) (indexed self.now feed)
+            → AreSteps start end (wishes batch.now None) steps
+            → model.Accepted kept at steps (indexed self.now feed)
+        }
+        ensures allows { result ≡ Ok tt → Allow (wishes batch.now None) (reserved_in self.now) (there_in self.now) (taken_in self.now) }
+    {
+        self.check_numbers(batch)?;
+        let mut new = BTreeSet::new();
+        let mut dids = BTreeSet::new();
+        'made: for (number, did) in &batch.accounts {
+            let is_free = !self.dids.contains_key(did.as_str()) && self.reserved.contains(number);
+            if !is_free || !new.insert(*number) || !dids.insert(did.as_str()) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        'commits: for commit in &batch.commits {
+            if !self.is_there(commit.account, &new) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        'rows: for (owner, _, _) in &batch.meta {
+            if !self.is_there(*owner, &new) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        'events: for event in &batch.events {
+            if !self.is_there(event.account, &new) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        let mut gone = BTreeSet::new();
+        'deletions: for number in &batch.deletions {
+            // `check_numbers` has refused 0 already, but its contract doesn't say so.
+            if *number == 0 || !self.is_there(*number, &new) || !gone.insert(*number) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether there is such an account now or among the `new` ones.
+    #[total]
+    fn is_there(&self, number: u32, new: &BTreeSet<u32>) -> bool
+        ensures { result ≡ (has (nat_cmp number) self.now.all || has (nat_cmp number) new.now) }
+    {
+        self.all.contains_key(&number) || new.contains(&number)
+    }
+
+    /// Whether there can be a state for which the batch's numbers are right.
+    #[total]
+    fn check_numbers(&self, batch: &Batch) -> Result<(), SubmitError> {
+        let new = batch.accounts.iter().map(|it| it.0);
+        let commits = batch.commits.iter().map(|it| it.account);
+        let deletions = batch.deletions.iter().copied();
+        let is_real = |number: u32| number != 0 && number < self.next;
+        if !new.chain(commits.clone()).chain(deletions).all(is_real) {
+            return Err(SubmitError::Malformed);
+        }
+        let rows = batch.meta.iter().map(|it| it.0);
+        let expected = batch.expect.iter().map(|it| it.0);
+        let events = batch.events.iter().map(|it| it.account);
+        if !rows.clone().chain(expected).chain(events).all(|number| number < self.next) {
+            return Err(SubmitError::Malformed);
+        }
+        let mut deleted = BTreeSet::new();
+        'deletions: for number in &batch.deletions {
+            deleted.insert(*number);
+        }
+        if commits.chain(rows).any(|number| deleted.contains(&number)) {
+            return Err(SubmitError::Malformed);
+        }
+        Ok(())
+    }
+
+    // ---- A start
+
+    /// Takes an account from a checkpoint. Until `finish`, the DIDs lead to nobody.
+    #[total]
+    fn restore(&mut self, number: u32, did: String, kept: T)
+        ensures leads { kept_at self.new ≡ model.put (kept_at self.old) number (Some kept) }
+        ensures restores {
+            (feed : model.Index T)
+            → number + 1 < 2 ^ 32
+            → indexed self.new feed
+              ≡ record (indexed self.old feed) {
+                accounts = model.put (indexed self.old feed).accounts number (Some (record { did = code did; kept = kept }));
+                next_account = max self.old.next (number + 1);
+              }
+        }
+    {
+        self.next = self.next.max(number.saturating_add(1));
+        self.all.insert(number, Named { did, kept });
+    }
+
+    /// Whether a part from the log is news to what the checkpoint had. `end` is that of its batch.
+    #[total]
+    fn is_due(&self, part: &Part, end: u64, replay: &mut Replay) -> bool
+        ensures due {
+            (act : types.batch-Part → T → T) (start : ℕ) (checkpoint : model.Checkpoint T)
+            → Knows checkpoint (seen_in replay.old) replay.old.end
+            → result ≡ model.is_due checkpoint (as_step act start end part.now)
+        }
+        ensures unknown {
+            (act : types.batch-Part → T → T) (start : ℕ) (checkpoint : model.Checkpoint T) (feed : model.Index T)
+            → Knows checkpoint (seen_in replay.old) replay.old.end
+            → unknown_in replay.new
+              ≡ model.unknown_after checkpoint (as_step act start end part.now)
+                (record { index = indexed self.now feed; unknown = unknown_in replay.old })
+        }
+        ensures same { (replay.new.seen ≡ replay.old.seen) × (replay.new.end ≡ replay.old.end) }
+    {
+        let account = match part {
+            Part::Account { number, .. } => *number,
+            Part::Event { .. } => return end > replay.end,
+            Part::Deletion { account } => {
+                replay.unknown.remove(account);
+                *account
+            }
+            Part::Commit { account, .. } | Part::Row { owner: account, .. } => *account,
+            Part::Files(files) => files.account,
+        };
+        if replay.seen.get(&account).is_some_and(|seen| end <= *seen) {
+            return false;
+        }
+        if !self.has(account) && !matches!(part, Part::Account { .. } | Part::Deletion { .. }) {
+            replay.unknown.insert(account);
+        }
+        true
+    }
+
+    /// After the last part from the log. Until then nothing that accounts share holds: a replay goes over images of different times, so an account that
+    /// is made and deleted in it can come after one with the same DID that is already there.
+    #[total]
+    fn finish(&mut self)
+        ensures finishes {
+            (feed : model.Index T) → Below (indexed self.old feed) → indexed self.new feed ≡ model.finish (indexed self.old feed)
+        }
+        ensures reserved { self.new.reserved ≡ self.old.reserved }
+        ensures same { self.new.all ≡ self.old.all }
+    {
+        let mut dids = BTreeMap::new();
+        'accounts: for (number, account) in self.all.iter() {
+            if *number != 0 {
+                dids.insert(account.did.clone(), *number);
+            }
+        }
+        self.dids = dids;
+    }
+}
+
+// ---- How a start goes: images, then the log, then the accounts as they are
+
+impl<T: Drop> Images<T> {
+    /// `end`: that of the checkpoint, and `next`: no account had that number or a higher one by then. Both are 0 if there is no checkpoint.
+    #[total]
+    pub fn new(server: T, end: u64, next: u32) -> Images<T>
+        ensures begins {
+            started result.accounts result.replay (model.empty server)
+            ≡ record { index = record (model.empty server) { next_account = max 1 next }; unknown = λ _. false }
+        }
+        ensures knows { (result.replay.end ≡ end) × ((number : ℕ) → seen_in result.replay number ≡ None) }
+    {
+        let mut accounts = Accounts::new(server);
+        accounts.skip_to(next);
+        Images { accounts, replay: Replay::new(end) }
+    }
+
+    /// `seen`: the end of the last batch that the image has.
+    #[total]
+    pub fn restore(&mut self, number: u32, did: String, seen: u64, kept: T)
+        ensures restores {
+            (feed : model.Index T)
+            → number + 1 < 2 ^ 32
+            → started self.new.accounts self.new.replay feed
+              ≡ record (started self.old.accounts self.old.replay feed) {
+                index = record (indexed self.old.accounts feed) {
+                  accounts = model.put (indexed self.old.accounts feed).accounts number (Some (record { did = code did; kept = kept }));
+                  next_account = max self.old.accounts.next (number + 1);
+                };
+              }
+        }
+        ensures knows {
+            (self.new.replay.end ≡ self.old.replay.end)
+            × (seen_in self.new.replay ≡ model.put (seen_in self.old.replay) number (Some seen))
+        }
+        ensures leads { kept_at self.new.accounts ≡ model.put (kept_at self.old.accounts) number (Some kept) }
+    {
+        self.replay.has_seen(number, seen);
+        self.accounts.restore(number, did, kept);
+    }
+
+    #[total]
+    pub fn log(self) -> Start<T>
+        ensures { (result.accounts ≡ self.accounts) × (result.replay ≡ self.replay) }
+    {
+        Start { accounts: self.accounts, replay: self.replay }
+    }
+}
+
+impl<T: Drop> Start<T> {
+    /// `Accounts::step`, if the checkpoint doesn't have the part already. `end` is that of its batch.
+    #[total]
+    pub fn step(&mut self, part: &Part, end: u64, new: T) -> Option<Whom<'_, T>>
+        ensures steps {
+            (act : types.batch-Part → T → T) (at : ℕ) (checkpoint : model.Checkpoint T) (feed : model.Index T)
+            → let step = as_step act at end part.now in
+              Fits part.now
+            → Knows checkpoint (seen_in self.old.replay) self.old.replay.end
+            → elim result [ | Some whom ↦ Makes (act part.now) whom | None ↦ ⊤ ]
+            → started self.new.accounts self.new.replay (cond (model.is_due checkpoint step) (feed_after at part.now feed) feed)
+              ≡ model.replay_one (model.apply new) checkpoint step (started self.old.accounts self.old.replay feed)
+        }
+        ensures answers {
+            (act : types.batch-Part → T → T) (at : ℕ) (checkpoint : model.Checkpoint T) (feed : model.Index T)
+            → Knows checkpoint (seen_in self.old.replay) self.old.replay.end
+            → elim result [
+                | Some it ↦
+                    (model.is_due checkpoint (as_step act at end part.now) ≡ true)
+                    × Answers part.now (option_map (λ it. it.kept) ((indexed self.old.accounts feed).accounts (about part.now))) it
+                | None ↦ model.is_due checkpoint (as_step act at end part.now) ≡ false
+              ]
+        }
+        // An image has nothing yet of a batch that is done again to its account.
+        ensures newer {
+            is_event part.now ≡ false
+            → elim result [ | Some _ ↦ (seen : ℕ) → seen_in self.old.replay (about part.now) ≡ Some seen → seen < end | None ↦ ⊤ ]
+        }
+        ensures knows { (self.new.replay.end ≡ self.old.replay.end) × (self.new.replay.seen ≡ self.old.replay.seen) }
+        ensures leads {
+            elim result [
+              | Some it ↦ StepsTo part.now new (kept_at self.old.accounts) (kept_at self.new.accounts) it
+              | None ↦ kept_at self.new.accounts ≡ kept_at self.old.accounts
+            ]
+        }
+    {
+        if !self.accounts.is_due(part, end, &mut self.replay) {
+            return None;
+        }
+        Some(self.accounts.step(part, new))
+    }
+
+    /// After the last part from the log. The error is an account that the log speaks of and that nobody has made.
+    #[total]
+    pub fn finish(self) -> Result<Accounts<T>, u32>
+        ensures finishes {
+            elim result [
+              | Ok it ↦
+                  ((number : ℕ) → unknown_in self.replay number ≡ false)
+                  × ((feed : model.Index T) → Below (indexed self.accounts feed) → indexed it feed ≡ model.finish (indexed self.accounts feed))
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures same { elim result [ | Ok it ↦ it.all ≡ self.accounts.all | Err _ ↦ ⊤ ] }
+    {
+        if let Some(account) = self.replay.unknown() {
+            return Err(account);
+        }
+        let mut accounts = self.accounts;
+        accounts.finish();
+        Ok(accounts)
+    }
+}

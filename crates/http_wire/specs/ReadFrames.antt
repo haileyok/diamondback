@@ -1,0 +1,171 @@
+-- WEBSOCKET FRAMES, WRITTEN AND READ. `read_frame` is a reader for the frames of both sides, written down from RFC 6455 alone (5.2, 5.3, 5.5)
+-- without a look at src/frames.rt. The claims say that the program and this reader understand each other:
+--
+-- 1. `OurFramesAreRead`: a frame that the program writes is read back as the frame that was meant, and what follows it is left alone.
+-- 2. `ClientsFramesAreTaken`: a frame that a client sends as the RFC says is never refused, however few of its bytes came so far, and it is
+--    taken for what it is as soon as its head is there.
+-- 3. `RefusedOrReadAsTheRFCSays`: whatever bytes came, what the program takes for the head of a frame, the RFC's reader does too. And where
+--    the program refuses, the RFC's reader never finds a masked frame, whatever comes later. An unmasked one a server has to refuse (5.1).
+--
+-- `Lemmas/ReadFrames` has their proofs. Of `parse_frame` they take what its contract promises (`Says`); that it does promise this is proved
+-- in proofs/Calls.antt.
+--
+-- WHAT THIS LEAVES OPEN: that crates/http really puts a frame's payload right behind its head, gives a control frame no more than 125 bytes,
+-- shows `parse_frame` the client's bytes in their order, and goes on right behind the payload. That is tested and not proved. So is the order of
+-- frames: which may follow which, and what a Close may say.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.http_wire.specs.Bytes use number_from
+from Rattle.http_wire.specs.Frames use
+    FrameHead, HasNoFrame, IsClientFrame, Opcode, WillHaveNoFrame, binary, client_frame, close, continuation, is_control, ping, pong,
+    server_frame, text, unmask
+from Rattle.http_wire.specs.Lemmas.Frames use AreBytes
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- A reader, from left to right
+
+pub record Frame : Type 0 where
+  pub is_last : Bool
+  pub opcode : Opcode
+  -- The four bytes of the masking key, if there is one
+  pub mask : Option (List ℕ)
+  -- With the mask taken off
+  pub payload : List ℕ
+
+pub data Reading : Type 0 where
+  -- Something is still to come, or this is no frame.
+  unfinished broken : Reading
+  frame : Frame → (rest : List ℕ) → Reading
+
+-- "%x0 denotes a continuation frame", and so on. The others are reserved.
+abbrev pub opcode_of : (bits : ℕ) → Option Opcode
+opcode_of bits =
+  cond (eqb bits 0) (some continuation)
+    (cond (eqb bits 1) (some text)
+      (cond (eqb bits 2) (some binary)
+        (cond (eqb bits 8) (some close) (cond (eqb bits 9) (some ping) (cond (eqb bits 10) (some pong) none)))))
+
+-- The next `count` bytes, and those after them
+abbrev pub next : (count : ℕ) → List ℕ → (then : List ℕ → List ℕ → Reading) → Reading
+next count bytes then = cond (leb count (length bytes)) (then (take count bytes) (drop count bytes)) unfinished
+
+-- "The minimal number of bytes MUST be used to encode the length", and "the most significant bit MUST be 0".
+abbrev pub read_long : (count least most : ℕ) → List ℕ → (then : ℕ → List ℕ → Reading) → Reading
+read_long count least most bytes then =
+  next count bytes λ digits rest.
+    let size : ℕ = number_from 256 (λ byte. byte) 0 digits in cond (leb least size && ltb size most) (then size rest) broken
+
+-- "If 0-125, that is the payload length. If 126, the following 2 bytes", and "if 127, the following 8 bytes".
+abbrev pub read_length : (short : ℕ) → List ℕ → (then : ℕ → List ℕ → Reading) → Reading
+read_length short bytes then =
+  cond (ltb short 126) (then short bytes)
+    (cond (eqb short 126) (read_long 2 126 (2 ^ 16) bytes then) (read_long 8 (2 ^ 16) (2 ^ 63) bytes then))
+
+abbrev pub read_payload : (is_last : Bool) → Opcode → (mask : Option (List ℕ)) (size : ℕ) → List ℕ → Reading
+read_payload is_last opcode mask size bytes =
+  next size bytes λ payload rest.
+    frame
+      (record {
+        is_last = is_last;
+        opcode = opcode;
+        mask = mask;
+        payload = elim mask [ none ↦ payload | some key ↦ unmask key 0 payload ]
+      })
+      rest
+
+abbrev pub read_masked : (is_masked is_last : Bool) → Opcode → (size : ℕ) → List ℕ → Reading
+read_masked is_masked is_last opcode size bytes =
+  cond is_masked (next 4 bytes λ key rest. read_payload is_last opcode (some key) size rest) (read_payload is_last opcode none size bytes)
+
+-- "All control frames MUST have a payload length of 125 bytes or less and MUST NOT be fragmented."
+abbrev pub may_be : (is_last : Bool) → Opcode → (short : ℕ) → Bool
+may_be is_last opcode short = not (is_control opcode) || is_last && leb short 125
+
+abbrev pub read_frame : List ℕ → Reading
+read_frame (first ∷ second ∷ bytes) =
+  -- The bits RSV1, RSV2 and RSV3 "MUST be 0", as we agree on no extension.
+  cond (eqb (first / 16 % 8) 0)
+    (elim (opcode_of (first % 16)) [
+      none ↦ broken
+    | some opcode ↦
+        cond (may_be (leb 128 first) opcode (second % 128))
+          (read_length (second % 128) bytes (read_masked (leb 128 second) (leb 128 first) opcode))
+          broken ])
+    broken
+read_frame _ = unfinished
+
+-- ---- The claims
+
+abbrev pub OurFramesAreRead : Type 0
+OurFramesAreRead =
+  (opcode : Opcode) (payload rest : List ℕ)
+  → length payload < 2 ^ 63
+  → (is_control opcode ≡ true → length payload ≤ 125)
+  → read_frame (server_frame opcode (length payload) ++ payload ++ rest)
+    ≡ frame (record { is_last = true; opcode = opcode; mask = none; payload = payload }) rest
+
+-- What `parse_frame` answers. The names are those of `FrameStart`.
+pub data Start : Type 0 where
+  more refused : Start
+  whole : FrameHead → Start
+
+-- What it promises for these bytes
+abbrev pub Says : (bytes : List ℕ) → Start → Type 0
+Says bytes more = length bytes < 14 × HasNoFrame bytes
+Says bytes refused = WillHaveNoFrame bytes
+Says bytes (whole it) =
+  6 ≤ it.size
+  × it.size ≤ 14
+  × it.size ≤ length bytes
+  × IsClientFrame it.is_last it.opcode it.length it.mask
+  × (take it.size bytes ≡ client_frame it.is_last it.opcode it.length it.mask)
+
+-- A frame as its client writes it
+abbrev pub sent_as : (is_last : Bool) → Opcode → (mask payload : List ℕ) → List ℕ
+sent_as is_last opcode mask payload = client_frame is_last opcode (length payload) mask ++ unmask mask 0 payload
+
+abbrev pub IsTaken : (is_last : Bool) → Opcode → (mask payload bytes : List ℕ) → Start → Type 0
+IsTaken is_last opcode mask payload bytes more = length bytes < length (client_frame is_last opcode (length payload) mask)
+IsTaken is_last opcode mask payload bytes refused = ⊥
+IsTaken is_last opcode mask payload bytes (whole it) =
+  it
+  ≡ record {
+      size = length (client_frame is_last opcode (length payload) mask);
+      is_last = is_last;
+      opcode = opcode;
+      length = length payload;
+      mask = mask
+    }
+
+-- `bytes` are those that came so far.
+abbrev pub ClientsFramesAreTaken : Type 0
+ClientsFramesAreTaken =
+  (is_last : Bool) (opcode : Opcode) (mask payload rest bytes later : List ℕ) (answer : Start)
+  → IsClientFrame is_last opcode (length payload) mask
+  → sent_as is_last opcode mask payload ++ rest ≡ bytes ++ later
+  → Says bytes answer
+  → IsTaken is_last opcode mask payload bytes answer
+    × (read_frame (bytes ++ later) ≡ frame (record { is_last = is_last; opcode = opcode; mask = some mask; payload = payload }) rest)
+
+abbrev pub IsReadToo : (bytes later : List ℕ) → Start → Type 0
+IsReadToo bytes later more = (it : Frame) (rest : List ℕ) → read_frame bytes ≡ frame it rest → it.mask ≡ none
+IsReadToo bytes later refused = (it : Frame) (rest : List ℕ) → read_frame (bytes ++ later) ≡ frame it rest → it.mask ≡ none
+-- The reader comes to the same head, and then reads the payload behind it.
+IsReadToo bytes later (whole it) =
+  read_frame (bytes ++ later) ≡ read_payload it.is_last it.opcode (some it.mask) it.length (drop it.size (bytes ++ later))
+
+abbrev pub RefusedOrReadAsTheRFCSays : Type 0
+RefusedOrReadAsTheRFCSays =
+  (bytes later : List ℕ) (answer : Start) → AreBytes (bytes ++ later) → Says bytes answer → IsReadToo bytes later answer
+
+-- A payload that comes in pieces: each is unmasked by itself, from its place on. And who puts a mask on twice has taken it off.
+abbrev pub PiecesAreUnmasked : Type 0
+PiecesAreUnmasked =
+  (mask : List ℕ) (offset : ℕ) (one two : List ℕ)
+  → (unmask mask offset (one ++ two) ≡ unmask mask offset one ++ unmask mask (offset + length one) two)
+    × (unmask mask offset (unmask mask offset one) ≡ one)

@@ -1,0 +1,1294 @@
+# The server
+
+What a client can see is in docs/SURFACE.md. This is how it is made.
+
+## A handler is a function
+
+```rust
+pub type Handler = fn(&mut Turn) -> Result<Done, Stop>;
+```
+
+A `Turn` has the request (credentials, checked parameters, checked body), a way to open Views, and the *facts* gathered so far. `Done` is an answer, and at most
+one `Batch` to submit before it goes out. `Stop` is what `?` passes on:
+
+- `Fault`: the answer is this error.
+- `Cold`: something is only on disk, and this run may not wait.
+- `Need(..)`: something slow has to be done first: a scrypt hash, a request to another server, or an upload written to its file.
+- `Part(..)`: all of it is more than one batch can hold. This batch goes first, and has to leave a state that can stay, as the rest may never come. Only importRepo does that.
+- `Behind(..)`: it has to wait until others are done, such as the store with what it has to write. It runs again after this time, and at the end of the lane's queue.
+- `Looked(..)`: an import has looked at so much of its file as may go at once. The next stride is paid for first, and comes when the others who wait for the lane had their turn. What it knows by then stays with the request, so that isn't done again.
+- `Late(..)`: the answer is this error, but a tree was made before that was clear, so it costs the points that the write would have cost ("What an account writes", under "Blobs").
+
+After `Cold`, `Need`, `Part`, `Behind` and `Looked` the handler is **run again from the start**. So it is written straight down, as if everything were at hand, and has no callbacks. Most requests run
+once: a warm createRecord or getRecord needs nothing. A test supplies the needs from a table and never opens a socket.
+
+Rules that make this safe:
+
+1. **No effects before the submit**, with two exceptions. A new account's genesis operation goes to the PLC directory first, since the account can't exist without its DID ("PLC operations" says how that is
+   taken back). A mail goes out before its code is written, and once for each job: a code that nobody got is of no use, and a mail whose code isn't there asks for the next.
+   A second one goes out only if the first one's code can't count any more: if it was used meanwhile, or if it was for a new password and somebody has set one ("Codes in mails").
+2. **A fact is a value that was computed or fetched, never a decision.** It is found again by the whole question that it answers: a hash by password and salt, an
+   answer from another server by method, URL and body. So it can't serve another question. Authorization, account status and whether a handle is free are worked out
+   again in every run, from that run's View.
+3. **Random values are facts too**, by name: a new account's keys, the salt, a session's ID. Otherwise a second run would build another operation than the one that was sent.
+4. **Reruns are bounded.** At most 8 needs, 8 conflicts (40 on a lane's thread, but for imports, as several of those work for one account and only one of them can win at a time) and one cold rerun for each need. Over that the client gets 503 `NotEnoughResources` "Not Enough Resources". The log has a line for the needs, which would be our mistake, and the number of the conflicts, which clients can cause (refusals.rs).
+   A job for which the store has no room yet runs again after a pause, for 5 s ("A write waits for the log's next file").
+   Nothing that a client sends decides how many needs there are, and the most that any M1 handler has is 5 (createAccount).
+5. **A request goes on if its client leaves.** The driver owns the run, not the connection, so a write that was submitted is finished and a hold is let go in every case.
+
+### Writing one
+
+```rust
+/// com.atproto.sync.getLatestCommit
+pub fn get_latest_commit(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = text_param(turn.params, "did").unwrap_or("");          // the lexicon said that it is there, and a DID
+    let found = account::available(turn, did)?;                      // Cold, or the Fault that the reference gives
+    let Some(head) = found.view.head() else {
+        return Err(Fault::named("RepoNotFound", &format!("Could not find root for DID: {}", did)).into());
+    };
+    let answer = Obj::new().text("cid", &head.commit.to_text()).text("rev", head.rev.to_text().as_str());
+    Ok(Done::read(answer.response()))
+}
+```
+
+| For | Use |
+|---|---|
+| Parameters and body | `text_param`, `number_param`, `flag_param` on `turn.params`; `text_of`, `flag_of` on `turn.input`. Both passed `check_params` and `check_input`, so formats, limits and defaults are done. An uploaded body is `turn.bytes`, of the type `turn.mime` |
+| Who asks | `turn.who`, checked by `route.auth` before the handler: `did()`, `owns(did)` |
+| An account | `account::find` in any state; `find_active`; `usable(turn, name, is_active)` for the one that a write is for; `available` for repositories that anybody may read. `Found` has `number`, `did`, `account` (the `a/` row) and `view` |
+| Rows, records, blocks | `found.view.meta(..)?`, `.scan_meta(..)?`, `.record(..)?`, `.list(..)?`, `.block(..)?`: `?` passes on Cold. `turn.root` is owner 0's View. All keys and values of rows are in rows.rt |
+| Another View | Don't, unless it is another account's: everything from one `Found` is one state |
+| Random values, and TIDs | `turn.draw(name, count)`, `turn.draw_tid(name)`, `turn.draw_tids(name, count)`: the same in every run. The next rev is `turn.server.next_rev(head.rev)?`, and needn't be |
+| Time | `turn.now` in ms, `clock::iso`, `clock::datetime` |
+| Slow things | `turn.hash`, `turn.check_password`, `turn.fetch(Question)?`, `turn.keep(..)`, `did::resolve`, `did::owner_of` |
+| Opening a file | when `turn.reads` is `Cached`, `return Err(Stop::Cold)`: then it runs again on the disk lane |
+| An error | `Fault::invalid(message)` (400 InvalidRequest), `Fault::named(name, message)` (400), `Fault::unauthorized`, `Fault::denied`, `Fault::internal(cause)`: the cause is logged, and the client gets a 500 that says nothing. `.into()` makes a `Stop` |
+| An answer | `Obj::new().text(..).maybe(..).number(..).put(..).response()`, in the reference's order of members. `raw_response` for JSON that is made already. `Done::read(response)` |
+| A write | `turn::batch()`, push into its fields, `Done::write(response, batch)`. Put every row that a decision rests on into `expect` with its View's `version()`; a commit's own `prev` guards the repository. A Conflict runs the handler again |
+| A name that must be ours alone meanwhile | `turn.hold(rows::handle_key(..))`: `false` means that somebody else is at it |
+| A blob whose `f/` row a batch removes, or leaves without a file for a takedown | `done.unneeded.push((account, cid))`: its file goes once the batch is durable |
+| A batch that ends a password: the account's (`epoch`), an app password or a grant of an app | `done.ended = Some(account)`: once it is durable, what that one has uploaded goes if no record names it |
+
+Handlers don't look at `head` (but for proxy.rt, which passes it on), don't wait, don't start threads, and don't set headers that answer.rt sets (CORS, ETag, Vary, `Cache-Control: private`, rate limits). Nothing in one may panic on what a client sent: a panic ends
+the process, since Rattle has no unwinding. So no `unwrap` on input, and no index or slice that input decides.
+
+Others are asked last. A token, a handle or a DID in a request names the host that we would ask, and anybody can send one. So a handler first looks at all that it can see for itself, and asks only for a request that
+could still succeed. createAccount gets `Who::Unproven` for that, whose `did()` is nobody, and calls `auth::prove` when the rest is right.
+
+But for that rule the order of the checks is the reference's, since it decides which of several mistakes a client hears of, and so are the messages. docs/SURFACE.md has them with their places; where it disagrees with the reference's code, the code is
+right and SURFACE.md has to be corrected.
+
+Tests are in tools/surface/tests, which drives jobs without sockets: `World::new()`, `world.ask(&Ask::post(nsid, body).bearer(token))`, and what other servers say in `world.net`. `tools/surface/check.sh` runs them.
+
+### The driver (drive.rt)
+
+```
+event loop:  head -> admit: route, method, size of the body, and an app's proof if its body is still to come (OAUTH.md, "Before the body")
+             body -> run with Reads::Cached
+                       Done, no batch   -> answer; to a POST and under com.atproto.sync once all that it can have seen is durable
+                       Done, batch      -> its points (pay.rs) -> submit -> (sync thread) durable -> answer
+                       Conflict         -> run again; the View is new
+                       Fault            -> as Done without a batch
+                       Cold             -> disk lane: run with Reads::Wait. A body that is packed or over 16 KB always comes here
+                       Need a hash      -> scrypt lane: compute, run with Reads::Wait
+                       Need a request   -> http::Client; its callback on the loop runs again with Reads::Cached
+                       Need what somebody else is finding out -> wait; once that one has it, disk lane: run again with Reads::Wait (crowds.rt)
+                       Need a file      -> disk lane: write and sync the upload, run again
+                       Part             -> submit -> run again, when its turn comes. The answer waits for the last batch
+                       Pass             -> http::Client, with the body as it comes; its callback on the loop answers, with that body as it comes,
+                                           or reads it and runs again, if the account has written what isn't in it
+```
+
+**A body that nobody wants** is refused as soon as its head is here, and http reads what still comes of it and throws it away, as many clients look for the answer only when they have sent all. If its head says that it has no more than 256 KiB, and
+the client didn't ask with `Expect` whether to send it, the connection goes on after that. For all others it ends: once 5 s pass without a byte, and 30 s after the answer at the latest, or later if an app was refused that announced no more than we would have taken (`Admit::Refuse`; OAUTH.md says how long).
+
+A conflict means that somebody else's batch came in between, and that one was in memory a moment ago, so the next run on the loop almost always wins. createSession has a floor of 350 ms: the driver
+holds back the answer of a method with a floor, on a timer thread, without holding any other.
+
+A read sees a batch from `submit` on, before it is on disk, so a handler that writes nothing can rest on one that a crash takes back: a deleteRecord that finds the record gone, a putRecord that finds
+it there already, an error that says that a name is taken. So the driver, and not the handler, holds every answer to a POST until all that was submitted before the job's last look is durable
+(`Store::now`), and every answer under com.atproto.sync.*, as a relay must not see a signed commit that then never was. If nothing is under way they go out at once. **The other GETs don't wait: getRecord, listRecords, describeRepo, getSession and
+so on can show a write that isn't durable yet, and that is gone after a crash.** Its writer hasn't been told then that it happened.
+
+**A request that waits has its text, and nothing parsed.** A thousand may wait for the disk, and http counts what came over the network, until the answer is out. A parsed body can take a hundred times that: 48 MB for a createRecord of 1
+MB with 262,144 numbers. So `Job::run` lets go of it at the end of each run, whatever comes next, and the next run parses the text again. For the few methods that write a record or preferences that's up to 262,144 values, and 4,096 or
+16,384 for all others (`Body` in route.rs). Only what a thread works on now is parsed, on 8 disk threads and the event loops. An import of several runs keeps more than its file: where each block is in it, or which old records still have to go. Both have bounds of their own ("An account that moves here"), and none of it is what `Job::input` had. JSON that came packed or is long needs the disk's lane in each run, also after another server's answer. If
+that is full by then the request ends as it would with any cold read there. No client that we know packs JSON. A body that came packed and isn't JSON stays unpacked, and http knows only its packed size. The disk's thread that unpacks an
+upload also writes its file, so that is 8 at a time, and in the lane `import` it is 256 MiB together. If files have to go after the answer, the job lets go of the text too (`Job::let_go`), as http has stopped counting it by then.
+
+**An event loop parses 16 KB at a time at the most** (`MOST_ON_LOOP`, input.rs). What a body costs goes by what is in it, and 1 MB can be 100 ms. With 27 of those a second, from one account at three addresses, one in twenty of others' reads took over 200 ms, and 7 now. The disk's thread that parses a longer one looks
+with `Reads::Wait` and commits in the same run, so it is parsed once, also if something is cold. A shorter one is parsed twice then. A post is about 1 KB. The row of an account's preferences, which can have 299 KB, counts like a body (prefs.rs). This is the processor time of a whole createRecord, from its first byte to the durable commit, with the dearest contents of 13 kinds:
+
+| | rustc's program | Rattle's, with checks |
+|---|---|---|
+| 16 KB | 1.0 ms | 0.8 ms |
+| 32 KB | 2.5 ms (arrays in one another) | 1.9 ms |
+| 64 KB | 4.0 ms (the same) | 3.5 ms |
+
+If `when_durable` reports a failure the process exits at once and answers nobody: memory is then ahead of the disk. So it does on `Closed`.
+
+**A write waits for the log's next file.** For a fraction of a second after a start, and now and then under heavy imports, the log's last file is full and the next one isn't there yet (`SubmitError::NotYet`). Whatever the job wanted to write, it runs again after 25 ms, and then after as long
+again as it has waited, up to half a second at a time (`Step::Later`). In between it is with the timer's thread, and takes none of an event loop or of a lane: there can be hundreds of them, and the imports have a single thread. Then it goes to the end of the lane `disk`, or `import`, whose places it doesn't need, as it has begun.
+Each time the handler runs from its start, so it sees what others have written meanwhile, and a token that has ended meanwhile is refused. After 5 s it is a 503, as it is at once if the disk doesn't take the file (`Full`). A job that has written a part waits for up to 30 s, for either of them. Only the time in a row counts: as soon as a run ends in anything else, such as a part that is written or a wait for others, the next wait has all of its own. What nobody asked for
+(the sweeps) doesn't wait, and tries again the next time.
+Before this a createRecord got that 503 in 40 of 40 starts after a kill with a file that was almost full, until 0.33 s after the server took requests at the latest, and so did 4 of 148 imports while four accounts sent 25 MB each all the time.
+
+### The lanes (lanes.rt)
+
+Work that would keep an event loop from its other clients goes to threads. Five lanes, so that a flood of sign-ins can't stop cold reads, nor the other way round, and imports and those who count what they have neither:
+
+| Lane | What | Threads | For one of them | Queue | From one client, and of one account |
+|---|---|---|---|---|---|
+| scrypt | hashing a password: about 50 ms of CPU and 16 MB each | half the cores, 1 to 4 | all | 64 | 4 |
+| disk | cold runs, bodies that are long or packed, pieces of cold exports and old events, blob files | 8: they mostly wait | 6 | 1,024 | 32 |
+| import | importRepo, all of it but a look at the file's head | 1 | 1 | 8 | 2 |
+| arrival | an importRepo's body that comes slowly or is long, into its file. A thread waits for its sender | 8 | all | none: whoever comes when all are busy gets a 503, or the place of one that is too slow ("An import in parts") | 2, and one of an account |
+| count | checkAccountStatus and listMissingBlobs, once they have taken 2,000 steps or something is cold | 2 | 1 | 64 | 4 |
+
+**A lane has as few threads as its work needs**, up to the number above: whichever thread rested last gets the next piece, another one comes only if none rests, and one that nobody has called for 10 s ends, but for the last. Work never waits while a thread rests or one more may be had. A thread
+keeps memory of its own, as Rattle's allocator has a heap for each: a page of 512 KB or 2 MB for nearly every size above 8 KB that it ever asked for, and only the thread itself, or its end, gives those back. With eight threads that took turns each of them came to have all
+of these. For the same reason a thread calls `std::alloc::release_kept` after every 1,000 pieces, and the last one also when it has rested for 10 s. Under rustc that does nothing (tools/strip.py).
+
+**In each lane those who have work take turns.** An account is one of them, whatever its sessions and their addresses are, and so is an address where nobody is signed in. So whoever has much there waits for themselves, and somebody with one piece waits for one of each of the others at the most, and hardly at all
+while a thread is left that the busiest can't have. With one queue for all, one account that sent 45 packed writes of 1 MB a second from five addresses kept others' small packed writes waiting for 1.4 s in the median. Now that's 8 ms, 41 for one in twenty, and the 503s are all the sender's own.
+
+**If there is no room left, whoever has most makes some.** A newcomer gets the place of the newest work that waits of whoever has the most, if those then still have as many places as the newcomer. That work ends with the 503 that the newcomer would have had. So nobody gets more by asking more often, and what a thread is at is never taken away.
+This holds for each of the three bounds: that for everybody, that of an address (between those who are signed in there), and that of an account (between the addresses that its sessions have, so a stolen session at another address can't have all of its 32 places at the disk).
+
+**Among those who want a password hashed there are three ranks** (`Rank`), as there can always be more strangers than places. Whoever sends passwords from more addresses than there are places would otherwise keep everybody out:
+
+| | Who | Places that nobody else gets | Of eight turns, if all three wait |
+|---|---|---|---|
+| known | Whoever is in all likelihood no stranger (below). All with the same name share: an account, or an invite code | 24 of the 64 | 4 |
+| usual | everybody else, by address | 24 | 3 |
+| last | an address that sent five wrong passwords within an hour, whosever they were meant to be | none | 1 |
+
+If there is no room, a higher rank takes a place of a lower one that has more than is kept for it. A lower rank gets back what is kept for it in the same way, before anybody of its own has to go. Then whoever has most in the same rank makes room, as above. A known one who finds no room there still gets what a stranger would. So whoever has an account isn't kept out by strangers, however many addresses they have, and a newcomer isn't
+as long as the strangers' addresses have been there before. Of the honest sign-ins beside strangers who send the next one as soon as the last is refused, so many went through (`tools/surface/signs.py`, 4 threads, each address with 4 or 8 at a time, 20 s, rustc's program):
+
+| Strangers | one queue | by address | with ranks: from a new network | with ranks: from one where they have been | how long, with ranks |
+|---|---|---|---|---|---|
+| 24 addresses with 4 | 7 of 27 | 27 of 27 | 28 of 28 | 28 of 28 | 0.4 s in the median, 0.4 at the most |
+| 60 with 8 | 2 of 28 | 21 of 21 | 24 of 24 | 24 of 24 | 0.4 s and 1.1 |
+| 100 with 4 | 6 of 26 | 3 of 26 | 24 of 24 | 24 of 24 | 0.5 s and 0.8 |
+| 200 with 4 | | | 23 of 24 | 25 of 25 | 0.5 s and 1.1 |
+| 480 at a time, each from an address of its own | | 1 of 27 | 8 of 24 | 24 of 24 | 0.5 s and 0.9 |
+
+With Rattle's program all known ones came through too, 179 of 179, and of the new ones 16 of 22 beside 200 addresses and 2 of 28 beside those that never come back. For such a flood there is nothing that tells a newcomer from it.
+
+**Whom we know** (`Turn::trusted`) has to be clear before anything is hashed:
+
+- **Whoever signs in from a network where this account's password was right before**, within 30 days (networks.rt). A network is 256 addresses of IPv4, as many people's addresses change, or 64 bits of IPv6. Each account has eight at the most, in the row `j/`, and the one that was used longest ago makes room. The row has a MAC of the network and the DID, so whoever has the
+  data can't read from it where somebody lives. It's written with the first sign-in of a day from there. A session that is refreshed there renews it. It brings in no other network, as it may be stolen. An app password brings in none and renews none, neither when somebody signs in with it nor with its sessions, as programs run anywhere, and it needs no place in this lane.
+- **Whoever chooses a new password with a right code from a mail**, and then whoever signs in from there: the new password's row `j/` begins with that network. All that there were before count no more, and nor do they after any other change of the password, since the row names the password that it is for. So the way back into an account needs no luck, from the
+  mail (which has places of its own among the requests to other servers) to the first session.
+- **Whoever signs up with an invite code that is still good.** All who have the same code share. Without one a sign-up is a stranger's.
+- Whoever deletes an account, from such a network. And whoever has a session, or the operator's password: what they do is hashed as theirs.
+
+Making an app password and signing in with one takes no hash and no place here at all ("App passwords").
+
+**Who learns what from it.** The answers are the same, and so is the time that they take, as the rank only counts when others wait. While there is a flood, a stranger in the same 256 addresses as the owner could learn that somebody has signed in to this account from there within 30 days, as they get a place that others don't. From anywhere else each name is like
+one that nobody has. Whoever has the right password hears that anyway.
+
+**Five wrong ones and then last** hurts nobody who is alone: many people can share an address, so nobody is refused for what others send from there, and whom we know stays so. It counts all names together, which the limits of createSession don't (30 in 5 minutes and 300 a day for each name and address, as in the reference). A right password takes nothing back, or whoever has an account could begin anew each time. App passwords don't count, and nor does what was refused without a look. It holds without rate limits too (`DIAMONDBACK_RATE_LIMITS`), as it only says who goes first.
+
+Somebody can do this to an address on purpose, one that a school or a phone company's customers share (exactly that one with IPv4, and 48 bits of IPv6, which can be 65,536 phones). For an hour after that, and only while the lane is full, somebody new at that address finds no place. Whoever has signed in from there before does, and so does whoever
+signs up with an invite code, resets a password by mail, or signs in with an app password. Without this rank it would take more, and still work: an address has four places in all, so whoever holds these there keeps out a new person at the same address, also without a flood. Then the right answer is the mail for a new password: its code makes that
+network a known one.
+
+**Whoever has waited for 10 s has given up**, so that hash isn't made and the answer is a 503. With four threads nobody waits so long: 64 hashes are 0.8 s. With one thread that has only half a core they are some 6 s. Whether a client is still there can't be told: http sees no difference between one that is gone and one that only has nothing more to send.
+
+**What there is no answer to: somebody with many accounts here** has as many shares among the known ones. Beside 540 strangers, honest sign-ins from their known network came through 18 times of 24 when the same people had 40 accounts and kept one sign-in going for each, and 2 times of 24 with 60 accounts. A new password by mail
+has no better place then. Sessions that there are go on, and so do app passwords. Where codes are required this takes as many codes. **On an open server it takes 60 sign-ups, so whoever runs one can:**
+
+- require codes (`DIAMONDBACK_INVITE_REQUIRED=true`), which stops more of them, but not those that are there;
+- take such accounts down (com.atproto.admin.updateSubjectStatus). From then on they are strangers here, and count by address (`networks::is_known`). The log says that there was no place for so many passwords, but not for whose;
+- have the proxy in front limit createSession for each address, or stop who sends it from very many.
+
+An IPv6 address counts by its first 48 bits here, as whoever has a network has all of its 65,536 parts of 64 bits. The places that one client may have go by 64 bits, as everywhere.
+
+"One client" is an IPv4 address, or the first 64 bits of an IPv6 address, as whoever has one has all of those, so one of them can't fill a lane. Who it is, http says and nobody else (`Head::client`, and from there `Turn::client`): the peer, or whom the header names that
+`DIAMONDBACK_CLIENT_HEADER` is set to. If the proxy names nobody the answer is a 400 before anything else is looked at (`Pds::client_of`), as all visitors would share the proxy's own limits. Only `/xrpc/_health` is answered then too, since who asks
+that on this machine goes past the proxy. Nothing in this crate reads such a header, or the peer's address. Full, for all or for this client: 503
+`NotEnoughResources` "Not Enough Resources" with `Retry-After: 1`. So 64 hashes take 64 x 50 ms / threads, and on one core that is 3 s. That's the longest wait of whoever is as likely to get a turn as others. Rate limits are counted before a request may queue.
+
+**Requests to other servers** take no thread, but they have places too, of four kinds. For all of them it is the driver and shares.rt that say whose a place is, and no method, so none can forget it:
+
+| | In all | From one address | Of one account |
+|---|---|---|---|
+| what we ask because of a request with a session, or with the operator's password | 192 | 16 | 8, whatever its sessions and their addresses are. The operator is one more account |
+| the same without a session, such as at a sign-up | 160 | 16 | |
+| mails | 64 | 8 | each purpose has a hold and a pause (mail.rt), so there are a few at once at the most |
+| what is passed on ("The way through to other servers") | 512, and 128 for strangers | 64, and 16 for a stranger's | 32 |
+
+- Whoever has a session can turn the account on again and again, from any number of addresses, and each time we ask the PLC directory. When there were 256 places for everybody, and only the address counted, one account could take them all: 900 connections that turned one on and
+  off had 41 of 132 sign-ups and new handles of others refused. With these places none of 258 was. The ninth is a 503 now, and that is all that the others notice of it. The account's owner may get that too, until a new password ends the session: that takes a mail and no other place.
+- Strangers can make us ask servers of theirs, which take three seconds each time. So they have places of their own, and take none from those who have an account.
+- But for mails nobody gets more than an eighth of what is free. So the last few go to whoever has none yet.
+- When mails had the same places as all others, 900 connections that turned one account on and off kept its owner from a mail for a new password in 3 tries of 6, with a 503.
+
+An export or a firehose replay has at most one piece queued at a time, which counts as its address's, and waits for its turn again for the next, so many long streams share the lane evenly. A stream that has started is never refused;
+at most 256 may be open, and 16 for one client, and the next getRepo gets the 503. The firehose's consumers have slots of their own, 1,024 and 16 (hose.rt).
+
+With one core the hashes also compete with the loop for CPU time. The kernel shares it fairly between threads, so the loop keeps at least 1 / (1 + scrypt threads) of the core; there is one scrypt thread then.
+
+Whatever answers 503 since there wasn't enough of something counts that in `Refusals` with its reason, a full store too, and so does the 400 for a client without a name. The log gets the first at once, and then at most a line a minute with how many there were
+since the last one, by reason. The thread of the sweeper logs what is left if nobody comes after them, and `Pds::close` the last.
+
+## Rows
+
+What isn't a record is a meta row: an owner, a key and a value. A key starts with one letter and `/`; parts are divided by a zero byte where they can hold a `/`. Values are canonical DAG-CBOR
+maps, unless said otherwise, so a field can be added later and a row can be read by hand. Everything of one account is under that account and goes with it. Each kind has a letter of its own, or a second one, and none begins with another's (`no_row_has_the_key_of_another`, rows.rt, has all of them in two lists, and
+fails if somebody adds one without a word there). Two changes that each take the same key for a row of their own merge without a conflict, and what follows is bad: a sign-in could end the row of an import that way, and half of a repository would be activated.
+
+**Owner 0, the server**
+
+| Key | Value | |
+|---|---|---|
+| `h/<handle>` | account number (4 bytes, big-endian), then the DID | lower case. Also of accounts that are taken down or deactivated |
+| `e/<email>` | the same | lower case. Also the address that an account had before, while it is held. After that the row counts for nothing (`account::is_free`) |
+| `i/<code>` | uses, disabled, for, by, at | an invite code: how many uses are left |
+| `u/<code>\0<did>` | at | who used it. It stays when that account is deleted |
+| `v/<account>/<created>/<code>` | empty | this code is that account's to give to others. The operator writes any text there, so `account` is its SHA-256 in hex. `created` has 16 hex digits, so the oldest comes first. Codes that are nobody's (`admin`) have none, and neither has a code from an older program. So getAccountInviteCodes and what getAccountInfo says of `invites` leave those out. disableInviteCodes doesn't go by these rows, but looks at every `i/` |
+| `g/<did>` | operation, sent, claimed, tries, next, said | a DID that we made, which the PLC directory may have and no account has yet, or ever will. See "PLC operations" |
+| `y/<account>` | did, handle, tries, next, refused, waited, said | a warning that is due: the account has another address without a code from the one before, which has to hear of it. See "An address that changes without a code". `account` has 8 hex digits |
+| `r/<name>` | as `h/` | which account a code for a new password is for. "Codes in mails" says what `name` is |
+| `b/<created>/<account>/<cid>` | empty | a note to look at this upload 6 hours after it came. `created` has 16 hex digits, so they are in that order |
+| `d/s/<sha256>`, `d/k/<sha256>` | curve (1 byte), secret (32 bytes) | a signing key and a KEM key that were reserved before there is an account. The hash is of the DID that it is for, or else of the key itself |
+| `d/` | count | how many notes there are. Whoever adds one expects this row to be as they read it |
+| `d/t/<created>/<s or k>/<sha256>` | empty | a note for each, in the order in which they came. The oldest goes when there are 10,000. A key that was used leaves its note until then |
+
+**Owner = an account**
+
+| Key | Value | |
+|---|---|---|
+| `a/` | handle, email, created, confirmed, deactivated, deleteAfter, takedown, noInvites, invite, epoch, factor, readdressed, before, undo, and one of due, runs, stands | the account. Times are milliseconds since 1970. `invite` is the code that it came with. It is missing if an older program has made the account, or has written the row since: then getAccountInfo has no `invitedBy`, but `uses` in getInviteCodes still has it. A takedown, its end and a new password add 1 to `epoch`, which ends all sessions. `factor`: signing in with the password takes a code from a mail too. The rest is there if the address changed without a code: when, the one from before, what its code is made from, and how far the 72 hours are |
+| `p/` | `salthex:hashhex` as text | the password |
+| `k/sign`, `k/kem` | curve (1 byte), secret (32 bytes) | the KEM key is only there because the genesis operation names it |
+| `s/<jti>` | expires, app, mark, next, epoch, first | a refresh token. `app` is the name of the app password that the session began with, and `mark` tells that from a later one with the same name. `next` is set when it has been used. It counts only while the account has the same `epoch`. `first` is the name of the first token of this session, for what it has asked for ("What an account writes") |
+| `m/<purpose>` | digest, created, seed, first | a code that was mailed, such as the one for `delete`: when the last mail with it went out, what it is made from, with a secret that isn't here, and when the first went out. One for each purpose |
+| `m/reset/<name>` | digest, created | a code for a new password. An account may have several |
+| `w/<name>` | hash, privileged, created | an app password. `hash` is `hmac-sha256:hex`, or in a row that an older program has made a slow hash as in `p/`, with which nobody can sign in. There are 100 at most, and sign-in reads them all |
+| `q/<mark>` | empty | a session here began with the app password that has this `mark`, and nobody has revoked it. Its access tokens say the mark, and count only while this row is there |
+| `n/` | a JSON array | what it has set for app.bsky, in that order (prefs.rt). It is JSON as clients sent it, since a number in it may be one that CBOR of ours can't have. No row: nothing |
+| `f/<cid>` | mime, size, temporary, by, created, takedown, gone | a blob. The bytes are in the file `blobs/<account>/<cid>`, unless the row says `gone`: then there is only its takedown. `by`: which password it came with, as long as no record names it. It is the account's `epoch`, and for a program also the key of its row `q/<mark>` or `o/g/<id>` (`staged::password`). `created` is 0 if it was taken down without a file |
+| `c/` | commit, began, epoch, at | an import that writes in parts has begun and isn't at its end: the CID of the commit in its file, when, the account's `epoch` then, and the commit that its last part made. As long as this is there nobody can activate the account, unless its password has changed since, or its repository's commit is another one |
+| `j/` | password, seen | from where somebody has signed in with the password, so that they go before strangers ("The lanes"). `seen` has for each network 64 bits of a MAC of it and the day, counted from 1970, the last one last. `password` is 64 bits of the SHA-256 of the row `p/`: with another one all of this counts for nothing. |
+| `b/` | by, count, bytes, all | `by`: for each password how many of its uploads no record names yet, and what they take. Those that count for none are at an empty name. `all` is what all blobs of the account take. `count` and `bytes` are the sums of `by`, which only older programs read. Whoever changes one of these expects this row to be as they read it |
+| `x/<cid>\0<collection>/<rkey>` | the commit's rev (13 bytes) | this record refers to this blob. listBlobs reads these in order; `since` compares the rev |
+| `l/<collection>\0<subject>\0<rkey>` | empty | what a like, repost, follow or block points at. A subject over 128 bytes stands there as `#` and its SHA-256 in hex, since a key may have 1,024 bytes |
+| `t/<collection>/<rkey>` | the moderator's reference, as text | a record that is taken down. A commit that deletes a record always writes that there is none, so a takedown at the same time gets a Conflict |
+
+`f/`, `x/` and `l/` change in the batch of the commit that changes the record, so they can't disagree with it.
+
+**An older program.** An operator can go back to the program from before an update, with the data written since (docs/PUBLIC.md). So what an older one asks for in a row is always written, and what a newer one has added there may do no harm where nobody looks at it. The
+tests in rows.rs have the older readers and writers, word for word. This is all that has changed since the older program that they stand for:
+
+| Row | New | What that one does with it, and what this one finds afterwards |
+|---|---|---|
+| `b/` | `by` | It takes `count` and `bytes` for the account's, which they are. Its limit is 1,000 for all together, so with more than that it refuses uploads, for 6 hours at most. It leaves `by` out when it writes the row. So a row without it is another program's, and this one counts anew by the rows of all the account's blobs (`staged::count_anew`), until a batch of the account writes the row. The sweeper only looks and writes none, so it counts such an account anew every 5 minutes, for the 6 hours that uploads can wait: 0.8 to 1.4 s of its own thread for a million blobs in 5,000 accounts |
+| `f/` | `by` | It ends no uploads with their password, but only after 6 hours. A row that it writes has no `by`, so that upload counts for no password here, and stays for its 6 hours. It leaves `b/` as it is if an upload comes that waits already. Then more count for a password here than its rows say, until one of those goes: this one doesn't find it in `b/`, and counts anew |
+| `f/` | `gone` | It says that the blob is taken down, and refuses an upload of it. **If it ends the takedown, a row stays that says that the blob is here, without its file.** But `created` is still 0 there, so the next upload here takes it for a new one, and until then it counts for nothing (`Blob::is_counted`). An upload there brings the file and leaves the row as it is. If that is never named, and never uploaded here, the file stays. If the takedown came before the blob, its size there stays 0, and getBlob is a 500 until it is uploaded once more here. Somebody who names the blob without an upload has a record with a picture that nobody gets, until they upload it. It counts these rows in checkAccountStatus, and in `all` if it has to add that up |
+| `q/<mark>` | the row | It doesn't look at the mark in an access token, and leaves the row when somebody revokes an app password. So a token that this program had made before still works there for the rest of its two hours, and here too if the operator comes back within them. It can't be refreshed, and a new password ends it |
+| `c/` | the row | It doesn't know it. The repository that a part of an import has left is a whole one for it too: it exports it, and checkAccountStatus counts it. **It activates such an account, and says nothing.** It can end the import only with a file that fits into one batch, and answers a larger one with 413. Whatever it writes there makes another commit, and then the row counts for nothing here. If it has only activated the account, then activateAccount here says with a 400 that the repository isn't whole, until something is written or a file has come. `tools/rig/halves.py` does all of this with two programs |
+| `j/` | the row | It doesn't look at it, and there are no ranks: whoever wants a password hashed waits with all others. Nor does it write it, so a sign-in there brings no network in. If the password changes there the row counts for nothing here, as it names the one that it is for |
+| `w/<name>` | `hash` begins with `hmac-sha256:` | It takes such an app password for a wrong one. It lists and revokes it, and its sessions go on. One that is made there has a slow hash, so nobody signs in with it here; it is listed and revoked too, and its sessions go on ("App passwords") |
+| `o/` | the rows | No method takes an app's token there, whatever they say. It leaves them, and they go with their account if that is deleted. A new password there raises the `epoch`, which ends the grants here too. With `DIAMONDBACK_OAUTH`, which is off if nobody sets it, it writes the same rows in the same way: an app can refresh there, and goes on here (OAUTH.md). It doesn't know `signer`, so it asks an app that signs for no signature, and ends it after two weeks. If it has refreshed such a grant the row lacks that here too, and the app isn't asked again until those weeks are over. The same for `asked`: after a refresh there an app keeps what its permission sets had, and hears of no change in them |
+| `s/<jti>` | `first` | It leaves that out, so the session has a new count of its refreshes here |
+| `m/<purpose>` | `seed`, `first` | It leaves them out, so the next mail has another code |
+| `a/` | `epoch` begins with a time if the owner brought the DID | It is a number there too |
+| `a/` | `invite` | It leaves that out when it writes the row. Then getAccountInfo has no `invitedBy` here, but `uses` in getInviteCodes still has it |
+| `v/` | the rows | It writes none for the codes that it makes, so getAccountInviteCodes leaves those out here. disableInviteCodes finds them all the same |
+
+**In memory only**: DID documents (10,000, stale after an hour, dropped after a day), DIDs and handles that there was nothing for (10,000, for a minute: "What a stranger can have us ask"), rate limits, and holds.
+
+### Uniqueness, and holds
+
+`Batch.expect` names the `h/` and `e/` rows as they were read, so of two batches for one handle one gets Conflict, and on its next run finds the handle taken. That is enough for the store. It isn't for
+PLC: the loser would already have published a DID. So whoever wants a handle or an email also **holds** it in memory (holds.rt), from before the first read until the answer: a second request for it gets "Handle already
+taken" at once. A hold is a value in the driver's job and is let go when that is dropped, which happens on every way out: answer, fault, full lane, bound, client gone, time over. updateHandle and updateEmail take the
+same holds, as will the admin's versions. `plc/<did>` is held by whoever changes a DID that is there, `import/<did>/<epoch>` by importRepo, so that one that somebody began with an older password is in nobody's way, and `count status/<did>` and `count blobs/<did>` by checkAccountStatus and listMissingBlobs in their lane. A hold is a courtesy to PLC and never a permission: the rows decide.
+
+A sign-up with an invite code also holds one of the code's uses, so that of ten with a code's last use one goes to the directory. A name can have several holders then: as many as the row has uses left. Whoever gets one reads the
+row again (`Turn::hold_one`), since a use that was spent and let go in between is in neither number. A hold ends with the commit, with the job, or a minute after its job last ran.
+
+### App passwords
+
+One for each program that somebody lets into their account (apps.rt). It has 80 random bits that the server draws, and nobody can choose one.
+
+- **Its row has an HMAC-SHA-256 of it and of the account's DID, and no slow hash.** The key comes from the session secret (`HMAC(session_secret, "app passwords")`). So a program that signs in needs no thread that hashes, and no flood of wrong passwords keeps it out. Nor does making one.
+  And a wrong password costs one slow hash and not two: before, each was hashed once more to see whether it is an app password.
+  - **What a thief can do with the rows.** Without the secret, which is in a volume of its own, nobody can try a single password. Whoever has both can sign a session for anybody here and needs none. And if the secret changes, no app password is good any more. So a slow hash would protect nothing that isn't lost or safe already.
+  - NIST has no word for passwords that a server draws and that work more than once. The nearest are its passwords (SP 800-63B-4, 3.1.1.2), and for those it wants a slow hash with a salt, and beside it what is done here, a hash with a key that is kept elsewhere. The slow one is for what people choose, since that can be guessed. These have 80 random bits: 2^79 tries on average, or 870 years
+    with a thousand graphics cards that do 2.2 x 10^10 SHA-256 a second each. The passwords of one account have the same DID in them, so one try counts for all: any one of a hundred takes some 9 years. For another account it counts for nothing. All of that begins only with the secret.
+  - The rows have more that is worth stealing than these passwords. The account's signing key is there as it is (`k/sign`), and whoever has it can speak for the account to other servers. What the rows alone don't give is a way to write here.
+  - **Another session secret ends all app passwords**, as it ends all sessions and the codes in mails, and people have to make them anew. There is one secret, and no older one for a time of change. So it changes only if somebody may have it. A copy of the data that starts without the secret from before is the same (docs/PUBLIC.md has how to copy it).
+  - Older programs of this server had a slow hash with one salt for each account. With a row that one of them has made, also on a way back, nobody can sign in here, and whoever has a program that signs in each time has to make a new one. If those still counted, a wrong password would need two hashes for them, and the time would tell which name has one.
+    Sessions that began with them go on, and they are listed and revoked as all others. The list has nothing where it could say so (its lexicon has a name, a time and whether it is privileged, and the name is what a client sends to revoke it).
+  - An older program takes a new one for a wrong password. It lists and revokes it, and its sessions go on there (`what_an_older_program_makes_of_one`, apps.rs).
+- **What its session may do is in the token's scope**, `com.atproto.appPass` or `com.atproto.appPassPrivileged`. `Auth::Owner` in route.rt takes neither. What else such a password must not reach: "The way through to other servers", and prefs.rt.
+- **It confirms no address.** Ten wrong codes end the right one, and five requests use up the owner's mails for an hour, so any program with an app password could else keep the owner from it for as long as it likes.
+- **One that is revoked takes its sessions along** though their rows stay: refreshSession looks for the row of the app password each time, and compares its `mark`, a digest of the hash. Without that, a new one with the old name would give the old sessions back.
+  The rows go when they run out, a few with each new session (`tidy`). Its access tokens end at once too: the next section.
+- **An access token from before doesn't make one.** No method takes such a token (the next section), but here it would matter most: what a thief makes of it would last.
+- **createAppPassword writes the account's row again**, as it is. So of two that make the 100th one has to look again. And so has a reset that is about to end them all.
+- **A new password by mail ends them all.** Whoever got at an account makes one first, and it would else outlive all that the owner can do about it. The mail with the code says how many there are, so
+  somebody who only forgot their password can still leave it. That is the number when the code was made. One that is made while the mail is on its way isn't in it, but it goes as well. A mail for each would be worse: whoever has a session could
+  cause one after the other until the request fails, and the owner would never get a code. No mail goes out after the reset. If there is one some day, it should say so too.
+
+### Access tokens from before
+
+A new password by mail, a takedown and its end add 1 to the account's `epoch`, and that ends all sessions. An access token is good for two hours, and it may be the one that somebody stole. So it carries the epoch, unless that
+is 0, and **no method takes a token with another one** (`auth::access`, which every token of a session goes through).
+
+- At first only the methods for the owner looked at it. With a token from before, a thief could still write records, change the handle, remove the owner's new app passwords, and get tokens for chat and for other servers, which work for an hour themselves. One
+  rule for all methods closes these and whatever comes later, and there is no list to keep.
+- It costs a look at the account's row for each request with a session. Most methods look at that row anyway.
+- **A request that is under way when the sessions end writes nothing any more.** `auth::access` notes when it saw the row (`Turn::session`), and each batch of that run expects the row to be the same since (`Job::submit`). If it isn't, the handler starts again, and
+  the token is refused. So it holds for every method that writes, whatever it expects itself, and also for the moment between the look at the token and the method's own look at the account. What only reads needs none of this: an answer that was right when the
+  sessions ended could have come a moment before. Nor does a request that goes on to another server. Its token lives for a minute.
+- **A service token for this very server** (`aud`) is such a token too. getServiceAuth makes it for up to an hour, so that a service can upload a blob for somebody, for instance. It has the epoch as an access token does (`service::sign`), that of the session that asks and not what the account has a moment later, and all that is said here holds for it:
+  `auth::proven` compares it if the token was signed with the key that only we have for the account. Without that, whoever had the session of the moderation service, if that has its account here, could take accounts down for an hour after its new password. What
+  another server signed says no epoch and needs none, as those sessions aren't ours to end; nor does what the moderation service signs with its own key (`#atproto_labeler`). Tokens for other servers don't say an epoch either: it's nobody's business there. If an app
+  asked for the token (OAuth), it names what that app was allowed (`grant`), and ends with that.
+- **Who revokes an app password ends its access tokens, and no others.** The epoch can't do that, as it ends all sessions. So the access tokens of such a session say
+  which one it was, in a claim `app`, and `auth::has_app` looks for that row as `has_session` looks at the epoch. Service tokens for this server say it as well, and here too a request that is under way writes nothing any more (`Turn::grant`). The
+  claim has the `mark` and not the name, which may have 1,000 bytes and is another one's later. That is 33 letters more in each token of an app, and one more look at the store for each of its requests, of 1.3 us.
+  - The row is written with the first session (`apps::mark`), in a batch that expects the app password's own row, and whoever removes that one removes both, whether or not they saw the mark's. So of a sign-in and a revocation at the same time, either the
+    sign-in begins anew and is refused, or its token ends with the rest. Only the first session writes it: a write is a change, and whatever the app has under way would begin again.
+  - If the app password's row can't be read any more, nobody knows its mark. Then all marks go, and the account's other apps refresh once.
+  - **At the update** the access tokens of all app passwords are refused once, since they don't say it, and the app gets a new one with refreshSession by itself. A service token for this server from before says nothing either. It can't be told from one that the
+    owner's own session got, so it's good until it runs out, within the hour.
+- **Refresh tokens** don't say an epoch. The session's row does, and refreshSession compares that one with the account's, in a batch that expects both rows. So no session from before gets a token of the new epoch. It answers 400 `ExpiredToken`, or 401
+  `AccountTakedown` during a takedown. deleteSession takes any refresh token, as in the reference, and says 200: an app that signs out has to hear that it's done. All that goes is that session's own row.
+- A token without an epoch counts as one of epoch 0, and is refused as soon as the account has another. No clock is compared: the time in a token has whole seconds. Older programs never wrote an epoch into a token. So after an update from one of those the
+  access tokens of an account that had a takedown or its end earlier are refused though their session goes on, until the app refreshes, which it does by itself at this answer. Nobody has to sign in again, since the sessions' rows have always had the epoch.
+- **An account whose owner brought the DID begins with the time, in milliseconds, and not with 0.** This server may have had one for that DID an hour ago: somebody moved away and came back. The tokens of that one name the same DID, and with 0 they would be
+  good again. An earlier account began with a time before that, or with 0, and no sessions are ended a thousand times in a second. To go on from what the last one had would do too, but then the server would have to remember everybody who ever left. So would
+  the account's number in the token, but that would end every token there is once, at the update. A DID that we make is new, so its account begins with 0, and its tokens look like the reference's.
+- The answer is what refreshSession says to such a session, 400 `ExpiredToken`. So an app refreshes, hears the same, and asks for the password. It comes before the scope is looked at: "Bad token scope" tells an app nothing about its session, and one that had signed
+  in during a takedown would hear only that at most methods once it had ended, for up to two hours.
+- An app's token (OAuth) has no epoch in it. Its grant has (`o/g/`), and is read at each request, so all of this holds for it as well, with the same comparison (`Account::still_has`). It is refused at every method at once, with 401 `invalid_token`, by which the libraries know that it's over.
+  `Job::submit` expects the grant's row to be the same too (`Turn::grant`), so an app whose access somebody ends writes nothing more either, though the account's sessions go on.
+- **What an app does with its own keys ends nothing by itself.** A key that it took out of its list (`jwks`) refreshes nothing as soon as we have the new list, after 10 minutes at most. So a stolen one is worth no more than the access tokens that it got, which last an hour. But the grants stay. We hear of a removed key by a refresh that is signed with
+  it, and that comes from the thief, or from an app whose list is empty or wrong by mistake: one slip in its setup would sign out all of its people on this server. An app that wants the grants gone revokes them, or refreshes them with another of its keys (OAUTH.md, "Clients that sign").
+- While the account is taken down it is 401 `AccountTakedown`. **Whoever wants to appeal or to leave then signs in with `allowTakendown`**, and that session can do both: createReport and `tools.ozone.inbox.*`, and requestPlcOperationSignature, signPlcOperation
+  and a token for createAccount elsewhere. A session from before can't, as nobody knows whose hands that one is in.
+
+### Codes in mails
+
+A code (mail.rt) has the reference's form, ten characters of base32: 50 bits. It works once, for 15 minutes after the last mail with it, and for an hour after the first at most.
+
+- **What is stored** is a MAC of the purpose, the account's address and the code, with the session secret as its key, and nowhere the code. So whoever gets a copy of the data has no key to an account. A plain hash wouldn't do: 2^50 are
+  few enough to try. The secret is in the environment and not among the data. If it changes, codes that are on their way stop working, as sessions do.
+- **It counts only for the address that it was sent to.** Otherwise somebody with a session could ask for a code at an address of theirs, give the account another address while that mail is on its way, and confirm this one with
+  the code from the first. For the same reason the code itself is made from random bytes *and* the address: a run that finds another address mails another code.
+- **While a code works, the next mail for the same purpose has the same one**, so nobody ends a code by asking for another. If each request replaced it, whoever has a stolen session could see to it that the owner's is never good for
+  longer than two minutes. The row has the random bytes that it was made from (`seed`). They are no key either: the rest is the session secret.
+  - **How long it lives**: each mail begins its 15 minutes anew, for an hour after the first mail with it at most (`LIFE`). So a request in the last 15 of these gets a new code, or its mail would say 15 minutes and be wrong. That ends the one from before.
+    So somebody with a session can end the owner's code in this way once in 45 minutes, if they know when, and the next one is good for as long again. The other way is ten wrong guesses. A new password ends both.
+  - **A new mail doesn't make wrong guesses forgotten.** They count by the code, for an hour from the first look at it (`Limits::may_learn`), and it can't live longer than that. So there are ten at each code, whatever anybody asks for.
+  - There is a new one after it was used, after ten wrong guesses, after 15 minutes without a mail, and for another address. A mail that is on its way while its code is used, or while the operator sets the same address anew, is followed by one with a new code, since the batch expects the row too.
+- **It is used once.** The batch that uses it expects its row as it was read, so of many requests with one code one gets through, and the others find none when they run again.
+- **Ten wrong guesses end it** (`Limits::may_learn`, in memory). The count and the answer are under one lock, so a thousand guesses at once get ten answers too. After that the right code is "expired" as well, and the
+  next one has ten of its own. Whoever guesses at an account's code has a session or the right password: sign_in and deleteAccount look at the password first. So no stranger can use up the guesses and keep somebody out.
+- **Codes for a new password are different**, since they come without an account and without a session. Everybody may guess, and a wrong one is wrong for all, so there is nothing to count but each client's requests (50 in 5 minutes). It
+  is enough: with 1,000 codes waiting and 10,000 guesses a second, the odds that one is hit within its 15 minutes are 1,000 x 10,000 x 900 / 2^50, or 1 in 125,000. A count for the whole server would make that smaller, but
+  then 70 addresses could keep everybody from a new password for as long as they like, which is certain and cheap.
+  Each mail has a code of its own, so no later mail makes one last longer than 15 minutes, and none comes near the hour. And since nothing counts by the code, a mail can't make anything forgotten: the next one gives a client no more guesses.
+- To find the account there is a row of owner 0, `r/<name>`. `name` is a MAC too, of the purpose and the code but not the address, which nobody knows yet at that point. The account's own row says the rest.
+- **Everybody can ask for a new password for anybody.** So a new code doesn't replace the others: the one that somebody is typing stays good. There is a pause between two, so that makes 8 at most. When one is used all of them go.
+- **A new password ends all that were mailed before it**, the owner's as well as the operator's, and also one that isn't written down yet as its mail is just on its way. That job has to run again, as the account's row has changed. For these codes the `epoch` is
+  among what the code is made from, so it finds another one and mails that. The one that is out never counts. (A takedown changes the `epoch` too, so then another mail follows as well.)
+  An older program mails nothing then and writes the first one down, which then counts under the new password. A code's row says nothing about how the code was made, and is as before. So one that was mailed right before an update, or before the way
+  back to an older program, counts as long as it would have.
+- **After a new password the address counts as confirmed.** The code came from there, so it's true. And it has to be written down: an address that isn't confirmed can be changed without a code by
+  any session, and with another address a thief could ask for another password.
+- An unknown address gets a 400, as in the reference, which tells who has an account. createAccount tells it anyway, with "Email already taken".
+- A new address removes all codes of the account, a deletion the `r/` rows with it. If the operator sets the address that the account has already, a code that is just being written down may go on working: it went to the mailbox that the operator means.
+- A code that comes with an app password isn't looked at. Such a password needs none, and whoever has one could use up the ten guesses, and so keep the owner out of an account that wants a code.
+
+**No address gets two mails for the same purpose within two minutes** (pauses.rt). Somebody with an account can give it any address, so the mails may go to people who never heard of this server, and `mail::send_code` is the only way to
+send a code.
+
+- The pause is by the address and not by the account, since an account can have another address a moment later, and an address can be passed on from one account to the next. For a new password it is by the account too: nobody needs a session
+  to ask for one, so no other limit would keep one account from going through a list of addresses. That leaves 30 mails an hour for each account, all to different people.
+- It is by the purpose as well, and a warning has its own (below), which only makes it later. With one for all purposes a stranger who keeps asking for a new password for somebody would keep that person from signing in with a code.
+- It begins before the mail goes out, in memory. A mail server may have the mail and say so too late. Then there is no code, the request is a 500, and the next one is within the pause. Only if not even the egress proxy was reached does it end
+  at once.
+- One request sends one mail. What it says is written once, in the first run (`the words of a mail`), so nothing that changes meanwhile makes another one of it, such as the account's name. Nor does a change between a run's look at the account and the one at its codes: then that run goes by the codes from before, and the next one by all that is new (`mail::known`). If the account gets another address while the mail is on its way, the job runs again and finds that address, but a job that has a pause gets none for another name, so it ends with the 429. Otherwise one request
+  with a change at each mail would do for eight.
+- A code that is used ends it, since that mail was wanted: whoever signs in on two devices one after the other doesn't wait. So does the right code of a request that comes to nothing after that, as the new address is somebody else's, for instance, or as something else changed the account at the same time: whoever has the code has read the mail.
+- Within the pause the answer is the usual one if the code in the last mail works, also if that mail came of a request that wrote nothing in the end but had the same code as the one before, or if somebody else's request is just sending one (`Known::UnderWay`). A row says of itself whether it is for the address that the account has now: one whose mail was on its way while the address changed isn't, and stays (`mail::known`). Otherwise it is a 429 that says to wait two minutes: the code was used up by wrong
+  guesses, or the last mail has one that was never written down, or it is gone with a change of the address, or nobody knows whether the mail arrived.
+- There is room for 10,000 pauses. When that is full nobody gets a mail until some have ended. To forget one instead would be the way around it. After a restart there are none, but the row of a code that still works says when its last mail went out, and for two minutes from then nobody gets another (`Known::UnderWay`).
+- It goes by the address as it is written, in small letters. `x+1@` and `x+2@` are two addresses, though most mail servers put them into one mailbox. If they were one here, somebody could give an account of theirs `x+1@`, keep asking,
+  and so keep the owner of `x@` from a new password.
+
+### An address that changes without a code
+
+An address that nobody confirmed can be changed with a session alone: it may be mistyped, and then no code would ever arrive. So whoever has a stolen token could give the account an address of theirs, and with codes
+from there take the DID, the password, or the account's end. Therefore such an account is **held** for 72 hours (`Account::readdressed`, rows.rt), and the address from before is warned (warnings.rt).
+
+| While it is held | |
+|---|---|
+| requestPlcOperationSignature, signPlcOperation, requestPasswordReset, resetPassword, requestAccountDelete, deleteAccount, and turning on the second factor | refused with a 400 that says until when (`Found::trust_mails`). The second factor too, or the owner's own password wouldn't let them in any more. requestPasswordReset says it for the address from before too, so that its owner hears why no mail comes |
+| confirming the new address, changing it again | as always. Neither ends the time. Each change without a code starts it anew |
+| the address from before the first of these changes | stays with the account. Nobody else gets it, and signing in with it works. No mail goes there but the warning |
+| updateEmail without a code | 5 times in an hour and 15 in a day for each account, held or not, since each causes a mail |
+| requestEmailUpdate | says that a code is needed, also for an address that isn't confirmed, for one that is over the limit, and if no mail can go out. Otherwise an app wouldn't ask for a code, and the owner couldn't enter the one from the warning |
+
+**The warning** goes to the address that the account had right before the change, each time. If that is the one from before the first change, the mail has a code that puts it back. It works while the account is held, once, and only in
+updateEmail, so only for somebody who is signed in to the account.
+
+**That is the point of it: the code alone must never be enough.** The old address wasn't confirmed, so it may be a stranger's because of a typo. If a code there gave them a new password, whoever corrects a typo would hand their account to that
+stranger. As it is, the stranger has the mailbox but no session, the thief has a session but not the mailbox, and only the owner has both. An "undo" link that works by itself would be the same mistake.
+
+- With the code the old address counts as confirmed, the account is free, and all other codes are gone. Then requestPasswordReset works at once, and the new password ends all sessions and app passwords, the thief's too. With another `email` the code is refused.
+- The code isn't stored. The row has a random seed (`undo`), and the code is made from that, the address and the server's secret. So it is written with the change, every mail to that address has the same one however often it goes out, and a copy of
+  the data has no code. A server that starts with another session secret no longer takes it, as with sessions and all other codes. The seed stays as long as the account is held, however often the time starts anew.
+- Wrong guesses at it aren't counted. The thief has a session, so ten of them would take the owner's way back. And the right one gives nobody but the owner anything: it puts the owner's address back.
+- When the time is over the old address is free. No job does that: whoever finds its row looks at the account that it names, and at the time. Each batch that begins the time anew writes the old address's row again, so nobody gets it at that
+  moment (`move_addresses`).
+
+**When the 72 hours begin.** A warning that never went out warns nobody. So they begin when the mail server has taken it, and until then the account is held without an end.
+
+- updateEmail sends nothing itself. It writes the row `y/<account>` in the batch that changes the address, and a thread looks at those rows every 5 seconds. So a restart loses nothing, and nobody waits for a mail server.
+- Each try is written down before the mail goes out. If it isn't known what came of it, or the store takes no more, the same mail can go out twice, but not every 5 seconds. The next tries are 1, 2, 4 and up to 240 minutes later.
+- While a warning is due, another change without a code is refused with a 429: with two of them one address might never hear of it. For the owner that is a few seconds.
+- If the mail server says that there is no such mailbox (`no-such-mailbox`), nobody will ever read it, and the 72 hours begin at that.
+- If it says no in another way for two weeks, they begin too, and the log says so. A mistyped address may never take a mail, and its account would never get a code again. Only the time counts in which it answered to this mail: not if it can't be
+  reached or takes nothing from us, not during a takedown, and not while we don't run. And it has to have taken some other mail since our start, or it isn't about the address. Otherwise a mail server that was down or wrongly set for two weeks would
+  open all accounts that are held on the day that it is back.
+- Without `DIAMONDBACK_MAIL_FROM` nobody can be warned, so the time doesn't begin until there is a sender. Otherwise a thief could change addresses on a server without mail, wait three days, and have the codes on the day that it sends some. An
+  account's address can be changed there again and again, and the first one stays with it.
+- During a takedown no warning goes out, and the 72 hours stand still: the owner couldn't sign in to do anything.
+- The mail names the account by the handle that it had at the change (`handle` in the row), as whoever did this can rename it afterwards. They can also rename it first, and then the owner reads a name that they have never heard of. So the mail says
+  that the name may have been changed, and that it came because this address was the account's, and that there is nothing to do only for those who never had an account here. "If you have no such account" would have sent the owner away.
+- The log has the DID and why a warning didn't go out, once for each reason, and never an address.
+
+**What it doesn't cover.** Whoever corrects a typo and is robbed within the same 72 hours hears of it at the right address, but the code went to the mistyped one. And who doesn't read the warning in time needs the operator.
+So does an owner who has no session and has forgotten the password: the code in the warning takes one of them, and a code for a new password doesn't go out while the account is held. A thief can begin the 72 hours again and again, so waiting doesn't help.
+All of this is about the time after an address changed. Before a mistyped one is corrected, the stranger who reads it can take the account with a new password: nothing tells us that it isn't the owner's.
+
+**What an operator can do for the owner**, with the admin's password. Nothing here says who the owner is, so that has to be settled first. The warning helps: whoever can show it, and answers from the address that it went to, reads the mailbox
+that the account had before. (The log has no address, and neither has any answer: only the row `a/` knows the one from before, as long as the account is held.) Then, in this order (tests/src/accounts/rescue.rs):
+
+1. **com.atproto.admin.updateSubjectStatus: take the account down.** That ends all sessions, no warning goes out and the 72 hours stand still. Nobody signs in while it lasts but with `allowTakendown`, and such a session can't change the address.
+   **It doesn't keep out whoever reads the mails to the account's address.** A new password by mail works during a takedown too, and with a session after that they can have an operation for the DID signed,
+   which no method here takes back. So 2 has to follow at once. If it isn't clear yet who the owner is, note the address that getAccountInfo says,
+   as nobody knows it after this, and give the account one in the meantime that only you read. An account that is held needs none of that, as no code goes out for it.
+2. **com.atproto.admin.updateAccountEmail**, with an address that only the owner reads. That isn't always the one that they had: a thief who reads that mailbox had no need to change it. It takes no code. The 72 hours are over with it, and so are
+   all codes, the code at sign-in and a warning that is due. The address from before is there for the account as long as it is held. After that somebody else may have it, and then this is a 400 "This email address is already in use, please use a
+   different email.", and it takes another one of the owner's.
+3. **com.atproto.admin.updateAccountPassword**, with a new one that nobody has seen. It ends all sessions once more, removes all app passwords and shuts out all apps that somebody has let in. The address stays as it is.
+4. **End the takedown.** Sessions, app passwords and tokens from before stay worthless, but for service tokens that are for other servers. They can't be taken back, and last an hour at most.
+5. Give the owner the password, though not by the mailbox that the thief had. They sign in with the address or the DID, as the handle may be another by now. Then they **confirm the address** at once, as a session is enough to change it until
+   then, and ask for a new password so that nobody else knows it. Last they set the handle once more, even if it looks right: the thief's last change of it may have reached the PLC directory in the moment when the sessions ended ("Changing a DID").
+
+- **The address comes before the password**, or whoever reads the mails asks for a new password in between, and theirs is the one that stays. If that has happened: 3 once more.
+- **Without the takedown no order is safe.** updateAccountEmail leaves the sessions as they are, and the address isn't confirmed after it, so whoever still has a session changes it again with the next request. And if the password comes first, it is
+  as above.
+- An owner who has the warning and the password needs only 1 and 4: that ends the thief's sessions, and then the owner signs in, puts the address back with the code, asks for a new password and sets the handle once more. If the thief knows the password too, both can sign in
+  again, so all four are safer.
+- It works as well when the 72 hours are over and the thief has made the account theirs, with a password, a confirmed address and a code at sign-in of their own.
+- **But then look at the DID too**: `<plc>/<did>/log`, and also if the thief reads the owner's mailbox. While an account is held no code for its DID goes out. In all other cases the thief could have an operation signed until 2 was done, one
+  that gives the DID keys of theirs, and no method here takes that back. Whoever has a rotation key that stands before the thief's can do it at the directory, within 72 hours of that operation.
+
+### What the operator does with an account
+
+The operator's password lets somebody do without a code, a password or a session what the owner needs one for. Each of these methods writes one batch that expects the account's row, as the owner's own do, so a kill or a change at the same moment
+leaves nothing half done (tests/src/accounts/operator.rs). None of them costs the account anything (`pay.rs`), and all of them have the right of way at somebody else's account.
+
+| | What ends or goes | What stays |
+|---|---|---|
+| **updateAccountEmail** | an account that is held isn't any more: `readdressed` is `None`, so the address from before is free, and with it goes the code from the warning. A warning that is due isn't sent (`warnings::forget`): it would name an address of which the operator has said whose it is. All codes that are out (`mail::forget_all`), and the code at sign-in | the sessions, app passwords, apps and the password. The address isn't confirmed. The same address once more does all of this too, so it is also the way to let an account go before its 72 hours are over. No mail goes out about it |
+| **updateAccountPassword** | all sessions with their access tokens and all that apps were let in for by OAuth (both have the `epoch`), all app passwords, all codes for a new password, also one in a mail that is just on its way, and what was uploaded with these and no record names: what a new password by mail ends. No network is known any more from which somebody signed in with the old one, and that of the operator isn't either | the address as it was, confirmed or not, as nobody has read a mail there. If the account is held it stays so. Codes for something else, which take a session or the new password |
+| **updateAccountHandle** | | everything. The operation at the PLC directory is as for the owner, with the same holds. The operator may give a name that is reserved, or that we would call an insult |
+| **deleteAccount** | everything that the owner's deleteAccount takes: the rows, the files, the handle's and the address's rows, codes, sessions, app passwords, what apps were let in for, a warning that is due. In any state, also of an account that is taken down | the events of the account's end. The invite codes that it could give to others, and who used them: they say who came by whom, and are the operator's to turn off |
+| **disableAccountInvites**, **enableAccountInvites**, **disableInviteCodes** | whether an account gets codes to give away, and the codes themselves, 5,000 with one request at most | accounts that came with such a code |
+
+**sendEmail** takes a text from a moderation service and mails it to the owner. Only the subject and the text are made of that. A line end in the subject would begin another header, so every control character becomes a space, and the egress proxy
+looks for them once more. The address is the account's own, so nobody can put one in. The text comes as HTML and goes out as plain text (markup.rt), with the target of each link in words: no picture tells its sender who reads the mail, and no
+link hides where it goes. An account gets 5 of them in an hour, 15 in a day, and one in two minutes, like all mails.
+
+**What isn't tested**:
+
+- A token of a real moderation service. The tests and `tools/surface/admin.py` sign one with a key of their own, whose DID document a stand-in has. The reference takes the same token.
+- An account whose DID isn't a did:plc, with the whole program. `an_account_with_a_did_of_its_owners` takes one through the operator's methods, but with stand-ins for the store and for the server that has the document.
+
+### What a stolen session must not end
+
+A new password ends all sessions, and the code for it goes to the owner's address. For whoever has a stolen session that is what to prevent, and the owner may have nothing else. So but for a change of the address, which the owner hears of, nothing
+that a session can do keeps that code from working (tests/src/accounts/stolen.rs):
+
+| What a thief can do with it | What becomes of the owner's code for a new password |
+|---|---|
+| updateEmail with the address that the account has | nothing changes, so nothing ends |
+| another address, and back again | it ends, and the next one takes the way back: the first change holds the account, and the owner is warned at the address from before (above). Going back without the code doesn't end the 72 hours |
+| ask for all other codes, again and again | it stays, as each purpose has its own rows, pauses and limits. The limit of requestPasswordReset is each client's, not the account's, so nothing that takes a session counts there |
+| ask for new passwords, which takes no session | each mail goes to the owner, and all of their codes work for 15 minutes. A request within two minutes of the last mail is a 200, and its code is in that one |
+| wrong guesses | they aren't counted for this code, only for each client. Ten do end the codes that take a session: for confirming the address, another address, and PLC operations. The owner gets the next one, or a new password, which confirms the address too |
+| turn the account off, or give it another name | nothing. The code is for the address, and it works for an account that is off |
+| change the account's row all the time while the mail goes out, or while the password is set | the batch looks again, without another hash and without another mail. After four times the account's sessions have to wait (`Job::submit`): theirs is a 503 until this request is done. See below |
+| turn the account on and off with hundreds of connections, which asks the PLC directory each time | nothing: mails have places of their own among the requests to other servers ("The lanes"). Nor does anybody else notice it: an account has eight places |
+| sign in with wrong passwords | nothing. That limit is by client and name |
+
+**The right of way.** Whoever has a session can change the account faster than a request without one can write: 900 connections did it 10,000 times a second and more, and in 12 rounds two new passwords and one mail with a code came too late nine
+times, each a 503. So a job without a session whose batch expects an account's row takes the hold `way/<account>` after four conflicts, and no session's batch for that account is looked at as long as that lasts, which is until the job has ended. Those that are
+being written at that moment are no more than there are threads, and it has eight tries more. With that, 48 rounds of 48 got both the mail and the new password at the first request, and no change that began after the answer got through. A session can't take the
+hold, or two of them could keep each other out. What it costs is a look at the holds for each write.
+
+The code for deleting the account takes the password first, so nobody with a session alone gets to guess at it.
+
+**What the owner needs after that** is what a session can use up as well: codes for the DID and for the account's end, a change of the address, app passwords in the place of those that ended, and the handle, which the thief may have changed 50 times
+that day. And writes, to delete what the thief has posted. So these limits are each password's: the name of the window has the account's `epoch` (`by_password`, pay.rt), and a new password begins all of them anew. No session from before counts there,
+as none gets that far. What takes room on the disk begins anew only once ("What an account writes", under "Blobs").
+
+- Until then a session can use up the mails of an hour or a day for all of these but the new password. What the owner has in the mailbox stays good meanwhile ("Codes in mails").
+- For uploads, imports and writes, all windows of an account together have twice as much as one. So nobody fills the disk by new passwords of their own. The others need no such end: a new password takes a code from the account's mailbox.
+- What one window refuses doesn't count in those behind it, or one second of requests would do for a day, and whoever goes on asking would use up the second half too.
+- updateEmail with `emailAuthFactor: false` and without a code mails the same code as requestEmailUpdate, so it counts there. If the second factor is off already nothing is mailed, and nothing counts.
+
+### PLC operations
+
+createAccount: check the input; hold handle and email; read `h/`, `e/`, `i/`; need the hash; draw the keys; build and sign the genesis operation (deterministic, RFC 6979); need the POST to `<plc>/<did>`; need the DID document; submit.
+
+If the PLC call fails or times out, the answer is a 500 and nothing else is sent, as in the reference. If it succeeds and the account still can't be made, the DID is of no use to anyone and is
+tombstoned. **This must never hit a DID that somebody brought**, so it doesn't depend on a condition: `plc::Published` has a private constructor. One function that makes one is `Genesis::sent`, which
+takes the directory's 200 for the genesis operation that this request built, and the other reads the row `g/` that such a `Genesis` left. Only a `Published` can be tombstoned. A request with `did` never has a `Genesis`. The job tombstones when it
+ends in anything but an account and its `Published` is there. The reference has the same rule as a flag (createAccount.ts, `canTombstone`).
+
+**The directory never forgets, so neither do we** (orphans.rt), also after a crash, or when the directory doesn't answer to the tombstone:
+
+1. The row `g/<did>` is on disk before the genesis operation goes out (`Step::Publish`), and the batch that makes the account removes it. It `expect`s the row as the job wrote it.
+2. From the genesis operation until its end a job keeps its place among the requests to other servers, so the question for the document and the tombstone aren't refused for want of one.
+3. The row goes when the directory has refused the operation, when it was never sent, and when the tombstone was taken. An answer of 5xx, or none, says nothing about whether the directory has the DID.
+4. A thread runs `orphans::sweep` at the start and every 5 minutes. A row of this process that is 10 minutes old belongs to no sign-up that could still end well. It is **claimed** first: the claim is on disk before the tombstone goes
+   out, and makes the account's batch fail. So the two can't both win.
+5. If the directory is away, the next tries are 10, 20, 40, 80, 160 and then every 240 minutes later, and at each start. The log has the first failure, each change of the answer, and the end. The directory refuses a tombstone for
+   a DID that it doesn't have or that has ended with the same 400 as any other, so after a 4xx we ask for the document: 404 and 410 are an end too.
+
+| The process dies | The next one |
+|---|---|
+| before the genesis operation went out, or after it | names the DID in the log |
+| after the claim | ends the DID, however much later |
+| after the tombstone | hears that the DID has ended, removes the row |
+
+**A copy of the data looks like a crash at the same moment**, and nothing in it can tell which it is. A row that is claimed is right in every copy: no account was ever made of it. One that isn't may be the DID of an account that was
+finished right after the copy, on the server that went on. The end of a DID can't be undone and takes somebody's identity, while a DID that is left over costs nobody anything. So each row has the name of the process that wrote it
+(`Server::process`, random), and only that process claims it. No time is safe instead, since a copy can be started a second later. To ask the server's public name whether there is an account wouldn't help either: where a copy takes
+the server's place, it would ask itself.
+
+What another process left is in one line of the log at each start, with the setting that ends it: `DIAMONDBACK_END_DIDS=did:plc:...` (with commas between several), for an operator who knows that the data are no copy. That works only for
+DIDs that have such a row, and no account here. Unless `DIAMONDBACK_PLC_WRITES=true` nobody gets a new DID here, and nothing is claimed or sent: every operation takes a `plc::Writer`, and there is none.
+
+### Changing a DID
+
+updateHandle, signPlcOperation and submitPlcOperation (directory.rt; the operations are in plc.rt). A mistake here can take somebody's identity for good, so this is what holds:
+
+- **Nothing is signed or sent without a `plc::Writer`**, and there is one only with `DIAMONDBACK_PLC_WRITES=true`. The DID is always that of the session, never one from the input.
+- **An `Update` comes only out of a `Last`**, which is what the directory says *now* that the DID's last operation is. It names that one by the CID that we compute over all of it, so an operation with a member that we don't know can't
+  be followed: "can't be read", and nothing is signed. A signature of ours is therefore good for one DID and one moment. No code path makes a tombstone for a DID that somebody brought ("PLC operations").
+- **signPlcOperation signs what the reference would**, also an operation without our rotation key: with a code from their mail, an owner may leave us. Members that the lexicon calls unknown are looked at first (`Edits::read`).
+- **submitPlcOperation refuses** what would take our rotation key, the account's signing key or KEM key, this server or the handle out of the document. Whoever wants that sends the operation to the directory without us. An operation that
+  names another account's DID can't exist, since an operation has no DID in it: it goes to the session's DID, whose last operation it has to follow and whose keys have to have signed it, and that is the directory's to check.
+- **The code** (purpose `plc`) is as in "Codes in mails": once, 15 minutes, ten wrong guesses. It is used up in the batch that the signature goes out with, so of many requests that have it one gets a signature, and one that fails at the
+  directory leaves it good. The directory is asked only after the code was right. The batch expects the account's row too, so a session that ends in that moment gets none.
+- **One change of an account's identity at a time**: the hold `plc/<did>`, from before the last operation is read until the answer. After every hold the rows are read again.
+
+**First the directory, then our rows.** The other order would have the server say a handle that the document denies, and there is nothing to take back in the directory. So:
+
+| What happens | Then |
+|---|---|
+| the directory refuses (4xx), or can't be reached | nothing has changed here. The client gets its words, or a 500 |
+| it answers with 5xx, or not in time | it is asked for the last operation once more. If that is ours, by its CID, all goes on; else the client gets the first failure |
+| our row changed in between, for whatever reason | Conflict, and the job runs again. The answers that it has already are facts, so nothing is sent twice. If the handle is somebody else's by then: "Handle already taken", while the directory names it. Only an admin's method or a restart can bring that about, as the handle is held |
+| all sessions of the account end in between, by a new password, a takedown or its end | whoever asked is refused, and the change stops there: the directory has the new handle and we the old one. The document that we knew is forgotten (`Job::once`), so describeRepo says at once that the handle isn't right. updateHandle with the handle that the account has here sends an operation that puts it back |
+| the same with submitPlcOperation | the document has changed, nothing here has, and whoever asked is refused. **The #identity event is lost**, as `Job::submit` takes no batch for a session that has ended. The account's next event of that kind makes up for it: relays fetch the document whatever the reason was. updateHandle with the handle that the account has makes one, and sends nothing |
+| the process dies before the operation is out | nothing has changed anywhere |
+| it dies after that, before our batch is durable | the directory has the new handle and we the old one. The same request again finds it there, sends nothing, and changes the row. Until then the handle isn't valid for anybody who checks both ways. Nobody here repeats it by themselves: who asked was told of no success |
+| this, with submitPlcOperation | the document has changed, and nobody was told by an event. The operation can't be sent again (the directory refuses it), but updateHandle with the handle that the account has sends nothing and makes the event |
+
+updateHandle for any other DID (did:web) asks for its document afresh, and that has to have the handle already.
+
+`tools/surface/move.py` kills the process at those places, and at twelve moments of each of two imports.
+
+### Keys that are reserved
+
+reserveSigningKey and reserveKemKey (keys.rt) need no session, as the account comes later, and each leaves a secret on the disk. So each client may have 60 of each an hour, and the server keeps 10,000, some 2 MB: the next one takes the place of
+the oldest. That is kinder than a refusal. With 84 addresses a stranger can push out all others' keys in an hour, and whoever has an IPv6 /48 has 65,536 that count as such. Then a new account gets other keys than its owner reserved, and
+activateAccount says so if the document names the old ones. getRecommendedDidCredentials has the right ones, so that costs an operation and no account.
+
+A key that was reserved for a DID goes to the account that createAccount makes for that DID, and the batch that makes the account removes it: so no two accounts have one, also if two requests come at once. createAccount for a DID wants a token that the
+DID's own key signed, so a stranger who reserves a key for somebody's DID gives them a key that nobody knows, and gets nothing. **A key that was reserved without a DID goes to nobody**, also if the document names it. A document proves nothing about a public key: anybody can write somebody else's into theirs, and would have the secret behind it sign for them.
+
+## A createRecord, from bytes to answer
+
+| Step | Where | May wait for |
+|---|---|---|
+| Head in; route, method, `Content-Length` against 1,000,000 | loop | the client |
+| Body in | loop | the client |
+| Token: HMAC, claims, scope | loop | |
+| `json::parse`, `json::check`, `check_input` | loop. All of this is on a disk thread from here on if the body has over 16 KB | the disk's lane then |
+| Rate limit (3 points for the token's DID, and more for a record over 20 KB) | loop | |
+| View of owner 0 if `repo` is a handle; View of the account: `a/`, `k/sign`, head | loop | disk, if cold |
+| Record: `$type`, lexicon and key on the JSON, then to CBOR | loop | |
+| Blobs that it names: their `f/` rows. Older likes, follows..: `l/` | loop | disk, if cold |
+| `repo::apply`: tree, commit, signature, event's CAR | loop | disk, if tree nodes are cold |
+| `weigh`: more points if all but the record takes over 50 KB | loop | |
+| `submit`: `expect` nothing, `prev` is the head that was read | loop | |
+| Durable: the group's `fdatasync` | sync thread | **the disk, always** |
+| Answer | loop | the client |
+
+So a warm write waits in one place, for a sync that it shares with everything else that came in meanwhile. A cold one waits for reads too, on a disk thread, and starts again from the View. The answer's
+bytes are made before the submit: they depend on the commit, not on the sync.
+
+A View is one state, so head, tree nodes and rows fit together; if another write to the account comes first, `prev` no longer holds and the run starts again. createRecord then draws the same record key (rule 3), and the new
+rev is later than the one it lost to: a rev is the clock's, but at least one more than the head's.
+
+## The firehose
+
+A batch's events get their positions in the batch's order, inside `submit`, and batches are ordered by `submit`. So the order that consumers see is the order in which the store changed, for all accounts, and it can't be got wrong later.
+
+| Batch | Events, in this order |
+|---|---|
+| New account | #identity, #account (active), #commit, #sync |
+| New account with a brought DID | none, until it is activated |
+| Activation | #account (active), #identity, #sync |
+| Write | #commit |
+| New handle | #identity |
+| Deactivation, takedown and its end | #account with the status |
+| Deletion | #account (deleted), in the batch that deletes: the store hides the account's earlier events |
+| Import | #sync |
+
+A consumer (hose.rt) is a `Source` with a cursor and no buffer: `events_after(cursor, room, Cached)`. Frames are the bytes in the log, shared by all consumers. If it says Cold, one piece is read on the disk lane and the consumer
+is woken; if it is at the end, `on_events` wakes it. A slow consumer costs a cursor. It is dropped with `ConsumerTooSlow` when a read says that there is a `gap`: something behind its cursor was forgotten before it was read. How many
+events it is behind doesn't matter. http ends one too whose socket is stuck, for 5 minutes or while memory is short: what waited is thrown away, and `too_slow` has the same last message for it.
+An event that can't be read ends the stream with `InternalServerError`, as long as the store still tries to read it, which is some minutes. Whoever comes back at once finds the same. Once the store has given it up (`Gap::Lost`), a consumer
+hears `#info` OutdatedCursor "Some events can't be read any more. Possibly missing events" where they were, gets what is behind them, and goes on. If the stream ended there too, everybody would come back to that place until it's forgotten, and have nothing of what all accounts wrote for a day. A consumer that knows only the name takes it for what it is,
+missing events. **What was lost isn't sent again.** A lost #commit shows at the account's next one, which doesn't fit. Nobody hears of a lost #account or #identity: the store's line in the log names the accounts, and to write new events for them would be the next step.
+`held` tells http what was read from the disk for this consumer alone, and an export (sync.rt) what it has ready or is reading, and what the store keeps for it. On the first read after a client's own cursor, a gap is `#info` OutdatedCursor instead. With no cursor it starts after `last_event()`; beyond that, FutureCursor. That is, unless it's in front of `log_start()`: then the host lost its data and began anew, and such a consumer first hears `#info` OutdatedCursor too, and gets all events from the first one on. That goes for a store without an event as well. Before `first_event_since(now - 1 day)`, first `#info` OutdatedCursor and then from there.
+The store keeps events for an hour longer than that (`Config::keep_events_ms`, which main.rt gives it). If both were 24 hours, whoever had been away for longer would begin with the very event that is forgotten next. If that happens before its next read, the stream ends with
+ConsumerTooSlow, and it has to come back and has the same luck again: 13 of 276 replays in a build with a minute for both, and none of 280 in one that forgets after 70 seconds. Now it has an hour for what it begins with. One that needs longer is still told so.
+
+### Asking relays to come
+
+A relay reads the firehose of whom it knows, and it knows whom somebody has asked it to crawl. crawlers.rt does that for the relays in `Config::crawlers`, after an event is durable and at most once in 20 minutes. `on_events` calls it on the sync thread, after
+the consumers of the firehose have been woken. There it looks at a clock, and once in 20 minutes it hands each relay's request to an event loop, which is all that anybody who writes ever waits for. The answers come to that loop, up to 30 s later, and a failure is a line in the log. Such a request takes no place from anybody and is no
+part of `Runs`, so the end of the process doesn't wait for it: http ends it with the loops, and the log says so.
+
+- Whoever is asked once and stays connected needs no second request. The next ones are for a relay that gave us up while we were away, and we don't hear of that. An event within the 20 minutes has nobody asked later, as in the reference: only the next event after them does.
+- When they were asked last is in memory alone, as in the reference. So each start asks once, with its first event. That is wanted after an update: the relays' connections ended with the process. A server that dies again and again asks as often.
+- The requests go through the egress proxy like all others, so a relay's name that leads to a private address is refused there.
+
+## Blobs
+
+uploadBlob gathers up to the limit in memory (a limit for all uploads together is http's `memory`), hashes and sniffs it, and on the disk lane writes `blobs/<account>/<cid>` under another name, syncs it, renames it and syncs the folder. Then
+it submits the `f/` row, marked temporary. A record that names it makes it permanent in its own commit. When the last `x/` row of a blob goes, the `f/` row goes with it, and the file after that batch is durable. So a
+row always has its file, whatever the moment of a crash. A file without a row can stay behind, and the next start sweeps those (`Files::sweep`): the folders of deleted accounts before the listener opens, single files afterwards on a
+thread of their own, as each takes a read of a row, some 0.1 ms if that is only on disk. It goes by the rows of the start and leaves alone every blob that was uploaded since. Later, large uploads should go to the file as they come.
+
+The same blob can be uploaded again while its last record is deleted. So an upload pins its file (files.rt) from before the file is written until the row is submitted, and the removal, which looks at the row
+once more, leaves a pinned file alone. While a file is being removed an upload of the same one can begin, but it waits on the disk lane before it writes. The lock itself is held for the maps only, as event loops take it too.
+
+**A takedown outlives the record.** If a blob is taken down when its file goes, with the last record that names it or after 6 hours without one, its row stays and says `gone` (`Blob::without_file`). So nobody uploads it again by deleting the post first
+(SURFACE.md, "Where we differ from both", also says why the file isn't kept). This is the only row without a file. It counts for nothing: not in `b/`, not when the bytes are added up, and not for the sweeps, which remove a
+file that has only such a row. Only checkAccountStatus counts it as here if a record names it: it is expected then, and nobody can bring it. The end of the takedown deletes the row, and so does the end of the account. Until then it is there for whoever names
+the blob: an upload and a record are refused, and an import that brings a record with it leaves it as it is, also when that record goes again. An import that deletes many records counts these rows with what the moderators wrote (`weigh_delete`), so that it
+splits before it is too large.
+
+**It may also come before the blob.** A takedown of a blob that the account doesn't have makes the same row. Else a moderator whose order comes a moment after the owner's deletion would read `"applied": true`, nothing would be kept, and the next upload would
+bring the picture back: with a deletion sent at the same time that was so in 78 of 150 rounds. These rows have no limit. Each takes a request by the operator or the moderation service, and is some 150 bytes. Whoever can send those could take down every account
+here, and an account's own owner can't make one. A takedown of a CID that no upload can have, as a record's, still leaves nothing.
+
+**An upload that no record names** (staged.rt) is there for 6 hours, as the lexicon says. Each password has at most 1,000 of them and 20 times the largest size, and all that an account has now have twice as much together. So a hundred accounts that only upload
+hold 20 GB, and not the disk. A password is the account's own, an app password, or what an app was allowed (its grant). An upload counts for the one that its token came from, and so does one with a service token that somebody got with a session
+here, as Bluesky's app does for videos. If two passwords upload the same blob it counts for the last one. But if one of them is the account's own it stays with that, so nobody who revokes an app password loses what came with their own (`staged::keeper`).
+
+**They end with their password.** Whoever has a stolen session or an app password can use up its 1,000 in a second. If that lasted for 6 hours the owner couldn't post a picture until then, with a new password or without that app password. So from the batch on that
+ends a password its uploads count for nobody. For that this batch needs to say nothing about them: `by` has the account's epoch, which that batch raises, and for a program also the key of the row that it deletes (`q/<mark>`, or a grant's). Whoever counts looks if
+that is still so (`has_ended`). An app's access can also end by its time, and its row stays then, so for a grant that is looked at too (`grants::has_run_out`). A takedown of the account and its end raise the epoch too, and end all sessions, so uploads go with them as well. The rows, their notes and their files go right after that, by the thread that cleans up after the request
+(`Done::ended`, `staged::clear`), a hundred with each batch, and cost nobody points. Where no request ends it, or the process ends before that, the sweeper finds them: it looks at all that wait at its start and every 5 minutes (`clear_all`). If the store takes nothing at that moment, or others of the same account come first 30 times (6 of 80 revokes beside 24 uploads at once on a slowed machine), they stay until its next round, but only on the disk. A round is cheap: with 100,000 waiting uploads in 50 accounts it took 0.7 s of that thread's time right after a kill, with cold reads.
+
+**A revoked app password gives back the room, but not the requests.** The points for writing, uploadBlob's 1,000 a day and importRepo's 20 an hour are the account's, whichever of its programs has used them up ("What an account writes"). So an owner who throws out
+an app that has used up the day may still get a 429 `RateLimitExceeded` for up to 24 hours, for a picture as for a post. They can't begin anew with a revocation: whoever holds the owner's session could make and revoke app passwords for ever, and have a whole day
+with each. **The way out at once is a new password.** It begins all of them anew, and there is as much as before for the owner, as all that the account has had together may be twice as much.
+
+An import in parts may take a blob's last record away that a later part brings again. Such a blob waits too, but it was here before, so it has no `by`, takes none of the room, and doesn't end with a password: or an import that stops halfway because there is a new one would
+lose pictures, and the next try would have to send them again. The same goes for what waited when this server didn't write down yet for whom.
+
+The owner may upload all the while that they go. Each upload changes `b/`, as each of these batches does, so a batch that takes long would never get its turn: with 16 uploads at once, 8 of 25 revokes gave up and left files for up to 6 hours. So `clear` looks once for what has
+to go, and the more often others come first the fewer go at a time. With that, 125 of 125 left nothing. The other way round, uploads at once keep each other waiting, and 8 tries were too few for 18 of 22,500 on a busy machine. They have 40 now, and none of 90,000 was a 503.
+
+What it costs, with the real program and store on a busy machine: an upload takes 0.25 ms at the median, and 0.35 to 0.5 ms if 99 app passwords have something waiting, since it looks for the row of each. A revoke answers after 1 to 3 ms, whether something is left waiting
+or not. 900 files are gone 60 ms after that, and 0.45 s if the account has 21,000 others, as it has to look at all of these. A revoke that ends nothing reads only the row `b/`.
+
+The row `b/` of the account counts them. Every batch that adds a blob, names one for the first time or deletes one expects that row, so uploads at the same time can't pass a limit together. A run looks at it before it asks for the file to be written, and an
+upload that then isn't taken after all, for that reason or another, removes its file. The driver's sweeper goes through the notes `b/<created>/..` every 5 minutes and at the start. A note only says when to look: the blob's row says whether it is still
+temporary, and from when. An account that is deleted takes its notes along. An import may bring a record between the look of an upload at what names its blob and its batch. Then the blob counts as waiting although a record names it, until the
+sweeper looks or the record goes. The other way round the only record that names it may go in that moment, and at a blob without a row it leaves no sign. So the batch of the upload expects the `x/` row that it found, or the blob would be there for good and nobody would name it.
+
+**What all blobs of an account take** has a limit if an operator sets one: `DIAMONDBACK_ACCOUNT_BLOBS`, in bytes. The setting and the error's name are ours. Without the setting there is no limit, and only that of requests holds an account back, which is 1,000 uploads or 5 GB a day (`BLOB_LIMIT` is 5 MiB). An upload that doesn't
+fit gets a 400, `AccountBlobsFull`, whose message says how much there may be and what to do. Bluesky's app shows an upload's message as it is, and it tries a 5xx again, which would be of no use here.
+
+- `all` in the row `b/` is the sum of `size` over the account's `f/` rows, waiting ones and those that records name alike. That is what the files take: a blob has one row, however many records name it and however often it is uploaded.
+  An upload adds to it, and it goes down with the row: when the last record goes that named the blob, or after 6 hours without one. A moderator's takedown changes nothing in it as long as the file stays, and then it goes down as for any other.
+- It changes only in the batch that adds or deletes the row, and that batch expects both rows. So a crash can't come between them, and nothing has to be counted at a start or at an upload. What a record
+  says about a blob's size doesn't count, and neither does a blob that an imported record names and that never came.
+- Where an older program has written `b/`, or counted nothing yet, the first batch that needs the row adds up those of all blobs, on the disk lane if they are more than a page, and writes it. It is counted without the setting too, so that a limit can be set at any time. An account that
+  has more by then keeps it, and can't upload until it has less.
+
+**What an account writes** isn't in it. The limits of writing (`DIAMONDBACK_RATE_LIMITS`) are what bounds that: 5,000 points an hour and 35,000 a day for each account, where a create costs 3, an update 2 and a delete 1. A new password has as many again, once (below). If that were all,
+one account could take 5 GB in an hour and 35 GB in a day with records, and more with preferences. So **who writes much pays more**. One rule for all of
+them: what is ordinary costs what it costs at the reference, and each 20 KB (20,000 bytes) that a request writes beyond that costs one point more.
+
+| | Points | which cover |
+|---|---|---|
+| createRecord, putRecord | 3, 2 | the first 20 KB of the record, and 50 KB of all else that it writes: the tree's nodes, the commit, the rows |
+| deleteRecord | 1 | 50 KB of all that it writes |
+| applyWrites | the same for each write | the first 20 KB of each record by itself, and 50 KB of all else for each write, added up. One without any write makes a commit too, and costs 1 |
+| putPreferences | 2 | the first 20 KB |
+| importRepo into an active account | 1, and at most 20 an hour | the first 20 KB, and 200 KB of a file that is larger than 32 MiB or comes slowly |
+| importRepo while the account isn't active | the same, from points of its own (below) | the same |
+| every other method, if it writes anything | 1 | the first 20 KB |
+
+No post, like or profile comes near 20 KB. Who writes long documents pays 7 points instead of 3 for one of 100 KB. A repository of 30 MB comes in for 1,500, so an hour has three of them beside the posts, and a file of 32 MiB, the largest that an active account can send, costs 1,680.
+
+**Every batch costs its account points, whatever method made it**, since a method without a limit could fill the disk by itself: an account that was turned off again and again took 14 to 19 GB an hour. `pay::submit` (pay.rt) is the only place where a batch goes
+to the store, and a test looks for others. A method that somebody adds costs points without an entry anywhere. What differs from that has its name in a list there, with the reason:
+
+- *Who pays* is whoever is signed in, also for what is written elsewhere. If nobody is, it is whom the handler names (`turn.payer`), as at a sign-in, or else each account that the batch is about. Keys that somebody reserves for an account to come belong to
+  nobody, so all strangers have 5,000 points an hour and 120,000 a day for them together. Anybody can have any number of addresses, so a limit for each is no bound. But whoever has many can use this one up, and then nobody can reserve keys until the
+  hour is over. So only these two methods may leave it to the strangers (`FOR_STRANGERS`). Any other whose batch is nobody's, and that names nobody, answers with a 500: a mistake of ours, which would otherwise let one stranger keep all others from it.
+- *What the server does by itself* (what `sweep` in staged.rt and warnings.rt writes, and a DID's row before the PLC directory hears of it) costs nobody anything, and neither do the operator's and the moderators' methods.
+- *Methods with points of their own* (`APART`), each with others than the rest. Whoever has used up the points for writing still has to be able to sign in, to stay so, and to throw a thief out:
+
+  | | an hour | a day | whose they are, and the busiest honest client |
+  |---|---|---|---|
+  | createSession, `/oauth/authorize` | 200 | 2,000 | the password's: the account's own, or one of an app. A program that runs every minute and signs in each time takes 60 and 1,440. One address can't have more than 300 a day for one name in any case |
+  | `/oauth/token` | 100 | 1,600 | the app's, which needs one an hour. An account can have 200 apps, and what all have together, 300 and 4,800, is enough if each of them runs all day. The first tokens of an app are the password's that let it in, or the apps from before could keep a new one out |
+  | `/oauth/revoke`, and every other end of an app's tokens | 400 | 400 | the account's. Never reached: it has 200 apps at most, and lets in 100 in a day. If this refused one, whoever has stolen a token could go on with it |
+  | refreshSession | 200 | 2,000 | the session's, from its first token on, or the app password's for all of its sessions. The same program takes 60 and 1,440 if it renews each time. Bluesky's app needs one in two hours, and one more for each start |
+  | deleteSession | 400 | 4,000 | the same. No more end than come by the two above |
+  | revokeAppPassword | 300 | 300 | the account's. Never reached: it has 100 at most, and makes 100 in a day |
+  | createAppPassword | 100 | 100 | the account's. The method's own limit lets no more through |
+  | resetPassword | 5 | 10 | the account's. Each takes a code from a mail |
+  | importRepo, while the account isn't active | 30,000 | 60,000 | the password's ("An import in parts"). Whoever moves here with a million records takes some 27,000 |
+  | each of the eleven for mails, codes, the address, the handle, the account's end, and turning it on | 100 | 1,000 | the account's: an owner who tries a few times. A mail has a limit of its own, of 5 an hour, or one in two minutes for a new password, and a new handle has 50 a day |
+
+  All sessions together have three times as much as one, and so have all app passwords, and all apps that have tokens, since there can be any number of the first and a hundred or two of the others (`TOGETHER`).
+- *Each password has as much room on the disk as the reference gives, and all that the account has had together twice as much* (`Payer::of_user`): the points for writing and those for moving in, uploadBlob's 1,000 a day and importRepo's 20 an hour. So a thief may use up the day of the
+  password that was stolen, and the owner, back with a new one, deletes at once what the thief has posted, puts a picture into a post, or imports their own repository. And whoever sets ten new passwords in a day gets no more than twice as much by that. The limits of mails, handles
+  and app passwords have no such second end: they leave little behind, and a new password takes a code from the account's mailbox.
+
+**Nothing that somebody does without the owner's present password may use up what the owner needs to get the account back.** So all points in this table but those of resetPassword belong to the password: the account's `epoch` is in the name of the window
+(`Payer`), and a new password begins all of them anew. Sessions and access tokens from before are refused before anything counts. And before there is a new password, one stolen session or one app password can't keep the owner from
+signing in, nor the owner's other sessions from going on. (It can have all but one of the places that the account has at the disk, for bodies over 16 KB and uploads, and then the owner's at another address get in one at a time beside it, and a 503 for more.) All else belongs to the whole account until then: the points for writing, and a stolen session can use up the mails and codes too. An app password gets at one thing that the owner needs, the new handles: 10 in 5 minutes
+and 50 a day. tests/src/rescue.rs
+has every method that isn't a GET tried by a stranger, a stolen session, an old password, an app password and an app, as often as it takes, and then the owner has to get in with the password, with a new one by mail, and undo the rest. A method that somebody adds ends that test until
+it says what a thief would do with it. What stays:
+
+- Three stolen sessions together, or three rogue app passwords or apps, can use up what all of their kind have in an hour. The owner still signs in, and a new password ends it.
+- With 10 new passwords in a day somebody could have all of these eleven times. That is what the 10 are for: it is part of the most that one account can write, below. Whoever has the owner's mailbox can use them up too, but then the account is theirs.
+- A thief with a session of an account that isn't active can replace its repository, or leave it with a part of the old records and a part of others. A new password ends that at once, and doesn't take back what is written: the owner sends a file, with points that nobody else has used,
+  or activates the account as it is ("An import in parts").
+- A thief who gets the second password of a day too has used up the writing of that day.
+
+**What changes nothing isn't written, and costs nothing** (`Found::write`): an account that is off is turned off again, the address is the one that it has, a token is used a second time, a blob is here already. Nobody hears of it either. It goes by what the handler has read, and
+not by what is there once the batch comes: of two requests with one code, the second would then find the code's row gone, as its own batch leaves it, and pass for the first.
+
+**What fails because of us costs nothing**: after any 5xx the points are there again, and so is the import or the upload among those that the account may send. There are five exceptions. Tries at something that isn't ours stay counted (a password, a mail, another handle). So does the file of an import that came so slowly that another got its place, and what an import has looked at ("An import in parts"). So do requests that lost to
+others of the same account 8 times, as each run may have made a large tree. Of these an import costs what its file costs, and what it would have written goes back (`Limits::give_unwritten`): it would be up to a third of an hour's points each time,
+and a program that writes once a second is enough to keep a long one from its end. And nothing goes back once a batch is written.
+
+A point is taken before a request does what it can't take back, such as a mail, an operation for the PLC directory or a blob's file (`pay::charge_ahead`). Otherwise others would hear of something that the store then isn't told.
+
+The points for records are counted three times (limits.rt):
+
+- **By what came, before anything is looked at** (`came`): a record by its block, as the disk keeps that and not the body (numbers such as `9e9` have 4 characters in the body and 9 bytes in the block, so a body of 1 MB can make a block of 2), a repository
+  by its file's length, preferences by theirs. So a request that is refused, or changes nothing, costs that too, and for whoever has no points left nobody reads a file or makes a tree.
+- **Before a body is parsed** (`count_none`): for whoever has no points left it isn't parsed at all, so the answer is 429 then even if the body is broken. A body that is refused as it is parsed or doesn't fit its lexicon costs a point for each 20 KB beyond the first 20
+  (`count_refused`), so one of 1 MB 49. It is up to 100 ms of work, and when it was free one account could cause that ten times a second for each of its addresses. Now it is some 100 times an hour. An honest client pays what the same record would have cost, less 3 points, and nothing at all for what
+  is ordinary. Methods that cost points only if they write are free here too: they take 4,096 values, which are under 2 ms. What stays cheap is a body with the same names again and again: it's a small record in the end, so 1 MB for 3 points, 50 ms each, 1,666 times an hour.
+- **By what it would write, before the store gets it** (`Price::of`): `weigh` (weight.rt) adds up what the batch puts into the log. Only what is more than the first count is charged. If others come first and the handler runs again, only what is more than the last
+  time. Some writes are refused after their tree was made (`Stop::Late`), and cost what it would have taken: those that name a blob which isn't here, and those whose event would have more than 2 MB, which cost as much as the largest that is taken.
+
+What is over the limit isn't written and takes along what was left, as at the reference. So nobody has a second large tree made for nothing in the same hour. But what the hour refuses doesn't count for the day (`take_all`), or a client that
+goes on asking for a few seconds would have no points left until the next day.
+
+**Why there is a second count.** An account picks its own keys, and the hash of a key says in which layer of the tree it is. Whoever picks 2,300 long keys that are all in the lowest layer, which three of four are, has one node of nearly 2 MB, and each
+write makes that node anew: 5 GB in an hour, with records of 10 bytes. Nobody can tell from the request. Preferences are written again with what an app password can't see, and a small file can remove a large repository.
+
+**Why 50 KB.** No ordinary write may cost more than at the reference, and a delete that costs more than 1 may only come up in a tree that was made for it. How many bytes one writes beside its record, the largest of 10,000 creates, 10,000 updates and 10,000 deletes
+(`tools/surface/tests/src/trees.rs`):
+
+| Names of the records | in a tree of 10,000 | of 100,000 | of 1,000,000 |
+|---|---|---|---|
+| TIDs in five collections, as Bluesky's app does it | 9,380, 10,158, 9,926 | 7,263, 12,742, 12,510 | 10,687, 14,588, 13,810 |
+| TIDs in one collection | 3,164, 7,909, 7,585 | 4,505, 10,626, 10,884 | 2,996, 14,038, 13,330 |
+| 13 random letters | 8,971, 9,024, 8,793 | 10,592, 10,447, 10,387 | 14,800, 13,680, 15,169 |
+| 64 random letters, as long as a digest in hex | 12,627, 13,159, 13,098 | 16,814, 16,761, 17,218 | 18,811, 18,557, 18,596 |
+| 200 random letters | 20,922, 21,328, 22,535 | 31,295, 31,089, 30,760 | 35,926, 37,981, 37,653 |
+
+And the largest of a million of each in the tree of 1,000,000: 10,919, 15,118 and 14,887 with TIDs in five collections, 19,714, 20,476 and 20,083 with 64 letters, 38,878, 40,025 and 40,128 with 200. So 20 KB would have been too few with 64 letters, and 40 KB with 200.
+Half of all writes take 3 to 10 KB, or 11 to 19 with 200 letters. The rows aren't in these numbers. They are some hundred bytes for a post or a like. A name can have 512 letters, and then a million records with random ones would cross the line now and then, for a point more. We know of
+nobody who names records like that. An applyWrites of 200 takes 11 KB for each write at most.
+
+Measured with `tools/rig/fill.py` on crates/store, with everything that the limits allow to one password of an account. With a second one in the same hour or day it's twice as much of each:
+
+| One password writes | in an hour | in a day | which stay |
+|---|---|---|---|
+| updates of one record with the longest text, 1 MB | 98 MB | 689 MB | 25 hours, as events for the firehose |
+| updates of one record made to be large, 2 MB | 97 MB | 686 MB | 25 hours |
+| new records like that | 97 MB | 682 MB | until they are deleted |
+| updates of one record just below 20 KB | 64 MB | 436 MB | 25 hours |
+| 11,666 posts with 300 letters, one by one (seven runs) | 10 to 19 MB | 63 to 83 MB | 25 hours, and 13 MB of it until they are deleted |
+| updates of a tiny record in a tree of one node of 2 MB, which was made for it (5.0 and 26.8 GB before the second count) | 102 MB | 572 MB | 25 hours |
+| preferences of 299 KB (10.8 and 258 GB before they cost points) | 95 MB | 663 MB | 25 hours |
+| imports of 30 MB that each bring new records (0.6 and 14 GB before) | 90 MB | 687 MB | until they are deleted |
+| updates of a record just below 20 KB in a tree of one node just below 50 KB | 175 MB | 1,219 MB | 25 hours |
+| **the most that a point can give, 50 KB:** deletes one by one, of tiny records that came with one import, in a tree with a root of that size | 254 MB | 1,745 MB | 25 hours |
+| files of up to 270 MB into an account that isn't active, which each bring new records of 2 MB (`moves`) | 559 MB | 1,117 MB | until they are deleted |
+| the same, but each file replaces the last one (`replaces`) | 558 MB | 1,116 MB | 25 hours, and 279 MB of it until they are deleted |
+| in each hour `moves` while the account is off, and new records of 2 MB once it is on again (`turns`) | 656 MB | 1,806 MB | until they are deleted |
+| every method that has points of its own, with the owner's password and three app passwords, until they have none, and 200 small requests of each of the others (`methods`) | 19 MB | | 25 hours, but for some rows |
+
+No request of any method in the last row wrote more than 6.7 KB. **The most that one account can write while it is active** is the bold row twice, and the last one again
+with each new password and in each hour. All of that in one run over a day, with ten new passwords (`most`, 197,635 requests that were answered with a 200): 555 MB in the first hour, which had five of them, 3.5 GB at the most at any time, and 113 MB a day later. All of these were measured while the log kept 24 hours. The hour more comes to what one hour may write:
+with a new password twice a day for three days the bold row takes 3.99 GB at any time and not 3.57 (`--days 3 --renew deletes`), as the first hour of a day is there beside the same one of the day before. For imports that each replace the last file it is 3.13 GB over two days and not 2.57 (`--days 2 --renew replaces`). Requests for keys, which take no account, have 20 MB an hour for all strangers together (`keys`). The script knows the methods from route.rt, and stops if there is one that it has no request for.
+
+**Does anybody who behaves come to a limit?** `tools/rig/busy.py` does a day of each of these with the real program and the real store, its clock going ahead from one request to the next, and then does it more often until there is a 429:
+
+| Who | Could do it | and then this says no | which is |
+|---|---|---|---|
+| Bluesky's app for 16 hours: 60 starts, 200 likes, 50 follows, 60 posts, half of them with a picture, 60 changes of the preferences | 32 times as often | 35,000 points a day for records | the reference's |
+| 25 videos by a video service, each with a picture and a post | 20 times | 1,000 uploads a day | the reference's |
+| a tool that likes and unlikes something every 30 seconds | 3.0 times | 35,000 points a day | the reference's |
+| four pictures every ten minutes | 1.7 times | 1,000 uploads a day | the reference's |
+| a post each minute, by who renews the session each time | 1.3 times | 2,000 refreshSession a day for a session | **ours alone** |
+| a post each minute, by who signs in each time, always from another address | 1.4 times | 2,000 createSession a day for a password | **ours alone** |
+| the same from one address | **no: 300 a day, one every five minutes** | 300 createSession a day for an address and a name | the reference's |
+| ten programs with an app password each, which sign in and post every ten minutes from one address | **no: 300 a day of 1,440** | the same | the reference's |
+| somebody deletes 10,000 old posts one by one | in 2 hours, with two waits | 5,000 points an hour | the reference's |
+| somebody puts 3,000 accounts into a list | in an hour, with one wait | 5,000 points an hour | the reference's |
+| somebody moves here with 28 MB of records and 3,000 pictures | in 48 hours, with three waits | twice 1,000 uploads a day, once 5,000 points an hour | the reference's |
+
+So nobody who behaves hears a no from us that the reference wouldn't say, but for `DIAMONDBACK_ACCOUNT_BLOBS`, where it is set. With 2 GB an account is full after 2,000 pictures of 1 MB, which is one a day for five and a half years, and **whoever has more than that
+elsewhere can't bring all of it here.** The two uses that don't fit are those of programs that sign in anew for each post. The reference refuses them too, so whoever writes such a program has met that already; a session that is renewed is what they need. A sign-in that
+gets a 503 since all places for hashing are taken counts for the 300 too.
+
+**An account that isn't active has the points for moving in besides**, 60,000 a day for each password and 120,000 for all. A thief and an owner who both used all of theirs had 2.7 GB on the disk at the most on the first day, measured with life-like records, with tiny ones and with some of 1.9 MB. Of that
+nearly all is the log, which stays for 25 hours whatever comes of the import: it has everybody's events, goes in whole segments, and the oldest first. So what an ended import has written can't be given back sooner. If each file replaces the last one that is all there ever is, 2.8 GB on the second day.
+A file may also name records that are here and bring only new ones, and then up to 2.2 GB a day stay until they are deleted, and 3.6 with what the same account writes while it is active (`fill.py`, `moves` and `turns`). docs/PUBLIC.md has the numbers.
+
+Under all of it is `DIAMONDBACK_KEEP_FREE`: an upload that would leave less than this on the disk gets a 503, and so does an import whose file would, or all that it would write, before its first part. That goes for one that makes the repository smaller too, as the store writes first and
+makes room a day later. The store needs room there too. It takes no writes when there is none, and after a crash it doesn't even open.
+
+## An account that moves here
+
+A client makes the account with createAccount and `did`, which starts deactivated, then sends the repository (importRepo), the blobs that listMissingBlobs names, and the preferences, then changes the DID's document, and activates the
+account. `tools/surface/move.py` does all of that between two servers of ours.
+
+**importRepo** (import.rt) replaces the repository by the one in a CAR file. The file is a stranger's: whoever has an account chooses each byte.
+
+- **What is checked**: each block against its CID (car); the tree's shape, the order of its keys and that no node is there twice (`mst::Walk::strict`); that each record that is new is a DAG-CBOR map and has the size that a client may write;
+  that the commit is of this account's DID. Missing blocks may be ones that the repository has already, as in the reference. **What isn't**: the commit's signature, as in the reference. The file comes with the account's own session, which could write
+  the same records one by one, and the key that signed it may be out of use.
+- **What comes out**: a commit of our own over the same tree, signed with the account's key here. Its `rev` comes after the old server's, so that whoever knows the repository from there takes the new one, but not if that is more than 5 minutes ahead of
+  our clock: one file could else keep the account from ever writing with a sane `rev`. Rows for blobs and links are written as if a client had made the records. Blobs may be missing.
+- **How large.** What comes with a file of up to 32 MiB and weighs less than 32,000,000 bytes with all its rows goes in at once, as one batch: the store takes none from 32 MiB on. That is counted on the way, so no file makes us build one that is
+  much larger. In numbers: 60,000 likes (20.4 MB), 42,000 replies (27.4 MB) and 80,000 follows (19.0 MB) fit, and 65,000, 45,000 and 85,000 don't. A larger repository comes in parts ("An import in parts"), but only while the account isn't active. Records have
+  2,000,000 bytes at most, keys 830, and a file 900 MB and 3,500,000 blocks: a million records take some 330 MB and 1.2 million blocks. What is over a limit gets a 413 that names it.
+- **One at a time for each account and password** (the hold `import/<did>/<epoch>`, by the epoch of the session that asks and not by what the account has a moment later): the second is a 503. Of two at once one would undo what the other did. One of an older password can write nothing more, so it isn't waited for.
+- **What it costs others.** Without a session of ours the body isn't read (`auth::may_have_session` looks at the head, before the body). The event loop looks at the account and the CAR's head only; the rest is in the lane `import`, one at a time.
+  While the store takes the batch in nobody gets a View. The memory is the file, a map of its blocks, and a copy of what changes. Eight more may wait with their files in memory, 256 MiB together. A body that doesn't come at once goes to a file on the disk
+  (below). An account may send 20 files an hour with one password, and 40 with all that it had. Each costs points by its length.
+- **Who hears of it**: nobody, as long as the account isn't active; activateAccount sends its events later. For an active account #sync, which tells relays to fetch the repository again.
+- **What stays behind** if the process is killed: the old repository, the new one, or, if the new or the old one was too large to go with one batch, a part of the way between them. A client finds that out from checkAccountStatus: `indexedRecords` is
+  the old number, the file's, or one in between, and `repoCommit` has changed if anything has. In each case it can send the file again, and the end is the same. What was imported already doesn't change then, but for a new commit. If only the client
+  leaves, the import goes on.
+
+**An import that has to make room for itself.** An account can have more than one batch can delete, as it may have imported again and again, or written for years. Then the old records that go don't fit into the batch with the new ones, and some of
+them go first, in as many batches as it takes, about 8 MB each (`Plan::part`). So an account can always have an empty repository, and any other that would fit into an empty one.
+
+- **Nothing changes before it is clear that all of it can be done**: the whole file has been checked, what comes has been weighed (`Plan::whole`), all of its nodes are in the file, and the points are paid. What is refused leaves the old repository.
+- **Each part leaves a whole repository**: the old one without some of its last records, in a commit that is signed, with rows that say what its records name. Whoever is cut off has that, and can send the file again. The end is the same then.
+- **The last records go first.** A node loses its last key at little cost, and its first one only after all others have moved.
+- **Each part has its own #sync if the account is active**, in its batch, so whoever follows the account can always know what is there: wherever an import ends, by a kill, a restart, or an error, the last #sync of the account has the commit that
+  getLatestCommit gives. The other way would be one #sync at the end, and a mark for the case that the end never comes, which the next start would look for. That has more that can go wrong (it also has to work without a restart, and for an account that
+  is turned off or deleted meanwhile), and what it saves is little: only records go that the new repository doesn't have, or has with another value, so nobody sees one go that stays. What it costs is that a relay may fetch the repository once for each 8 MB that are deleted, some 15
+  times for a million records, each time a smaller one. To bring those records it took ten imports, with a #sync each. An account that isn't active has no events, as always.
+- **A new password, a takedown and its end stop it where it is**, as they do with all that a session does ("Access tokens from before"): each part expects the account's row to be as it was. What is there then is a whole repository with fewer of the old records.
+- **It isn't given up halfway for want of room.** If the store is full after the first part, the import waits for up to 30 s for each of the others (`Job::not_written`), and others have the lane meanwhile. Only the first part is refused with a 503 at once, when nothing has changed yet, or after 5 s if only the log's next file is missing. In an orderly end requests have 7 s, and
+  an import that takes longer is given up like by a kill.
+- **Blobs that the old and the new records name** wait in between like uploads that nobody has named yet, for 6 hours, and then go. If the import was cut off and is sent again later than that, listMissingBlobs has them.
+- **The walk through the old repository is done once** and not for each part: a run leaves the next one the keys that are left (`Left`), up to 32 MB of them, and which commit that is good for. So it is done again for every 300,000 records or so,
+  or if somebody else wrote.
+- **The points** for as much as the largest batch, 1,678, are paid before the first part, and nothing more later (`pay::submit_part`). Otherwise an import could be refused halfway, and an account with a million records could never have fewer. If the first part can't be written they go back.
+- `move.py` has an account that names 390,000 files, and kills the process at twelve moments of such an import, and once more in each repetition. What getRepo gives after each has to be a whole tree of the right shape with a right signature, with a part
+  of the old records and none of the new, or the new ones and no others; the last #sync has to have that commit; and the file that is sent again has to give what an import without a kill gave. The same with a SIGTERM once the first part is there, for 1.4 million names,
+  which takes much longer than the 7 s. Without the parts' #sync both fail.
+
+**An import in parts** (large.rt). Whoever moves in with some years of posts has more than 60,000 records. As long as the account isn't active nobody follows it, and only its owner can read it. So what doesn't fit into one batch comes in many, and each
+leaves a whole and signed repository.
+
+- **The body goes to the disk** as it comes (arrival.rt), into a file without a name, so nothing of it is left when the request ends or the process dies. None is taken that would leave less than `DIAMONDBACK_KEEP_FREE`, and that is looked at again for every 32 MiB. A length over 900 MB is
+  refused before the first byte is read.
+- **Eight such files may be there at once** (`Arrivals`), from the first byte to the end of their import, two of them from one client, and one for each account. A sender can take hours, so a place can be lost. One that somebody sends with an older password ends within two seconds after the
+  new one, with a 400 `ExpiredToken`, and doesn't count if the owner comes before that. One that comes from an app ends as soon after the app's access, with a 401 as at any method, but it counts until then, so the owner's own may get a 503 for two seconds. And if all eight are taken and another one comes, then the slowest of those that bring less than 256 KiB in a second loses its place to it, with a 503 that says so. That goes by the last minute, and not before
+  the first 30 seconds are over. As long as nobody waits, anybody may be as slow as http lets them (16 KiB in a second). Why 256: on a line that sends 2 Mbit/s the most that comes through Cloudflare's tunnel, 100 MB or 300,000 records, takes six and a half minutes, and a million records 21. Whoever has less
+  can be put out again and again while others wait. Whoever gives a place up before the end, or loses it, is judged after 5 s instead of 30 for an hour, by the address and by the account.
+  Or eight accounts that begin anew every 27 s and send nothing would have all places. So without sending an account holds one for 125 s in an hour at the most, as it has 20 imports, and all eight for an hour take some 230 accounts. **What can still be done:** somebody who sends
+  17 Mbit/s all the time, with eight accounts and four addresses, holds all eight. Then nobody else brings a file over 32 MiB, or slowly, for up to an hour with each of theirs; each such file costs its account 4,500 points, by what came if the head doesn't say how long it is, so there are at most 13 in a
+  day for one password. Small files that come fast aren't concerned: they wait in memory for the lane.
+- **Nothing is written before all of the file is known to be right**: each block against its CID, the tree, its order, each record that is new, what everything will weigh, and the points and the room on the disk for it. A file that is broken at its last byte changes nothing.
+  All of the tree has to be in the file, and each record that isn't here yet. The smaller kind of import takes a tree too that lacks nodes which the repository has, as the reference does. Here some of those would go with the parts before the last one needs them.
+- **The look costs what it does** and not what the file's length says, and others have their turn in between. Without that, a file of 1.8 MB with 10,000 keys that all name one record of 1 MB was hashed 10,000 times: 50 s in which nobody else's import went on, for the price of 1.8 MB. And one of half a
+  megabyte with 590 keys and a record of 480,000 tiny values took 27 s to read again and again. Now
+  - each block is hashed once, when its place in the file is noted. Whatever is read of the file later goes by that place, and is compared with the CID that stands before it;
+  - the look goes in strides of 40 MB. Each byte that is read or hashed counts as one, each key as 1,000 beside its record, each value in a record as 25, and each block as 200, which is about how the times compare. Before each stride its 20 points are paid, a hundredth of what as many bytes cost that are
+    written, and nothing gives them back. After each the import goes behind the others that wait for the thread;
+  - it ends as soon as what the file would write is more than the account has points for. So a small file whose keys name large records many times costs what a large one does.
+
+  A million life-like records take some 60 strides. Measured with the real store on a busy machine: the first file is a 413 after 0.1 s. The second takes 5 s, as a record is looked at without making its values (`values_of_record`), and costs 3,000 points. An
+  ordinary import of 30 MB that takes 1.1 s alone took 1.6 s beside it, and 1.7 s beside four of them, and before 30 and 115 s. The smaller kind of import, which is one batch, is one run and no strides. It holds 32 MB of what comes at most, and looks once at each block that is longer than 4 KB: 31 MB of
+  nothing but tiny values took 0.6 s, and 1.7 s before.
+- **Then the repository becomes the file's in the order of the keys.** A part has about 8 MB of records, which others don't notice, and leaves a repository that is as the file says up to some key and as it was behind that. The last one has the tree whose root the file
+  names, or the answer is a 500 and that part isn't written.
+- **After a kill the same file goes on from there.** It is looked at again from its beginning, but what is here already isn't written again. Another file may come instead, and then the end is that one's. checkAccountStatus counts what there is: `indexedRecords` rises to
+  the number of the file's records, and `repoCommit` changes with each part.
+- **Half of a repository isn't activated unless its owner asks for it.** The first part writes the row `c/` and the last one removes it, each in its batch. While it is there activateAccount answers with a 400 that says to send the file again, and its batch expects that there is none. So of an
+  activateAccount and an import at the same moment one comes first: either the account is active and nothing of the import was written, or it isn't active before the import's end. An older program
+  doesn't know the row. If an operator goes back to one, and an import ends there, then the row stays. So each part writes into it which commit it made, and the row counts only as long as that is the repository's (`Coming::is_under_way`).
+- **A new password ends an import that was begun before it.** The next part would expect the account's row as it was, so nothing more of it is written, its file goes, and its row `c/` keeps nobody any more: it has the `epoch` that the account had, and only one of the same is minded. Before, a thief could begin an
+  import, cut it off, and have the owner locked out for as long as the points of the day were gone. Now the owner has the choice at once: to import a file, with points of their own, or to activate what is there. **That is a whole and signed repository, but not the old one**: up to some key it is the thief's file.
+  Nothing is taken back, as whoever has a session can do as much with applyWrites, and keeping the old contents until the end would take the room for them twice. And ending an import doesn't activate anything. The account stays off until the owner turns it on, so if they import first
+  nobody ever hears of the half one: no #commit or #sync of it goes out (`a_new_password_ends_an_import`, and move.py with the real store and a kill in between). A takedown and its end count like a new password.
+- **An app that is put out ends its import too**, but that has the account's present `epoch`. So it is as if the owner's own had been cut off: they send a file, or set a new password, before they can turn the account on.
+- **checkAccountStatus can't say that an import was ended.** The reference's answer has nine fields and none for this. What it says is true all the same: how many records and blocks are there, and which commit. Whoever knows what they had sees that it isn't that.
+- **An account that is active** gets a 413 for such a file, before it is read if the head says how long it is. It says to deactivate the account first. Each part would be a #sync for all who follow the account, and some would fetch a repository that has grown a little, forty times.
+- **What would write more than 600 MB** gets a 413 too, since no hour has the points for that. 1.1 million life-like records still went in, and 1.2 million didn't. Of long ones it is half a gigabyte. What goes counts too: 700,000 records in the place of as many others went in at once,
+  800,000 were a 429, and a million a 413. Whoever has so many sends an empty repository first and then theirs, and both fit into an hour if none of those refusals came before. It can come as two files in two hours, the second of which has all of the tree and leaves out the records that are here.
+- **Who may stop it.** The token may run out on the way: one that was good when the request came is good to its end. A takedown, a new password, and an account that is deleted or activated all change the account's row, and each part expects that as it was. After another write to the repository, the
+  import compares again and goes on, and after the fourth time it is a 503. When it loses to somebody it goes to the end of the lane's queue, as one run may take seconds.
+- **It waits for the store.** One import can hand over more than the store gets into the accounts' files in the same time. What waits there is in memory, and from 384 MB on the store refuses everybody's writes. So an import doesn't go on while there are more than 192 MB (`Config::tail_bytes`, which says why not less)
+  (`Stop::Behind`): it looks again after 20 ms, behind those who wait for the same thread, and becomes a 503 after ten minutes of that. Those are for each wait and not for all of them together: with every part that is written, and every look at the file, they begin anew (job.rt, `behind = None`). With four files of a million records at once others had 11,000 answers and no 503. Without the wait 277 of 5,375 were refused.
+- **Memory.** An import keeps where each block is in the file, 17 bytes for each place of a table that is a power of two: 9 MB for a file of 98 MB, 36 MB for a million records, 71 MB at the most and half as much again while it grows. All imports have
+  330 MB for that together (`large::INDEXES`), booked by the file's length before it is read, and whoever finds none waits as above. Then there is one part, with one thread for all imports, and what the store has to write. So the sum is bounded, and not the number.
+- **Points** (`Payer::of_import`). While the account isn't active its imports have 30,000 an hour and 60,000 a day of their own, enough for a million records, which cost some 27,000 with the look at their file. All that an import writes is paid before its first part. **Each password has these points for itself, and all that the account has had
+  together twice as many**, as everywhere: an owner whose thief has emptied the repository can bring it back right after the new password. What that means for the disk is below. Turning the account off and on doesn't bring new ones: an active account pays for its imports with what it writes with. The file costs a tenth
+  of what it would as records, if that is more than what it writes, as it takes the disk's work and no room that stays.
+- `move.py` has an account with 18,750 records of 5 KB, and kills the process at 24 moments of its import, 12 of them while it writes. Each time there is a whole tree with a right signature that has the file's records up to some key, activateAccount refuses it, and
+  the file that is sent again ends with an export that has the file's blocks, byte for byte. The same after a SIGTERM, and if the client leaves. And once somebody sets a new password in the middle.
+
+Measured with the real store, as a release, in a box without a network, on 48 threads with a load of 70 to 1,000. A client read and one wrote at the same time:
+
+| What comes | File | It took | Longest read or write of others | Memory of the process | The same file again |
+|---|---|---|---|---|---|
+| 100,000 records in the proportions of a real account | 32.7 MB | 1.7 s | 52 ms | 177 MB | 0.1 s |
+| 300,000 | 97.9 MB | 6.7 s | 126 ms | 248 MB | 1.6 s |
+| 1,000,000 | 326.1 MB | 24.2 s | 304 ms | 551 MB | 5.5 s |
+| four of 1,000,000 at once, for four accounts | 1.3 GB | 118 to 155 s | 755 ms | 861 MB | |
+
+The exports of the first three had all blocks of the file, byte for byte, and no other but the commit.
+
+And for those that are one batch, or make room first, with a load of 80 to 100. Two clients read and one wrote at the same time:
+
+| What comes | What was there | File | It took | Longest read or write of others | Memory of the process |
+|---|---|---|---|---|---|
+| 60,000 likes | nothing | 20.4 MB | 1.2 s | 150 ms | |
+| 42,000 replies | nothing | 27.4 MB | 0.4 s | 72 ms | |
+| 140,000 of the smallest records | nothing | 12.1 MB | 0.8 s | 183 ms | 198 MB |
+| 35 records of 900 kB | nothing | 31.5 MB | 0.3 s | 42 ms | |
+| 130 records that name 1,000 files each | as many, up to three times | 10.7 MB | 1.1 to 2.5 s | 180 to 330 ms, once 1.0 s | 309 MB |
+| nothing | 520,000 names of files | 329 bytes | 4.3 to 5.1 s | 304 to 372 ms | 420 MB |
+| one small record more | 500,000 small records | 1 kB | 0.9 to 1.1 s | 64 to 117 ms | 308 MB |
+| nothing | 500,001 small records | 329 bytes | 4.0 to 7.5 s | 193 to 247 ms | 649 MB, from 308 MB |
+| 100,000 others | 1,000,000 small records | 17.1 MB | 22 to 26 s | 223 to 248 ms | 842 MB, from 525 MB |
+| more than fits | anything | | 0.2 to 0.8 s, refused | 50 ms | |
+
+**How long a client waits.** A first import that is one batch takes one or two seconds, and one of a million records half a minute. Beyond that it goes with what the account had: 22 to 26 s for a million of old records, and on a day when the machine was
+busier 88 s for 1.2 million (measured at a load of 120). A tunnel or a proxy in front of us may give up on an answer before that (Cloudflare after 100 s). The import goes on then, a second one is a 503 until it is through, and checkAccountStatus shows how far it is: `indexedRecords` falls, and is the number of the file's records at the end.
+
+**checkAccountStatus** walks through the whole tree, and **listMissingBlobs** through the rows `x/`, from a page to the next. An account that lacks nothing has all of its rows read each time. Both begin on the event loop and go to a lane of their own after
+2,000 steps, so nobody's upload waits for them. checkAccountStatus takes 0.15 s for 90,000 records and 0.5 s for 500,000. An account can only ask each of them once at a time there, else 503. So whoever sends many has them refused as soon as one of its own is
+under way, and doesn't keep others waiting behind them. Beside 18 requests at a time for three accounts with 200,000 records an upload took 2.5 ms, and 25 ms at the most (1.9 and 66 ms without them).
+
+**What the tests notice.** 41 mistakes were planted into what importRepo, checkAccountStatus, listMissingBlobs and the reserved keys do (import.rt, moving.rt, keys.rt, and four in write.rt, links.rt and signup.rt), and
+tools/surface/tests/src/moving.rs ran against each. 36 were noticed at once and four more by tests that were written for them. The last changes nothing that anybody could see: without its `expect` for the key's own row, `reserve` still can't give two keys to one DID, since
+every batch that writes such a row where there is none writes the count too, and expects it. In directory.rt and plc.rt it was 34 mistakes: 31 were noticed at once and one more after a test was corrected. The other two change nothing
+either, since a second check catches the same. All of this ran with stand-ins for the store and http. The kills between the parts of an import (move.py) run with the real store, and there nobody has planted anything.
+For imports in parts (moving/large.rs) it was 62 mistakes in large.rt and what belongs to it: 44 were noticed, and one more made the tests go on for ever. 14 of the other 17 are noticed by tests written since, and 3 change nothing that a test could see.
+
+## The way through to other servers
+
+Every method that isn't ours goes on to another server: to the AppView, or to whom the client names in `atproto-proxy`. A token goes along that the account's own key signed. **Whoever has that token is the account, for one method,
+at one service, for a minute.** So this part decides whether somebody can take an account over, and it was written down before the code (proxy.rt, service.rt) with what the reference checks, at 941254a. P is packages/pds/src, X is
+packages/xrpc-server/src.
+
+**Nothing goes out unless the operator says so.** Without `DIAMONDBACK_APPVIEW` there is no AppView, and a method that isn't ours is a 400 "No service configured for ..". And a client may only name the servers that the settings name,
+until `DIAMONDBACK_ANY_SERVICE=true`: Bluesky's own app sends `did:web:api.bsky.app#bsky_appview` with every request, so on a server without that setting it would reach the real AppView, though nobody had set one.
+Another DID is a 400 before anybody is asked for its document.
+
+### What the reference checks, in its order
+
+| | What | Where | We |
+|---|---|---|---|
+| 1 | The path has a method's name, and nothing else: letters, digits, `-` and `.`. GET, HEAD or POST | X/server.ts:374-382, P/pipethrough.ts:114-123 | the same (`route_of`) |
+| 2 | It isn't a method that the PDS answers itself. Those never come here, so no header can send one of them elsewhere | X/server.ts:111-112 | the same, and more: **nothing below `com.atproto.` that we don't have goes on, but for `com.atproto.label.*`**. It gets a 501 (`is_kept` in route.rt); see below |
+| 3 | It isn't one of 16 methods that manage an account, in whatever case: 400 InvalidToken "Bad token method" | P/pipethrough.ts:131-134, 799-823 | the same. All 16 fall under 2 as well, so this is a second wall |
+| 4 | The session is one, and its scope is one of the usual three. A taken down account's gets no further than `tools.ozone.inbox.*`, where it can appeal. That is by the scope, which every session has that began during the takedown | P/pipethrough.ts:102-109, 149-155, P/auth-verifier.ts:316-357 | the same, and always **before 5**, so that nobody has the server look up DIDs without a login. And a session from before the takedown is a 401 AccountTakedown everywhere, also there |
+| 4a | | | the DID in `atproto-proxy` is one that the settings name, unless `DIAMONDBACK_ANY_SERVICE` is true |
+| 5 | `atproto-proxy` is `did#service`, with one `#` and no space. The DID's document is looked up, and has a service of that ID with a URL. No header, or an empty one: the AppView, or the moderation service for a list of `tools.ozone.*`, or the report service for createReport | P/pipethrough.ts:361-437, 825-878, packages/common-web/src/did-doc.ts:87-107, 143-155 | the same. What isn't a did:plc or did:web is a 400, and so is a did:web without a document, whatever the reason: the mistake is in the header |
+| 6 | An app password doesn't reach `chat.bsky.*` or createAccount, in whatever case, unless it is a privileged one: 400 InvalidToken "Bad token method" | P/pipethrough.ts:159-165, 789-796 | the same |
+| 7 | The URL is https, and an origin without a path (undici takes no other). Its host isn't an address outside the public ranges, and its name doesn't resolve to one, which is checked for the address that is then connected to | P/pipethrough.ts:53-85, 444-451, packages/internal/fetch-node/src/unicast.ts:115-187 | the same for all, the operator's own AppView too: the egress proxy (`checkTarget`, `IsPublic`) refuses such addresses for every request, at the lookup and again at the connect. proxy.rt lets no URL through that has a path, a name before an `@`, an address instead of a name, or a name without a dot. A port may be named, as in the reference |
+| 8 | The token: `iss` the account, `aud` the service's DID without its `#service`, `lxm` the method as it stands in the path, `exp` in 60 s, `jti` 16 random bytes | P/pipethrough.ts:142-147, 179, P/context.ts:821, X/auth.ts:28-52 | the same |
+
+What a service gets, it can use at no other: whoever checks a service token wants its own DID in `aud` and the method that was called in `lxm`. That holds if somebody's document names another's URL, too: the `aud` is
+the DID that the client named, never one that belongs to the URL.
+
+And getServiceAuth (P/api/com/atproto/server/getServiceAuth.ts:32-92) gives such a token to the client itself. `aud` is a did:plc, or a did:web without path or port, with or without a `#service` (38-42). A taken down account gets one
+for createAccount only, since it may leave (48-53). 6 and 3 hold here too (57-66, 88-92). `exp` is at most an hour away, and a minute if the token names no method and so is good for all (68-86). Two rules
+more are ours: no token for getServiceAuth itself, whose holder could make all others with it, and none for createAccount at this very server, where nobody has to prove that they own an account that is here.
+
+So with `atproto-proxy` a session can do nothing that it can't do with getServiceAuth. **What an app password must not reach is kept from it by 3 and 6 alone**, in both places. So no app password gets a token that names no
+method, which would be good for all that it may not name: `chat.bsky.*` without the privilege, and `com.atproto.admin.*` with it too. To leave something out of such a token isn't
+possible, as nobody who gets it could see that.
+
+No app password at all gets a token for `com.atproto.admin.*`. The moderation service that the settings name may have its account on this very server, and its token takes down everybody else's (`Auth::Moderator` in auth.rt).
+A password that was given to some client to post with must not be enough for that. If the account is on another server, that one decides whom it gives such a token.
+
+The same goes for whatever else takes the moderation service's word here, which now is getPreferences: with its token one reads everybody's, birth dates and all. So for this server as `aud`, `is_moderators` goes by the methods' own `Auth`, and one that comes later is among them. For
+another server that method stays free, as an AppView may have it for whoever is signed in. `atproto-proxy` asks the same, for a server whose own DID has a document with a service in it. Our DID in any
+other form (`<did>#<name>`, or in other letters) is another server's to `is_moderators`, and it may be, since no token with such an `aud` is taken here: `proven` compares it letter by letter.
+
+An app that somebody let in by OAuth is told no in the same places: it gets no token without a method, none for the moderation service's methods, and none for createAccount either, since whoever allowed it read nothing of that. For all else that goes to another server it needs a permission for the method and the service, `<did>#<name>`
+as the header has it, and that is asked before anybody is asked for a DID's document (`proxy::may_ask`).
+
+**Why com.atproto stays here.** Of com.atproto the AppView answers a few methods for everybody (getRecord, queryLabels, resolveHandle) and some for its own operator with a password. The rest is for the
+server that has the account, with passwords, codes and keys in the body, and nobody who mistypes such a method, or uses one that came to the reference after us, should have that sent to somebody else, with a token of theirs. What this
+costs: Ozone's moderators can't use `com.atproto.admin.searchAccounts` and `com.atproto.temp.revokeAccountCredentials` through us (packages/ozone/src/api/proxied.ts:203, 222). A client that wants one of them asks for a token with getServiceAuth and goes there itself.
+
+### What goes along
+
+Everything that isn't listed is dropped: the client's own Authorization above all, which is its session, Cookie and Set-Cookie, whatever belongs to one connection only (Connection, Keep-Alive, Transfer-Encoding, TE, Trailer, Upgrade), and
+X-Forwarded-For.
+
+| | Headers | Where |
+|---|---|---|
+| To the service | `accept-language`, `atproto-accept-labelers`, `x-atproto-*`, `x-bsky-topics`, `accept-encoding` (`identity` if there is none), with a body `content-type`, `content-encoding` and `content-length`; and our `authorization` | P/pipethrough.ts:167-180, 312-325 |
+| To the client | `content-length`, `content-encoding`, `content-type`, `content-language`, `atproto-repo-rev`, `atproto-content-labelers`, `retry-after` | P/pipethrough.ts:721-754 |
+
+The path and the query go on as they came (185). No redirect is followed: the client gets it, without its Location. Of an answer from 400 on only the status, `error` and `message` go to the client, in an answer that we write and without any of
+the other server's headers, so nobody can put another page there; a 500 becomes a 502, since it isn't our mistake (466-485, 621-667, 888-912). `Retry-After` is lost with them,
+and so are `atproto-repo-rev` and `atproto-content-labelers`. A body that isn't JSON, is longer than 256 KiB, breaks off or is compressed in a way that we
+can't read counts as one that says nothing.
+
+Every answer that goes on gets `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. It comes from our host name with a `Content-Type` that somebody else chose, and any account
+can name a server of its own, so without them its HTML would be a page of ours, with this name's cookies and storage.
+
+What fails before there is an answer is always the same 502 "Upstream service unreachable", and a did:web whose document can't be had is always the same 400 "could not resolve proxy did" (did.rt). So nobody learns from us whether a name leads to a
+private address, doesn't exist, or belongs to a server that is down. Only if our own egress proxy can't be reached the latter is a 500.
+`tools/surface/elsewhere.py` tries that on a server in the harness's container, with the real egress proxy, a dozen URLs that a document could have, and a listener on 127.0.0.1 that has to hear nothing.
+
+The answer to who has a session says `Cache-Control: private`.
+
+### Methods that are ours and go on
+
+- **createReport** is checked like every method of ours, and then goes to the report service, with the body as it came. Whoever is taken down may send one (P/api/com/atproto/moderation/createReport.ts).
+- **getRecord** of a repository that isn't here goes to the AppView. It takes no session, so nobody gets to choose: `atproto-proxy` counts for nothing there, and no token and no word about who asks goes along.
+  With `DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY=true` it goes there only for whoever is signed in (the next section).
+
+- **getPreferences** and **putPreferences** (prefs.rt) are ours in the AppView's place, since the AppView has no preferences. A client that uses another one says so in `atproto-proxy`, and then has its preferences there: whatever that header has, but for our
+  AppView's own name, goes on with a token, past every wall above. So does everything if the settings name no AppView, and then that is a 400 "No service configured for ..". Whoever is taken down doesn't get
+  through to another AppView either, as with all methods but those for objecting. A put goes on like any other method.
+- **getFeed**, **registerPush** and **unregisterPush** (appview.rt) go on with a token for somebody else than the AppView, whom the request names; see below. These too are nobody's if the settings name no AppView, and then a 400.
+
+### What a stranger can have us ask
+
+**As it is, getRecord and resolveHandle look elsewhere for anybody**, as in the reference: 3,000 times in five minutes for each address (limits.rt), and whoever we ask sees only ours. If the AppView blocked that, everybody here would be without it, and at somebody's home their own app too.
+
+**With `DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY=true` both do so only for whoever is signed in**, by the same rule as for all that is passed on: a session that counts, or an app that an account has let in, and the account isn't taken down (`auth::may_look_elsewhere`). Everybody else hears that there is nothing, and nobody is asked, with an AppView or without one:
+
+- Records and handles of our own are for anybody. The header is looked at only when others would have to be asked, so a token that isn't good keeps nobody from what is here.
+- A token that isn't good gets its usual error (400 ExpiredToken, 401 use_dpop_nonce, ..). An app that heard "Could not locate record" when its session is over would show that, and not sign in again.
+- The AppView still doesn't hear for whom. The answer says `Cache-Control: private`, as another one could get another.
+- **A second wall:** without a session no question starts at the AppView's origin, whatever made us ask, but for what is below `/.well-known/` (`Turn::fetch`). A stranger can name the whole URL of an app (`client_id`), and it could be one of the AppView's methods.
+  `accounts/strangers.rs` sends each method that we have, and some that we don't, without a session and with tokens that are wrong or over, by GET, HEAD and POST. Without the setting those two reach the AppView and no other, and with it none does.
+- **One way around the wall is left.** A sign-up with a DID and a handle from elsewhere asks for `https://HANDLE/.well-known/atproto-did`, and that is our only question that follows redirects, up to five. The egress proxy follows them, so nobody here sees where they lead. Whoever
+  has a DID, the handle's web server, and an invite code if one is needed can so have us send the AppView a GET without anybody's token: once a minute for each handle, and 100 times in five minutes from each address.
+  **In the connected form (deploy/common.sh) that can't happen.** The proxy has a list there of what may go out (`-only`), and goes by it for each request and for each redirect. The AppView's methods are in it, but no handle's name, neither in DNS nor for the file, other than that of the
+  first account. So the sign-up's question ends at the proxy before anybody could answer it with a redirect. At that one name our own server answers, and it sends nobody elsewhere.
+
+Whoever sends a request without being signed in can still have others asked in these ways, also with the setting. At most 160 of these questions are under way at once, 16 for one address (shares.rt). Whoever waits for the answer to somebody else's question takes none of these places, but one of 1,536 of another kind, 150 for one address. So far only what an app says of itself is waited for like that.
+
+| Method | Who is asked, and what | How often |
+|---|---|---|
+| describeRepo of an account here | the PLC directory, or the host of its did:web, for its document | once an hour for each account, and once a minute if there is no answer or no document (below) |
+| createAccount, after all that we can see for ourselves, so with an invite code that is still good if one is needed | for a DID that they bring, whoever has its document: the directory or the host of the did:web. For a handle from elsewhere, DNS and then `https://HANDLE/.well-known/atproto-did`, with up to five redirects, wherever these lead. For a new DID the directory gets its first operation, if `DIAMONDBACK_PLC_WRITES` is on | 100 in five minutes for each address. Once a minute for a handle that isn't there, and for a DID that there is no document for some 11 times a minute, by the limit for wrong tokens (the next row) |
+| uploadBlob with a service token in the name of an account here | as for describeRepo | as often as for describeRepo, and again for tokens whose signature doesn't fit: 10 a minute for each DID, 300 in all |
+| Methods for moderators, with a service token in the name of the service in `DIAMONDBACK_MODERATION` | the same for that one's DID. Any other issuer is refused before | the same |
+| OAuth, if it is on: `client_id` | that URL, and not at the AppView with this setting | 20 in five minutes for each address, 100 for each host, but for apps that somebody uses |
+| requestPasswordReset, if `DIAMONDBACK_MAIL_FROM` is set | the mail server of an account's address | 15 an hour and 50 a day for each address |
+
+createSession asks nobody whose handle it is: it knows only those that are here. With `DIAMONDBACK_DID_DOC_IN_SESSIONS=true` it looks for the document as describeRepo does, but only once the password was right.
+
+**A document that nobody could give us isn't asked for again for a minute** (did.rt), whoever wants it and by whatever method, and each of them hears what the first one heard. That goes for every DID, and not only for one that there is none for, or one with an older document. If there
+is neither, as after our start, a stranger's 1,000 describeRepo of one account would else be 1,000 questions, just when the directory has begun to refuse us, and that is how one gets blocked for longer.
+
+| What came | What it says of the DID | An older document | For this minute |
+|---|---|---|---|
+| 404 or 410. From the host of a did:web any status that is neither a 2xx nor a redirect, and that it doesn't exist or doesn't answer, unless we have an older document | there is no document | is forgotten after a status or if the host's name is gone | "there is none". A token in its name gets a 401 |
+| 5xx, 429 and any other status, no answer in 3 seconds, no way out of here | nothing | does until it is a day old | "nobody can say". A token in its name gets a 500: it may be good, and whoever hears a 401 thinks that it isn't, and doesn't come again |
+| a 200 with what isn't this DID's document | nothing | the same | a 401, as at the first time: that doesn't end by itself |
+
+A failure is never kept as "there is none", or a directory that is busy for a moment would have good tokens called wrong. Both last the same minute, since for whoever asks us they cost the directory the same. A `Retry-After` isn't looked at.
+
+- **The memory has a bound**, and it is one for all of these: 10,000 DIDs and handles of up to 300 bytes. When a stranger names more, the older half goes. A longer one is asked for each time. No host has a name as long as that, so it can only be a
+  `did:plc:` that nobody has, which a sign-up may name, and those have their limit (below).
+- **What is left** goes by the DID. Whoever asks for each account here causes one question a minute for each, and whoever signs up with another DID each time 100 in five minutes from each address. While the first question for a DID has no answer yet, for 3 seconds at most, others may ask it
+  too: 16 from one address, 160 in all.
+- **What an owner notices**, for up to a minute after the directory is back, and only if we had no document that is less than a day old: describeRepo of the account says 400. A session comes without its `didDoc`. A service's upload for the account (uploadBlob with a service token,
+  as the video service sends it) gets a 500 and has to come again, and so does an order of the moderation service. The same goes for what an app sends through us to a service that is named by `atproto-proxy` and isn't in the settings.
+- **Nobody who has just put a document in its place waits because somebody else asked before.** What needs a fresh one doesn't look at this memory: activateAccount and updateHandle with a did:web, and the end of a sign-up. createAccount with a DID has to know the key before it knows who asks, so
+  anybody can send one in the name of whoever is about to come, a moment too early. It asks all the same, for a 404 as for a failure, 10 times a minute for each DID and 300 times for all, together with what wrong tokens cause (`auth::prove`, `Limits::may_ask_again`).
+  Who has used these up in somebody's name keeps them waiting for a minute at most, however long they go on: each of theirs asks for the document too, and the first after it is there finds it for everybody.
+- **With handles it isn't so.** One that led to no DID isn't asked for again for a minute by anybody, so a sign-up or updateHandle with a name whose DNS entry is new can fail for up to a minute if somebody asked too early.
+
+**Whoever is signed in** can have us ask as much as we answer: 3,000 requests in five minutes from each address, and there is no number for the account, only 32 that are passed on at once and 8 questions (shares.rt). Most are one request to the AppView. getFeed is two. The six methods of after.rt are up to six, while the AppView hasn't
+seen yet what the account has just written: for what new posts quote three at most for feeds and lists and one for posts, and in a thread one for what is above it.
+
+### An account's preferences
+
+They have a birth date in them, and what somebody doesn't want to see. **An app password neither sees nor sets `app.bsky.actor.defs#personalDetailsPref`**, whether or not it is a privileged one, nor does the session of an account that is taken down, whose scope
+doesn't say with what password it began. The rest is theirs, and three answers to how old somebody is (over 13, 16, 18), which are worked out from the date with every answer and which nobody can set. What a put may not set it leaves as it is, in front of what
+it sets. A put expects `a/` and `n/` as it read them: otherwise an app password could write back the birth date that the owner has just changed.
+
+The moderation service may read all of it, with a token of its own and `did` in the query, which no lexicon has (P/api/app/bsky/actor/getPreferences.ts:62-66). If something about its token is wrong it hears what a session would, 400 "Token could not be verified",
+since we can't know which of the two it was meant to be; and it is looked at only if it names the service that the settings name, so nobody else's document is asked for.
+
+`tools/surface/appview.py` asks our server and the reference the same things about them, and compares status, body and what the AppView heard.
+
+### A token for whom the request names
+
+**getFeed.** A feed is made by a server of its own, and the AppView asks that one with the user's token. So the token isn't for the AppView: its `aud` is the DID that the feed's record names, and its `lxm` is `app.bsky.feed.getFeedSkeleton`
+(P/api/app/bsky/feed/getFeed.ts:33-54). The record comes from the AppView, which is asked as from nobody, and never from whom `atproto-proxy` names: that one would choose for whom the token is, and get it. What the AppView says if it doesn't have the record
+goes to the client. A record without a DID is a 400, as no token is signed for any other text. The request itself then goes on as any other does, to the AppView or to whom `atproto-proxy` names, with all the checks above.
+Whoever wrote the record chooses for whom the token is, but not who gets it, and with this `lxm` it is good for nothing but a feed's list of posts.
+
+**registerPush, unregisterPush.** A client says in the body which service is to send its notifications: `serviceDid` (P/api/app/bsky/notification/registerPush.ts). The token is for that DID and this method. It goes to the AppView if that is the one, and
+otherwise to the `#bsky_notif` of its document, which has to be a `BskyNotificationService`. `atproto-proxy` counts for nothing here. **Another service than those in the settings is asked only if `DIAMONDBACK_ANY_SERVICE` is true**, as with that header, and
+the URL has to pass the same checks (`origin_of`, and the egress proxy). Nothing of the request's headers goes along, and the client hears of the answer only what went wrong, if anything did. A session that waits for its sign-up may register, but not
+unregister, as in the reference.
+
+### What an account has just written
+
+The AppView hears of a write a moment later. An app that asks for its timeline right after a post wouldn't see that post, so the reference puts it into six answers itself (P/read-after-write, V below). after.rt, news.rt and views.rt do that here. It goes by the answer's
+`atproto-repo-rev`: up to there the AppView knows the account's repository. **Without `DIAMONDBACK_APPVIEW` none of this happens**, and the six methods are like any that nobody here knows (`without_an_appview_there_is_nothing_to_add_to`).
+
+| | What the reference does | Where | We |
+|---|---|---|---|
+| 1 | Checks the parameters by the lexicon first. getProfiles, getPostThread and getTimeline take `name[]=` and `name[0]=` for `name=` | X/util.ts:117-154, P/api/app/bsky/feed/getTimeline.ts:26-30 | the same (`is_loose` in route.rt) |
+| 2 | Passes the request on as any other, with all the checks above, to whom `atproto-proxy` names | V/util.ts:47, P/pipethrough.ts:92 | the same, but asks for gzip or nothing, since that is what we can read |
+| 3 | Leaves the answer alone if it has no `atproto-repo-rev`, or isn't JSON | V/util.ts:49-55 | the same |
+| 4 | Reads up to 10 records, of any collection, whose rev is later, the oldest first. If the account has none that is as old as that rev, it does nothing: the account has moved here, and the AppView knows another history. Without any later one the answer stays as it is | V/util.ts:64-65, P/actor-store/record/reader.ts:284-339 | the profile, and what is later among the 20 posts with the last keys, whatever else was written. For something old it looks at those and at the account's first 100 records. A post that is taken down, or that its lexicon refuses, isn't shown |
+| 5 | Reads the whole answer, and leaves it alone if it isn't what the lexicon says | V/util.ts:67-77 | leaves it alone if what we need of it isn't there |
+| 6 | getProfile, getProfiles: the new profile's name, description and pictures replace those of the account's own view | P/api/app/bsky/actor/getProfile.ts:34-43, getProfiles.ts:38-54 | the same |
+| 7 | getActorLikes, getAuthorFeed: the new name and picture on the account's own posts. getAuthorFeed only if it is the account's own feed, by its first item | feed/getActorLikes.ts:35-63, getAuthorFeed.ts:33-84 | the same |
+| 8 | getTimeline, getAuthorFeed: new posts, each before the first one that is older, if they are newer than the last one | getTimeline.ts:38-50, V/viewer.ts:98-125 | the same |
+| 9 | getPostThread: new replies, as the first ones of what they reply to | getPostThread.ts:90-181 | the same |
+| 10 | getPostThread of a post that the AppView doesn't know yet (`NotFound`) and that the account has just written: the post itself, new replies to it, and what is above it, for which it asks the AppView | getPostThread.ts:45-84, 196-259 | the same |
+| 11 | The view of a post has counts of 0, the account's name and picture, and a view of what it embeds: pictures and links, and what it quotes, for which it asks the AppView with a token of the account | V/viewer.ts:127-243 | the same, with one question for all quoted posts, and at most three for feeds and lists. Pictures are at `DIAMONDBACK_APPVIEW_IMAGES`, a URL with a `%s` each for the kind, the DID and the CID, or else come from our own getBlob |
+| 12 | The answer then has `Atproto-Upstream-Lag`, how long ago the oldest of the new records was written, in ms, and neither `atproto-repo-rev` nor `atproto-content-labelers` | V/util.ts:93-105 | the same |
+| 13 | Whatever goes wrong in this, the client gets the answer as it was | V/util.ts:84-90 | the same (`Job::fail`), also if too many are at it |
+
+This is a kindness, so it must never cost the client its answer, nor the server much:
+
+- Whether the account has written anything since is asked on the event loop, from the head of its repository, which is in memory (`after::hold`). An answer that needs nothing goes on as it comes, unread.
+- Any other is read as a whole, up to 10 MB, and then the handler runs again, with it in `turn.facts.theirs` and on a thread that may wait. 16 of them may be here at a time, and 4 for one client. Beyond that they go on as they are. So does one with more than 4 MiB when it is
+  unpacked, 512 levels or 262,144 values.
+- **No index by rev is kept**, as it would cost every write something. The keys of posts are TIDs, so the last ones are the newest, and that is read from the tree, at most 256 KB of it. Who writes more than 20 posts before the AppView hears of any sees the last 20; a post whose key was made up
+  isn't found if it doesn't sort among them.
+- A name is put into each of the account's posts, so its length counts a hundred times. That is why a profile has to be what its lexicon says, 640 bytes at most, and one that isn't, written with `validate: false`, counts for nothing here. Only pictures from before blobs had a type, which
+  no lexicon has any more, are taken as they are: such a profile comes along when an account moves here.
+- What we ask the AppView for is no answer to the client, and nobody but the operator's own AppView is asked for it, whomever `atproto-proxy` names. An answer to it has at most 1 MiB. If one of these questions fails nothing is added, but for what is above a new post.
+
+An answer in which something was put has an `ETag`, like all that we write, and one that goes on after all has none, like all that goes on.
+
+### How it runs
+
+A handler ends with `Stop::Pass(Passage)`, which has the method, the URL and the headers, and the driver does the rest. A request's body goes on as it comes if it is longer than 64 KiB or nobody says how long it is, and so does an answer's: at most
+256 KB of one wait in memory, and count as the client's. Our 10 MB, 10 s until the answer begins (60 s with a body) and 30 s for a pause are the most.
+
+**After 120 s it is over**, counted from the start of the request to the last byte of the answer, whoever is slow. The limits above count only the other server's time and not the client's, who may not read its answer.
+
+**A client that sends its body slowly loses its place sooner** (pace.rt), or a head alone would keep one for those 120 s. It may keep us waiting for 10 s at a time, and in all for 10 s and a second more for each 16 KiB that came. Time counts only while there is nothing
+to send on, so nobody pays for another server that reads slowly. http wakes a source only when something comes, and a silent client sends nothing, so the thread of later.rt wakes it when its time is up. If it looks more than a second later than that,
+the program stood still or had far too much to do, and what the client has sent since may be here unread. So that wait counts as none, and the client has as long again. A body has 10 MiB at most (`DIAMONDBACK_PASS_LIMIT`). One that says that it is longer goes nowhere, and one in chunks
+is counted: the connection to the other server then breaks off within the body, so that one can't take it for a whole one. The client hears 413 or 408 from us, unless the other server has answered before.
+
+*To look at before anybody has requests passed on on a public instance:* the 10 s are short for a phone. One that has no signal for as long while it sends a body over 64 KiB gets a 408, though it would have gone on. Nor does its own time end when the signal is back: its kernel
+tries again after a wait that doubles each time, so it may be silent for about as long once more. Bodies that end here have 300 s (http's `pause_ms`).
+
+An answer that may lack something is read first (above), and the driver runs the handler again instead of answering. If it breaks off before its end the client gets a 502.
+
+How many there may be (shares.rt): 512 with a session, of which an account has at most 32 and an address 64, and 128 without one, for getRecord, of which an address has 16. Nobody gets more than an eighth of what is free, either. So one visitor
+with many accounts can't keep out the others, nor strangers those who have an account. Beyond that it is a 503 with `Retry-After`. An answer keeps its place until its end, until its client has left, or until its 120 s and 5 more are over.
+
+What ends then is the place and the connection to the egress proxy, not the client's own. A client that reads nothing keeps that one, and what waits in memory for it, until http's `pause_ms`, 300 s after its last byte went. So places can be given out anew two and a half
+times before the first such client is gone: in a test there were some 1,030 such answers at once, with places for 512, and the server had 448 MB instead of 231. What waits counts for its client all that time, but whoever has a /56 at home is 256 clients, since we count by /64.
+
+The answer to a POST doesn't wait for the disk here: nothing of ours was written for it, and what was read, a session and a key, is older than the session's token.
+
+## What the tests of accounts notice
+
+Each rule that this page has for accounts, sessions, codes, addresses, limits, lanes and the way through was broken once, in a copy, and the whole suite ran against each of these 811 versions. 54 of them were in files that imports go through.
+
+| | |
+|---|---|
+| noticed at once | 710 |
+| noticed by a test that was written for it | 68 |
+| nothing changes that anybody could notice | 25 |
+| **no test** | 2: that the log says each minute how many requests were refused, and how often the thread looks for warnings that are due. Both would take a test some minutes of real time |
+| ended by its limit of time or memory | 4: two let the lanes wait for ever, one did so after five tests had failed, and one ate all memory |
+| didn't compile | 2 |
+
+The same for the 60 rows that a batch expects in these files: 48 were noticed at once when one was taken out, two by a test written since, and one only by the watch that looks at every batch of every test (tests/src/expected.rs). For the other nine another expectation
+catches the same. That watch by itself notices 45 of them.
+
+Where this is weakest:
+
+- **One test each.** Of 754 broken versions for which that was counted, 328 were noticed by exactly one test, and so were 35 of the expectations, by one that lets somebody else in at just the right moment. So whoever takes out or loosens a test of accounts should break
+  what it is for, and see whether another one notices.
+- **The time of the server's threads.** Warnings, logs and what is swept are tested by calling them. No test waits until a thread does so by itself.
+- **What follows on what, and two at once.** Each of these versions broke one rule. What went wrong for real was mostly between two of them. The next part is for that.
+
+### In any order
+
+`tools/surface/tests/src/sequences.rs` lets several people, the operator and whoever has stolen something do one thing after the other, at random, and in every second step two at once, which get in each other's way as the store's stand-in can have it. There are 39 kinds of
+steps: signing up, also with a DID that was here before, in and out, app passwords, every code that comes by mail, guesses at them, another address with and without one, off and on, the end, what the operator can change, takedowns, an app by OAuth, uploads with a token for
+this server, time that goes by, warnings, and a new process. After each step
+
+- the answer, the mails and the events have to be what a small model says of who may still do what (`sequences/model.rs`), or, of two at once, what it says for one of the two orders;
+- every token, password and code that anybody ever got is tried for whatever it could be good for, on a copy of the rows, and so is one address or handle that should be free. What is refused has to write nothing.
+
+The model goes by these pages, docs/SURFACE.md and the reference, and its comments say where. In one place it goes by our own code, and there it only notices that something changed ("By our own code").
+
+A sequence that fails is made shorter until every step in it matters, and printed with its seed. Then it becomes a test of its own. The suite has the seeds 0 to 63, of 40 steps each, in four tests (`in_any_order` and three more), which take less than ten seconds. More of them by
+hand, on four threads:
+
+```
+SEQUENCES=0..2000 LENGTH=40 tools/limited -m 16 -t 1500 tools/surface/check.sh test -p tests --lib -- sequences::many --ignored --nocapture
+```
+
+They found five faults that no other test had, each in a request that meets another one. To see what they notice, 16 faults that this server really had were put back into a copy, one at a time, and up to 4,000 sequences ran
+against each. Eleven were seen: eight within the first 25 sequences, and the others after 384, 620 and 3,562. **Five were not.** Those take a chain of rare steps or a change at just
+the right moment, and each has a test of its own. Since then the steps are chosen so that they meet more often, and that count hasn't been made again.
+
+What they leave out: sessions and tokens don't get older, and there are no rate limits but those for mails, so that nothing depends on where somebody comes from. Time passes and warnings go out between two steps and never within one. There are no imports, invite codes,
+changes of keys or submitPlcOperation, and never three at once.
+
+## What isn't here yet
+
+OAuth is there, and off. OAUTH.md has its rows (`o/`), and what each method asks of an app. Spaces are not planned for in the rows, beyond leaving a letter free (`z/`). Mail goes through the egress proxy (mail.rt, conformance/README.md), which knows the mail server.

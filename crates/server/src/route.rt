@@ -1,0 +1,385 @@
+//! The methods that we have.
+
+use crate::auth::Auth;
+use crate::clock::{DAY, HOUR, MINUTE};
+use crate::fault::Fault;
+use crate::oauth::{authorize, exchange, list, par};
+use crate::tokens::Scope;
+use crate::turn::{Done, Stop, Turn};
+use crate::{address, admin, after, apps, appview, blob, deletion, directory, identity, import, invites, keys, mail, moving, prefs, proxy, read, resets};
+use crate::{service, session, signup, status, subject, sync, write};
+
+pub type Handler = fn(&mut Turn) -> Result<Done, Stop>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verb {
+    Get,
+    Post,
+    Either,
+}
+
+/// What a method takes as its body.
+#[derive(Clone, Copy)]
+pub enum Body {
+    None,
+    /// There may be one, and we don't look at it.
+    Unread,
+    /// Of `most` bytes and with so many `items`, which are what is in all its containers. `is_record`: it has records, so all of it has to be in
+    /// atproto's data model, with containers no deeper than this.
+    Json { most: usize, items: usize, is_record: Option<usize> },
+    /// Anything, up to the limit for uploads.
+    Any,
+    /// A repository as a file, which one thread for all of them looks at.
+    Car { most: usize },
+}
+
+/// By whose rules a body is read and an error is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// XRPC's.
+    Method,
+    /// OAuth's, for apps (oauth.rt). They send forms, know nothing of lexicons, and read other errors.
+    Endpoint,
+    /// OAuth's, for a person's browser. Every answer is a page, or sends the browser on.
+    Page,
+}
+
+#[derive(Clone, Copy)]
+pub enum Limit {
+    None,
+    /// For each client.
+    Client { most: u32, window: u64 },
+    /// For each client and `identifier`. All methods that have it count together, or each would give a few more tries at a password.
+    SignIn,
+    /// For each account.
+    Account { most: u32, window: u64 },
+    /// For each account: 15 mails a day, and 5 an hour.
+    Mail,
+    /// The same, but the method answers whoever is over it too, without a mail (`Turn::is_over`).
+    MailIfAny,
+    /// For each account: 50 changes a day, and 10 in five minutes.
+    Handle,
+    /// For each client: 50 mails a day, and 15 an hour. For whoever isn't signed in.
+    ClientMail,
+    /// Shared by the methods that write records. `None`: it depends on the body. Large records cost more, and so do those whose place in the
+    /// tree takes much.
+    Write { points: Option<u32> },
+    /// The same points, for a method that writes something else: so many for the first 20 KB, and one more for each 20 KB beyond them.
+    /// `most`: how many requests an hour, whatever they write.
+    Sized { points: u32, most: Option<u32> },
+}
+
+impl Limit {
+    pub fn is_soft(&self) -> bool {
+        matches!(self, Limit::MailIfAny)
+    }
+}
+
+pub struct Route {
+    /// Of one of OAuth's, its path.
+    pub nsid: &'static str,
+    pub kind: Kind,
+    pub verb: Verb,
+    pub auth: Auth,
+    pub body: Body,
+    pub limit: Limit,
+    /// No answer goes out sooner than this after the request came, so that its time says nothing about what was found.
+    pub floor_ms: u64,
+    /// The answer has a token, a password or a code. Then it is never compressed: whoever can have a text of theirs put beside it
+    /// and see how long the answers are could guess it, letter by letter (BREACH).
+    pub is_secret: bool,
+    /// Several values of a parameter may come as `name[]` or `name[0]`, as old clients write them.
+    pub is_loose: bool,
+    pub handler: Handler,
+}
+
+/// For methods that take a few fields, by name. An item can take a hundred times as much memory as its text, and does so while its request waits, such as for
+/// a password to be hashed. The text may be as long as in the reference.
+const FEW: usize = 4096;
+/// For lists of accounts or codes, which only the operator sends. No body of this length has room for more of them.
+const LISTED: usize = 1 << 14;
+/// For records and preferences, where it's up to the client what is in them.
+pub const MANY: usize = 1 << 18;
+
+const SMALL: Body = Body::Json { most: 150 * 1024, items: FEW, is_record: None };
+const LIST: Body = Body::Json { most: 150 * 1024, items: LISTED, is_record: None };
+/// The depth that records may have, and how deep a record is in the body.
+const RECORD: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(128 + 1) };
+const RECORDS: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(128 + 3) };
+
+const ACCESS: Auth = Auth::Access { extra: None };
+const SYNC: Auth = Auth::AccessOrAdmin { extra: None };
+/// An account that is taken down may still fetch what it has.
+const LEAVING: Auth = Auth::AccessOrAdmin { extra: Some(Scope::Takendown) };
+
+const fn get(nsid: &'static str, auth: Auth, handler: Handler) -> Route {
+    Route { nsid, kind: Kind::Method, verb: Verb::Get, auth, body: Body::None, limit: Limit::None, floor_ms: 0, is_secret: false, is_loose: false, handler }
+}
+
+const fn post(nsid: &'static str, auth: Auth, body: Body, limit: Limit, handler: Handler) -> Route {
+    Route { nsid, kind: Kind::Method, verb: Verb::Post, auth, body, limit, floor_ms: 0, is_secret: false, is_loose: false, handler }
+}
+
+const fn secret(route: Route) -> Route {
+    Route { is_secret: true, ..route }
+}
+
+const fn loose(route: Route) -> Route {
+    Route { is_loose: true, ..route }
+}
+
+const fn endpoint(path: &'static str, handler: Handler) -> Route {
+    Route { kind: Kind::Endpoint, ..secret(post(path, Auth::None, Body::Json { most: 64 * 1024, items: FEW, is_record: None }, Limit::None, handler)) }
+}
+
+const AUTHORIZE: &str = "/oauth/authorize";
+
+/// OAuth's, by their paths, for whoever asks `oauth::route_for`.
+pub static OAUTH: [Route; 8] = [
+    endpoint("/oauth/par", par::push),
+    Route { kind: Kind::Page, limit: Limit::Client { most: 50, window: FIVE_MINUTES }, ..secret(get(AUTHORIZE, Auth::None, authorize::show)) },
+    // The password is typed here, so it counts together with createSession, and takes as long.
+    Route {
+        kind: Kind::Page,
+        floor_ms: SIGN_IN_MS,
+        ..secret(post(AUTHORIZE, Auth::None, FORM, Limit::SignIn, authorize::decide))
+    },
+    // Whoever has nothing of ours is refused after one MAC and one signature, so these need no limits but those of every request.
+    endpoint(exchange::TOKEN, exchange::exchange),
+    endpoint(exchange::REVOKE, exchange::revoke),
+    // Somebody's own apps. The first of these takes a password too.
+    Route { kind: Kind::Page, ..secret(get(list::PATH, Auth::None, list::ask)) },
+    Route { kind: Kind::Page, floor_ms: SIGN_IN_MS, ..secret(post(list::PATH, Auth::None, FORM, Limit::SignIn, list::show)) },
+    Route { kind: Kind::Page, ..secret(post(list::END, Auth::None, FORM, Limit::Client { most: 300, window: FIVE_MINUTES }, list::end)) },
+];
+/// What a page of ours sends.
+const FORM: Body = Body::Json { most: 16 * 1024, items: FEW, is_record: None };
+
+const FIVE_MINUTES: u64 = 5 * MINUTE;
+/// No answer to a password goes out sooner than this.
+const SIGN_IN_MS: u64 = 350;
+
+pub static ROUTES: [Route; 78] = [
+    get(after::PROFILE, ACCESS, after::get_profile),
+    loose(get(after::PROFILES, ACCESS, after::get_profiles)),
+    get(prefs::GET, Auth::AccessOrModerator { extra: Some(Scope::Takendown) }, prefs::get),
+    post(prefs::PUT, ACCESS, Body::Json { most: 300 * 1024, items: MANY, is_record: None }, Limit::Sized { points: 2, most: None }, prefs::put),
+    get(after::LIKES, ACCESS, after::get_actor_likes),
+    get(after::AUTHOR, ACCESS, after::get_author_feed),
+    get(appview::FEED, ACCESS, appview::get_feed),
+    loose(get(after::THREAD, ACCESS, after::get_post_thread)),
+    loose(get(after::TIMELINE, ACCESS, after::get_timeline)),
+    post(appview::REGISTER, Auth::Access { extra: Some(Scope::SignupQueued) }, SMALL, Limit::None, appview::register_push),
+    post(appview::UNREGISTER, ACCESS, SMALL, Limit::None, appview::unregister_push),
+    // The edge lets nobody get at the operator's methods from outside.
+    post("com.atproto.admin.deleteAccount", Auth::Admin, SMALL, Limit::None, deletion::delete_any),
+    post("com.atproto.admin.disableAccountInvites", Auth::Moderator, SMALL, Limit::None, invites::shut),
+    post("com.atproto.admin.disableInviteCodes", Auth::Moderator, LIST, Limit::None, invites::disable),
+    post("com.atproto.admin.enableAccountInvites", Auth::Moderator, SMALL, Limit::None, invites::open),
+    // What shows invite codes is as secret as what makes them.
+    secret(get("com.atproto.admin.getAccountInfo", Auth::Moderator, admin::get_info)),
+    secret(get("com.atproto.admin.getAccountInfos", Auth::Moderator, admin::get_infos)),
+    secret(get("com.atproto.admin.getInviteCodes", Auth::Moderator, invites::list)),
+    get("com.atproto.admin.getSubjectStatus", Auth::Moderator, subject::get),
+    post("com.atproto.admin.sendEmail", Auth::Moderator, SMALL, Limit::None, mail::send_message),
+    post("com.atproto.admin.updateAccountEmail", Auth::Admin, SMALL, Limit::None, address::set),
+    post("com.atproto.admin.updateAccountHandle", Auth::Admin, SMALL, Limit::None, directory::set_handle),
+    post("com.atproto.admin.updateAccountPassword", Auth::Admin, SMALL, Limit::None, resets::set),
+    post("com.atproto.admin.updateSubjectStatus", Auth::Moderator, SMALL, Limit::None, subject::update),
+    get("com.atproto.identity.getRecommendedDidCredentials", ACCESS, identity::recommended_credentials),
+    // An account that is taken down may still leave, here and in the next but one.
+    post(
+        "com.atproto.identity.requestPlcOperationSignature",
+        Auth::Owner { extra: Some(Scope::Takendown), is_checked: false },
+        Body::None,
+        Limit::Mail,
+        directory::request_signature,
+    ),
+    get("com.atproto.identity.resolveHandle", Auth::None, identity::resolve_handle),
+    secret(post(
+        "com.atproto.identity.signPlcOperation",
+        Auth::Owner { extra: Some(Scope::Takendown), is_checked: false },
+        SMALL,
+        Limit::None,
+        directory::sign,
+    )),
+    post("com.atproto.identity.submitPlcOperation", ACCESS, SMALL, Limit::None, directory::submit),
+    post("com.atproto.identity.updateHandle", ACCESS, SMALL, Limit::Handle, directory::update_handle),
+    // Whoever is taken down may object.
+    post("com.atproto.moderation.createReport", Auth::Access { extra: Some(Scope::Takendown) }, SMALL, Limit::None, proxy::report),
+    post("com.atproto.repo.applyWrites", ACCESS, RECORDS, Limit::Write { points: None }, write::apply_writes),
+    post("com.atproto.repo.createRecord", ACCESS, RECORD, Limit::Write { points: Some(3) }, write::create_record),
+    post("com.atproto.repo.deleteRecord", ACCESS, SMALL, Limit::Write { points: Some(1) }, write::delete_record),
+    get("com.atproto.repo.describeRepo", Auth::None, read::describe_repo),
+    get("com.atproto.repo.getRecord", Auth::None, read::get_record),
+    post(
+        "com.atproto.repo.importRepo",
+        Auth::Owner { extra: None, is_checked: true },
+        Body::Car { most: import::MOST },
+        Limit::Sized { points: 1, most: Some(20) },
+        import::import_repo,
+    ),
+    get("com.atproto.repo.listMissingBlobs", ACCESS, moving::list_missing_blobs),
+    get("com.atproto.repo.listRecords", Auth::None, read::list_records),
+    post("com.atproto.repo.putRecord", ACCESS, RECORD, Limit::Write { points: Some(2) }, write::put_record),
+    post("com.atproto.repo.uploadBlob", Auth::AccessOrService, Body::Any, Limit::Account { most: 1000, window: DAY }, blob::upload),
+    post(
+        "com.atproto.server.activateAccount",
+        Auth::Owner { extra: None, is_checked: false },
+        Body::None,
+        Limit::None,
+        status::activate_account,
+    ),
+    get("com.atproto.server.checkAccountStatus", ACCESS, moving::check_status),
+    post("com.atproto.server.confirmEmail", Auth::Owner { extra: None, is_checked: true }, SMALL, Limit::None, address::confirm),
+    secret(post(
+        "com.atproto.server.createAccount",
+        Auth::ServiceOrNobody,
+        SMALL,
+        Limit::Client { most: 100, window: FIVE_MINUTES },
+        signup::create_account,
+    )),
+    secret(post(
+        "com.atproto.server.createAppPassword",
+        Auth::Owner { extra: None, is_checked: true },
+        SMALL,
+        // Each takes a hash.
+        Limit::Account { most: 100, window: DAY },
+        apps::create,
+    )),
+    secret(post("com.atproto.server.createInviteCode", Auth::Admin, SMALL, Limit::None, invites::create_code)),
+    secret(post("com.atproto.server.createInviteCodes", Auth::Admin, LIST, Limit::None, invites::create_codes)),
+    Route {
+        floor_ms: SIGN_IN_MS,
+        ..secret(post("com.atproto.server.createSession", Auth::None, SMALL, Limit::SignIn, session::create))
+    },
+    post(
+        "com.atproto.server.deactivateAccount",
+        // An account that is taken down may still leave.
+        Auth::Owner { extra: Some(Scope::Takendown), is_checked: false },
+        SMALL,
+        Limit::None,
+        status::deactivate_account,
+    ),
+    post(
+        "com.atproto.server.deleteAccount",
+        Auth::None,
+        SMALL,
+        Limit::Client { most: 50, window: FIVE_MINUTES },
+        deletion::delete_account,
+    ),
+    post("com.atproto.server.deleteSession", Auth::Refresh { allows_expired: true }, Body::None, Limit::None, session::delete),
+    get("com.atproto.server.describeServer", Auth::None, identity::describe_server),
+    Route {
+        limit: Limit::Account { most: 100, window: FIVE_MINUTES },
+        ..secret(get("com.atproto.server.getAccountInviteCodes", Auth::Owner { extra: None, is_checked: true }, invites::list_own))
+    },
+    // An account that is taken down may still leave, and proves with this at its new server who it is.
+    secret(get("com.atproto.server.getServiceAuth", Auth::Access { extra: Some(Scope::Takendown) }, service::get_auth)),
+    get("com.atproto.server.getSession", Auth::Access { extra: Some(Scope::SignupQueued) }, session::get),
+    get("com.atproto.server.listAppPasswords", ACCESS, apps::list),
+    secret(post("com.atproto.server.refreshSession", Auth::Refresh { allows_expired: false }, Body::None, Limit::None, session::refresh)),
+    post(
+        "com.atproto.server.requestAccountDelete",
+        Auth::Owner { extra: None, is_checked: true },
+        Body::None,
+        Limit::Mail,
+        deletion::request,
+    ),
+    post(
+        "com.atproto.server.requestEmailConfirmation",
+        Auth::Owner { extra: None, is_checked: true },
+        Body::None,
+        Limit::Mail,
+        address::request_confirmation,
+    ),
+    post(
+        "com.atproto.server.requestEmailUpdate",
+        Auth::Owner { extra: None, is_checked: true },
+        Body::None,
+        Limit::MailIfAny,
+        address::request_update,
+    ),
+    post("com.atproto.server.requestPasswordReset", Auth::None, SMALL, Limit::ClientMail, resets::request),
+    post("com.atproto.server.reserveKemKey", Auth::None, SMALL, Limit::Client { most: 60, window: HOUR }, keys::reserve_kem_key),
+    post("com.atproto.server.reserveSigningKey", Auth::None, SMALL, Limit::Client { most: 60, window: HOUR }, keys::reserve_signing_key),
+    post(
+        "com.atproto.server.resetPassword",
+        Auth::None,
+        SMALL,
+        Limit::Client { most: 50, window: FIVE_MINUTES },
+        resets::reset,
+    ),
+    post("com.atproto.server.revokeAppPassword", ACCESS, SMALL, Limit::None, apps::revoke),
+    post("com.atproto.server.updateEmail", Auth::Owner { extra: None, is_checked: true }, SMALL, Limit::None, address::update),
+    get("com.atproto.sync.getBlob", LEAVING, blob::get),
+    get("com.atproto.sync.getBlocks", SYNC, sync::get_blocks),
+    get("com.atproto.sync.getCheckout", SYNC, sync::get_checkout),
+    get("com.atproto.sync.getHead", SYNC, sync::get_head),
+    get("com.atproto.sync.getLatestCommit", SYNC, sync::get_latest_commit),
+    get("com.atproto.sync.getRecord", SYNC, sync::get_record),
+    Route { limit: Limit::Client { most: 6000, window: FIVE_MINUTES }, ..get("com.atproto.sync.getRepo", LEAVING, sync::get_repo) },
+    get("com.atproto.sync.getRepoStatus", Auth::None, sync::get_repo_status),
+    get("com.atproto.sync.listBlobs", LEAVING, sync::list_blobs),
+    get("com.atproto.sync.listRepos", Auth::None, sync::list_repos),
+    Route {
+        limit: Limit::Account { most: 100, window: FIVE_MINUTES },
+        ..get("com.atproto.temp.checkSignupQueue", Auth::Access { extra: Some(Scope::SignupQueued) }, signup::check_queue)
+    },
+];
+
+/// For every other name that isn't ours.
+pub static ELSEWHERE: Route =
+    Route { verb: Verb::Either, body: Body::Unread, ..get("", Auth::Access { extra: Some(Scope::Takendown) }, proxy::pass) };
+
+/// For what `is_kept`.
+pub static MISSING: Route = Route { verb: Verb::Either, body: Body::Unread, ..get("", ACCESS, missing) };
+
+/// What is below these is for the server that has the account, with passwords, codes and keys in it. So nobody else gets any of it, not
+/// even what we have never heard of: it may be a method that the reference gained since.
+const KEPT: [&str; 2] = ["com.atproto.", "internal.pds."];
+/// Of that, what others are asked for.
+const LABELS: &str = "com.atproto.label.";
+
+/// Whether a method that we don't have goes to nobody else.
+fn is_kept(nsid: &str) -> bool {
+    let name = nsid.to_ascii_lowercase();
+    KEPT.iter().any(|start| name.starts_with(start)) && !name.starts_with(LABELS)
+}
+
+fn missing(_: &mut Turn) -> Result<Done, Stop> {
+    Err(Fault::new(501, "MethodNotImplemented", "Method Not Implemented").into())
+}
+
+/// The router that the reference uses doesn't look at the case of a path.
+pub fn find_route(nsid: &str) -> Option<&'static Route> {
+    ROUTES.iter().find(|route| route.nsid.eq_ignore_ascii_case(nsid))
+}
+
+/// The route for a name, whoever has the method.
+pub fn route_for(nsid: &str) -> &'static Route {
+    if let Some(route) = find_route(nsid) {
+        return route;
+    }
+    if is_kept(nsid) { &MISSING } else { &ELSEWHERE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever adds a method has to think of what its body takes while it waits, and that it's for strangers too.
+    #[test]
+    fn who_may_send_many_values() {
+        let mut many = Vec::new();
+        for route in ROUTES.iter().chain(&OAUTH) {
+            let Body::Json { items, .. } = route.body else { continue };
+            if items > FEW {
+                let is_operators = matches!(route.auth, Auth::Admin | Auth::Moderator);
+                assert!(items == if is_operators { LISTED } else { MANY }, "{}", route.nsid);
+                many.push(route.nsid.rsplit('.').next().unwrap());
+            }
+        }
+        assert_eq!(many, ["putPreferences", "disableInviteCodes", "applyWrites", "createRecord", "putRecord", "createInviteCodes"]);
+    }
+}

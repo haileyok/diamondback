@@ -1,0 +1,114 @@
+//! Who a request is from, and what each client has of a loop's connections and memory, so that one alone can't take it all.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::net::{IpAddr, Ipv4Addr};
+
+use crate::headers::Headers;
+
+/// Whose account counts if nobody can say who it is. All of those are one client.
+pub(crate) const UNKNOWN: IpAddr = IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0));
+
+/// One address for all that a client has. With IPv6 that is everything below its first 64 bits.
+pub(crate) fn one_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => {
+            let mut bytes = address.octets();
+            bytes[8..].fill(0);
+            IpAddr::from(bytes)
+        }
+        address => address,
+    }
+}
+
+/// The client that a proxy names in this header, which has to be there once and with a single address. If there are several, some
+/// are the client's own words or another proxy's, and only a guess says which.
+pub(crate) fn named_by_proxy(headers: &Headers, header: &str) -> Option<IpAddr> {
+    if headers.count(header) != 1 {
+        return None;
+    }
+    let name = std::str::from_utf8(headers.bytes(header)?).ok()?;
+    Some(one_of(name.trim().parse::<IpAddr>().ok()?))
+}
+
+struct Account {
+    connections: usize,
+    held: usize,
+    /// When it holds more than this, its connections are to be looked through.
+    limit: usize,
+}
+
+pub(crate) struct Clients {
+    accounts: HashMap<IpAddr, Account, RandomState>,
+    /// What each may hold.
+    memory: usize,
+}
+
+impl Clients {
+    pub fn new(memory: usize) -> Clients {
+        Clients { accounts: HashMap::with_hasher(RandomState::new()), memory }
+    }
+
+    pub fn connections(&self, client: &IpAddr) -> usize {
+        match self.accounts.get(client) {
+            Some(account) => account.connections,
+            None => 0,
+        }
+    }
+
+    pub fn held(&self, client: &IpAddr) -> usize {
+        match self.accounts.get(client) {
+            Some(account) => account.held,
+            None => 0,
+        }
+    }
+
+    /// The client has one more connection, which holds so much.
+    pub fn enter(&mut self, client: IpAddr, held: usize) {
+        match self.accounts.get_mut(&client) {
+            Some(account) => {
+                account.connections += 1;
+                account.held += held;
+            }
+            None => {
+                self.accounts.insert(client, Account { connections: 1, held, limit: self.memory });
+            }
+        }
+    }
+
+    pub fn leave(&mut self, client: &IpAddr, held: usize) {
+        if let Some(account) = self.accounts.get_mut(client) {
+            account.connections -= 1;
+            account.held -= held;
+            self.forget(client);
+        }
+    }
+
+    /// Nobody is remembered who has neither connections nor requests that somebody works on.
+    fn forget(&mut self, client: &IpAddr) {
+        if self.accounts.get(client).is_some_and(|it| it.connections == 0 && it.held == 0) {
+            self.accounts.remove(client);
+        }
+    }
+
+    /// One of its connections or requests holds `now` instead of `before`. Gives whether its connections are to be looked through.
+    pub fn change(&mut self, client: &IpAddr, before: usize, now: usize) -> bool {
+        let Some(account) = self.accounts.get_mut(client) else {
+            return false;
+        };
+        account.held = account.held + now - before;
+        if account.held <= self.memory {
+            account.limit = self.memory;
+        }
+        let is_greedy = account.held > account.limit;
+        self.forget(client);
+        is_greedy
+    }
+
+    /// They have been looked through. That takes a while, so it isn't done again before the client holds clearly more.
+    pub fn has_searched(&mut self, client: &IpAddr) {
+        if let Some(account) = self.accounts.get_mut(client) {
+            account.limit = self.memory.max(account.held + self.memory / 64);
+        }
+    }
+}

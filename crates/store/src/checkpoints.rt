@@ -1,0 +1,207 @@
+//! The checkpoints in the folder `index`: writing one, and finding the newest that is whole.
+
+#![dialect(Rust)]
+
+use crate::checkpoint::{self, HEAD, Image, Outline, Writer};
+use crate::disk::{Disk, DiskFile};
+use crate::events::Unsynced;
+use crate::names;
+use crate::pen::Synced;
+use crate::sum::Secret;
+use crate::types::Reads;
+use std::io::{self, ErrorKind};
+
+pub use crate::policy::Kept;
+
+/// A write to the file has about this many bytes.
+const BUFFER: usize = 256 << 10;
+
+/// The disk is asked to begin with what was written each time that so many bytes came together. So the sync at the end is short, and doesn't
+/// bring everything at once in the way of the log's.
+const PART: u64 = 8 << 20;
+
+pub struct Loaded {
+    pub found: Option<(Outline, Vec<Image>)>,
+    /// How many newer ones there were that can't be read, or in all if none was found. They are damaged: what a crash leaves
+    /// half-written has another name.
+    pub unreadable: usize,
+}
+
+/// The places of those that count, from the newest to the oldest, and those that don't.
+fn list<D: Disk>(disk: &D) -> io::Result<(Vec<u64>, Vec<u64>)> {
+    let (mut counted, mut unfinished) = (Vec::new(), Vec::new());
+    for name in disk.list(names::INDEX)? {
+        match names::parse_checkpoint(&name) {
+            Some((from, true)) => counted.push(from),
+            Some((from, false)) => unfinished.push(from),
+            // Not ours.
+            None => {}
+        }
+    }
+    counted.sort_unstable();
+    counted.reverse();
+    Ok((counted, unfinished))
+}
+
+/// The newest checkpoint that is whole. Unfinished ones go, and also those that can't be read, if there is an older one that
+/// can: they would count as one of the two that are kept.
+pub fn load<D: Disk>(disk: &D, secret: u64) -> io::Result<Loaded> {
+    let secret = Secret::new(secret);
+    let (counted, unfinished) = list(disk)?;
+    for from in unfinished {
+        // What stays goes the next time.
+        let _ = disk.remove(&names::new_checkpoint(from));
+    }
+    for (unreadable, &from) in counted.iter().enumerate() {
+        let Some(found) = read(disk, &secret, from) else { continue };
+        for &newer in &counted[..unreadable] {
+            let _ = disk.remove(&names::checkpoint(newer));
+        }
+        return Ok(Loaded { found: Some(found), unreadable });
+    }
+    Ok(Loaded { found: None, unreadable: counted.len() })
+}
+
+/// The checkpoint of this name, if it is whole.
+fn read<D: Disk>(disk: &D, secret: &Secret, from: u64) -> Option<(Outline, Vec<Image>)> {
+    let file = disk.open(&names::checkpoint(from), Reads::Wait).ok()?;
+    let mut bytes = vec![0; file.length().ok()? as usize];
+    file.read(0, &mut bytes, Reads::Wait).ok()?;
+    let found = checkpoint::read(secret, &bytes)?;
+    if found.0.from == from { Some(found) } else { None }
+}
+
+/// What there is after a start, from the newest to the oldest. It reads only the first bytes of each.
+pub fn kept<D: Disk>(disk: &D, secret: u64) -> io::Result<Vec<Kept>> {
+    let secret = Secret::new(secret);
+    let mut kept = Vec::new();
+    for from in list(disk)?.0 {
+        let Ok(file) = disk.open(&names::checkpoint(from), Reads::Wait) else { continue };
+        let length = file.length()?;
+        let mut head = [0; HEAD];
+        let time_ms = match file.read(0, &mut head, Reads::Wait) {
+            Ok(()) => checkpoint::read_head(&secret, &head).map(|(_, time_ms)| time_ms),
+            Err(_) => None,
+        };
+        kept.push(Kept { from, length, time_ms: time_ms.unwrap_or(0) });
+    }
+    Ok(kept)
+}
+
+/// Writes the checkpoint from which the replay starts at `from`, and removes all but this one and the newest of `before`. Gives the ones
+/// that are there now, the new one first.
+///
+/// `image` gives the account after a given one. `outline` is asked for after the last of them, and `durable` waits until the log is durable up
+/// to its end. After an error there is no new one, and `before` still holds.
+pub fn write<D: Disk>(
+    disk: &D,
+    secret: u64,
+    from: u64,
+    time_ms: u64,
+    image: impl FnMut(Option<u32>) -> Option<Image>,
+    outline: impl FnOnce() -> Unsynced,
+    durable: impl FnOnce(u64) -> io::Result<Synced>,
+    before: &[Kept],
+) -> io::Result<Vec<Kept>> {
+    disk.make_folder(names::INDEX)?;
+    let path = names::new_checkpoint(from);
+    let length = match write_file(disk, &path, &Secret::new(secret), from, time_ms, image, outline, durable) {
+        Ok(length) => length,
+        Err(error) => {
+            let _ = disk.remove(&path);
+            return Err(error);
+        }
+    };
+    disk.rename(&path, &names::checkpoint(from))?;
+    disk.sync_folder(names::INDEX)?;
+    // Only now is it sure that the new one is there after a crash.
+    let mut kept = vec![Kept { from, length, time_ms }];
+    if let Some(other) = before.iter().find(|other| other.from != from) {
+        kept.push(*other);
+    }
+    // What can't be removed now goes with the next one.
+    let (counted, unfinished) = list(disk).unwrap_or_default();
+    for old in counted {
+        if !kept.iter().any(|kept| kept.from == old) {
+            let _ = disk.remove(&names::checkpoint(old));
+        }
+    }
+    for old in unfinished {
+        let _ = disk.remove(&names::new_checkpoint(old));
+    }
+    Ok(kept)
+}
+
+/// Writes the file and syncs it. Gives its length.
+fn write_file<D: Disk>(
+    disk: &D,
+    path: &str,
+    secret: &Secret,
+    from: u64,
+    time_ms: u64,
+    mut image: impl FnMut(Option<u32>) -> Option<Image>,
+    outline: impl FnOnce() -> Unsynced,
+    durable: impl FnOnce(u64) -> io::Result<Synced>,
+) -> io::Result<u64> {
+    let file = create(disk, path)?;
+    let mut out = Out { file: &file, written: 0, begun: 0 };
+    let mut writer = Writer::new(secret, from, time_ms);
+    let mut last = None;
+    while let Some(image) = image(last) {
+        let mut step = 0;
+        while writer.image(&image, step) {
+            out.put(&mut writer)?;
+            step += 1;
+        }
+        out.put(&mut writer)?;
+        last = Some(image.account);
+    }
+    // All of it is of one moment. Only then comes the wait, so nothing in the file says more than what is durable.
+    let outline = outline();
+    let synced = durable(outline.end())?;
+    let outline = outline.synced(from, synced).ok_or_else(|| io::Error::other("the log isn't durable up to the checkpoint's end"))?;
+    let mut step = 0;
+    while writer.outline(&outline, step) {
+        out.put(&mut writer)?;
+        step += 1;
+    }
+    out.write(&writer.finish())?;
+    file.sync()?;
+    Ok(out.written)
+}
+
+/// A new file. One of the same name that an earlier attempt left goes.
+pub(crate) fn create<D: Disk>(disk: &D, path: &str) -> io::Result<D::File> {
+    match disk.create(path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            disk.remove(path)?;
+            disk.create(path)
+        }
+        other => other,
+    }
+}
+
+/// The file, as far as it is written.
+struct Out<'a, F: DiskFile> {
+    file: &'a F,
+    written: u64,
+    /// The disk has begun with everything before this.
+    begun: u64,
+}
+
+impl<F: DiskFile> Out<'_, F> {
+    /// Writes what the writer has, if it is enough.
+    fn put(&mut self, writer: &mut Writer) -> io::Result<()> {
+        if writer.len() < BUFFER { Ok(()) } else { self.write(&writer.take()) }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write(self.written, bytes)?;
+        self.written += bytes.len() as u64;
+        if self.written - self.begun >= PART {
+            self.file.begin_sync();
+            self.begun = self.written;
+        }
+        Ok(())
+    }
+}

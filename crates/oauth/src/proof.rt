@@ -1,0 +1,155 @@
+//! DPoP proofs (RFC 9449): a small JWT with which a client shows, for each request, that it has the key.
+
+use crate::jwk::Jwk;
+use crate::nonce::Nonces;
+use encoding::base64url_encode;
+use hash::sha256;
+use json::Json;
+use token::{TokenError, has_type, milliseconds, parse_signed};
+
+/// How wrong a client's clock may be, and how old a proof by that clock. The nonce says how old it really is, so this only has to be wide
+/// enough. The reference has the same.
+const TOLERANCE: u64 = 180_000;
+const OLDEST: u64 = 10_000;
+/// A limit, as strangers choose it. A UUID has 36, and we only keep a digest.
+const LONGEST_ID: usize = 256;
+
+/// What the proof has to be for.
+pub struct Wanted<'a> {
+    /// As it was sent, in capitals.
+    pub method: &'a str,
+    /// The URL of the request as clients know it, `https://` and the host in lower case, without a query.
+    pub url: &'a str,
+    /// The access token that came with it.
+    pub token: Option<&'a str>,
+    /// The thumbprint of the key that the token is bound to. A proof by another key is `Bad::OtherKey`, whatever else is wrong with it.
+    pub key: Option<&'a str>,
+    /// Milliseconds since 1970.
+    pub now: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Proof {
+    /// Of the key that made it.
+    pub thumbprint: String,
+    /// The same for two proofs only if they have the same key and `jti`. **Whoever takes a proof has to refuse one whose mark was there
+    /// before**, until the nonce's minute is past.
+    pub mark: [u8; 16],
+    pub minute: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Bad {
+    /// `invalid_dpop_proof`, and why.
+    Invalid(&'static str),
+    /// `use_dpop_nonce`: the client may try again with the nonce in the answer.
+    Nonce(&'static str),
+    OtherKey,
+}
+
+/// All that can be said about a proof without knowing what came before. The signature, which costs the most, comes last.
+pub fn check_proof(proof: &str, wanted: &Wanted, nonces: &Nonces) -> Result<Proof, Bad> {
+    let bad = |why| Err(Bad::Invalid(why));
+    let Ok(signed) = parse_signed(proof) else { return bad("Failed to verify DPoP proof") };
+    let (header, claims) = (signed.header(), signed.claims());
+    let text = |name| claims.get(name).and_then(Json::text);
+
+    let Some(jwk) = header.get("jwk").and_then(Jwk::read) else {
+        return bad("Failed to verify DPoP proof: \"jwk\" (JSON Web Key) Header Parameter must be a public P-256 key");
+    };
+    if wanted.key.is_some_and(|key| key != jwk.thumbprint) {
+        return Err(Bad::OtherKey);
+    }
+    if !has_type(header, "dpop+jwt") {
+        return bad("Failed to verify DPoP proof: unexpected \"typ\" JWT header value");
+    }
+    check_times(claims, wanted.now)?;
+    let id = match text("jti") {
+        Some(id) if !id.is_empty() && id.len() <= LONGEST_ID => id,
+        _ => return bad("DPoP \"jti\" missing"),
+    };
+    if text("htm") != Some(wanted.method) {
+        return bad("DPoP \"htm\" mismatch");
+    }
+    if !text("htu").is_some_and(|url| is_same_url(url, wanted.url)) {
+        return bad("DPoP \"htu\" mismatch");
+    }
+    let minute = match claims.get("nonce") {
+        None => return Err(Bad::Nonce("Authorization server requires nonce in DPoP proof")),
+        Some(Json::Text(nonce)) if nonce.is_empty() => {
+            return Err(Bad::Nonce("Authorization server requires nonce in DPoP proof"));
+        }
+        Some(Json::Text(nonce)) => match nonces.minute_of(nonce, wanted.now) {
+            Some(minute) => minute,
+            None => return Err(Bad::Nonce("DPoP \"nonce\" mismatch")),
+        },
+        Some(_) => return bad("Invalid DPoP \"nonce\" type"),
+    };
+    match wanted.token {
+        Some(token) if text("ath") != Some(base64url_encode(&sha256(token.as_bytes())).as_str()) => {
+            return bad("DPoP \"ath\" mismatch");
+        }
+        None if claims.get("ath").is_some() => return bad("DPoP \"ath\" claim not allowed"),
+        _ => {}
+    }
+    match signed.verify(&jwk.key) {
+        Ok(()) => {}
+        Err(TokenError::WrongAlgorithm) => return bad("Failed to verify DPoP proof: \"alg\" (Algorithm) Header Parameter value not allowed"),
+        Err(_) => return bad("Failed to verify DPoP proof: signature verification failed"),
+    }
+
+    // The thumbprint always has 43 letters, so no other pair of texts gives the same bytes.
+    let digest = sha256(format!("{}{}", jwk.thumbprint, id).as_bytes());
+    let mut mark = [0; 16];
+    mark.copy_from_slice(&digest[..16]);
+    Ok(Proof { thumbprint: jwk.thumbprint, mark, minute })
+}
+
+/// `iat` has to be there. `nbf` and `exp` don't, but a proof that has them means them.
+fn check_times(claims: &Json, now: u64) -> Result<(), Bad> {
+    let time = |name, missing| match claims.get(name) {
+        Some(claim) => milliseconds(claim).ok_or(Bad::Invalid(missing)).map(Some),
+        None => Ok(None),
+    };
+    let not_a_number = "Failed to verify DPoP proof: \"iat\" claim must be a number";
+    let made = time("iat", not_a_number)?.ok_or(Bad::Invalid(not_a_number))?;
+    if time("nbf", "Failed to verify DPoP proof: \"nbf\" claim must be a number")?.is_some_and(|from| from > now + TOLERANCE) {
+        return Err(Bad::Invalid("Failed to verify DPoP proof: \"nbf\" claim timestamp check failed"));
+    }
+    if time("exp", "Failed to verify DPoP proof: \"exp\" claim must be a number")?.is_some_and(|end| end <= now.saturating_sub(TOLERANCE)) {
+        return Err(Bad::Invalid("Failed to verify DPoP proof: \"exp\" claim timestamp check failed"));
+    }
+    if made < now.saturating_sub(TOLERANCE + OLDEST) {
+        return Err(Bad::Invalid("Failed to verify DPoP proof: \"iat\" claim timestamp check failed (too far in the past)"));
+    }
+    if made > now + TOLERANCE {
+        return Err(Bad::Invalid("Failed to verify DPoP proof: \"iat\" claim timestamp check failed (it should be in the past)"));
+    }
+    Ok(())
+}
+
+/// Whether a client's `htu` is this URL. Case doesn't count before the path, nor does the usual port, and a query or a fragment is left out:
+/// some clients send one, though the RFC says that they shouldn't.
+fn is_same_url(claimed: &str, url: &str) -> bool {
+    let end = claimed.find(['?', '#']).unwrap_or(claimed.len());
+    match (parts(&claimed[..end]), parts(url)) {
+        (Some(claimed), Some(url)) => claimed == url,
+        _ => false,
+    }
+}
+
+/// The host with its port, and the path.
+fn parts(url: &str) -> Option<(String, &str)> {
+    let start = "https://";
+    if !url.get(..start.len())?.eq_ignore_ascii_case(start) {
+        return None;
+    }
+    let rest = &url[start.len()..];
+    let (host, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    let host = host.to_ascii_lowercase();
+    // With a name in front of an `@` it is refused, as our own never has one.
+    Some((host.strip_suffix(":443").unwrap_or(&host).to_string(), path))
+}

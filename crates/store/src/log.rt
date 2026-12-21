@@ -1,0 +1,470 @@
+//! The log: files of groups, the batches that wait for the disk, and the thread's work that writes and syncs them.
+//!
+//! One group is written at a time, and whatever comes meanwhile is in the next one. So nobody holds a lock while the disk works, and
+//! many writers share a sync without a timer.
+
+#![dialect(Rust)]
+
+use crate::batch::{Seq, fill_in};
+use crate::disk::{Disk, DiskFile};
+use crate::group::{self, HEAD, LARGEST, LENGTH, PAGE};
+use crate::pen::{Durable, Pen, Synced};
+use crate::segment::{HEADER, Header};
+use crate::sum::Secret;
+use crate::types::{ReadError, Reads, SubmitError};
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+
+ghost { from Rattle.store.specs.Batch use AreInside };
+ghost { use Rattle.store.specs.Log as twin };
+ghost { from Rattle.store.specs.Types use place as place_of };
+ghost { use native.List as list };
+ghost { from std.List use map };
+
+/// Gives the time in milliseconds since 1970.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// A file of the log.
+pub struct Segment<F> {
+    /// The position of the first group.
+    pub first: u64,
+    /// The position behind the last byte that has room.
+    pub end: u64,
+    pub begun_ms: u64,
+    pub file: F,
+}
+
+/// The files that there are, oldest first. A view keeps those of its time, so it can read on when some are removed.
+pub type Segments<F> = Arc<Vec<Arc<Segment<F>>>>;
+
+/// Batches that will be written together.
+struct Group<F> {
+    start: u64,
+    segment: Arc<Segment<F>>,
+    /// It is the first one of its file, which still has to get its name.
+    begins: bool,
+    /// Each with the position of its first byte.
+    batches: Vec<(u64, Arc<Vec<u8>>)>,
+    /// What they take in the group, with their lengths.
+    length: usize,
+}
+
+pub(crate) struct Queue<F> {
+    segments: Segments<F>,
+    /// What isn't durable yet. The first one is being written if the pen isn't here. Only the last one takes more batches.
+    groups: VecDeque<Group<F>>,
+    pen: Option<Pen>,
+    /// The bytes in `groups`.
+    waiting: usize,
+    /// Where the next group starts, page by page.
+    end: u64,
+    /// `log/next`, if it is ready.
+    next: Option<(F, u64)>,
+    /// Nothing has the name `log/next`, and a new one is welcome.
+    wants_next: bool,
+    /// The disk didn't take the last one that was tried.
+    is_refused: bool,
+    /// The newest file has a batch that says something.
+    is_used: bool,
+    /// The sync thread waits for work.
+    is_idle: bool,
+    is_closed: bool,
+    has_failed: bool,
+    /// Why it was stopped, until the sync thread has heard of it.
+    mistake: Option<io::Error>,
+}
+
+/// Sizes that the owner may choose.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// How much may wait for the disk.
+    pub waiting: usize,
+    /// A group takes no more batches beyond this. A single batch may be larger.
+    pub group: usize,
+    /// What the end of each file keeps for batches that make room.
+    pub reserve: u64,
+}
+
+pub struct Log<F> {
+    pub secret: Secret,
+    /// Where the first file began that this store ever had.
+    pub origin: u64,
+    limits: Limits,
+    clock: Clock,
+    pub(crate) queue: Mutex<Queue<F>>,
+    /// For the sync thread: there is something to write.
+    work: Condvar,
+    /// For who waits until something is durable.
+    moved: Condvar,
+    durable: Durable,
+}
+
+/// What the sync thread did.
+pub enum Written {
+    /// Everything before this position is durable now. Whether a new file was begun.
+    Until(Synced, bool),
+    Failed(io::Error),
+    /// The log is closed, and nothing is left to write.
+    Done,
+    /// There is nothing to write now. Only if the caller didn't want to wait.
+    Nothing,
+}
+
+/// What a batch does to the log's room.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// It says something.
+    Normal,
+    /// It only deletes accounts. That makes room in the end, so it may use what the end of a file keeps for that.
+    Deletion,
+    /// It names an account's files, so the log can let go of something. It says nothing new.
+    Files,
+    /// It says nothing, and is there to move the end of the log.
+    Empty,
+}
+
+impl<F: DiskFile> Log<F> {
+    /// `file`: the first page of any. `segments`: at least one. `pen`: at the end of the last group. `is_used`: the last file has a batch that says something.
+    pub fn new(
+        file: &Header,
+        limits: Limits,
+        clock: Clock,
+        segments: Vec<Arc<Segment<F>>>,
+        pen: Pen,
+        is_used: bool,
+    ) -> Log<F> {
+        let synced = pen.synced();
+        let queue = Queue {
+            segments: Arc::new(segments),
+            groups: VecDeque::new(),
+            pen: Some(pen),
+            waiting: 0,
+            end: synced.position(),
+            next: None,
+            wants_next: true,
+            is_refused: false,
+            is_used,
+            is_idle: false,
+            is_closed: false,
+            has_failed: false,
+            mistake: None,
+        };
+        Log {
+            secret: file.secret,
+            origin: file.origin,
+            limits,
+            clock,
+            queue: Mutex::new(queue),
+            work: Condvar::new(),
+            moved: Condvar::new(),
+            durable: Durable::new(synced),
+        }
+    }
+
+    pub fn synced(&self) -> Synced {
+        self.durable.synced()
+    }
+
+    pub fn durable(&self) -> u64 {
+        self.synced().position()
+    }
+
+    pub fn segments(&self) -> Segments<F> {
+        self.queue.lock().unwrap().segments.clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        let queue = self.queue.lock().unwrap();
+        queue.is_closed || queue.has_failed
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.queue.lock().unwrap().has_failed
+    }
+
+    /// The largest batch that an empty file with these many bytes has room for.
+    pub fn largest(limits: &Limits, file: u64) -> usize {
+        let room = file.saturating_sub(HEADER as u64 + limits.reserve) as usize / PAGE * PAGE;
+        room.min(LARGEST).saturating_sub(HEAD + LENGTH)
+    }
+
+    /// Gives a batch its place, and leaves it to the sync thread. Gives the position of its first byte and the one behind its last. Each event's position is
+    /// written into it. Whoever calls this makes sure that nobody else does at the same time and sees the state in between.
+    pub fn add(&self, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64), SubmitError>
+        requires { AreInside (map place_of events.now) bytes }
+    {
+        if LENGTH + bytes.len() > LARGEST {
+            // A start would take it for something that a crash has torn.
+            return Err(SubmitError::Malformed);
+        }
+        let mut queue = self.queue.lock().unwrap();
+        if queue.is_closed || queue.has_failed {
+            return Err(SubmitError::Closed);
+        }
+        if kind == Use::Normal && queue.waiting > self.limits.waiting {
+            return Err(SubmitError::Full);
+        }
+        self.put(&mut queue, bytes, events, kind)
+    }
+
+    fn put(&self, queue: &mut Queue<F>, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64), SubmitError>
+        requires { AreInside (map place_of events.now) bytes }
+    {
+        let length = bytes.len();
+        let start = queue.place(LENGTH + length, &self.limits, &self.clock, kind)?;
+        let end = start + length as u64;
+        let mut bytes = bytes;
+        fill_in(&mut bytes, start, events);
+        let group = queue.groups.back_mut().unwrap();
+        group.batches.push((start, Arc::new(bytes)));
+        group.length = behind(group.length, length);
+        queue.end = group.start + room_of(group.length);
+        queue.waiting += length;
+        queue.is_used |= matches!(kind, Use::Normal | Use::Deletion);
+        if queue.is_idle {
+            queue.is_idle = false;
+            self.work.notify_one();
+        }
+        Ok((start, end))
+    }
+
+    /// Begins a new file, unless nothing was said since the last one was begun. Its first batch is this empty one.
+    pub fn roll(&self) -> Result<Option<u64>, SubmitError> {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.is_closed || queue.has_failed {
+            return Err(SubmitError::Closed);
+        }
+        if !queue.is_used {
+            return Ok(None);
+        }
+        queue.begin(LENGTH, &self.limits, &self.clock)?;
+        let (start, _) = self.put(&mut queue, Vec::new(), &[], Use::Empty)?;
+        Ok(Some(start))
+    }
+
+    /// Reads `length` bytes at `at`, whether they have been written or still wait. `segments`: those of the reader's time.
+    pub fn read(&self, segments: &Segments<F>, at: u64, length: usize, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures { elim result [ Ok bytes ↦ list.length bytes ≡ length | Err _ ↦ ⊤ ] }
+    {
+        // An empty value may stand at the very end of a full group. Then `at` is the log's end or the next segment's start, where nothing is found.
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        loop {
+            if at < self.durable() {
+                let after = segments.partition_point(|segment| segment.first <= at);
+                let segment = after.checked_sub(1).and_then(|index| segments.get(index)).ok_or(ReadError::Failed)?;
+                if at + length as u64 > segment.end {
+                    return Err(ReadError::Failed);
+                }
+                let mut bytes = vec![0; length];
+                segment.file.read(HEADER as u64 + (at - segment.first), &mut bytes, reads)?;
+                return Ok(bytes);
+            }
+            let found = self.queue.lock().unwrap().find(at);
+            if let Some((start, batch)) = found {
+                let from = (at - start) as usize;
+                return Ok(batch.get(from..from + length).ok_or(ReadError::Failed)?.to_vec());
+            }
+            // It has become durable just now, or it is no place that anybody was given.
+            if at >= self.durable() {
+                return Err(ReadError::Failed);
+            }
+        }
+    }
+
+    /// Writes and syncs the next group. With `wait` it waits until there is one.
+    pub fn write<D: Disk<File = F>>(&self, disk: &D, wait: bool) -> Written {
+        let (pen, start, segment, begins, batches) = {
+            let mut queue = self.queue.lock().unwrap();
+            loop {
+                if let Some(error) = queue.mistake.take() {
+                    return Written::Failed(error);
+                }
+                if queue.has_failed {
+                    return Written::Done;
+                }
+                if !queue.groups.is_empty() {
+                    break;
+                }
+                if queue.is_closed {
+                    return Written::Done;
+                }
+                if !wait {
+                    return Written::Nothing;
+                }
+                queue.is_idle = true;
+                queue = self.work.wait(queue).unwrap();
+            }
+            queue.is_idle = false;
+            // Somebody else who has it writes this group.
+            let Some(pen) = queue.pen.take() else { return Written::Nothing };
+            let group = queue.groups.front().unwrap();
+            (pen, group.start, group.segment.clone(), group.begins, group.batches.clone())
+        };
+        let batches: Vec<&[u8]> = batches.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+        let pen = if begins { pen.begin(disk, &segment) } else { Ok(pen) };
+        let pen = pen.and_then(|pen| pen.write(&segment, start, &batches));
+        let mut queue = self.queue.lock().unwrap();
+        let pen = match pen {
+            Ok(pen) => pen,
+            Err(error) => {
+                // The group may be on the disk or not, and nobody can find out while the cache says that it is.
+                queue.has_failed = true;
+                self.moved.notify_all();
+                return Written::Failed(error);
+            }
+        };
+        let synced = pen.synced();
+        self.durable.note(synced);
+        queue.pen = Some(pen);
+        if let Some(group) = queue.groups.pop_front() {
+            queue.waiting -= group.batches.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+        }
+        queue.wants_next |= begins;
+        self.moved.notify_all();
+        Written::Until(synced, begins)
+    }
+
+    /// Waits until everything before `position` is durable.
+    pub fn wait(&self, position: u64) -> io::Result<()> {
+        let mut queue = self.queue.lock().unwrap();
+        while self.durable() < position {
+            if queue.has_failed || (queue.is_closed && queue.groups.is_empty()) {
+                return Err(failed());
+            }
+            queue = self.moved.wait(queue).unwrap();
+        }
+        Ok(())
+    }
+
+    /// Takes no more batches. Those that there are still get written.
+    pub fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.is_closed = true;
+        queue.is_idle = false;
+        self.work.notify_all();
+        self.moved.notify_all();
+    }
+
+    /// For a mistake that would lose something if the store went on. It takes no more batches and writes none, and the sync thread hears of it as if a write
+    /// had failed.
+    pub fn stop(&self, mistake: io::Error) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.has_failed = true;
+        queue.mistake = Some(mistake);
+        queue.is_idle = false;
+        self.work.notify_all();
+        self.moved.notify_all();
+    }
+
+    /// Whether `log/next` may be made.
+    pub fn wants_next(&self) -> bool {
+        let queue = self.queue.lock().unwrap();
+        queue.wants_next && queue.next.is_none()
+    }
+
+    /// `file` has the name `log/next`, and its `length` bytes are zeros and synced.
+    pub fn give_next(&self, file: F, length: u64) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.wants_next = false;
+        queue.is_refused = false;
+        queue.next = Some((file, length));
+    }
+
+    /// The disk doesn't take a `log/next`. From here on until it does, whoever needs one hears that the disk is full, and not that it comes soon.
+    pub fn refuse_next(&self) {
+        self.queue.lock().unwrap().is_refused = true;
+    }
+
+    /// Forgets the oldest file if everything in it is before `position`, and gives where it began. The newest one stays.
+    pub fn drop_before(&self, position: u64) -> Option<u64> {
+        let mut queue = self.queue.lock().unwrap();
+        let [oldest, second, ..] = queue.segments.as_slice() else { return None };
+        if second.first > position {
+            return None;
+        }
+        let first = oldest.first;
+        queue.segments = Arc::new(queue.segments[1..].to_vec());
+        Some(first)
+    }
+}
+
+impl<F: DiskFile> Queue<F> {
+    /// The position at which a batch goes that takes `length` bytes with its length. After this the last group is the one that it is for.
+    fn place(&mut self, length: usize, limits: &Limits, clock: &Clock, kind: Use) -> Result<u64, SubmitError> {
+        let reserve = if kind == Use::Normal { limits.reserve } else { 0 };
+        let is_open = self.groups.len() > self.pen.is_none() as usize;
+        if is_open && let Some(group) = self.groups.back() {
+            let together = group.length + length;
+            let fits = together <= LARGEST && group.start + room_of(together) + reserve <= group.segment.end;
+            if fits && (group.batches.is_empty() || HEAD + together <= limits.group) {
+                return Ok(place(group.start, group.length));
+            }
+        }
+        let segment = self.segments.last().unwrap().clone();
+        if self.end + room_of(length) + reserve <= segment.end {
+            let start = self.end;
+            self.groups.push_back(Group { start, segment, begins: false, batches: Vec::new(), length: 0 });
+            return Ok(place(start, 0));
+        }
+        self.begin(length, limits, clock)?;
+        Ok(place(self.end, 0))
+    }
+
+    /// Makes the next file the newest one, and an empty group for its start.
+    fn begin(&mut self, length: usize, limits: &Limits, clock: &Clock) -> Result<(), SubmitError> {
+        let Some((file, bytes)) = self.next.take() else {
+            return Err(if self.is_refused { SubmitError::Full } else { SubmitError::NotYet });
+        };
+        let first = self.end;
+        let end = first + bytes.saturating_sub(HEADER as u64) / PAGE as u64 * PAGE as u64;
+        if first + room_of(length) + limits.reserve > end {
+            self.next = Some((file, bytes));
+            return Err(SubmitError::Full);
+        }
+        let segment = Arc::new(Segment { first, end, begun_ms: clock(), file });
+        let mut segments = self.segments.to_vec();
+        segments.push(segment.clone());
+        self.segments = Arc::new(segments);
+        self.groups.push_back(Group { start: first, segment, begins: true, batches: Vec::new(), length: 0 });
+        self.is_used = false;
+        Ok(())
+    }
+
+    /// The batch that has this position, with the position of its first byte.
+    fn find(&self, at: u64) -> Option<(u64, Arc<Vec<u8>>)> {
+        let group = self.groups.iter().rev().find(|group| group.start <= at)?;
+        let after = group.batches.partition_point(|(start, _)| *start <= at);
+        group.batches.get(after.checked_sub(1)?).cloned()
+    }
+}
+
+/// Where a batch stands of a group that is at `group`. `before`: what the batches before it take, as `behind` counts it. Whoever submits a batch is told this
+/// place, and a start counts in the same way.
+pub(crate) fn place(group: u64, before: usize) -> u64
+    ensures { result ≡ twin.place group before }
+{
+    group + (HEAD + before + LENGTH) as u64
+}
+
+/// What the batches of a group take with one more, of this length.
+pub(crate) fn behind(before: usize, length: usize) -> usize
+    ensures { result ≡ twin.behind before length }
+{
+    before + LENGTH + length
+}
+
+/// What a group takes on the disk if its batches take this much. None comes near the limit, as `submit` takes no batch that is larger than `LARGEST`.
+pub(crate) fn room_of(batches: usize) -> u64
+    ensures { result ≡ twin.page * twin.pages (32 + batches) }
+{
+    assert!(batches < 1 << 48);
+    group::size_of(batches) as u64
+}
+
+/// What everybody is told who waits when the store is closed by an error.
+pub fn failed() -> io::Error {
+    io::Error::other("the store is closed, as the disk failed")
+}

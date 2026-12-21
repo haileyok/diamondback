@@ -1,0 +1,214 @@
+-- atproto's data model, and DAG-CBOR's one encoding of each value. A decoder's spec is `encode`, turned round.
+--
+-- What this leaves free: which error a refusal gives, and how much memory anything takes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use Less, Ordering, and_then, nat_cmp, text_cmp, text_eq
+from Rattle.encoding.specs use AreBytes, base32
+pub from Rattle.encoding.specs use Decodes, DecodesFront
+from Rattle.hash.specs.Sha256 use sha256
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool as Truth, cond
+from std.List use List, Perm, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- The data. `Types` reads the program's values as these.
+
+pub data Codec : Type 0 where
+  DagCbor : Codec
+  Raw : Codec
+
+pub record Cid : Type 0 where
+  pub codec : Codec
+  pub digest : List ℕ
+
+-- Texts and byte strings are bytes.
+mutual
+  pub data Value : Type 0 where
+    Null : Value
+    Bool : Truth → Value
+    Int : ℤ → Value
+    Text : List ℕ → Value
+    Bytes : List ℕ → Value
+    Link : Cid → Value
+    Array : Values → Value
+    Map : Entries → Value
+
+  pub data Values : Type 0 where
+    no_values : Values
+    value_then : Value → Values → Values
+
+  pub data Entries : Type 0 where
+    no_entries : Entries
+    entry_then : (key : List ℕ) → Value → Entries → Entries
+
+-- ---- CIDs: version 1, a codec, and a SHA-256 of 32 bytes
+
+abbrev pub codec_number : Codec → ℕ
+codec_number DagCbor = 0x71
+codec_number Raw = 0x55
+
+abbrev pub cid_bytes : Cid → List ℕ
+cid_bytes cid = [ 1, codec_number cid.codec, 0x12, 32 ] ++ cid.digest
+
+-- Multibase: a `b`, and then base32.
+abbrev pub cid_text : Cid → List ℕ
+cid_text cid = 98 ∷ base32 (cid_bytes cid)
+
+abbrev pub IsCid : Cid → Type 0
+IsCid cid = AreBytes cid.digest × length cid.digest ≡ 32
+
+abbrev pub cid_of : Codec → (bytes : List ℕ) → Cid
+cid_of codec bytes = record { codec = codec; digest = sha256 bytes }
+
+-- ---- Encoding
+
+-- What starts an item: its kind, which CBOR calls its major type, and a number in as few bytes as it fits in.
+abbrev pub head : (kind n : ℕ) → List ℕ
+head kind n = cond (ltb n 24) [ 32 * kind + n ] (
+    cond (ltb n (2 ^ 8)) ((32 * kind + 24) ∷ big_endian 1 n) (
+      cond (ltb n (2 ^ 16)) ((32 * kind + 25) ∷ big_endian 2 n) (
+        cond (ltb n (2 ^ 32)) ((32 * kind + 26) ∷ big_endian 4 n)
+          ((32 * kind + 27) ∷ big_endian 8 n))))
+
+-- `negsuc n` is -1 - n.
+abbrev pub int : ℤ → List ℕ
+int (pos n) = head 0 n
+int (negsuc n) = head 1 n
+
+abbrev pub byte_string : List ℕ → List ℕ
+byte_string bytes = head 2 (length bytes) ++ bytes
+
+abbrev pub text_string : List ℕ → List ℕ
+text_string bytes = head 3 (length bytes) ++ bytes
+
+-- Tag 42 on a byte string that starts with a zero.
+abbrev pub link : Cid → List ℕ
+link cid = head 6 42 ++ byte_string (0 ∷ cid_bytes cid)
+
+abbrev pub value_count : Values → ℕ
+value_count no_values = 0
+value_count (value_then _ rest) = 1 + value_count rest
+
+abbrev pub entry_count : Entries → ℕ
+entry_count no_entries = 0
+entry_count (entry_then _ _ rest) = 1 + entry_count rest
+
+abbrev mutual
+  pub encode : Value → List ℕ
+  encode Null = [ 0xf6 ]
+  encode (Bool it) = [ cond it 0xf5 0xf4 ]
+  encode (Int n) = int n
+  encode (Text bytes) = text_string bytes
+  encode (Bytes bytes) = byte_string bytes
+  encode (Link cid) = link cid
+  encode (Array values) = head 4 (value_count values) ++ encode_values values
+  encode (Map entries) = head 5 (entry_count entries) ++ encode_entries entries
+
+  pub encode_values : Values → List ℕ
+  encode_values no_values = []
+  encode_values (value_then value rest) = encode value ++ encode_values rest
+
+  pub encode_entries : Entries → List ℕ
+  encode_entries no_entries = []
+  encode_entries (entry_then key value rest) =
+      text_string key ++ encode value ++ encode_entries rest
+
+-- ---- Which values have an encoding that a decoder takes
+
+-- A map's order of keys: the shorter first, and then by their bytes.
+abbrev pub key_order : (key other : List ℕ) → Ordering
+key_order key other = and_then (nat_cmp (length key) (length other)) (text_cmp key other)
+
+abbrev pub Precedes : (key other : List ℕ) → Type 0
+Precedes key other = key_order key other ≡ Less
+
+abbrev pub PrecedesFirst : (key : List ℕ) → Entries → Type 0
+PrecedesFirst _ no_entries = Unit {0}
+PrecedesFirst key (entry_then next _ _) = Precedes key next
+
+abbrev pub IsText : List ℕ → Type 0
+IsText bytes = IsUtf8 bytes × length bytes < 2 ^ 64
+
+abbrev pub IsInt : ℤ → Type 0
+IsInt (pos n) = n < 2 ^ 63
+IsInt (negsuc n) = n < 2 ^ 63
+
+-- A value with each map in order, and containers in containers at most `depth` deep.
+abbrev mutual
+  pub Fits : (depth : ℕ) → Value → Type 0
+  Fits _ Null = Unit {0}
+  Fits _ (Bool _) = Unit {0}
+  Fits _ (Int n) = IsInt n
+  Fits _ (Text bytes) = IsText bytes
+  Fits _ (Bytes bytes) = length bytes < 2 ^ 64
+  Fits _ (Link cid) = IsCid cid
+  Fits zero (Array _) = ⊥
+  Fits (suc depth) (Array values) = value_count values < 2 ^ 64 × ValuesFit depth values
+  Fits zero (Map _) = ⊥
+  Fits (suc depth) (Map entries) = entry_count entries < 2 ^ 64 × EntriesFit depth entries
+
+  pub ValuesFit : (depth : ℕ) → Values → Type 0
+  ValuesFit _ no_values = Unit {0}
+  ValuesFit depth (value_then value rest) = Fits depth value × ValuesFit depth rest
+
+  pub EntriesFit : (depth : ℕ) → Entries → Type 0
+  EntriesFit _ no_entries = Unit {0}
+  EntriesFit depth (entry_then key value rest) =
+      IsText key × PrecedesFirst key rest × Fits depth value × EntriesFit depth rest
+
+-- How many values are in containers, at any depth. It bounds what decoding allocates.
+abbrev mutual
+  pub items : Value → ℕ
+  items (Array values) = items_of_values values
+  items (Map entries) = items_of_entries entries
+  items _ = 0
+
+  pub items_of_values : Values → ℕ
+  items_of_values no_values = 0
+  items_of_values (value_then value rest) = 1 + items value + items_of_values rest
+
+  pub items_of_entries : Entries → ℕ
+  items_of_entries no_entries = 0
+  items_of_entries (entry_then _ value rest) = 1 + items value + items_of_entries rest
+
+abbrev pub Allowed : (depth most : ℕ) → Value → Type 0
+Allowed depth most value = Fits depth value × items value ≤ most
+
+-- ---- What the decoders do: they find each allowed value from its encoding, and nothing else
+
+abbrev pub Decoded : (depth most : ℕ) (input : List ℕ) → Option Value → Type 0
+Decoded depth most = Decodes (Allowed depth most) encode
+
+abbrev pub DecodedFront : (depth most : ℕ) (input : List ℕ) → Option (Value × ℕ) → Type 0
+DecodedFront depth most = DecodesFront (Allowed depth most) encode
+
+-- ---- Maps
+
+abbrev pub Rising : Entries → Type 0
+Rising no_entries = Unit {0}
+Rising (entry_then key _ rest) = PrecedesFirst key rest × Rising rest
+
+abbrev pub pairs : Entries → List (List ℕ × Value)
+pairs no_entries = []
+pairs (entry_then key value rest) = (key, value) ∷ pairs rest
+
+-- A map of the same entries, whose keys rise. If there is none, a key repeats.
+abbrev pub MapOf : (given : List (List ℕ × Value)) → Option Value → Type 0
+MapOf given (some (Map entries)) = Perm given (pairs entries) × Rising entries
+MapOf given (some _) = ⊥
+MapOf given none = (entries : Entries) → Perm given (pairs entries) → ¬ (Rising entries)
+
+abbrev pub look_up : (key : List ℕ) → Entries → Option Value
+look_up _ no_entries = none
+look_up key (entry_then its_key value rest) =
+    cond (text_eq its_key key) (some value) (look_up key rest)
+
+abbrev pub get : Value → (key : List ℕ) → Option Value
+get (Map entries) key = look_up key entries
+get _ _ = none

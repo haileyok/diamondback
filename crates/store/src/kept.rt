@@ -1,0 +1,102 @@
+//! The files that the index names for an account. They are opened when somebody first reads them, and the ones that nobody read for the
+//! longest time are closed when too many are open.
+
+#![dialect(Rust)]
+
+use crate::disk::{Disk, DiskFile};
+use crate::files::{Kind, Table};
+use crate::names;
+use crate::types::{ReadError, Reads};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// A top or a base. It stays on the disk for as long as anybody has one of these.
+pub struct Kept<F: DiskFile> {
+    pub account: u32,
+    /// The state that it has, which is a part of its name.
+    pub position: u64,
+    pub is_base: bool,
+    /// Of a top: the position of the base that it continues, or 0.
+    base: u64,
+    table: Mutex<Option<Arc<Table<F>>>>,
+    /// Somebody has read it since it was last looked at.
+    was_read: AtomicBool,
+}
+
+impl<F: DiskFile> Kept<F> {
+    pub fn top(account: u32, position: u64, base: u64) -> Arc<Kept<F>> {
+        Arc::new(Kept { account, position, is_base: false, base, table: Mutex::new(None), was_read: AtomicBool::new(false) })
+    }
+
+    pub fn base(account: u32, position: u64) -> Arc<Kept<F>> {
+        Arc::new(Kept { account, position, is_base: true, base: 0, table: Mutex::new(None), was_read: AtomicBool::new(false) })
+    }
+
+    pub fn path(&self) -> String {
+        if self.is_base { names::base(self.account, self.position) } else { names::top(self.account, self.position) }
+    }
+}
+
+/// The files that are open.
+pub struct OpenFiles<F: DiskFile> {
+    limit: usize,
+    /// In the order in which they were opened, or passed over because somebody still reads them.
+    list: Mutex<VecDeque<Weak<Kept<F>>>>,
+}
+
+impl<F: DiskFile> OpenFiles<F> {
+    pub fn new(limit: usize) -> OpenFiles<F> {
+        OpenFiles { limit: limit.max(2), list: Mutex::new(VecDeque::new()) }
+    }
+
+    pub fn table<D: Disk<File = F>>(&self, disk: &D, secret: u64, kept: &Arc<Kept<F>>, reads: Reads) -> Result<Arc<Table<F>>, ReadError> {
+        kept.was_read.store(true, Ordering::Relaxed);
+        if let Some(table) = &*kept.table.lock().unwrap() {
+            return Ok(table.clone());
+        }
+        // Two may do this at once, and then one of them has done it for nothing.
+        let table = Table::open(disk.open(&kept.path(), reads)?, secret, reads)?;
+        let stamp = table.stamp();
+        let is_right = stamp.account == kept.account
+            && stamp.position == kept.position
+            && stamp.base == kept.base
+            && (stamp.kind == Kind::Base) == kept.is_base;
+        if !is_right {
+            return Err(ReadError::Failed);
+        }
+        let table = Arc::new(table);
+        {
+            let mut there = kept.table.lock().unwrap();
+            if let Some(table) = &*there {
+                return Ok(table.clone());
+            }
+            *there = Some(table.clone());
+        }
+        self.opened(kept);
+        Ok(table)
+    }
+
+    fn opened(&self, kept: &Arc<Kept<F>>) {
+        let mut close = Vec::new();
+        {
+            let mut list = self.list.lock().unwrap();
+            list.push_back(Arc::downgrade(kept));
+            let mut passed = 0;
+            while list.len() > self.limit {
+                let Some(oldest) = list.pop_front() else { break };
+                let Some(kept) = oldest.upgrade() else { continue };
+                if passed < self.limit && kept.was_read.swap(false, Ordering::Relaxed) {
+                    passed += 1;
+                    list.push_back(oldest);
+                } else {
+                    close.push(kept);
+                }
+            }
+        }
+        for kept in close {
+            // Who is reading it has it until then.
+            *kept.table.lock().unwrap() = None;
+        }
+    }
+}

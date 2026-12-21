@@ -1,0 +1,160 @@
+-- The log as bytes. A group is a list of batches, a log is a list of groups, and a batch is a list of bytes.
+-- `sum` stands for the checksum with the store's secret in it. Nothing here depends on which one it is.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use replicate
+
+abbrev pub page : ℕ
+page = 4096
+
+abbrev pub magic : ℕ
+magic = 0x3147_4244  -- "DBG1"
+
+-- The most that the batches of a group may take, with their lengths. The writer makes no larger group, and the reader takes none, so that it needn't sum
+-- up what only looks like one.
+abbrev pub largest : ℕ
+largest = 0x210_0000  -- 33 MB
+
+-- A number as `width` bytes, the lowest first, and back.
+abbrev pub little : (width number : ℕ) → List ℕ
+little zero _ = []
+little (suc width) number = (number % 256) ∷ little width (number / 256)
+
+abbrev pub value : List ℕ → ℕ
+value [] = 0
+value (byte ∷ rest) = byte + 256 * value rest
+
+abbrev pub starts_with : (start whole : List ℕ) → Bool
+starts_with [] _ = true
+starts_with (_ ∷ _) [] = false
+starts_with (a ∷ start) (b ∷ whole) = eqb a b && starts_with start whole
+
+abbrev pub Group : Type 0
+Group = List (List ℕ)
+
+-- Each batch after its length, and back. `split` always gives something; `read` decides whether it was there.
+abbrev pub join : Group → List ℕ
+join [] = []
+join (batch ∷ rest) = little 4 (length batch) ++ batch ++ join rest
+
+abbrev pub split : (count : ℕ) → List ℕ → Group
+split zero _ = []
+split (suc count) bytes =
+    let size = value (take 4 bytes) in
+    take size (drop 4 bytes) ∷ split count (drop (4 + size) bytes)
+
+-- Where a batch stands of a group that is at `at`: behind the group's head, the batches before it, which take `before`, and its own length. And what they take
+-- together with it. `place` and `behind` in log.rt.
+abbrev pub place : (at before : ℕ) → ℕ
+place at before = at + 32 + before + 4
+
+abbrev pub behind : (before length : ℕ) → ℕ
+behind before length = before + 4 + length
+
+abbrev pub pages : ℕ → ℕ
+pages size = (size + (page - 1)) / page
+
+-- What stands before the sum, and what stands after it: the batches, and zeros up to the end of the page.
+abbrev pub before_sum : (position : ℕ) → Group → List ℕ
+before_sum position group =
+    little 4 magic ++ little 4 (length group) ++ little 8 position ++ little 8 (length (join group))
+
+abbrev pub after_sum : Group → List ℕ
+after_sum group =
+    let size = 32 + length (join group) in join group ++ replicate (page * pages size - size) 0
+
+abbrev pub encode : (sum : List ℕ → ℕ) (position : ℕ) → Group → List ℕ
+encode sum position group =
+    before_sum position group
+    ++ little 8 (sum (before_sum position group ++ after_sum group))
+    ++ after_sum group
+
+-- The groups one after the other, each with the position at which it stands.
+abbrev pub log : (sum : List ℕ → ℕ) (position : ℕ) → List Group → List ℕ
+log _ _ [] = []
+log sum position (group ∷ rest) =
+    encode sum position group ++ log sum (position + length (encode sum position group)) rest
+
+-- The group at the start of some bytes, and what follows it. It is there if its encoding is there, byte for byte, and it isn't too large.
+abbrev pub read : (sum : List ℕ → ℕ) (position : ℕ) → List ℕ → Option (Group × List ℕ)
+read sum position bytes =
+    let group = split (value (take 4 (drop 4 bytes))) (drop 32 bytes) in
+    cond (starts_with (encode sum position group) bytes && leb (length (join group)) largest)
+      (Some (group, drop (length (encode sum position group)) bytes)) None
+
+-- All whole groups up to the first that isn't there, the position behind them, and the bytes from there on.
+-- `fuel` only makes the recursion end. The length of the bytes is always enough.
+pub record Scan : Type 0 where
+  pub groups : List Group
+  pub end : ℕ
+  pub rest : List ℕ
+
+abbrev pub ahead : Group → Scan → Scan
+ahead group scan = record { groups = group ∷ scan.groups; end = scan.end; rest = scan.rest }
+
+abbrev pub scan : (sum : List ℕ → ℕ) (fuel position : ℕ) → List ℕ → Scan
+scan _ zero position bytes = record { groups = []; end = position; rest = bytes }
+scan sum (suc fuel) position bytes = elim (read sum position bytes) [
+  | None ↦ record { groups = []; end = position; rest = bytes }
+  | Some found ↦
+      ahead found.0 (scan sum fuel (position + length (encode sum position found.0)) found.1)
+]
+
+-- Is there a whole group at this page or a later one?
+abbrev pub is_some {ℓ} : {A : Type ℓ} → Option A → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub any_group : (sum : List ℕ → ℕ) (fuel position : ℕ) → List ℕ → Bool
+any_group _ zero _ _ = false
+any_group sum (suc fuel) position bytes =
+    is_some (read sum position bytes) || any_group sum fuel (position + page) (drop page bytes)
+
+pub data Recovery : Type 0 where
+  -- The groups, and the position behind them, where the next one goes.
+  fine : List Group → (end : ℕ) → Recovery
+  -- What was synced at this position isn't there any more.
+  damaged : (at : ℕ) → Recovery
+
+-- `floor` is a position up to which the log is known to have been synced. The first position is always one.
+-- A group behind a broken one proves damage as well, since it was written after the broken one had been synced.
+abbrev pub judge : (sum : List ℕ → ℕ) (floor : ℕ) → Scan → Recovery
+judge sum floor found =
+    cond
+      (ltb found.end floor
+        || any_group sum (length found.rest) (found.end + page) (drop page found.rest))
+      (damaged found.end) (fine found.groups found.end)
+
+abbrev pub recover : (sum : List ℕ → ℕ) (floor position : ℕ) → List ℕ → Recovery
+recover sum floor position bytes = judge sum floor (scan sum (length bytes) position bytes)
+
+-- The whole log, in several files. Each has the position at which its bytes start. A file was begun only after the one before it had been
+-- finished and synced, so its first position is where the groups of the one before must end: not earlier, and not later.
+abbrev pub Segment : Type 0
+Segment = ℕ × List ℕ
+
+abbrev pub prepend : List Group → Recovery → Recovery
+prepend groups (fine more end) = fine (groups ++ more) end
+prepend _ (damaged at) = damaged at
+
+-- One finished file: its groups have to end where the next file begins.
+abbrev pub finished : (next : ℕ) → Recovery → Recovery
+finished next (fine groups end) = cond (eqb end next) (fine groups end) (damaged end)
+finished _ (damaged at) = damaged at
+
+abbrev pub recover_all : (sum : List ℕ → ℕ) (floor position : ℕ) → List ℕ → List Segment → Recovery
+recover_all sum floor position bytes [] = recover sum floor position bytes
+recover_all sum floor position bytes ((next, more) ∷ rest) =
+    elim (recover sum next position bytes) [
+      | fine groups end ↦
+          cond (eqb end next) (prepend groups (recover_all sum floor next more rest)) (damaged end)
+      | damaged at ↦ damaged at
+    ]
+
+-- All batches, in their order.
+abbrev pub batches : List Group → Group
+batches [] = []
+batches (group ∷ rest) = group ++ batches rest

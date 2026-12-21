@@ -1,0 +1,245 @@
+-- The parser looks at bytes, and the grammar at characters. Both see the same where they look for ASCII, whatever the bytes are:
+-- a byte of 128 or more is never read as an ASCII character.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.json.specs.Data use Json, Number
+from Rattle.json.specs.Grammar use after_space, is_part_of_number, is_space, read_number, read_word
+from Rattle.json.specs.Lemmas.Places use space-ends, space-more, word-more, word-other
+from Rattle.json.specs.Lemmas.Text use ascii-read
+from Rattle.json.specs.Number use is_number
+from Rattle.json.specs.Steps use is_letter
+from Rattle.json.specs.Text use begins, decoded, decoded_from, is_next, replacement
+from Rattle.syntax.specs.Characters use all, first, is_between, span
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The first character
+
+-- With `left` + 1 bytes to come, the bits so far, and what the next byte can be, are too much for an ASCII character.
+abbrev Ready : (left bits previous : ℕ) → Type 0
+Ready left bits previous = (2 ≤ bits) ⊎ ((1 ≤ left) × ((1 ≤ bits) ⊎ (previous ≡ 0xe0) ⊎ (previous ≡ 0xf0)))
+
+abbrev Large : List ℕ → Type 0
+Large text = (code : ℕ) × (more : List ℕ) × (text ≡ code ∷ more) × (128 ≤ code)
+
+more-bits : (bits previous byte : ℕ) → is_next false previous byte ≡ true → (1 ≤ bits) ⊎ (previous ≡ 0xe0) ⊎ (previous ≡ 0xf0)
+    → 2 ≤ bits * 64 + byte % 64
+more-bits bits previous byte _ (inl some_there) = omega some_there
+more-bits bits previous byte next (inr (inl is)) =
+    let low : (160 ≤ byte) × (byte ≤ 191) = (grind only (next, is), grind only (next, is)) in omega low
+more-bits bits previous byte next (inr (inr is)) =
+    let low : (144 ≤ byte) × (byte ≤ 191) = (grind only (next, is), grind only (next, is)) in omega low
+
+pending-large : (left bits previous : ℕ) (rest : List ℕ) → Ready left bits previous → Large (decoded_from false (suc left) bits previous rest)
+pending-large left bits previous [] _ = (replacement, [], refl, omega)
+pending-large left bits previous (byte ∷ rest) ready = by (is_next false previous byte) refl left ready (λ left bits. pending-large left bits byte rest)
+  where
+    by : (next : Bool) → is_next false previous byte ≡ next → (left : ℕ) → Ready left bits previous
+        → ((left bits : ℕ) → Ready left bits byte → Large (decoded_from false (suc left) bits byte rest))
+        → Large (decoded_from false (suc left) bits previous (byte ∷ rest))
+    by false next left _ _ =
+        (replacement, (begins byte).0 ++ decoded_from false (begins byte).1 (begins byte).2 byte rest, rw next refl, omega)
+    by true next zero (inl large) _ = (bits * 64 + byte % 64, decoded_from false 0 (bits * 64 + byte % 64) byte rest, rw next refl, omega large)
+    by true next zero (inr (none_left, _)) _ = absurd (omega none_left)
+    by true next (suc left) ready later =
+        let large = later left (bits * 64 + byte % 64) (inl (enough ready)) in (large.0, large.1, rw (next, longer) large.2, large.3)
+      where
+        longer : eqb (suc left) 0 ≡ false
+        longer = grind
+
+        enough : Ready (suc left) bits previous → 2 ≤ bits * 64 + byte % 64
+        enough (inl large) = omega large
+        enough (inr (_, how)) = more-bits bits previous byte next how
+
+decoded-large : (c : ℕ) (rest : List ℕ) → 128 ≤ c → Large (decoded (c ∷ rest))
+decoded-large c rest large = by (is_between 0xc2 0xf4 c) refl
+  where
+    not-ascii : ltb c 0x80 ≡ false
+    not-ascii = grind only large
+
+    by : (b : Bool) → is_between 0xc2 0xf4 c ≡ b → Large (decoded (c ∷ rest))
+    by false is = (replacement, decoded_from false 0 0 c rest, rw (not-ascii, is) refl, omega)
+    by true is = by_size (ltb c 0xe0) refl (ltb c 0xf0) refl
+      where
+        from : (0xc2 ≤ c) × (c ≤ 0xf4)
+        from = (grind only is, grind only is)
+
+        by_size : (two : Bool) → ltb c 0xe0 ≡ two → (three : Bool) → ltb c 0xf0 ≡ three → Large (decoded (c ∷ rest))
+        by_size true two _ _ =
+            let bits : 2 ≤ c % 32 = omega (from, small two) in
+            let it = pending-large 0 (c % 32) c rest (inl bits) in
+            (it.0, it.1, rw (not-ascii, is, two) it.2, it.3)
+          where
+            small : ltb c 0xe0 ≡ true → c < 0xe0
+            small is = grind only is
+        by_size false two true three =
+            let it = pending-large 1 (c % 16) c rest (inr (omega, first_bits)) in
+            (it.0, it.1, rw (not-ascii, is, two, three) it.2, it.3)
+          where
+            range : (0xe0 ≤ c) × (c < 0xf0)
+            range = (grind only two, grind only three)
+
+            first_bits : (1 ≤ c % 16) ⊎ (c ≡ 0xe0) ⊎ (c ≡ 0xf0)
+            first_bits = either (eqb c 0xe0) refl
+              where
+                either : (b : Bool) → eqb c 0xe0 ≡ b → (1 ≤ c % 16) ⊎ (c ≡ 0xe0) ⊎ (c ≡ 0xf0)
+                either true same = inr (inl (grind only same))
+                either false other = let apart : c ≢ 0xe0 = grind only other in inl (omega (range, apart))
+        by_size false two false three =
+            let it = pending-large 2 (c % 8) c rest (inr (omega, first_bits)) in
+            (it.0, it.1, rw (not-ascii, is, two, three) it.2, it.3)
+          where
+            range : (0xf0 ≤ c) × (c ≤ 0xf4)
+            range = (grind only three, from.1)
+
+            first_bits : (1 ≤ c % 8) ⊎ (c ≡ 0xe0) ⊎ (c ≡ 0xf0)
+            first_bits = either (eqb c 0xf0) refl
+              where
+                either : (b : Bool) → eqb c 0xf0 ≡ b → (1 ≤ c % 8) ⊎ (c ≡ 0xe0) ⊎ (c ≡ 0xf0)
+                either true same = inr (inr (grind only same))
+                either false other = let apart : c ≢ 0xf0 = grind only other in inl (omega (range, apart))
+
+-- What any bytes start with
+abbrev pub Begins : List ℕ → Type 0
+Begins bytes =
+    (bytes ≡ [])
+    ⊎ ((c : ℕ) × (rest : List ℕ) × (bytes ≡ c ∷ rest) × (c < 128) × (decoded bytes ≡ c ∷ decoded rest))
+    ⊎ ((c : ℕ) × (code : ℕ) × (rest : List ℕ) × (more : List ℕ) × (bytes ≡ c ∷ rest) × (128 ≤ c) × (decoded bytes ≡ code ∷ more) × (128 ≤ code))
+
+pub begins-of : (bytes : List ℕ) → Begins bytes
+begins-of [] = inl refl
+begins-of (c ∷ rest) = by (ltb c 128) refl
+  where
+    by : (b : Bool) → ltb c 128 ≡ b → Begins (c ∷ rest)
+    by true small = inr (inl (c, rest, refl, grind only small, ascii-read false c rest (grind only small)))
+    by false large = let it = decoded-large c rest (grind only large) in inr (inr (c, it.0, rest, it.1, refl, grind only large, it.2, it.3))
+
+-- ---- What looks for ASCII only sees the same in both.
+
+-- What was read of bytes, with the characters of what is left
+abbrev pub lifted : {A : Type 0} → Option (A × List ℕ) → Option (A × List ℕ)
+lifted none = none
+lifted (some it) = some (it.0, decoded it.1)
+
+abbrev pub AsciiOnly : (test : ℕ → Bool) → Type 0
+AsciiOnly test = (c : ℕ) → 128 ≤ c → test c ≡ false
+
+pub same-first : (test : ℕ → Bool) (bytes : List ℕ) → AsciiOnly test → test (first (decoded bytes)) ≡ test (first bytes)
+same-first test bytes only = by (begins-of bytes)
+  where
+    by : Begins bytes → test (first (decoded bytes)) ≡ test (first bytes)
+    by (inl is) = ap (λ it. test (first (decoded it))) is ∙ ap (λ it. test (first it)) (sym is)
+    by (inr (inl (c, rest, is, _, codes))) = ap (λ it. test (first it)) codes ∙ ap (λ it. test (first it)) (sym is)
+    by (inr (inr (c, code, rest, more, is, large, codes, large'))) =
+        ap (λ it. test (first it)) codes ∙ only code large' ∙ sym (only c large) ∙ ap (λ it. test (first it)) (sym is)
+
+pub space-lifted : (bytes : List ℕ) → decoded (after_space bytes) ≡ after_space (decoded bytes)
+space-lifted bytes = by bytes (begins-of bytes)
+  where
+    not-space : (c : ℕ) → 128 ≤ c → is_space c ≡ false
+    not-space c large = grind only large
+
+    by : (bytes : List ℕ) → Begins bytes → decoded (after_space bytes) ≡ after_space (decoded bytes)
+    by [] _ = refl
+    by (c ∷ rest) (inl is) = absurd (grind only is)
+    by (c ∷ rest) (inr (inl (d, others, is, small, codes))) = space (is_space c) refl (by rest (begins-of rest))
+      where
+        here : decoded (c ∷ rest) ≡ c ∷ decoded rest
+        here = ascii-read false c rest (let same : c ≡ d = grind only is in omega (same, small))
+
+        space : (b : Bool) → is_space c ≡ b → decoded (after_space rest) ≡ after_space (decoded rest)
+            → decoded (after_space (c ∷ rest)) ≡ after_space (decoded (c ∷ rest))
+        space true is' later = ap decoded (space-more c rest is') ∙ later ∙ sym (space-more c (decoded rest) is') ∙ ap after_space (sym here)
+        space false other _ = ap decoded (space-ends c rest other) ∙ here ∙ sym (space-ends c (decoded rest) other) ∙ ap after_space (sym here)
+    by (c ∷ rest) (inr (inr (d, code, others, more, is, large, codes, large'))) =
+        let same : c ≡ d = grind only is in
+        ap decoded (space-ends c rest (not-space c (omega (same, large)))) ∙ codes ∙ sym (space-ends code more (not-space code large')) ∙ ap after_space (sym codes)
+
+pub span-lifted : (test : ℕ → Bool) (bytes : List ℕ) → AsciiOnly test
+    → ((span test (decoded bytes)).0 ≡ (span test bytes).0) × ((span test (decoded bytes)).1 ≡ decoded (span test bytes).1)
+span-lifted test bytes only = by bytes (begins-of bytes)
+  where
+    stop : (c : ℕ) (rest : List ℕ) → test c ≡ false → ((span test (c ∷ rest)).0 ≡ []) × ((span test (c ∷ rest)).1 ≡ c ∷ rest)
+    stop c rest is = (rw is refl, rw is refl)
+
+    more : (c : ℕ) (rest : List ℕ) → test c ≡ true
+        → ((span test (c ∷ rest)).0 ≡ c ∷ (span test rest).0) × ((span test (c ∷ rest)).1 ≡ (span test rest).1)
+    more c rest is = (rw is refl, rw is refl)
+
+    by : (bytes : List ℕ) → Begins bytes → ((span test (decoded bytes)).0 ≡ (span test bytes).0) × ((span test (decoded bytes)).1 ≡ decoded (span test bytes).1)
+    by [] _ = (refl, refl)
+    by (c ∷ rest) (inl is) = absurd (grind only is)
+    by (c ∷ rest) (inr (inl (d, others, is, small, codes))) = passes (test c) refl (by rest (begins-of rest))
+      where
+        here : decoded (c ∷ rest) ≡ c ∷ decoded rest
+        here = ascii-read false c rest (let same : c ≡ d = grind only is in omega (same, small))
+
+        passes : (b : Bool) → test c ≡ b
+            → ((span test (decoded rest)).0 ≡ (span test rest).0) × ((span test (decoded rest)).1 ≡ decoded (span test rest).1)
+            → ((span test (decoded (c ∷ rest))).0 ≡ (span test (c ∷ rest)).0) × ((span test (decoded (c ∷ rest))).1 ≡ decoded (span test (c ∷ rest)).1)
+        passes true is' later =
+            (ap (λ them. (span test them).0) here ∙ (more c (decoded rest) is').0 ∙ ap (λ them. c ∷ them) later.0 ∙ sym (more c rest is').0,
+              ap (λ them. (span test them).1) here ∙ (more c (decoded rest) is').1 ∙ later.1 ∙ ap decoded (sym (more c rest is').1))
+        passes false other _ =
+            (ap (λ them. (span test them).0) here ∙ (stop c (decoded rest) other).0 ∙ sym (stop c rest other).0,
+              ap (λ them. (span test them).1) here ∙ (stop c (decoded rest) other).1 ∙ sym here ∙ ap decoded (sym (stop c rest other).1))
+    by (c ∷ rest) (inr (inr (d, code, others, more', is, large, codes, large'))) =
+        let same : c ≡ d = grind only is in
+        let other = only c (omega (same, large)) in
+        (ap (λ them. (span test them).0) codes ∙ (stop code more' (only code large')).0 ∙ sym (stop c rest other).0,
+          ap (λ them. (span test them).1) codes ∙ (stop code more' (only code large')).1 ∙ sym codes ∙ ap decoded (sym (stop c rest other).1))
+
+pub word-lifted : (word : List ℕ) (value : Json) (bytes : List ℕ) → all is_letter word ≡ true
+    → read_word word value (decoded bytes) ≡ lifted (read_word word value bytes)
+word-lifted [] value bytes _ = refl
+word-lifted (c ∷ word) value bytes letters = by (begins-of bytes) (λ bytes. word-lifted word value bytes (grind only letters))
+  where
+    letter : (97 ≤ c) × (c ≤ 122)
+    letter = (grind only letters, grind only letters)
+
+    moved : (bytes' codes : List ℕ) → bytes ≡ bytes' → decoded bytes ≡ codes
+        → read_word (c ∷ word) value codes ≡ lifted (read_word (c ∷ word) value bytes')
+        → read_word (c ∷ word) value (decoded bytes) ≡ lifted (read_word (c ∷ word) value bytes)
+    moved bytes' codes same same' it = ap (read_word (c ∷ word) value) same' ∙ it ∙ ap (λ them. lifted (read_word (c ∷ word) value them)) (sym same)
+
+    by : Begins bytes → ((bytes : List ℕ) → read_word word value (decoded bytes) ≡ lifted (read_word word value bytes))
+        → read_word (c ∷ word) value (decoded bytes) ≡ lifted (read_word (c ∷ word) value bytes)
+    by (inl is) _ = moved [] [] is (ap decoded is) refl
+    by (inr (inl (d, rest, is, small, codes))) later = moved (d ∷ rest) (d ∷ decoded rest) is codes (same_or_not (eqb c d) refl)
+      where
+        same_or_not : (b : Bool) → eqb c d ≡ b → read_word (c ∷ word) value (d ∷ decoded rest) ≡ lifted (read_word (c ∷ word) value (d ∷ rest))
+        same_or_not true is =
+            let same : c ≡ d = grind only is in
+            subst (λ d. read_word (c ∷ word) value (d ∷ decoded rest) ≡ lifted (read_word (c ∷ word) value (d ∷ rest))) same
+              (word-more c word (decoded rest) value ∙ later rest ∙ ap lifted (sym (word-more c word rest value)))
+        same_or_not false is =
+            let other : c ≢ d = grind only is in
+            word-other c word (d ∷ decoded rest) value other (omega letter) ∙ ap lifted (sym (word-other c word (d ∷ rest) value other (omega letter)))
+    by (inr (inr (d, code, rest, more, is, large, codes, large'))) _ =
+        moved (d ∷ rest) (code ∷ more) is codes
+          (word-other c word (code ∷ more) value (λ same. omega (same, letter, large')) (omega letter)
+            ∙ ap lifted (sym (word-other c word (d ∷ rest) value (λ same. omega (same, letter, large)) (omega letter))))
+
+part-is-ascii : AsciiOnly is_part_of_number
+part-is-ascii c large = grind only large
+
+pub number-lifted : (bytes : List ℕ) → read_number (decoded bytes) ≡ lifted (read_number bytes)
+number-lifted bytes =
+    let same = span-lifted is_part_of_number bytes part-is-ascii in
+    ap₂ (λ front rest. cond (is_number front) (some (Number front, rest)) none) same.0 same.1
+      ∙ by (is_number (span is_part_of_number bytes).0)
+  where
+    by : (b : Bool) → cond b (some (Number (span is_part_of_number bytes).0, decoded (span is_part_of_number bytes).1)) none
+        ≡ lifted (cond b (some (Number (span is_part_of_number bytes).0, (span is_part_of_number bytes).1)) none)
+    by true = refl
+    by false = refl
+
+pub part-first : (bytes : List ℕ) → is_part_of_number (first (decoded bytes)) ≡ is_part_of_number (first bytes)
+part-first bytes = same-first is_part_of_number bytes part-is-ascii
+
+pub is-first : (bytes : List ℕ) (c : ℕ) → c < 128 → eqb (first (decoded bytes)) c ≡ eqb (first bytes) c
+is-first bytes c small = same-first (λ it. eqb it c) bytes (λ it large. let apart : it ≢ c = (λ is. omega (is, small, large)) in grind only apart)

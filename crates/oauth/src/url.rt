@@ -1,0 +1,147 @@
+//! URLs that strangers name. We fetch some and send browsers to others, so only those count that everybody reads the same way: nothing here
+//! is mended, and what would first have to be written otherwise is no URL.
+
+use syntax::is_handle;
+
+/// An `https://` URL without a user or a fragment. The host is a name, and one that somebody can own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Https<'a> {
+    pub host: &'a str,
+    /// Never 443, which nobody writes.
+    pub port: Option<u16>,
+    /// Empty, or it starts with a slash.
+    pub path: &'a str,
+    /// What follows the `?`, if there is one.
+    pub query: Option<&'a str>,
+}
+
+/// Whether a browser would send all of these characters as they are, in a path or a query.
+fn is_plain(text: &str) -> bool {
+    text.bytes().all(|byte| byte > b' ' && byte < 0x7f && !b"\"#'<>\\^`{|}".contains(&byte))
+}
+
+/// `.` and `..`, however they are written: a browser takes them out of a path.
+fn has_dots(path: &str) -> bool {
+    path.split('/').any(|part| {
+        let part = part.to_ascii_lowercase().replace("%2e", ".");
+        part == "." || part == ".."
+    })
+}
+
+/// A name with a dot in it, whose last part starts with a letter. So it can't be an address, not even in an odd form such as `1.2` or
+/// `0x7f.1`. Nor is it one that nobody can own.
+fn is_public_name(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    is_handle(host.as_bytes()) && !OWNERLESS.contains(&last.as_str())
+}
+
+/// RFC 2606, 6761, 6762, 7686 and 9476, and what ICANN keeps free for networks of one's own.
+const OWNERLESS: [&str; 9] = ["test", "local", "localhost", "invalid", "example", "internal", "onion", "alt", "arpa"];
+
+/// The path and the query, if both are as a browser sends them.
+fn split_path(rest: &str) -> Option<(&str, Option<&str>)> {
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    if is_plain(rest) && !has_dots(path) { Some((path, query)) } else { None }
+}
+
+/// The host with its port, and what follows.
+fn split_host(rest: &str) -> (&str, &str) {
+    rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
+}
+
+fn read_port(text: &str) -> Option<u16> {
+    if text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok()
+}
+
+pub fn read_https(url: &str) -> Option<Https> {
+    let (place, rest) = split_host(url.strip_prefix("https://")?);
+    let (host, port) = match place.split_once(':') {
+        Some((host, port)) => (host, Some(read_port(port)?)),
+        None => (place, None),
+    };
+    if !is_public_name(host) || host.bytes().any(|byte| byte.is_ascii_uppercase()) || port == Some(443) {
+        return None;
+    }
+    let (path, query) = split_path(rest)?;
+    Some(Https { host, port, path, query })
+}
+
+/// Where an app gets its answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Redirect<'a> {
+    Https(Https<'a>),
+    /// `http://127.0.0.1` or `http://[::1]`: a program on the person's own computer.
+    Loopback(Loopback<'a>),
+    /// A scheme of an app's own, in lower case: `com.example.app:/callback`.
+    Own { scheme: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loopback<'a> {
+    pub host: &'a str,
+    pub port: Option<u16>,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+}
+
+/// `Err` says why it is none.
+pub fn read_redirect(uri: &str) -> Result<Redirect, &'static str> {
+    if uri.starts_with("https:") {
+        return match read_https(uri) {
+            Some(url) => Ok(Redirect::Https(url)),
+            None => Err("it has to be https:// and the name of a public host, written as a browser would send it"),
+        };
+    }
+    if let Some(rest) = uri.strip_prefix("http://") {
+        return match read_loopback(rest) {
+            Some(url) => Ok(Redirect::Loopback(url)),
+            None => Err("http:// is for 127.0.0.1 and [::1] only"),
+        };
+    }
+    // RFC 8252, section 7.1: a domain's name in reverse, a colon, and one slash.
+    if let Some((scheme, path)) = uri.split_once(':') {
+        let is_own = scheme.contains('.') && is_public_name(&reversed(scheme));
+        if is_own && path.starts_with('/') && !path.starts_with("//") && split_path(path).is_some() {
+            return Ok(Redirect::Own { scheme: scheme.to_ascii_lowercase() });
+        }
+    }
+    Err("it has to be https://, http:// with a loopback address, or a domain's name in reverse with a colon and one slash")
+}
+
+/// Without its `http://`.
+fn read_loopback(rest: &str) -> Option<Loopback> {
+    let (place, rest) = split_host(rest);
+    let host = ["127.0.0.1", "[::1]"].into_iter().find(|host| place.starts_with(host))?;
+    let port = match &place[host.len()..] {
+        "" => None,
+        // `http://` has port 80 without one.
+        after => Some(read_port(after.strip_prefix(':')?)?).filter(|port| *port != 80),
+    };
+    let (path, query) = split_path(rest)?;
+    Some(Loopback { host, port, path: if path.is_empty() { "/" } else { path }, query })
+}
+
+/// `com.example.app` for `app.example.com`, and back.
+pub fn reversed(name: &str) -> String {
+    let parts: Vec<&str> = name.rsplit('.').collect();
+    parts.join(".")
+}
+
+/// Whether an app may have its answer at `asked`, if its metadata have `declared`. They have to be the same text, but for the port of a
+/// loopback address that was declared without one: a program takes what is free (RFC 8252, section 7.3).
+pub fn is_same_redirect(declared: &str, asked: &str) -> bool {
+    match (read_redirect(declared), read_redirect(asked)) {
+        (Ok(Redirect::Loopback(declared)), Ok(Redirect::Loopback(asked))) => {
+            let is_same_port = declared.port.is_none() || declared.port == asked.port;
+            is_same_port && Loopback { port: None, ..declared } == Loopback { port: None, ..asked }
+        }
+        (Ok(_), Ok(_)) => declared == asked,
+        _ => false,
+    }
+}

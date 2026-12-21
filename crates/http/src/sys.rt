@@ -1,0 +1,272 @@
+//! The system calls that std has no safe wrapper for. An answer below 0 is minus an error's number.
+
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::linux;
+
+pub(crate) const AGAIN: isize = -11;
+pub(crate) const INTERRUPTED: isize = -4;
+pub(crate) const ABORTED: isize = -103;
+const IN_PROGRESS: isize = -115;
+
+pub(crate) const READABLE: u32 = 1;
+pub(crate) const WRITABLE: u32 = 4;
+/// `EPOLLERR | EPOLLHUP`. Linux reports them whatever was asked for.
+pub(crate) const BROKEN: u32 = 8 | 16;
+/// Of several loops that wait for one listener, wake one.
+pub(crate) const EXCLUSIVE: u32 = 1 << 28;
+
+const MSG_DONTWAIT: u32 = 0x40;
+const MSG_NOSIGNAL: u32 = 0x4000;
+const MSG_MORE: u32 = 0x8000;
+
+/// `SOCK_NONBLOCK | SOCK_CLOEXEC`
+const QUICK: u32 = 0x8_0800;
+
+fn owned(answer: isize) -> io::Result<OwnedFd> {
+    if answer < 0 {
+        return Err(io::Error::from_raw_os_error(-answer as i32));
+    }
+    // Each caller passes what `eventfd2`, `epoll_create1` or `socket` has just answered. Linux made that descriptor for this call, so nothing else owns or closes it.
+    Ok(unsafe { OwnedFd::from_raw_fd(answer as i32) })
+}
+
+fn done(answer: isize) -> io::Result<()> {
+    if answer < 0 { Err(io::Error::from_raw_os_error(-answer as i32)) } else { Ok(()) }
+}
+
+pub(crate) fn event() -> io::Result<OwnedFd> {
+    owned(linux::eventfd2(0, QUICK))
+}
+
+pub(crate) fn epoll() -> io::Result<OwnedFd> {
+    owned(linux::epoll_create1(0x8_0000))
+}
+
+/// One of `epoll_wait`'s entries takes 12 bytes: what happened, and the number that came with the descriptor.
+pub(crate) const EVENT_SIZE: usize = 12;
+
+pub(crate) fn event_at(events: &[u8], index: usize) -> (u32, u64) {
+    let at = index * EVENT_SIZE;
+    let mut what = [0; 4];
+    what.copy_from_slice(&events[at..at + 4]);
+    let mut key = [0; 8];
+    key.copy_from_slice(&events[at + 4..at + 12]);
+    (u32::from_le_bytes(what), u64::from_le_bytes(key))
+}
+
+fn event_bytes(what: u32, key: u64) -> [u8; EVENT_SIZE] {
+    let mut bytes = [0; EVENT_SIZE];
+    bytes[..4].copy_from_slice(&what.to_le_bytes());
+    bytes[4..].copy_from_slice(&key.to_le_bytes());
+    bytes
+}
+
+pub(crate) fn watch(epoll: u32, descriptor: u32, what: u32, key: u64) -> io::Result<()> {
+    done(linux::epoll_ctl_add(epoll, 1, descriptor, Some(&event_bytes(what, key))))
+}
+
+pub(crate) fn watch_again(epoll: u32, descriptor: u32, what: u32, key: u64) {
+    linux::epoll_ctl_mod(epoll, 3, descriptor, Some(&event_bytes(what, key)));
+}
+
+pub(crate) fn unwatch(epoll: u32, descriptor: u32) {
+    linux::epoll_ctl_del(epoll, 2, descriptor);
+}
+
+/// `timeout` is in milliseconds, and `u32::MAX` waits for ever. Gives the number of events.
+pub(crate) fn wait(epoll: u32, events: &mut [u8], timeout: u32) -> usize {
+    let most = (events.len() / EVENT_SIZE) as u32;
+    // Linux writes up to `most` of them, and doesn't know how long the buffer is.
+    assert!(0 < most && events.len() == most as usize * EVENT_SIZE);
+    let answer = linux::epoll_wait(epoll, events, most, timeout);
+    if answer < 0 { 0 } else { answer as usize }
+}
+
+/// `SOCK_STREAM` that never waits, and its peer.
+pub(crate) fn accept(listener: u32) -> Result<(OwnedFd, SocketAddr), isize> {
+    let mut address = [0; 128];
+    let answer = linux::accept4(listener, &mut address, &mut [128, 0, 0, 0], QUICK);
+    if answer < 0 {
+        return Err(answer);
+    }
+    // `accept4` has just made it for this call, so nothing else owns or closes it.
+    let socket = unsafe { OwnedFd::from_raw_fd(answer as i32) };
+    Ok((socket, decode_address(&address)))
+}
+
+/// An address of another family counts as `0.0.0.0:0`.
+fn decode_address(bytes: &[u8; 128]) -> SocketAddr {
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        2 => SocketAddr::from((Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]), port)),
+        10 => {
+            let mut address = [0; 16];
+            address.copy_from_slice(&bytes[8..24]);
+            SocketAddr::from((Ipv6Addr::from(address), port))
+        }
+        _ => SocketAddr::from((Ipv4Addr::new(0, 0, 0, 0), 0)),
+    }
+}
+
+fn encode_address(address: &SocketAddr) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(28);
+    match address {
+        SocketAddr::V4(address) => {
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(&address.port().to_be_bytes());
+            bytes.extend_from_slice(&address.ip().octets());
+            bytes.extend_from_slice(&[0; 8]);
+        }
+        SocketAddr::V6(address) => {
+            bytes.extend_from_slice(&10u16.to_le_bytes());
+            bytes.extend_from_slice(&address.port().to_be_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&address.ip().octets());
+            bytes.extend_from_slice(&address.scope_id().to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// A socket that is on its way to `address`. It is writable once it is there, or has failed.
+pub(crate) fn connect(address: &SocketAddr, send: u32, receive: u32) -> io::Result<OwnedFd> {
+    let bytes = encode_address(address);
+    let family = if address.is_ipv4() { 2 } else { 10 };
+    let socket = owned(linux::socket(family, 1 | QUICK, 0))?;
+    set_buffers(number(&socket), send, receive);
+    // Linux reads so many bytes, whatever is there.
+    let length = bytes.len() as u32;
+    assert!(0 < length && bytes.len() == length as usize);
+    let answer = linux::connect(number(&socket), Some(&bytes), length);
+    if answer == IN_PROGRESS {
+        return Ok(socket);
+    }
+    done(answer)?;
+    Ok(socket)
+}
+
+pub(crate) fn number(socket: &OwnedFd) -> u32 {
+    std::os::fd::AsRawFd::as_raw_fd(socket) as u32
+}
+
+/// Whether a connection that has become writable was made.
+pub(crate) fn has_connected(socket: u32) -> bool {
+    let mut value = [0; 128];
+    let answer = linux::getsockopt_error(socket, 1, 4, &mut value, &mut [128, 0, 0, 0]);
+    answer == 0 && value[..4] == [0, 0, 0, 0]
+}
+
+/// What Linux says of a TCP connection.
+pub(crate) struct TcpInfo {
+    /// How many bytes the other side's kernel has acknowledged since the connection began.
+    pub acknowledged: u64,
+    /// For how many milliseconds ours has heard nothing while it waited for the next word of that. 0 if it doesn't wait: the other side has all that was sent, and said that it has no room for more.
+    pub silence: u32,
+    /// How many bytes the other side may send. At 0 our kernel has no room, and throws away whatever comes.
+    pub window: u32,
+}
+
+/// `None` if Linux doesn't say.
+pub(crate) fn tcp_info(socket: u32) -> Option<TcpInfo> {
+    let (mut info, mut size) = ([0; 512], [0, 2, 0, 0]);
+    let answer = linux::getsockopt_tcp_info(socket, 6, 11, &mut info, &mut size);
+    let size = u32::from_le_bytes(size);
+    // `tcpi_bytes_acked`
+    if answer != 0 || size < 128 {
+        return None;
+    }
+    let number = |at: usize| u32::from_le_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+    Some(TcpInfo {
+        acknowledged: number(120) as u64 | (number(124) as u64) << 32,
+        // `tcpi_unacked` and `tcpi_last_ack_recv`
+        silence: if number(24) == 0 { 0 } else { number(56) },
+        // `tcpi_rcv_wnd`. An older kernel doesn't say it, and then nobody counts as shut out.
+        window: if size < 236 { u32::MAX } else { number(232) },
+    })
+}
+
+/// Sets how much Linux keeps of what waits to be sent and to be read. It takes twice that, for what it needs beside the bytes, and
+/// then doesn't let the sizes grow. 0 leaves one as it is.
+///
+/// A listener would hand its sizes on, but not to those who came before it had them, nor if it is a unix socket.
+pub(crate) fn set_buffers(socket: u32, send: u32, receive: u32) {
+    if send > 0 {
+        linux::setsockopt_sndbuf(socket, 1, 7, Some(&send.to_ne_bytes()), 4);
+    }
+    if receive > 0 {
+        linux::setsockopt_rcvbuf(socket, 1, 8, Some(&receive.to_ne_bytes()), 4);
+    }
+}
+
+/// Sends small pieces at once.
+pub(crate) fn set_nodelay(socket: u32) {
+    linux::setsockopt_nodelay(socket, 6, 1, Some(&[1, 0, 0, 0]), 4);
+}
+
+pub(crate) fn listen_more(listener: u32) {
+    linux::listen(listener, 4096);
+}
+
+pub(crate) fn receive(socket: u32, buffer: &mut [u8]) -> isize {
+    linux::recvfrom_no_address(socket, buffer, MSG_DONTWAIT, 0)
+}
+
+/// `more` says that other bytes follow at once.
+pub(crate) fn send(socket: u32, bytes: &[u8], more: bool) -> isize {
+    let flags = MSG_DONTWAIT | MSG_NOSIGNAL | if more { MSG_MORE } else { 0 };
+    linux::sendto(socket, bytes, flags, None, 0)
+}
+
+pub(crate) fn send_file(socket: u32, file: u32, offset: u64, length: u64) -> isize {
+    let mut place = offset.to_le_bytes();
+    linux::sendfile(socket, file, Some(&mut place), length.min(1 << 20) as usize)
+}
+
+/// Has the socket's close throw away what it still has to send, which Linux would otherwise keep for as long as the other side
+/// is there. The other side sees a reset.
+pub(crate) fn reset_on_close(socket: u32) {
+    // On, and for 0 seconds
+    linux::setsockopt_linger(socket, 1, 13, &[1, 0, 0, 0, 0, 0, 0, 0], 8);
+}
+
+/// Says that no more will be sent.
+pub(crate) fn finish(socket: u32) {
+    linux::shutdown(socket, 1);
+}
+
+/// `CLOCK_REALTIME_COARSE` is 5, and `CLOCK_MONOTONIC_COARSE` is 6. std allows no number that could name a descriptor's clock.
+fn clock(number: u32) -> (u64, u64) {
+    assert!(number == 5 || number == 6);
+    let mut time = [0; 16];
+    linux::clock_gettime(number, &mut time);
+    let mut seconds = [0; 8];
+    seconds.copy_from_slice(&time[..8]);
+    let mut nanoseconds = [0; 8];
+    nanoseconds.copy_from_slice(&time[8..]);
+    (u64::from_le_bytes(seconds), u64::from_le_bytes(nanoseconds))
+}
+
+/// Milliseconds since some start, exact to about 4 of them: `CLOCK_MONOTONIC_COARSE`.
+pub(crate) fn milliseconds() -> u64 {
+    let (seconds, nanoseconds) = clock(6);
+    seconds * 1000 + nanoseconds / 1_000_000
+}
+
+/// Seconds since 1970: `CLOCK_REALTIME_COARSE`.
+pub(crate) fn unix_time() -> u64 {
+    clock(5).0
+}
+
+/// How many descriptors this process may have, or `None` if Linux doesn't say. `RLIMIT_NOFILE` is 7, and the first half of the answer is the limit that
+/// holds.
+pub fn most_descriptors() -> Option<u64> {
+    let mut limits = [0; 16];
+    if linux::prlimit64(0, 7, 0, &mut limits) != 0 {
+        return None;
+    }
+    let mut most = [0; 8];
+    most.copy_from_slice(&limits[..8]);
+    Some(u64::from_le_bytes(most))
+}

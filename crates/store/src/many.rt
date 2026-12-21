@@ -1,0 +1,168 @@
+//! Many values at once. A list mostly wants those that were written one after the other, so they stand close together, and one read gives several.
+
+#![dialect(Rust)]
+
+use crate::batch::{self, CID};
+use crate::disk::Disk;
+use crate::types::{ReadError, Reads};
+use crate::view::{Placed, Source, View};
+use cbor::Cid;
+use std::ops::Range;
+
+/// To read this many bytes for nothing costs less than another call of the system.
+const GAP: u64 = 8192;
+
+/// No read of several values gives more than this.
+const SPAN: u64 = 128 << 10;
+
+/// Blocks that are so close in the log are read together by a walk. With 32 KB a repo that has a commit for each record costs 5% more, as most of what is read
+/// then is copied for nothing. The gain for large commits is no smaller with this.
+const NEAR: u64 = 8 << 10;
+
+/// Each value, or that it can't be read.
+pub(crate) type Each<T> = Vec<Result<T, ReadError>>;
+
+impl<D: Disk> View<D> {
+    /// What `fetch_by` says of each of these, in their order. A value that is damaged is `Failed` by itself. `Cold` is said of all of them.
+    pub(crate) fn fetch_all(&self, all: &[Placed], reads: Reads) -> Result<Each<(Cid, Vec<u8>)>, ReadError> {
+        let block = |bytes: &[u8]| Some((Cid::from_bytes(&bytes[..CID])?, bytes[CID..].to_vec()));
+        self.joined(all, CID, reads, block, |placed| self.fetch_by(placed, reads))
+    }
+
+    /// The same for `fetch_row_by`.
+    pub(crate) fn fetch_rows(&self, all: &[Placed], reads: Reads) -> Result<Each<Vec<u8>>, ReadError> {
+        self.joined(all, 0, reads, |bytes| Some(bytes.to_vec()), |placed| self.fetch_row_by(placed, reads))
+    }
+
+    /// `front` is how many bytes stand in front of each value and count for its sum. Whatever doesn't come out right with the others, `alone` is asked
+    /// for. So it also says what is wrong.
+    fn joined<T>(
+        &self,
+        all: &[Placed],
+        front: usize,
+        reads: Reads,
+        make: impl Fn(&[u8]) -> Option<T>,
+        alone: impl Fn(&Placed) -> Result<T, ReadError>,
+    ) -> Result<Each<T>, ReadError> {
+        let end_of = |placed: &Placed| placed.at.saturating_add(front as u64 + placed.length as u64);
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_unstable_by_key(|&index| (all[index].source as u8, all[index].at));
+        let mut found: Vec<Option<Result<T, ReadError>>> = all.iter().map(|_| None).collect();
+        let mut rest = &order[..];
+        while let Some(&first) = rest.first() {
+            let Placed { source, at: start, .. } = all[first];
+            let table = if source == Source::Log { None } else { Some(self.kept_of(source).and_then(|kept| self.table(kept, reads))) };
+            let (table, reach) = match table {
+                None => (None, self.readable(start).end),
+                Some(Ok(table)) => {
+                    let reach = table.reach(start);
+                    (Some(table), reach)
+                }
+                Some(Err(ReadError::Cold)) => return Err(ReadError::Cold),
+                // Each by itself, then.
+                Some(Err(ReadError::Failed)) => (None, 0),
+            };
+            let most = reach.min(start.saturating_add(SPAN));
+            let (mut end, mut count) = (end_of(&all[first]), 1);
+            for next in rest[1..].iter().map(|&index| &all[index]) {
+                let longer = end.max(end_of(next));
+                if next.source != source || next.at > end.saturating_add(GAP) || longer > most {
+                    break;
+                }
+                (end, count) = (longer, count + 1);
+            }
+            let (run, others) = rest.split_at(count);
+            rest = others;
+            let bytes = if count == 1 {
+                None
+            } else {
+                let length = (end - start) as usize;
+                let bytes = match &table {
+                    Some(table) => table.stretch(start, length, reads),
+                    None => self.shared.log.read(&self.segments, start, length, reads),
+                };
+                match bytes {
+                    Err(ReadError::Cold) => return Err(ReadError::Cold),
+                    // Perhaps only one of them is where the disk can't read.
+                    bytes => bytes.ok(),
+                }
+            };
+            for &index in run {
+                let placed = &all[index];
+                let value = bytes.as_ref().and_then(|bytes| {
+                    let value = &bytes[(placed.at - start) as usize..(end_of(placed) - start) as usize];
+                    let is_whole = match &table {
+                        Some(table) => table.is_whole(placed.at, value, placed.sum),
+                        None => batch::is_whole(&self.shared.log.secret, value, placed.sum),
+                    };
+                    if is_whole { make(value) } else { None }
+                });
+                found[index] = Some(match value {
+                    Some(value) => Ok(value),
+                    None => match alone(placed) {
+                        Err(ReadError::Cold) => return Err(ReadError::Cold),
+                        result => result,
+                    },
+                });
+            }
+        }
+        // Each index was in one of the runs.
+        Ok(found.into_iter().map(|value| value.unwrap_or(Err(ReadError::Failed))).collect())
+    }
+
+    /// What one read of the log may give that has `at` in it: what is synced, in one file. Nothing, if that isn't synced.
+    fn readable(&self, at: u64) -> Range<u64> {
+        let after = self.segments.partition_point(|segment| segment.first <= at);
+        let segment = after.checked_sub(1).and_then(|index| self.segments.get(index));
+        segment.map_or(0..0, |segment| segment.first..segment.end.min(self.shared.log.durable()))
+    }
+}
+
+/// A stretch of the log, for a walk that takes one block after the other. The nodes of one commit stand together there, and those of many commits may
+/// be anywhere. So it reads more than a block only if that is near the one before.
+#[derive(Default)]
+pub(crate) struct Near {
+    start: u64,
+    bytes: Vec<u8>,
+    last: u64,
+}
+
+impl Near {
+    /// How many bytes it keeps.
+    pub fn held(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// What `fetch_by` says. Whatever doesn't come out right with others is read alone, which also says what is wrong.
+    pub fn fetch<D: Disk>(&mut self, view: &View<D>, placed: &Placed, reads: Reads) -> Result<(Cid, Vec<u8>), ReadError> {
+        if placed.source == Source::Log {
+            let is_near = placed.at.abs_diff(self.last) < NEAR;
+            self.last = placed.at;
+            if is_near && let Some(found) = self.find(view, placed, reads) {
+                return Ok(found);
+            }
+        }
+        view.fetch_by(placed, reads)
+    }
+
+    fn find<D: Disk>(&mut self, view: &View<D>, placed: &Placed, reads: Reads) -> Option<(Cid, Vec<u8>)> {
+        let log = &view.shared.log;
+        let end = placed.at + CID as u64 + placed.length as u64;
+        if placed.at < self.start || end > self.start + self.bytes.len() as u64 {
+            // The walk may go either way, so this has what is around the block.
+            let there = view.readable(placed.at);
+            let start = (placed.at / NEAR * NEAR).max(there.start);
+            let until = end.next_multiple_of(NEAR).min(there.end);
+            if end > until {
+                return None;
+            }
+            self.bytes = log.read(&view.segments, start, (until - start) as usize, reads).ok()?;
+            self.start = start;
+        }
+        let block = &self.bytes[(placed.at - self.start) as usize..(end - self.start) as usize];
+        if !batch::is_whole(&log.secret, block, placed.sum) {
+            return None;
+        }
+        Some((Cid::from_bytes(&block[..CID])?, block[CID..].to_vec()))
+    }
+}

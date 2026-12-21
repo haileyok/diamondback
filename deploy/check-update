@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""Tries deploy/quick update and deploy/quick back from the first step to the last, while visitors write, read and follow the firehose, without opening a tunnel.
+
+    deploy/edge/build; deploy/check-update                 the last build of deploy/build, and copies of it under other names
+    deploy/check-update --from CHECKOUT BUILD              the instance is opened by the scripts of an older checkout, with the build that is in the folder BUILD.
+                                                           So this is the update that an instance of that build will have
+
+Everything is as in deploy/check-quick: cloudflared is real, and deploy/edge has Cloudflare's place. What it wants:
+- nobody is refused, but for at most one request of each visitor in the moment when the old server ends, and nothing that a visitor was told is lost, whether the new build is good, ends, never answers or destroys the data
+- the same if the update is killed at any of its steps, and whoever finishes it is killed too
+- the firehose's reader comes back with its cursor and misses nothing
+- neither the watcher nor deploy/guard takes any of it for the end
+- a server that comes back is told what it was told before, and one that knows a setting less than the newer one goes without only if that is a number, and says so
+- where people may sign in by OAuth it isn't taken back to a build that nobody has tried with an app, and a proxy that doesn't start on the way back holds up nobody
+- if `back --keep` fails, `back --lose-it` still finds the data from before the update
+Exit status 0 only if everything passed."""
+
+import hashlib
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import random
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "tools/rig/crash"))
+from data import decode_at  # noqa: E402
+
+loader = importlib.machinery.SourceFileLoader("quick", str(HERE / "check-quick"))
+quick = importlib.util.module_from_spec(importlib.util.spec_from_loader("quick", loader))
+loader.exec_module(quick)
+BUILD, EDGE, NAME, PORT = quick.BUILD, quick.EDGE, quick.NAME, quick.PORT
+ask, docker, name, report, script, until = quick.ask, quick.docker, quick.name, quick.report, quick.script, quick.until
+
+IMAGES = "diamondback.invalid/diamondback-"
+made = []
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def log():
+    return read(quick.STATE / "log")
+
+
+# ---- Builds
+
+
+def build_like(source, folder, tag=None, server=None, egress=False):
+    """A build's folder that says it has passed everything, with links to what a real one has. With another tag it has other images: the same ones under that
+    name, or a server that does what `server` says, or an egress proxy that isn't the same program."""
+    folder = EDGE / folder
+    folder.mkdir()
+    was = read(source / "tag")
+    (folder / "context").symlink_to((source / "context").resolve())
+    if (source / "settings").exists():
+        (folder / "settings").write_text((source / "settings").read_text())
+    for one in ("tag", "tag.whole", "checks/tag"):
+        (folder / one).parent.mkdir(exist_ok=True)
+        (folder / one).write_text(f"{tag or was}\n")
+    (folder / "checks/failed").touch()
+    if tag:
+        for one in ("server", "egress", "tools", "relay", "tunnel"):
+            other = {"server": server, "egress": egress}.get(one)
+            if not other:
+                docker("tag", f"{IMAGES}{one}:{was}", f"{IMAGES}{one}:{tag}")
+            else:
+                place = EDGE / f"image-{folder.name}-{one}"
+                place.mkdir()
+                lines = [f"FROM {IMAGES}{one}:{was}"]
+                if one == "server":
+                    subprocess.run(["go", "build", "-trimpath", "-ldflags", f"-X main.what={other}", "-o", place / "diamondback", "./edge/wrong"], cwd=HERE,
+                                   env=os.environ | {"CGO_ENABLED": "0", "GOFLAGS": "-mod=mod"}, check=True)  # fmt: skip
+                    lines.append("COPY --chmod=0555 diamondback /diamondback")
+                else:
+                    (place / "another").write_text(other)
+                    lines.append("COPY another /another")
+                subprocess.run(["docker", "build", "-q", "-t", f"{IMAGES}{one}:{tag}", "-f", "-", place], input="\n".join(lines), text=True, check=True, stdout=subprocess.DEVNULL)
+            made.append(f"{IMAGES}{one}:{tag}")
+    return folder
+
+
+def program(tag):
+    """The sha256 of the program in a build's image. The label says it too, but not for those that build_like makes: they have the label of what they are made from."""
+    container = docker("create", f"{IMAGES}server:{tag}")
+    try:
+        with subprocess.Popen(["docker", "cp", f"{container}:/diamondback", "-"], stdout=subprocess.PIPE) as copy, tarfile.open(fileobj=copy.stdout, mode="r|") as files:
+            return hashlib.sha256(files.extractfile(files.next()).read()).hexdigest()
+    finally:
+        docker("rm", container)
+
+
+def expected(older, newer):
+    return "--expect", program(read(older / "tag")), program(read(newer / "tag"))
+
+
+def may_follow(older, newer):
+    """What deploy/check-upgrade writes."""
+    a, b = read(older / "tag"), read(newer / "tag")
+    (newer / f"upgrade-from-{a}").write_text(f"{a} -> {b}: the newer one takes over the data, with usual and with small limits\n")
+
+
+# ---- Visitors
+
+
+class Visitors:
+    """One writes, two read, and one follows the firehose, all the time."""
+
+    def __init__(self, account, token):
+        self.account, self.token = account, token
+        self.asked, self.told = [], []  # (when, how long, what, status), and (uri, rev) of each record that the server has acknowledged
+        self.failed = []  # (when it had failed, text) of each write that got anything but a 200
+        self.seqs, self.revs, self.cuts = [], [], []
+        self.goes_on, self.lock = True, threading.Lock()
+        self.threads = [threading.Thread(target=each, daemon=True) for each in (self.write, self.read, self.read, self.follow)]
+        for each in self.threads:
+            each.start()
+
+    def one(self, line, what, method, path, body=None, headers={}):
+        began = time.monotonic()
+        try:
+            line.request(method, path, body, {"Host": name()} | headers)
+            answer = line.getresponse()
+            status, body = answer.status, answer.read()
+        except (OSError, http.client.HTTPException) as problem:
+            line.close()
+            status, body = type(problem).__name__, b""
+        with self.lock:
+            self.asked.append((began, time.monotonic() - began, what, status))
+        return status, body
+
+    def write(self):
+        line = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+        while self.goes_on:
+            self.write_one(line)
+            time.sleep(0.4)
+
+    def write_one(self, line):
+        text, began = f"number {secrets.token_hex(8)}", time.monotonic()
+        record = {"$type": "app.bsky.feed.post", "text": text, "createdAt": "2026-01-01T00:00:00.000Z"}
+        body = json.dumps({"repo": self.account["did"], "collection": "app.bsky.feed.post", "record": record})
+        status, answer = self.one(line, "a write", "POST", "/xrpc/com.atproto.repo.createRecord", body,
+                                  {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Test-Visitor": "203.0.113.1"})  # fmt: skip
+        if status == 200:
+            told = json.loads(answer)
+            with self.lock:
+                self.told.append((told["uri"], told["commit"]["rev"]))
+        else:
+            with self.lock:
+                self.failed.append((time.monotonic(), text))
+
+    def read(self):
+        line = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+        while self.goes_on:
+            self.one(line, "a read", "GET", quick.SMALL, headers={"Test-Visitor": f"198.18.2.{random.randrange(1, 250)}"})
+            time.sleep(0.05)
+
+    def follow(self):
+        while self.goes_on:
+            try:
+                with socket.create_connection(("127.0.0.1", PORT), 300) as line:
+                    self.listen(line)
+            except (OSError, ValueError) as problem:
+                self.cuts.append((time.monotonic(), str(problem)))
+                time.sleep(0.05)
+
+    def listen(self, line):
+        def take(size):
+            data = b""
+            while len(data) < size:
+                more = line.recv(size - len(data))
+                if not more:
+                    raise ValueError("cut")
+                data += more
+            return data
+
+        cursor = f"?cursor={self.seqs[-1]}" if self.seqs else "?cursor=0"
+        line.sendall(f"GET /xrpc/com.atproto.sync.subscribeRepos{cursor} HTTP/1.1\r\nHost: {name()}\r\nTest-Visitor: 203.0.113.2\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n".encode())  # fmt: skip
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += take(1)
+        if not head.startswith(b"HTTP/1.1 101"):
+            raise ValueError(head.split(b"\r\n")[0].decode())
+        while True:
+            first, size = take(2)
+            if size >= 126:
+                size = int.from_bytes(take(2 if size == 126 else 8), "big")
+            body = take(size)
+            if first == 0x89:
+                line.sendall(bytes([0x8A, 0x80 | size]) + bytes(4) + body)
+            elif first == 0x88:
+                raise ValueError(f"ended with {int.from_bytes(body[:2], 'big')}")
+            else:
+                kind, at = decode_at(body, 0)
+                event, _ = decode_at(body, at)
+                if "seq" not in event:
+                    raise ValueError(f"{kind} {event}")
+                with self.lock:
+                    self.seqs.append(event["seq"])
+                    if kind.get("t") == "#commit":
+                        self.revs.append(event["rev"])
+
+    def since(self, when, visitors=3):
+        """What went wrong since then, and in words how it went. `visitors` is how many there were who may have been unlucky."""
+        until(lambda: {rev for _, rev in self.told[:]} <= set(self.revs[:]), 20)
+        with self.lock:
+            asked = [each for each in self.asked if each[0] + each[1] >= when]
+            told, seqs, revs, cuts = self.told[:], self.seqs[:], self.revs[:], [text for at, text in self.cuts if at >= when]
+        refused = [(what, status) for _, _, what, status in asked if status != 200]
+        # A server that ends closes the connections that nobody uses, and cloudflared may just be sending a request on one. The server never sees that one, and
+        # cloudflared answers it with a 502. Each visitor has one request under way at most, so there can be as many of these as visitors, all in the same moment.
+        moments = [at + took for at, took, _, status in asked if status == 502]
+        unlucky = len(moments) if 0 < len(moments) == len(refused) <= visitors and max(moments) - min(moments) < 1 else 0
+        missed = {rev for _, rev in told} - set(revs)
+        wrong = []
+        if refused and not unlucky:
+            wrong.append(f"{len(refused)} of {len(asked)} requests failed: {sorted(set(refused), key=str)}")
+        if missed:
+            wrong.append(f"the firehose's reader has missed {len(missed)} commits")
+        if any(b <= a for a, b in zip(seqs, seqs[1:])):
+            wrong.append("the firehose's numbers don't grow")
+        if any(what == "a write" for _, _, what, _ in asked) is False:
+            wrong.append("nobody wrote")
+        most = max((took for _, took, _, _ in asked), default=0)
+        return wrong, f"{len(asked)} requests, {f'{unlucky} got a 502 as the server ended, ' if unlucky else ''}the longest took {most:.1f} s; the firehose {', '.join(cuts) or 'was never cut'}"
+
+    def records(self):
+        """The text of each record that the server has, by its address."""
+        has, cursor = {}, ""
+        while True:
+            status, body = ask("GET", f"/xrpc/com.atproto.repo.listRecords?repo={self.account['did']}&collection=app.bsky.feed.post&limit=100{cursor}", more={"Test-Visitor": "203.0.113.3"})
+            if status != 200:
+                raise RuntimeError(f"listRecords: {status}")
+            page = json.loads(body)
+            has |= {record["uri"]: record["value"]["text"] for record in page["records"]}
+            if not page.get("cursor"):
+                break
+            cursor = f"&cursor={page['cursor']}"
+        return has
+
+    def missing(self):
+        """Those acknowledged records that the server doesn't have."""
+        has = self.records()
+        with self.lock:
+            lost = [uri for uri, _ in self.told if uri not in has]
+        # What was acknowledged while the list was read is newer than its first page.
+        return [uri for uri in lost if ask("GET", f"/xrpc/com.atproto.repo.getRecord?repo={self.account['did']}&collection=app.bsky.feed.post&rkey={uri.rsplit('/', 1)[1]}")[0] != 200]
+
+    def failed_since(self, when):
+        """How many writes got no 200 since then, and how many of those are there all the same, so that the visitor was told something false."""
+        failed = [text for at, text in self.failed[:] if at >= when]
+        texts = set(self.records().values()) if failed else set()
+        return len(failed), sum(text in texts for text in failed)
+
+    def end(self):
+        self.goes_on = False
+
+
+# ---- What has to be true
+
+
+def front():
+    """Whether anything holds up new visitors."""
+    pid = docker("inspect", "-f", "{{.State.Pid}}", f"{NAME}-cloudflared")
+    tables = subprocess.run(["nsenter", "--preserve-credentials", "-U", "-n", "-t", pid, "nft", "list", "tables"], capture_output=True, text=True).stdout
+    return "open" if "hold" not in tables and docker("inspect", "-f", "{{.State.Status}}", f"{NAME}-cloudflared-door") == "running" else "closed"
+
+
+def environment():
+    """What the server was told when it was started."""
+    return sorted(json.loads(docker("inspect", "-f", "{{json .Config.Env}}", f"{NAME}-server")))
+
+
+def identity():
+    """All that an update may not change."""
+    return (name(), *(quick.secret(one) for one in ("rotation-key", "session-secret", "admin-password")), read(quick.STATE / "account"), read(quick.STATE / "settings"), read(quick.STATE / "identity"),
+            *(docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-{one}") for one in ("cloudflared", "cloudflared-door", "relay", "identity", "identity-cloudflared")))  # fmt: skip
+
+
+def watchers():
+    """The processes that watch this instance, without what they have started."""
+    found = {}
+    for one in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            if b"quick\0test-watch" in (one / "cmdline").read_bytes() and f"NAME={NAME}".encode() in (one / "environ").read_bytes().split(b"\0"):
+                found[one.name] = (one / "stat").read_text().rsplit(")", 1)[1].split()[1]
+        except OSError:
+            pass
+    return [one for one, parent in found.items() if parent not in found]
+
+
+class Instance:
+    def __init__(self, visitors, guard):
+        self.visitors, self.guard, self.same = visitors, guard, identity()
+
+    def well(self, what, tag, when, *more, reads=True, in_order=True, visitors=3):
+        """Reports whether it is whole again, with the build `tag`, and nobody has noticed more than a wait since `when`."""
+        until(lambda: not (quick.STATE / "update").exists() and front() == "open" and quick.answers(), 200)
+        wrong, how = self.visitors.since(when, visitors) if reads else ([], "")
+        has = docker("inspect", "-f", "{{.State.Status}} {{.Config.Image}} {{.RestartCount}}", f"{NAME}-server")
+        if has != f"running {IMAGES}server:{tag} 0" or read(quick.STATE / "tag") != tag or read(quick.STATE / "tag.whole") != tag:
+            wrong.append(f"the server is {has}, and the instance says {read(quick.STATE / 'tag')}")
+        if (quick.STATE / "update").exists():
+            wrong.append(f"the update isn't finished: {read(quick.STATE / 'update')}")
+        if front() != "open":
+            wrong.append("the door is closed")
+        if docker("inspect", "-f", "{{.State.Status}}", f"{NAME}-egress") != "running":
+            wrong.append("no egress proxy")
+        if not (quick.STATE / "context/relay").exists():
+            wrong.append("its context leads nowhere")
+        if lost := reads and self.visitors.missing():
+            wrong.append(f"records are lost: {lost[:3]}")
+        failed, done = self.visitors.failed_since(when) if reads else (0, 0)
+        if failed:
+            how += f"; {failed} writes failed, and {done} of them were done all the same"
+        # Only a server that was killed may have done one and not said so.
+        if done and in_order:
+            wrong.append(f"{done} of {failed} writes that failed were done all the same")
+        if identity() != self.same:
+            wrong.append("name, secrets, account, settings or one of the other containers have changed")
+        if (quick.STATE / "over").exists():
+            wrong.append(f"it is over: {read(quick.STATE / 'over')}")
+        if self.guard.poll() is not None:
+            wrong.append("the guard has ended")
+        if len(watchers()) != 1:
+            wrong.append(f"{len(watchers())} watchers")
+        for text, good in more:
+            if not (good() if callable(good) else good):
+                wrong.append(f"not true: {text}")
+        report(what, not wrong, "; ".join(wrong) or how)
+        return not wrong
+
+
+def unlucky(it, build):
+    """An update during which ten more visitors write to a server that has just ended. By chance that's a matter of milliseconds, and happens once in dozens of
+    updates. So the door in front of it stands still for a moment, and doesn't pass on that the server has closed the connections that nobody used."""
+    still = EDGE / "still"
+    env = wrapper("docker", 'if [ "$1" = stop ] && [ "${@: -1}" = "$NAME-server" ]; then', '  docker() { command -p docker "$@"; }',
+                  '  docker pause "$NAME-cloudflared-door" >/dev/null', '  docker "$@" & ended=$!', f"  sleep 0.5; touch {still}; sleep 0.4",
+                  '  docker unpause "$NAME-cloudflared-door" >/dev/null', "  wait $ended", "  exit", "fi")  # fmt: skip
+
+    together = threading.Barrier(10)
+
+    def write():
+        line = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+        # The first ones, all at once, make the connections that nobody uses later: a new one couldn't be made any more.
+        for begins in (quick.STATE / "update", still):
+            if until(begins.exists, 60):
+                together.wait(60)
+                it.visitors.write_one(line)
+
+    more = [threading.Thread(target=write, daemon=True) for _ in range(10)]
+    for each in more:
+        each.start()
+    when, code, text = update(build, env=env)
+    for each in more:
+        each.join()
+    failed = it.visitors.failed_since(when)[0]
+    it.well("writes that come as the old server ends", read(build / "tag"), when, ("it says so", code == 0), ("there were some that failed", failed > 0), visitors=13)
+
+
+def waited():
+    """How long the visitors waited, from the log's last line."""
+    return log().splitlines()[-1].split(". ")[-1] if log() else ""
+
+
+def update(build, *more, cuts=(), env={}):
+    (EDGE / "cut").write_text("".join(f"{one}\n" for one in cuts))
+    when = time.monotonic()
+    code, text = script("quick", "update", str(build), *more, env=env)
+    return when, code, text
+
+
+def wrapper(which, *lines):
+    """A folder for the front of PATH, where the program `which` is a script that can do something else instead."""
+    folder = EDGE / f"instead-{which}-{len(list(EDGE.glob('instead-*')))}"
+    folder.mkdir()
+    real = subprocess.run(["which", which], capture_output=True, text=True).stdout.strip()
+    (folder / which).write_text("\n".join(["#!/bin/bash", *lines, f'exec {real} "$@"', ""]))
+    (folder / which).chmod(0o755)
+    return {"PATH": f"{folder}:{os.environ['PATH']}"}
+
+
+def knows_less(name, *tags):
+    """A docker with which the servers of these builds say that they don't know the setting `name`, if they are asked."""
+    return wrapper("docker", 'if [ "$1" = logs ] && [[ "${@: -1}" == *-asked ]]; then', '  given=$(command -p docker inspect -f "{{.Config.Image}} {{json .Config.Env}}" "${@: -1}")',
+                   *(f"""  if [[ $given == *"-server:{tag} "*'"{name}='* ]]; then echo "diamondback: there is no setting {name}"; exit; fi""" for tag in tags), "fi")  # fmt: skip
+
+
+def refuses_to_run(which, tag):
+    """A docker that starts no server, or no egress proxy, of this build."""
+    return wrapper("docker", f'if [ "$1" = run ] && [[ " $* " == *" --name $NAME-{which} "*"-{which}:{tag} "* ]]; then echo "docker: Error: not today" >&2; exit 125; fi')
+
+
+def new_rows(account, token):
+    """Rows that an older program stumbled on, written by the new server, so that `back` is tried with them beside the records: a blob that waits for its
+    record, an app password made and revoked, and a blob that the admin has taken down. Each is skipped if its method isn't there. Returns what was written."""
+    made = []
+    if ask("POST", "/xrpc/com.atproto.server.createAppPassword", {"name": "for-the-way-back"}, token=token)[0] == 200:
+        ask("POST", "/xrpc/com.atproto.server.revokeAppPassword", {"name": "for-the-way-back"}, token=token)
+        made.append("an app password made and revoked")
+    if ask("POST", "/xrpc/com.atproto.repo.uploadBlob", os.urandom(30000), token=token, more={"Content-Type": "image/png"})[0] == 200:
+        made.append("a waiting upload")
+    status, body = ask("POST", "/xrpc/com.atproto.repo.uploadBlob", os.urandom(30000), token=token, more={"Content-Type": "image/png"})
+    if status == 200:
+        ref = json.loads(body)["blob"]
+        record = {"$type": "app.bsky.feed.post", "text": "a picture", "createdAt": "2026-01-01T00:00:00.000Z", "embed": {"$type": "app.bsky.embed.images", "images": [{"alt": "", "image": ref}]}}
+        ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "app.bsky.feed.post", "record": record}, token=token)
+        status = json.loads(body)["blob"]["ref"]["$link"]
+        down = {"subject": {"$type": "com.atproto.admin.defs#repoBlobRef", "did": account["did"], "cid": status}, "takedown": {"applied": True, "ref": "the-way-back"}}
+        if script("ask", "--admin", "POST", "/xrpc/com.atproto.admin.updateSubjectStatus", json.dumps(down), env=quick.instance())[0] == 0:
+            made.append("a taken-down blob")
+    return made
+
+
+# ---- The checks
+
+
+def refusals(it, older, newer, tag):
+    server = docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-server")
+    watcher = read(quick.STATE / "watcher")
+    path = newer / f"upgrade-from-{tag}"
+    found = {}
+    text = path.read_text()
+    path.unlink()
+    found["no check of the data"] = update(newer)[1:], "deploy/check-upgrade"
+    path.write_text(text.replace(" -> ", " -> x"))
+    found["one about another build"] = update(newer)[1:], "deploy/check-upgrade"
+    path.write_text(text)
+    (newer / "checks/failed").write_text("7\n")
+    found["a line of the list failed"] = update(newer)[1:], "have failed: 7"
+    path.unlink()
+    found["  and with --despite that one is no reason"] = update(newer, "--despite", "7")[1:], "deploy/check-upgrade"
+    has, again = read(newer / "tag"), newer / "checks/again"
+    again.write_text(f"7 another pass\n8 {has} pass\n7 {has} FAIL\n")
+    found["  it passed on another build, and failed again on this one"] = update(newer)[1:], "have failed: 7"
+    again.write_text(f"7 {has} pass\n7 {has} FAIL\n")
+    found["  it passed once more, and then failed"] = update(newer)[1:], "have failed: 7"
+    again.write_text(f"7 {has} FAIL\n7 {has} pass\n")
+    found["  it has passed since, so that one is no reason"] = update(newer)[1:], "deploy/check-upgrade"
+    again.unlink()
+    path.write_text(text)
+    (newer / "checks/failed").write_text("")
+    (newer / "checks/tag").unlink()
+    found["the list hasn't run"] = update(newer)[1:], "hasn't run to its end"
+    (newer / "checks/tag").write_text(read(newer / "tag"))
+    (newer / "tag.whole").write_text("other")
+    found["a build with stand-ins"] = update(newer)[1:], "stand-ins"
+    (newer / "tag.whole").write_text(read(newer / "tag"))
+    found["the build that runs"] = update(older)[1:], "already"
+    _, runs, comes = expected(older, newer)
+    found["--expect with another program that runs"] = update(newer, "--expect", "0" * 64, comes)[1:], f"the program that runs is {runs}, and not"
+    found["--expect with another program that comes"] = update(newer, "--expect", runs, "0" * 64)[1:], f"is {comes}, and not"
+    found["--expect with one program only"] = update(newer, "--expect", runs)[1:], "--expect wants"
+    settings = quick.STATE / "settings"
+    was = settings.read_text()
+    for what, more, wanted in [
+        ("a switch that its server doesn't know", "DIAMONDBACK_MADE_UP=true", "knows no setting DIAMONDBACK_MADE_UP"),
+        ("a limit with a mistake in its name", "DIAMONDBACK_ACOUNT_BLOBS=7", "knows no setting DIAMONDBACK_ACOUNT_BLOBS"),
+        ("a value that its server doesn't take", "DIAMONDBACK_LOOPS=many", "DIAMONDBACK_LOOPS has to be a number"),
+    ]:
+        settings.write_text(f'{was}\nSERVER_ENV="$SERVER_ENV {more}"\n')
+        found[what] = update(newer)[1:], wanted
+    # An update connects nobody, whoever writes what into the settings: that takes `quick open --connected`.
+    for line, wanted in [
+        ('SERVER_ENV="$SERVER_ENV DIAMONDBACK_CRAWLERS=https://relay.example.test"', "DIAMONDBACK_CRAWLERS is in SERVER_ENV"),
+        ('SERVER_ENV="$SERVER_ENV DIAMONDBACK_APPVIEW=did:web:view.example.test"', "DIAMONDBACK_APPVIEW is in SERVER_ENV"),
+        ("CRAWLERS=https://relay.example.test", "are for CONNECTED=yes"),
+        ("APPVIEW=did:web:view.example.test", "are for CONNECTED=yes"),
+        ("CONNECTED=yes PLC_URL=https://plc.example.test CRAWLERS=https://relay.example.test", "only deploy/quick open --connected may say so"),
+    ]:
+        settings.write_text(f"{was}\n{line}\n")
+        found[f"with {line}"] = update(newer)[1:], wanted
+    settings.write_text(was)
+    nobody = wrapper("docker", 'if [ "$1" = run ] && [[ " $* " == *" --name $NAME-asked "* ]]; then echo "docker: Error: not today" >&2; exit 125; fi')
+    found["its server can't be asked what it knows"] = update(newer, env=nobody)[1:], "nobody can ask the server"
+    found["taken back without any update"] = script("quick", "back", "--lose-it"), "no update can be taken back"
+    wrong = [f"{what}: {code}, {text[-200:]}" for what, ((code, text), wanted) in found.items() if code == 0 or wanted not in text]
+    if docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-server") != server or read(quick.STATE / "watcher") != watcher or (quick.STATE / "update").exists():
+        wrong.append("something was changed all the same")
+    report("an update is refused if something is missing before it", not wrong, "; ".join(wrong) or f"{len(found)} ways")
+
+
+def slow_upload(token, done):
+    """An upload that is under way when the update begins, and ends 2 s later."""
+    line = socket.create_connection(("127.0.0.1", PORT), 60)
+    line.sendall(f"POST /xrpc/com.atproto.repo.uploadBlob HTTP/1.1\r\nHost: {name()}\r\nTest-Visitor: 203.0.113.4\r\nAuthorization: Bearer {token}\r\nContent-Type: video/mp4\r\nContent-Length: 600000\r\n\r\n".encode())
+    sent, end = 0, None
+    while not end or time.monotonic() < end:
+        line.sendall(os.urandom(1000))
+        sent += 1000
+        time.sleep(0.1)
+        if not end and (quick.STATE / "update").exists():
+            end = time.monotonic() + 2
+    line.sendall(os.urandom(600000 - sent))
+    done.append(line.recv(12))
+    line.close()
+
+
+def main():
+    arguments = sys.argv[1:]
+    checkout, source = HERE.parent, BUILD
+    if arguments and (len(arguments) != 3 or arguments[0] != "--from"):
+        sys.exit(__doc__)
+    if arguments:
+        checkout, source = pathlib.Path(arguments[1]).resolve(), pathlib.Path(arguments[2]).resolve()
+    if docker("ps", "-aq", "--filter", f"name=^{NAME}-"):
+        sys.exit(f"something of {NAME} is there: NAME={NAME} deploy/quick end, and then forget")
+    # The other builds that this makes have names after this one, and whoever ends first removes them.
+    if docker("images", "-q", f"diamondback.invalid/diamondback-server:{read(BUILD / 'tag')}.*"):
+        sys.exit("another deploy/check-update of this build is under way, or one was killed: then docker rmi its images, TAG.next and so on")
+    if not (BUILD / "edge/edge").exists():
+        sys.exit("deploy/edge/build first")
+    (EDGE / "edge").symlink_to(BUILD / "edge/edge")
+    subprocess.run([EDGE / "edge", "ca", EDGE], check=True)
+    # In here is what the older build's folder has, so that nothing is written into that one: it may have an instance that is open.
+    older = build_like(source, "older")
+    here = read(BUILD / "tag")
+    newer = build_like(BUILD, "newer", tag=None if arguments else f"{here}.next")
+    other = build_like(BUILD, "other", tag=f"{here}.other", egress="another")
+    bad = {what: build_like(BUILD, what, tag=f"{here}.{what}", server=what) for what in ("ends", "silent", "loses")}
+    for one in (older, newer, other):
+        for two in (newer, other, *bad.values()):
+            may_follow(one, two)
+    tags = {one: read(one / "tag") for one in (older, newer, other, *bad.values())}
+    quick.STATE = older / NAME
+    quick.ENV |= {"DIAMONDBACK_STATE": str(older), "GUARD_PAUSE": "2"}
+    guard = None
+    try:
+        quick.SCRIPTS = checkout / "deploy"
+        quick.opens()
+        quick.visitors_come_in()
+        quick.the_internet()
+        code, text = script("first-account")
+        report("the first account, by the scripts that have opened it", code == 0, text.splitlines()[-1][:150])
+        account = dict(line.split(None, 1) for line in (quick.STATE / "account").read_text().splitlines())
+        session = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": account["handle"], "password": account["password"]})[1])
+        guard = subprocess.Popen([quick.SCRIPTS / "guard"], env=quick.ENV | quick.instance(), stdout=open(EDGE / "guard.log", "w"), stderr=subprocess.STDOUT)
+        quick.SCRIPTS = HERE
+        visitors = Visitors(account, session["accessJwt"])
+        it = Instance(visitors, guard)
+        time.sleep(3)
+        refusals(it, older, newer, tags[older])
+        parts(it, older, newer, other, bad, tags, session, account)
+        visitors.end()
+    except Exception as problem:  # noqa: BLE001: said, and what there is gets stopped
+        report("the check itself", False, repr(problem))
+        raise
+    finally:
+        (EDGE / "instance.log").write_text(log())
+        quick.clear()
+        if guard:
+            guard.kill()
+        subprocess.run(["docker", "rmi", *made], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def parts(it, older, newer, other, bad, tags, session, account):
+    visitors, token = it.visitors, session["accessJwt"]
+    # Without the first word it finds the network of that name too.
+    container = lambda one: docker("container", "inspect", "-f", "{{.Id}}", f"{NAME}-{one}")  # noqa: E731
+
+    # The first one fails, so the server that has opened the instance comes back: with --from that is a real older one, and it may know fewer settings.
+    told = environment()
+    when, code, text = update(bad["ends"])
+    it.well("the new server ends, and the one that has opened the instance is back", tags[older], when, ("the log says why", "the store doesn't open" in text and "back to" in text and code == 1),
+            ("it is told what it was told before", lambda: environment() == told))  # fmt: skip
+    print("     ", waited())
+
+    # A good one, with an upload under way, and a second update at the same time.
+    uploaded, second = [], []
+    upload = threading.Thread(target=slow_upload, args=(token, uploaded))
+    upload.start()
+    time.sleep(1)
+
+    def meanwhile():
+        until(lambda: (quick.STATE / "update").exists(), 60)
+        second.extend([script("quick", "update", str(other)), script("quick", "back", "--lose-it"), script("quick", "state")])
+
+    another = threading.Thread(target=meanwhile)
+    another.start()
+    when, code, text = update(newer, *expected(older, newer))
+    upload.join()
+    another.join()
+    it.well("the update", tags[newer], when, ("it says so", code == 0 and f"it has {tags[newer]} now" in text), ("an upload that was under way is answered", uploaded == [b"HTTP/1.1 200"]))
+    print("     ", "\n      ".join(line[20:] for line in log().splitlines() if "update: " in line or " ms" in line or "egress" in line or "DIAMONDBACK_" in line))
+    report("  a second one at the same time is refused, and so is `back`", all(code != 0 and "under way" in text for code, text in second[:2]) and "an update is under way" in second[2][1],
+           "; ".join(text.splitlines()[-1][:100] for _, text in second[:2]))  # fmt: skip
+    status, body = ask("GET", "/xrpc/com.atproto.server.getSession", token=token)
+    refreshed = ask("POST", "/xrpc/com.atproto.server.refreshSession", token=session["refreshJwt"])[0]
+    report("  the session from before goes on", (status, refreshed) == (200, 200) and json.loads(body)["did"] == account["did"], f"asked: {status}, refreshed: {refreshed}")
+
+    # The egress proxy is exchanged if it is another program, and only then.
+    egress = container("egress")
+    when, code, text = update(other)
+    changed = container("egress") != egress
+    it.well("an update whose egress proxy is another program", tags[other], when, ("it is exchanged", changed), ("it says so", code == 0))
+    now, then = other, newer
+    egress = container("egress")
+    may_follow(other, newer)
+    when, code, text = update(bad["ends"])
+    it.well("the new server ends", tags[now], when, ("the log says why", "the store doesn't open" in text and "back to" in text and code == 1), ("its egress proxy is there again", container("egress") != ""))
+    print("     ", waited())
+    # On the way back the proxy can't be started. Nobody waits for that, and a command brings it.
+    when, code, text = update(bad["ends"], env=refuses_to_run("egress", tags[now]))
+    until(lambda: not (quick.STATE / "update").exists(), 200)
+    without = container("egress") == "" and front() == "open" and quick.answers() and read(quick.STATE / "tag") == tags[now]
+    said, state = "DOESN'T START, so the server goes on without one" in text and "not today" in text and "deploy/quick mend" in text, script("quick", "state")[1]
+    mended = script("quick", "mend")
+    it.well("the egress proxy can't be started on the way back: the server goes on without, `quick state` says so, and `quick mend` brings it", tags[now], when,
+            ("it went on without", without), ("the log says why, and what to do", said), ("`state` says so", f"{NAME}-egress ISN'T THERE" in state), (f"`mend` ends well: {mended[1][-200:]}", mended[0] == 0))  # fmt: skip
+    data = read(quick.STATE / "data")
+    when, code, text = update(bad["loses"])
+    it.well("the new server destroys the data", tags[now], when, ("the log says why", "accounts are missing" in text and code == 1), ("it goes on with the copy", lambda: read(quick.STATE / "data") != data))
+    print("     ", waited())
+    when, code, text = update(bad["silent"])
+    it.well("the new server never answers", tags[now], when, ("the log says why", "didn't answer within a minute" in text and code == 1))
+    print("     ", waited())
+    when, code, text = update(then, env=refuses_to_run("server", tags[then]))
+    it.well("the new server can't be started", tags[now], when, ("the log says why", "couldn't be started: docker: Error: not today" in text and code == 1))
+    when, code, text = update(then, env=wrapper("docker", 'if [ "$1" = stop ]; then set -- kill "${@: -1}"; fi'))
+    it.well("the old server doesn't end in order", tags[now], when, ("the log says why", "didn't end in order" in text and code == 1), in_order=False)
+    unlucky(it, then)
+    now, then = then, now
+    when, code, text = update(then, env=wrapper("nsenter", '[[ " $* " != *" cp -a "* ]] || exit 1'))
+    it.well("the data can't be copied", tags[now], when, ("the log says why", "couldn't be copied" in text and code == 1))
+
+    # A copy that never ends.
+    when, code, text = update(then, env=wrapper("nsenter", '[[ " $* " != *" cp -a "* ]] || exec sleep 1000') | {"QUICK_LIMIT": "30"})
+    it.well("a step that hangs", tags[now], when, (f"it was killed ({code})", code in (124, 137, -signal.SIGKILL)))
+
+    # Killed at each step, and whoever finishes it is killed too.
+    for good, cuts in [
+        *((True, [one]) for one in ("held", "stopped", "copying", "copied", "started", "healthy", "good", "going", "open")),
+        *((False, [one]) for one in ("back", "returned", "open")),
+        (True, ["held", "returned"]), (True, ["copied", "back", "returned", "open"]), (True, ["good", "going", "open"]),
+    ]:  # fmt: skip
+        seen = log().count("an update was cut off")
+        when, code, text = update(then if good else bad["ends"], cuts=cuts)
+        # From `good` on it only goes forward.
+        forward = good and cuts[0] in ("good", "going", "open")
+        it.well(f"killed at `{'`, then at `'.join(cuts)}`" + ("" if good else ", on the way back"), tags[then if forward else now], when,
+                (f"it was killed ({code})", code in (124, 137, -signal.SIGKILL)), ("and each time after that", lambda: read(EDGE / "cut") == ""), ("the log says so", lambda: log().count("an update was cut off") == seen + len(cuts)))  # fmt: skip
+        if forward:
+            now, then = then, now
+
+    # At any moment, with all that it has started.
+    for number in range(6):
+        when = time.monotonic()
+        run = subprocess.Popen([HERE / "quick", "update", then], env=quick.ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        begins = until(lambda: (quick.STATE / "update").exists() or run.poll() is not None, 60)
+        after = number * 0.6
+        time.sleep(after if begins else 0)
+        stage = read(quick.STATE / "update").split(" ")[0] or "nothing"
+        os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+        until(lambda: not (quick.STATE / "update").exists(), 200)
+        ends_with = then if read(quick.STATE / "tag") == tags[then] else now
+        it.well(f"killed with all its children after {after:.1f} s ({stage})", tags[ends_with], when)
+        if ends_with is not now:
+            now, then = then, now
+
+    # Back by hand.
+    when, code, text = update(then)
+    it.well("one more update", tags[then], when, ("it says so", code == 0))
+    now, then = then, now
+    until(lambda: any(at > when + 2 for at, _, what, status in visitors.asked[-20:] if what == "a write" and status == 200))
+    # The new server writes the rows that an older program stumbled on, so `back` is tried with them beside the records.
+    written = new_rows(account, token)
+    report("  the new server takes the rows that an older one stumbled on", len(written) >= 2, ", ".join(written) or "none were written")
+    before = set(visitors.told)
+    time.sleep(2)
+    server = container("server")
+    code, text = script("quick", "back")
+    report("`back` alone says what would be lost, and does nothing", code == 1 and f"has written since then: {account['did']}" in text and "nothing has been done" in text and container("server") == server,
+           "".join(line for line in text.splitlines() if "has written" in line))  # fmt: skip
+    # An older server that knows fewer settings than the newer one. These builds have the same program, so what it says when it is asked comes from here.
+    told, switch, limit = environment(), "DIAMONDBACK_INVITE_REQUIRED", "DIAMONDBACK_ACCOUNT_BLOBS"
+    found = {
+        "a switch, and --lose-it": (script("quick", "back", "--lose-it", env=knows_less(switch, tags[then])), f"doesn't know {switch} yet"),
+        "a switch, and --keep": (script("quick", "back", "--keep", "--untested", env=knows_less(switch, tags[then])), f"doesn't know {switch} yet"),
+        "a limit that the newer one doesn't know either": (script("quick", "back", "--lose-it", env=knows_less(limit, tags[then], tags[now])), f"knows a setting {limit}. Is there a mistake"),
+    }
+    wrong = [f"{what}: {code}, {text[-300:]}" for what, ((code, text), wanted) in found.items() if code == 0 or wanted not in text]
+    if container("server") != server or (quick.STATE / "update").exists() or environment() != told:
+        wrong.append("something was changed all the same")
+    report("  it isn't taken back if the older server doesn't know a switch, or nobody knows a limit", not wrong, "; ".join(wrong) or ", ".join(found))
+    # The older build was never tried with an app, and its proxy may not know a rule that it would get for them.
+    undoes = read(quick.STATE / "updated")
+    (now / "apps").write_text(tags[now] + "\n")
+    code, text = script("quick", "apps", "--let", "any")
+    server, egress = container("server"), container("egress")
+    tries = [script("quick", "back", *words) for words in (["--lose-it"], ["--keep", "--untested"], [])]
+    refused = all(status != 0 and "deploy/quick apps --stop all, and then" in said for status, said in tries)
+    same = (container("server"), container("egress"), read(quick.STATE / "updated")) == (server, egress, undoes) and not (quick.STATE / "update").exists()
+    stopped, _ = script("quick", "apps", "--stop", "all")
+    report("  nor while people may sign in by OAuth and the older build wasn't tried with an app: that is said, with the way round, and nothing is touched",
+           code == 0 and refused and same and stopped == 0 and environment() == told, f"{code} {stopped} {same} {[said[-150:] for _, said in tries]}")  # fmt: skip
+    it.same = identity()
+    # The older one doesn't start. So the newer one comes back, and the way back over the update is still there.
+    when, data = time.monotonic(), read(quick.STATE / "data") or f"{NAME}-data"
+    code, text = script("quick", "back", "--keep", "--untested", env=refuses_to_run("server", tags[then]))
+    it.well("`back --keep` to a server that can't be started", tags[now], when, ("the log says why", "couldn't be started: docker: Error: not today" in text and code == 1),
+            ("it can still be taken back", undoes and read(quick.STATE / "updated") == undoes), ("and has the data in a third place", read(quick.STATE / "data") not in (data, undoes.split(" ")[2])))  # fmt: skip
+    visitors.end()
+    for each in visitors.threads[:3]:
+        each.join()
+    since = {uri for uri, _ in visitors.told}
+    when = time.monotonic()
+    code, text = script("quick", "back", "--lose-it", env=knows_less(limit, tags[then]))
+    without = [one for one in told if not one.startswith(f"{limit}=")]
+    report("  a limit that it doesn't know is left out, and that is said", len(without) == len(told) - 1 and environment() == without and f"doesn't know {limit} yet and goes without it (2000000000)" in log(),
+           "; ".join(line[20:] for line in log().splitlines() if "goes without" in line))  # fmt: skip
+    lost = visitors.missing()
+    it.well("`back --lose-it`", tags[then], when, ("it says so", code == 0 and f"it has {tags[then]} again" in text), ("what was written since is lost, and nothing else", 0 < len(lost) < len(since)), reads=False)
+    wrote = ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "app.bsky.feed.post", "record": {
+        "$type": "app.bsky.feed.post", "text": "after all that", "createdAt": "2026-01-01T00:00:00.000Z"}}, token=token)[0]  # fmt: skip
+    code, text = script("quick", "back", "--lose-it")
+    report("  the account can write again, and it can't be taken back twice", wrote == 200 and code != 0, f"{len(lost)} records lost; {text.splitlines()[-1][:100]}")
+
+    # An end in the middle.
+    ending(it, now, "copied")
+
+
+def ending(it, build, at):
+    run = subprocess.Popen([HERE / "quick", "update", build], env=quick.ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    until(lambda: read(quick.STATE / "update").startswith(at) or run.poll() is not None, 60)
+    code, text = script("quick", "end")
+    run.wait()
+    time.sleep(12)
+    left = quick.left_over()
+    report(f"`end` during an update ({at})", code == 0 and not left and (quick.STATE / "over").exists() and it.guard.wait(30) == 0, f"{text.splitlines()[-1][:100]}, left: {left or 'nothing'}")
+    script("quick", "forget")
+    report("  and `forget` leaves nothing", not docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-") and not quick.STATE.exists())
+
+
+if __name__ == "__main__":
+    main()
+    quick.tell()

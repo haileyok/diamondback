@@ -1,0 +1,219 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// From rattle/examples/zlib/deflate (lib.rt and one_table.rt). Changed 2026-12-18: the table is kept between streams, and
+// `base` tells a stream's entries from older ones. It is without passes, which pay only in AVX-512.
+// Changed 2026-12-19: an assert before a call whose `requires` nothing checks at run time
+
+//! Finds matches, with one table that has the last place for each hash.
+//!
+//! Nothing here can make a stream wrong. A place from the table is only a guess: `match_len` compares the bytes of this
+//! input, and `Blocks::repeat` demands that they are the same. So whatever the table holds, also from other answers, can
+//! make a stream longer and nothing else.
+
+use bytes::{extend_match, load64, match16};
+use crate::blocks::Blocks;
+
+/// The greatest length and distance of a match.
+const LONGEST: usize = 258;
+pub(crate) const REACH: usize = 32768;
+
+/// A search makes room for the tokens of so many bytes at a time.
+const STRETCH: usize = 1024;
+
+/// A search may leave so many bytes at the end, since it reads ahead.
+const TAIL: usize = 17;
+
+/// How many entries the table has.
+pub(crate) const ENTRIES: usize = 16384;
+
+/// Data with so many tokens in 256 bytes has hardly any matches. With none it has 128, as a token holds two literals.
+const SPARSE: usize = 121;
+
+/// The factor that hashes the first `len` bytes of a word.
+fn factor(len: usize) -> u64
+    requires { (1 ≤ len) × (len ≤ 8) }
+{
+    0x9E37_79B1_85EB_CA87 << (64 - 8 * len)
+}
+
+/// The length of the match at `distance`. The first 16 bytes take no branch.
+#[inline(always)]
+fn match_len(data: &[u8], at: usize, distance: usize) -> usize
+    requires { (at + 16 ≤ length data.now) × (distance ≤ at) }
+    ensures within { (result ≤ types.search-LONGEST) × (at + result ≤ length data.now) }
+    ensures repeats { specs.Repeats data.now at distance result }
+{
+    assert!(at <= data.len() && 16 <= data.len() - at);
+    let from = at - distance;
+    let len = match16(data, at, from);
+    if len < 16 {
+        len
+    } else {
+        extend_match(data, at, from, 16, (data.len() - at).min(LONGEST))
+    }
+}
+
+/// The last entry for each slot. A hash's high bits choose the slot. Its low 32 bits plus `base` and the place are the
+/// entry, so that one with another hash or from an earlier stream seems far away.
+#[derive(Drop)]
+struct Table<'a> {
+    key: u64,
+    base: u64,
+    shift: u32,
+    entries: &'a mut [u32],
+    ghost sized: { (shift < 64) × (2 ^ (64 - shift) ≤ length entries.old) },
+}
+
+impl<'a> Table<'a> {
+    /// A copy that a loop can keep in registers.
+    #[inline(always)]
+    fn reborrow(&mut self) -> Table {
+        Table {
+            key: self.key,
+            base: self.base,
+            shift: self.shift,
+            entries: self.entries,
+        }
+    }
+
+    /// Notes a place, and returns how far back the last one with its hash seems to be.
+    #[inline(always)]
+    fn note(&mut self, data: &[u8], at: usize) -> usize
+        requires { at + 8 ≤ length data.now }
+    {
+        assert!(at <= data.len() && 8 <= data.len() - at);
+        let hash = load64(data, at).wrapping_mul(self.key);
+        let new = (hash.wrapping_add(self.base).wrapping_add(at as u64) & 0xffff_ffff) as u32;
+        let slot = (hash >> self.shift) as usize;
+        let old = self.entries[slot];
+        self.entries[slot] = new;
+        new.wrapping_sub(old) as usize
+    }
+
+    /// Fills it thinly after its key has changed.
+    fn note_window(&mut self, data: &[u8], to: usize)
+        requires { to + 8 ≤ length data.now }
+    {
+        let mut at = to - to.min(REACH);
+        'places: while at < to {
+            self.note(data, at);
+            at += 4;
+        }
+    }
+}
+
+/// Finds tokens from `at` to `stop` or beyond, and returns where they end. The next two places are noted
+/// before these two are decided. It tries two places in each step of 2 or 8.
+#[inline(never)]
+fn by_pairs<const STEP: usize>(
+    data: &[u8],
+    mut at: usize,
+    stop: usize,
+    table: &mut Table,
+    blocks: &mut Blocks,
+) -> usize
+    requires ready { specs.Ready blocks.old data.now at (stop + 3) }
+    requires inside { (at ≤ stop) × (stop + types.search-TAIL ≤ length data.now) }
+    requires step { (STEP ≡ 2) ⊎ (STEP ≡ 8) }
+    ensures { specs.Passed blocks.old blocks.new stop result }
+{
+    let mut table = table.reborrow();
+    table.note(data, at.max(1) - 1);
+    let (mut one, mut two) = (table.note(data, at), table.note(data, at + 1));
+    'places: while at < stop {
+        let (more, distance) = ((one >= REACH) as usize, if one < REACH { one } else { two });
+        (one, two) = (table.note(data, at + STEP), table.note(data, at + STEP + 1));
+        let place = at + more;
+        // The second test says that the distance is from 1 to `place`.
+        if distance < REACH && place.wrapping_sub(distance) < place {
+            let len = match_len(data, place, distance);
+            if len >= 4 {
+                let byte = data[at];
+                at = place + len;
+                if at < stop {
+                    table.note(data, at - 1);
+                    (one, two) = (table.note(data, at), table.note(data, at + 1));
+                    // The match may go on, though its places weren't noted.
+                    if len == LONGEST {
+                        one = distance;
+                    }
+                }
+                blocks.literal_if(byte, more);
+                blocks.repeat(distance, len);
+                continue;
+            }
+        }
+        blocks.pair(data[at], data[at + 1], 1);
+        if STEP == 8 {
+            blocks.pair(data[at + 2], data[at + 3], 1);
+            blocks.pair(data[at + 4], data[at + 5], 1);
+            blocks.pair(data[at + 6], data[at + 7], 1);
+        }
+        at += STEP;
+    }
+    at
+}
+
+/// Data with few tokens in 256 bytes gets a longer key.
+fn key_len(rate: usize, was: usize) -> usize
+    ensures { (6 ≤ result) × (result ≤ 7) }
+{
+    if rate > if was == 7 { 37 } else { 28 } { 6 } else { 7 }
+}
+
+/// Finds tokens for all but `TAIL` bytes at most, and returns where they end. `entries` may hold anything. It finds most
+/// if `base` is that of the stream before plus its length and `REACH`.
+pub(crate) fn search(data: &[u8], entries: &mut [u32], base: u32, blocks: &mut Blocks) -> usize
+    requires table { types.search-ENTRIES ≤ length entries.old }
+    requires { specs.Fresh blocks.old data.now }
+    ensures { specs.Passed blocks.old blocks.new (length data.now - types.search-TAIL) result }
+{
+    // Short data uses fewer entries, which stay in the nearest cache.
+    let shift = match data.len() {
+        0..=2048 => 53,
+        2049..=8192 => 51,
+        _ => 50,
+    };
+    let mut len = if data.len() <= REACH { 5 } else { 6 };
+    let mut table = Table {
+        key: factor(len),
+        base: base as u64,
+        shift,
+        entries,
+    };
+    // `rate` is that of the last stretch.
+    let (mut at, mut since, mut tokens, mut rate) = (0, 0, 0usize, 0);
+    let mut is_sparse = false;
+    'stretches: while data.len() - at > TAIL {
+        if at - since >= REACH {
+            let was = len;
+            len = key_len(tokens.wrapping_mul(256) / (at - since), was);
+            if len != was {
+                table.key = factor(len);
+                table.note_window(data, at);
+            }
+            (since, tokens) = (at, 0);
+        }
+        blocks.reserve(at, STRETCH + 9);
+        // Long steps miss most distances, so a few short ones come between them.
+        is_sparse = rate >= SPARSE && !is_sparse;
+        let most = if is_sparse {
+            256
+        } else if rate >= SPARSE {
+            16
+        } else {
+            STRETCH
+        };
+        let (from, room, stop) = (at, blocks.room(), at + (data.len() - at - TAIL).min(most));
+        at = if is_sparse {
+            by_pairs::<8>(data, at, stop, &mut table, blocks)
+        } else {
+            by_pairs::<2>(data, at, stop, &mut table, blocks)
+        };
+        let found = room.wrapping_sub(blocks.room());
+        rate = found.wrapping_mul(256) / (at - from);
+        tokens = tokens.wrapping_add(found);
+    }
+    at
+}

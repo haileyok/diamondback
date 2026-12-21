@@ -1,0 +1,1294 @@
+//! How much one client may ask for. Counts are in memory, in windows that start with their first request, as in the
+//! reference.
+
+use crate::auth;
+use crate::clock::{DAY, HOUR, MINUTE, now_ms};
+use crate::fault::Fault;
+use crate::lanes;
+use crate::obj;
+use crate::pay::{self, Payer};
+use crate::route::{Limit, Route, route_for};
+use crate::turn::Turn;
+use crate::weight::Weight;
+use crate::write;
+use hash::sha256;
+use http::{Head, Response};
+use json::Json;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::net::IpAddr;
+use std::sync::Mutex;
+
+/// So many windows are kept. A stranger can start one with each request, by asking for another identifier.
+const MOST_WINDOWS: usize = 200_000;
+
+struct Window {
+    points: u32,
+    ends: u64,
+}
+
+struct Windows {
+    /// By the digest of what they count, which may be a text of any length.
+    all: HashMap<[u8; 32], Window, RandomState>,
+    /// Windows that have ended are dropped when there are so many.
+    sweep_at: usize,
+}
+
+pub struct Limits {
+    is_on: bool,
+    windows: Mutex<Windows>,
+}
+
+/// What a request has counted for, and where its client stands with the limit that it is nearest to.
+pub struct Counted {
+    pub is_over: bool,
+    nearest: Option<Standing>,
+    /// Whose points it costs (`pay::asker`, or `Turn::payer`). `None`: nobody is signed in.
+    pub asker: Option<Payer>,
+    price: Price,
+    /// How many points it cost by what came, and how many it has cost so far.
+    came: u32,
+    paid: u32,
+    /// And how many of these were for work that is done whatever comes of the request.
+    worked: u32,
+    taken: Vec<Taken>,
+    /// So many of `taken` are for what came.
+    of_what_came: usize,
+}
+
+/// How a request's points go by what it writes.
+#[derive(Clone, Copy)]
+enum Price {
+    /// Its records have cost what they cost by their size. Of all else so many bytes are free, and each 20 KB more cost a point.
+    Rest { free: usize },
+    /// So many for the first 20 KB of all that it writes, and one for each 20 KB more.
+    Whole { points: u32 },
+    /// The same with one point, and none at all for a request that ends without writing anything.
+    IfAny,
+}
+
+/// What a request has added to a window, for when it goes back.
+pub struct Taken {
+    key: [u8; 32],
+    ends: u64,
+    points: u32,
+    /// These are points for what is written, and not requests.
+    is_price: bool,
+}
+
+struct Standing {
+    key: [u8; 32],
+    is_over: bool,
+    most: u32,
+    left: u32,
+    /// In milliseconds.
+    window: u64,
+    ends: u64,
+    /// Until it ends.
+    wait: u64,
+}
+
+pub fn exceeded() -> Fault {
+    Fault::new(429, "RateLimitExceeded", "Rate Limit Exceeded")
+}
+
+/// Every client's own limit.
+const ALL: u32 = 3000;
+const ALL_WINDOW: u64 = 5 * MINUTE;
+
+/// How often a DID's document is asked for again because of tokens that didn't fit the one that we have, and those of all DIDs
+/// together. Anybody can send such tokens, from many addresses too, and a directory that hears too much from us might stop answering.
+const AGAIN: u32 = 10;
+const AGAIN_ALL: u32 = 300;
+
+/// How many documents of apps one address may make us fetch (OAUTH.md), and how many one host gets asked for, whoever wants them.
+const APPS: u32 = 20;
+const APPS_HOST: u32 = 100;
+/// The same for all of them together, in questions: what an app says of itself is one, and so are its keys, and a permission set is three (`oauth::sets`). An app that somebody here uses has some of its own beyond that.
+const APPS_ALL: u32 = 600;
+/// How often one app that somebody here uses may have us ask for a permission set, and how often for what it says of itself and for its keys, before it counts like all others. All of its people together need each set once a day, and once more
+/// after a start. A request may name ten (`oauth::MOST_SETS`), so these are three times all that a busy app has. Its document is good for ten minutes, and its keys are looked at again once a minute at most: that's six, or
+/// ten if neither can be had, and here it's twice that. Strangers can't use these up by pushing what the app has out of our memory (`oauth::clients::Worth`). They count apart, so an app with too many sets still gets its
+/// people in.
+const APP_SETS: u32 = 30;
+const APP_PAPERS: u32 = 20;
+/// How often one address may ask for the same app, and how often the app itself may that has shown who it is: its server asks for all of its people.
+const PUSHES: u32 = 50;
+const PUSHES_SIGNED: u32 = 3000;
+
+/// How many apps an account may let in within a day. Each time a row is written, so this goes by the account: whoever has one may come from any number of
+/// addresses.
+const LET_IN: u32 = 100;
+/// After so many the log names the account: with large documents of these somebody can push out of our memory what other apps need. That takes more than ten, by our reckoning of what one such document is.
+pub const MANY_LET_IN: u32 = 10;
+
+/// How often within five minutes an account's list of apps is read for a button that ends nothing. No list has more buttons, so whoever presses each of them twice
+/// sees it every time.
+const SEEN_AGAIN: u32 = 200;
+
+/// How many wrong guesses at one secret are answered.
+const GUESSES: u32 = 10;
+
+/// So many wrong passwords in an hour, and an address goes to the end of those who wait for a thread that hashes.
+const WRONG: u32 = 5;
+
+fn wrong_from(client: IpAddr) -> String {
+    format!("wrong passwords {}", lanes::address(client))
+}
+
+/// A crawl of all repos isn't what that limit is about. It has another one. But that one counts only once we know who asks, so it doesn't go for whoever brings an app's
+/// token: their proofs cost us something before that, and no crawler has one.
+fn is_crawl(route: &Route, head: &Head) -> bool {
+    route.nsid == "com.atproto.sync.getRepo" && !auth::is_by_app(head)
+}
+
+impl Limits {
+    pub fn new(is_on: bool) -> Limits {
+        let windows = Windows { all: HashMap::with_hasher(RandomState::new()), sweep_at: 10_000 };
+        Limits { is_on, windows: Mutex::new(windows) }
+    }
+
+    /// Counts against every client's own limit. `Some` if it is over that.
+    pub fn count_client(&self, client: IpAddr, route: &Route, head: &Head) -> Option<Counted> {
+        if !self.is_on || is_crawl(route, head) {
+            return None;
+        }
+        let mut counted = Counted::new();
+        counted.add(self.add(&format!("all {}", client), 1, ALL, ALL_WINDOW, now_ms()));
+        if counted.is_over { Some(counted) } else { None }
+    }
+
+    /// Whether `count_client` would say no to one more. Counts nothing.
+    pub fn is_client_full(&self, client: IpAddr, route: &Route, head: &Head) -> bool {
+        self.is_on && !is_crawl(route, head) && self.add(&format!("all {}", client), 0, ALL, ALL_WINDOW, now_ms()).left == 0
+    }
+
+    /// Counts one more question about a DID that a wrong token causes, or a sign-up soon after there was no document, and says whether it may be asked. This is there to
+    /// protect others, so it can't be turned off.
+    pub fn may_ask_again(&self, did: &str, now: u64) -> bool {
+        !self.add(&format!("again {}", did), 1, AGAIN, MINUTE, now).is_over && !self.add("again", 1, AGAIN_ALL, MINUTE, now).is_over
+    }
+
+    /// Counts one more fetch of what an app says of itself, and says whether it may be made. Strangers name these URLs, so this can't be
+    /// turned off either. `host` is left out for an app that we know: or whoever asks for a hundred others there would lock out that one too.
+    /// `questions`: how many it takes, and 0 for an app that goes on though all of them are used up.
+    pub fn may_fetch_app(&self, client: IpAddr, host: Option<&str>, questions: u32, now: u64) -> bool {
+        if self.add(&format!("apps {}", client), 1, APPS, 5 * MINUTE, now).is_over {
+            return false;
+        }
+        host.is_none_or(|host| self.may_ask_host(host, now)) && (questions == 0 || !self.add("apps", questions, APPS_ALL, 5 * MINUTE, now).is_over)
+    }
+
+    /// Whether so many questions are left of those that all apps share. Counts nothing.
+    pub fn has_questions(&self, questions: u32, now: u64) -> bool {
+        self.add("apps", 0, APPS_ALL, 5 * MINUTE, now).left >= questions
+    }
+
+    /// Counts one more that this app may have us ask, unless there is none left: a permission set, or what it says of itself and its keys. This is for an app that somebody here uses, and what comes
+    /// after that counts with what strangers ask (`oauth::clients::may_ask`). For `give_own_back`, if nobody could be asked.
+    pub fn take_own(&self, app: &str, is_set: bool, now: u64) -> Option<Taken> {
+        let standing = self.own(app, is_set, 1, now);
+        let taken = Taken { key: standing.key, ends: standing.ends, points: 1, is_price: false };
+        if !standing.is_over {
+            return Some(taken);
+        }
+        self.give_own_back(taken);
+        None
+    }
+
+    pub fn give_own_back(&self, taken: Taken) {
+        self.windows.lock().unwrap().take_back(&taken);
+    }
+
+    fn own(&self, app: &str, is_set: bool, points: u32, now: u64) -> Standing {
+        let (what, most) = if is_set { ("sets", APP_SETS) } else { ("papers", APP_PAPERS) };
+        self.add(&format!("{} of the app {}", what, app), points, most, 5 * MINUTE, now)
+    }
+
+    /// Whether the log hasn't named this app within the last hour. It has from now on.
+    pub fn is_news(&self, app: &str, now: u64) -> bool {
+        !self.add(&format!("news of the app {}", app), 1, 1, HOUR, now).is_over
+    }
+
+    /// Whether a refresh may ask for this permission set: not for a minute after `was_slow`. Counts nothing.
+    pub fn may_renew_set(&self, set: &str, now: u64) -> bool {
+        self.add(&format!("refresh of {}", set), 0, 1, MINUTE, now).left > 0
+    }
+
+    /// A refresh got no answer for this set in the short time that it has. Nobody else hears that there was none, so each refresh would wait for that again. This is said only
+    /// once somebody was too slow whom the set's owner has chosen: or an app that asks and doesn't wait for the answers could keep all others from asking.
+    pub fn was_slow(&self, set: &str, now: u64) {
+        self.add(&format!("refresh of {}", set), 1, 1, MINUTE, now);
+    }
+
+    /// Counts one more question to a host that strangers name, and says whether it may be asked. `may_fetch_app` does so where it is told the host.
+    pub fn may_ask_host(&self, host: &str, now: u64) -> bool {
+        !self.add(&format!("apps of {}", host), 1, APPS_HOST, 5 * MINUTE, now).is_over
+    }
+
+    /// Whether `may_fetch_app` would say no for this host, whoever asks. Counts nothing.
+    pub fn is_host_full(&self, host: &str, now: u64) -> bool {
+        self.add(&format!("apps of {}", host), 0, APPS_HOST, 5 * MINUTE, now).left == 0
+    }
+
+    /// Counts one more request of an app without a key, which may be anybody who takes its name.
+    pub fn may_push(&self, client: IpAddr, app: &str, now: u64) -> bool {
+        !self.is_on || !self.add(&format!("/oauth/par {} {}", client, app), 1, PUSHES, 5 * MINUTE, now).is_over
+    }
+
+    /// Counts one more request of an app that signed it.
+    pub fn may_push_signed(&self, app: &str, now: u64) -> bool {
+        !self.is_on || !self.add(&format!("/oauth/par signed {}", app), 1, PUSHES_SIGNED, 5 * MINUTE, now).is_over
+    }
+
+    /// Counts one more app that an account lets in, and says whether it may, and whether the log is to say how many there were. A new password has a hundred of its own.
+    pub fn let_in(&self, account: u32, epoch: u64, now: u64) -> (bool, bool) {
+        let standing = self.add(&format!("apps for {}", pay::by_password(account, epoch)), 1, LET_IN, DAY, now);
+        (!self.is_on || !standing.is_over, standing.left == LET_IN - MANY_LET_IN)
+    }
+
+    /// Counts one more press of a button on somebody's list of apps that ends nothing, as the app has ended already. The whole list is read again for it, so it goes by the
+    /// account: the addresses of whoever has one are without number.
+    pub fn may_see_again(&self, account: u32, epoch: u64, now: u64) -> bool {
+        !self.is_on || !self.add(&format!("list of {}", pay::by_password(account, epoch)), 1, SEEN_AGAIN, 5 * MINUTE, now).is_over
+    }
+
+    /// Whether somebody may learn if their guess at a secret is right. After ten wrong ones at the same secret nobody may, for as long
+    /// as it `lasts`. One lock is held from the count to the answer, so it doesn't matter how many guess at once. This is there to
+    /// protect others too.
+    pub fn may_learn(&self, secret: &str, is_right: bool, lasts: u64, now: u64) -> bool {
+        let standing = self.add(&format!("guess {}", secret), if is_right { 0 } else { 1 }, GUESSES, lasts, now);
+        if is_right { standing.left > 0 } else { !standing.is_over }
+    }
+
+    /// Whether a client may learn if this password is the operator's. That opens everything, and never changes by itself, so a client has ten wrong ones
+    /// an hour. After that the right one doesn't help either.
+    pub fn may_be_admin(&self, client: IpAddr, is_right: bool, now: u64) -> bool {
+        !self.is_on || self.may_learn(&format!("the operator's password {}", client), is_right, HOUR, now)
+    }
+
+    /// Counts one more wrong password from this address, whosever it was meant to be.
+    pub fn count_wrong(&self, client: IpAddr, now: u64) {
+        self.add(&wrong_from(client), 1, WRONG, HOUR, now);
+    }
+
+    /// Whether so many came from there that it has to wait until all others have had their turn. Many people can share an address, so nobody is refused for that, and it has nothing to do with
+    /// whether there are limits.
+    pub fn is_often_wrong(&self, client: IpAddr, now: u64) -> bool {
+        self.add(&wrong_from(client), 0, WRONG, HOUR, now).left == 0
+    }
+
+    /// Whether this is the first of its name today. For what the log should say once.
+    pub fn is_first(&self, name: &str, now: u64) -> bool {
+        !self.add(name, 1, 1, DAY, now).is_over
+    }
+
+    /// Counts one more address that an account gets without a code, each of which causes a mail to the one before: as many as other mails.
+    pub fn may_readdress(&self, account: u32, epoch: u64, now: u64) -> bool {
+        self.may_mail("address", account, epoch, now)
+    }
+
+    /// Counts one more mail for this method, or for what is named so, that isn't counted before the method runs.
+    pub fn may_mail(&self, name: &str, account: u32, epoch: u64, now: u64) -> bool {
+        !self.is_on || self.take_all(&mut Counted::new(), mails(name, &pay::by_password(account, epoch)), now)
+    }
+
+    /// Counts against the method's limits, before it does anything. So whoever is over them can't keep us busy.
+    pub fn count(&self, turn: &Turn, route: &Route, asker: Option<Payer>) -> Counted {
+        let mut counted = Counted { asker, ..Counted::new() };
+        if !self.is_on {
+            return counted;
+        }
+        let now = now_ms();
+        counted.price = price(route.limit, turn.input);
+        counted.came = came(route.limit, turn.input, turn.bytes);
+        counted.paid = counted.came;
+        let nobody = Payer { name: String::new(), others: None, purse: None };
+        let payer = counted.asker.clone().unwrap_or(nobody);
+        let points = pay::purse_of(counted.asker.as_ref(), route).shares(&payer, counted.paid);
+        self.take_all(&mut counted, points.into_iter().chain(shares(route, turn.client, &payer, turn.input)).collect(), now);
+        // `count_client` has counted this one, and may have done so when only its head was here. So it isn't over that limit, however many others have come since.
+        if !is_crawl(route, turn.head) {
+            counted.add(Standing { is_over: false, ..self.add(&format!("all {}", turn.client), 0, ALL, ALL_WINDOW, now) });
+        }
+        counted.has_come();
+        counted
+    }
+
+    /// Whether whoever asks has points left for this method. `Some` if not: then nothing has to be parsed for them, as nothing that it does is free.
+    pub fn count_none(&self, route: &Route, asker: &Payer) -> Option<Counted> {
+        if !self.is_on || !matches!(route.limit, Limit::Write { .. } | Limit::Sized { .. }) {
+            return None;
+        }
+        let mut counted = Counted::new();
+        for share in pay::purse_of(Some(asker), route).shares(asker, 1) {
+            let mut standing = self.add(&share.name, 0, share.most, share.window, now_ms());
+            standing.is_over = standing.left == 0;
+            counted.add(standing);
+        }
+        if counted.is_over { Some(counted) } else { None }
+    }
+
+    /// Counts a body of which so much was parsed before it was refused: what the same text would cost at least if it were a large record. Up to 20 KB that's
+    /// nothing. For what costs nothing if nothing is written this is free too.
+    pub fn count_refused(&self, route: &Route, asker: &Payer, parsed: usize) -> Counted {
+        let mut counted = Counted { asker: Some(asker.clone()), price: price(route.limit, &Json::Null), ..Counted::new() };
+        if self.is_on && !matches!(counted.price, Price::IfAny) {
+            counted.paid = over(parsed, COVERED);
+            self.take_all(&mut counted, pay::purse_of(Some(asker), route).shares(asker, over(parsed, COVERED)), now_ms());
+        }
+        counted
+    }
+
+    /// Counts what `count` couldn't know: what the request would really write. It is asked before that is written. If others come first
+    /// and the method runs again, only what is more than the last time counts. Whoever asks pays, or if nobody is signed in the `owners` of what
+    /// is written. `false`: they can't.
+    pub fn charge(&self, counted: &mut Counted, purse: &Purse, owners: &[Payer], weight: &Weight) -> bool {
+        self.pay(counted, purse, owners, counted.cost_of(weight))
+    }
+
+    /// Takes these points for work, beside what the request costs by what it writes. Nothing gives them back. `false`: they can't.
+    pub fn charge_work(&self, counted: &mut Counted, purse: &Purse, points: u32) -> bool {
+        let Some(asker) = counted.asker.clone().filter(|_| self.is_on) else { return true };
+        counted.worked += points;
+        counted.paid += points;
+        let shares = purse.shares(&asker, points).into_iter().map(|share: Share| Share { returns: false, ..share }).collect();
+        self.take_all(counted, shares, now_ms())
+    }
+
+    /// Whether whoever asks has the points for so much, which stay theirs for now.
+    pub fn can_pay(&self, counted: &Counted, purse: &Purse, weight: &Weight) -> bool {
+        let Some(asker) = counted.asker.as_ref().filter(|_| self.is_on) else { return true };
+        let (new, now) = (counted.cost_of(weight).saturating_sub(counted.paid), now_ms());
+        purse.shares(asker, new).iter().all(|share| self.add(&share.name, 0, share.most, share.window, now).left >= new)
+    }
+
+    /// Whether an hour has fewer points than that costs.
+    pub fn is_over_all(&self, counted: &Counted, purse: &Purse, weight: &Weight) -> bool {
+        self.is_on && counted.cost_of(weight) > purse.hour
+    }
+
+    /// Takes the point that everything costs at least, for a request that is about to do something that it can't take back.
+    pub fn pay_ahead(&self, counted: &mut Counted, purse: &Purse) -> bool {
+        // Nobody knows whose it would be before there is a batch.
+        counted.asker.is_none() || self.pay(counted, purse, &[], 1)
+    }
+
+    /// `points`: all that it costs, with what it has paid already.
+    fn pay(&self, counted: &mut Counted, purse: &Purse, owners: &[Payer], points: u32) -> bool {
+        let new = points.saturating_sub(counted.paid);
+        if !self.is_on || new == 0 {
+            return true;
+        }
+        counted.paid += new;
+        let payers = match &counted.asker {
+            Some(asker) => vec![asker.clone()],
+            None => owners.to_vec(),
+        };
+        let now = now_ms();
+        payers.iter().all(|payer| self.take_all(counted, purse.shares(payer, new), now))
+    }
+
+    /// `false`: it is over one of them. Then it doesn't count in those behind that, or what an hour refuses would use up the day too.
+    fn take_all(&self, counted: &mut Counted, shares: Vec<Share>, now: u64) -> bool {
+        shares.iter().all(|share| !self.take(counted, share, now))
+    }
+
+    /// Whether it is over.
+    fn take(&self, counted: &mut Counted, share: &Share, now: u64) -> bool {
+        let standing = self.add(&share.name, share.points, share.most, share.window, now);
+        if share.returns {
+            counted.taken.push(Taken { key: standing.key, ends: standing.ends, points: share.points, is_price: share.is_price });
+        }
+        let is_over = standing.is_over;
+        counted.add(standing);
+        is_over
+    }
+
+    /// How many points an account's imports have cost it in this hour, with all of its passwords, or if it is active, all that it wrote. For tests, which could learn it
+    /// only from an answer that has it.
+    pub fn used(&self, account: u32, is_active: bool) -> u32 {
+        let route = route_for("com.atproto.repo.importRepo");
+        let payer = Payer::of_import(route, account, 0, is_active);
+        let all = pay::purse_of(Some(&payer), route).shares(&payer, 1).into_iter().filter(|share| share.window == HOUR).last();
+        let used = all.map(|share: Share| self.add(&share.name, 0, share.most, share.window, now_ms()));
+        used.map_or(0, |standing: Standing| standing.most - standing.left)
+    }
+
+    /// For a request that failed because of us: what it cost is there again, and it isn't among those that the account may send. Tries at something that isn't
+    /// ours stay counted, such as a guess at a password or a mail.
+    pub fn give_back(&self, counted: &mut Counted) {
+        self.put_back(counted, true);
+    }
+
+    /// For a request that has written nothing. One that costs something by what came costs that all the same, or trying would be free.
+    pub fn give_change(&self, counted: &mut Counted) {
+        if let Price::IfAny = counted.price {
+            self.put_back(counted, false);
+        }
+    }
+
+    /// For a request that has written nothing, though it has kept us busy and that wasn't our fault. It costs what it cost by what came, and not what it would
+    /// have written.
+    pub fn give_unwritten(&self, counted: &mut Counted) {
+        let first = counted.of_what_came.min(counted.taken.len());
+        counted.taken.drain(..first);
+        self.put_back(counted, true);
+        counted.keep();
+    }
+
+    fn put_back(&self, counted: &mut Counted, all: bool) {
+        let mut windows = self.windows.lock().unwrap();
+        for taken in std::mem::take(&mut counted.taken) {
+            if !all && !taken.is_price {
+                counted.taken.push(taken);
+                continue;
+            }
+            if let Some(points) = windows.take_back(&taken)
+                && let Some(nearest) = &mut counted.nearest
+                && nearest.key == taken.key
+            {
+                nearest.left = nearest.most.saturating_sub(points);
+            }
+        }
+        counted.paid = 0;
+    }
+
+    fn add(&self, name: &str, points: u32, most: u32, window: u64, now: u64) -> Standing {
+        let key = sha256(name.as_bytes());
+        let mut windows = self.windows.lock().unwrap();
+        if windows.all.len() >= windows.sweep_at {
+            windows.sweep(now);
+        }
+        let found = match windows.all.get(&key) {
+            Some(known) if known.ends > now => Window { points: known.points.saturating_add(points), ends: known.ends },
+            _ => Window { points, ends: now + window },
+        };
+        let standing = Standing {
+            key,
+            is_over: found.points > most,
+            most,
+            left: most.saturating_sub(found.points),
+            window,
+            ends: found.ends,
+            wait: found.ends - now,
+        };
+        windows.all.insert(key, found);
+        standing
+    }
+}
+
+impl Windows {
+    /// How many points the window has then. `None`: it has ended.
+    fn take_back(&mut self, taken: &Taken) -> Option<u32> {
+        let window = self.all.get_mut(&taken.key).filter(|window| window.ends == taken.ends)?;
+        window.points = window.points.saturating_sub(taken.points);
+        Some(window.points)
+    }
+
+    /// Drops the windows that have ended, and if there are still too many, the half that counted least. So who fills the table
+    /// with requests for one name each doesn't get rid of the count of tries for another.
+    fn sweep(&mut self, now: u64) {
+        self.all.retain(|_, window| window.ends > now);
+        if self.all.len() >= MOST_WINDOWS {
+            let mut points: Vec<u32> = self.all.values().map(|window| window.points).collect();
+            points.sort_unstable();
+            let middle = points[points.len() / 2];
+            // Of those that have as many as the one in the middle, only some may stay.
+            let more = points.iter().filter(|count| **count > middle).count();
+            let mut room = (points.len() / 2).saturating_sub(more);
+            self.all.retain(|_, window| {
+                if window.points == middle && room > 0 {
+                    room -= 1;
+                    return true;
+                }
+                window.points > middle
+            });
+        }
+        self.sweep_at = (2 * self.all.len()).clamp(10_000, MOST_WINDOWS);
+    }
+}
+
+/// One of the windows that a request counts in, and for how much.
+struct Share {
+    name: String,
+    points: u32,
+    most: u32,
+    window: u64,
+    is_price: bool,
+    /// It isn't counted if the request fails because of us.
+    returns: bool,
+}
+
+impl Share {
+    fn one(name: String, most: u32, window: u64) -> Share {
+        Share { name, points: 1, most, window, is_price: false, returns: false }
+    }
+}
+
+/// How many points an account has for each hour and each day. Which there are is in pay.rt.
+pub struct Purse {
+    pub name: &'static str,
+    pub hour: u32,
+    pub day: u32,
+}
+
+impl Purse {
+    /// The shortest come first (`take_all`).
+    fn shares(&self, payer: &Payer, points: u32) -> Vec<Share> {
+        // What costs nothing isn't counted.
+        if points == 0 {
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        for (when, most, window) in [("hour", self.hour, HOUR), ("day", self.day, DAY)] {
+            for (whose, most) in payer.windows(most) {
+                all.push(Share { name: format!("points {} {} {}", self.name, when, whose), points, most, window, is_price: true, returns: true });
+            }
+        }
+        all
+    }
+}
+
+/// Five mails in an hour, and 15 in a day.
+fn mails(name: &str, account: &str) -> Vec<Share> {
+    vec![Share::one(format!("{} hour {}", name, account), 5, HOUR), Share::one(format!("{} day {}", name, account), 15, DAY)]
+}
+
+/// By the method's own limits, beside the points. The shortest come first (`take_all`).
+fn shares(route: &Route, client: IpAddr, payer: &Payer, input: &Json) -> Vec<Share> {
+    let (name, account) = (route.nsid, &payer.name);
+    let of_account = |most: u32, window: u64| {
+        payer.windows(most).map(|(whose, most)| Share { returns: true, ..Share::one(format!("{} {}", name, whose), most, window) }).collect()
+    };
+    match route.limit {
+        Limit::None | Limit::Write { .. } | Limit::Sized { most: None, .. } => Vec::new(),
+        Limit::Client { most, window } => vec![Share::one(format!("{} {}", name, client), most, window)],
+        Limit::SignIn => {
+            // In small letters, as a handle is the same one however it is written.
+            let identifier = obj::text_of(input, "identifier").unwrap_or_default().to_lowercase();
+            vec![
+                Share::one(format!("sign-in now {} {}", client, identifier), 30, 5 * MINUTE),
+                Share::one(format!("sign-in day {} {}", client, identifier), 300, DAY),
+            ]
+        }
+        Limit::Mail | Limit::MailIfAny => mails(name, account),
+        Limit::Handle => vec![
+            Share::one(format!("{} now {}", name, account), 10, 5 * MINUTE),
+            Share::one(format!("{} day {}", name, account), 50, DAY),
+        ],
+        Limit::ClientMail => vec![
+            Share::one(format!("{} hour {}", name, client), 15, HOUR),
+            Share::one(format!("{} day {}", name, client), 50, DAY),
+        ],
+        Limit::Account { most, window } => of_account(most, window),
+        Limit::Sized { most: Some(most), .. } => of_account(most, HOUR),
+    }
+}
+
+/// What a delete costs.
+const DELETE: u32 = 1;
+/// A record may take 2 MB of the disk, and a like takes next to nothing. So this much of a record is in the points for its write, and each
+/// 20 KB beyond that cost one more.
+pub const COVERED: usize = 20_000;
+/// The same for all else that the write of a record takes, which is nearly only the tree's nodes on the way to it. Nobody can say what that is
+/// before it is done. In a tree that nobody has made for it no write needs as much (DESIGN.md has the numbers). But whoever picks the keys
+/// can have a tree of one node of 1 MB, which every like and every delete writes again.
+const TREE: usize = 50_000;
+
+fn over(bytes: usize, covered: usize) -> u32 {
+    bytes.saturating_sub(covered).div_ceil(COVERED) as u32
+}
+
+/// What a request costs by what came, before anything is looked at. So one that is refused, or changes nothing, costs the same.
+fn came(limit: Limit, input: &Json, bytes: &[u8]) -> u32 {
+    match limit {
+        Limit::Write { points: Some(points) } => cost(points, input, "record"),
+        Limit::Write { points: None } => points_of(input),
+        Limit::Sized { points, .. } => {
+            let mut text = Vec::new();
+            if bytes.is_empty() {
+                json::write(input, &mut text);
+            }
+            points + over(bytes.len().max(text.len()), COVERED)
+        }
+        _ => 0,
+    }
+}
+
+fn price(limit: Limit, input: &Json) -> Price {
+    match limit {
+        Limit::Write { points: Some(_) } => Price::Rest { free: TREE },
+        Limit::Write { points: None } => Price::Rest { free: TREE * writes_of(input).len() },
+        Limit::Sized { points, .. } => Price::Whole { points },
+        _ => Price::IfAny,
+    }
+}
+
+/// What a write costs that has its record as `name`: `points`, and more if that is a large one.
+fn cost(points: u32, write: &Json, name: &str) -> u32 {
+    if points == DELETE {
+        // It writes no record, whatever else is in it.
+        return points;
+    }
+    let size = write::block_len(write, write.get(name).unwrap_or(&Json::Null));
+    points + over(size, COVERED)
+}
+
+fn writes_of(input: &Json) -> &[Json] {
+    match input.get("writes") {
+        Some(Json::Array(writes)) => writes,
+        _ => &[],
+    }
+}
+
+/// What the writes of an applyWrites cost: 3 for a create, 2 for an update, 1 for a delete, and more for large records.
+fn points_of(input: &Json) -> u32 {
+    let mut points = 0u32;
+    for write in writes_of(input) {
+        let least = match write.get("$type") {
+            Some(Json::Text(kind)) if kind == "com.atproto.repo.applyWrites#create" => 3,
+            Some(Json::Text(kind)) if kind == "com.atproto.repo.applyWrites#update" => 2,
+            _ => DELETE,
+        };
+        points += cost(least, write, "value");
+    }
+    points
+}
+
+impl Price {
+    /// What a request with this price costs that writes so much, for whoever has paid `came`.
+    fn of(self, came: u32, weight: &Weight) -> u32 {
+        let whole = |points: u32| came.max(points + over(weight.records + weight.rest, COVERED));
+        match self {
+            Price::Rest { free } => came + over(weight.rest, free),
+            Price::Whole { points } => whole(points),
+            Price::IfAny => whole(1),
+        }
+    }
+}
+
+impl Counted {
+    pub fn new() -> Counted {
+        Counted { is_over: false, nearest: None, asker: None, price: Price::IfAny, came: 0, paid: 0, worked: 0, taken: Vec::new(), of_what_came: 0 }
+    }
+
+    /// What it costs if it writes so much.
+    fn cost_of(&self, weight: &Weight) -> u32 {
+        self.price.of(self.came, weight) + self.worked
+    }
+
+    /// What it has cost so far is for what came.
+    pub fn has_come(&mut self) {
+        self.of_what_came = self.taken.len();
+    }
+
+    /// Something was written for it, or it has kept us busy and that wasn't our fault. So nothing goes back any more.
+    pub fn keep(&mut self) {
+        self.taken.clear();
+    }
+
+    fn add(&mut self, standing: Standing) {
+        let is_nearer = match &self.nearest {
+            // The first limit that a client is over, or the one that has least left.
+            Some(nearest) if nearest.is_over => false,
+            Some(nearest) => standing.is_over || standing.left < nearest.left,
+            None => true,
+        };
+        self.is_over = self.is_over || standing.is_over;
+        if is_nearer {
+            self.nearest = Some(standing);
+        }
+    }
+
+    pub fn add_headers(&self, response: &mut Response) {
+        let Some(standing) = &self.nearest else { return };
+        response.headers.set("RateLimit-Limit", &standing.most.to_string());
+        response.headers.set("RateLimit-Remaining", &standing.left.to_string());
+        response.headers.set("RateLimit-Reset", &(standing.ends / 1000).to_string());
+        response.headers.set("RateLimit-Policy", &format!("{};w={}", standing.most, standing.window / 1000));
+        // A page in a browser only sees what is named here.
+        let names = "RateLimit-Limit, RateLimit-Reset, RateLimit-Remaining, RateLimit-Policy";
+        response.headers.add("Access-Control-Expose-Headers", names);
+        if self.is_over {
+            response.headers.set("Retry-After", &((standing.wait + 999) / 1000).to_string());
+            response.headers.add("Access-Control-Expose-Headers", "Retry-After");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::{ROUTES, find_route};
+
+    #[test]
+    fn a_window_starts_with_its_first_request() {
+        let limits = Limits::new(true);
+        let add = |now: u64| limits.add("a", 1, 2, 1000, now);
+        assert!(!add(5000).is_over);
+        let second = add(5900);
+        assert!(!second.is_over && second.left == 0 && second.ends == 6000 && second.wait == 100);
+        // Requests that are over the limit count too, but they don't move its end.
+        assert!(add(5950).is_over);
+        assert!(add(5999).is_over);
+        let next = add(6000);
+        assert!(!next.is_over && next.left == 1 && next.ends == 7000);
+    }
+
+    /// Points go back to the window that they came from. One that has begun since then has nothing to do with them.
+    #[test]
+    fn what_goes_back_is_of_its_own_window() {
+        let limits = Limits::new(true);
+        let share = |points: u32| vec![Share { name: "a".to_string(), points, most: 10, window: 1000, is_price: true, returns: true }];
+        let left = |now: u64| limits.add("a", 0, 10, 1000, now).left;
+        let mut first = Counted::new();
+        assert!(limits.take_all(&mut first, share(3), 5000) && limits.take_all(&mut Counted::new(), share(4), 5500));
+        limits.give_back(&mut first);
+        assert_eq!(left(5600), 6);
+        assert!(limits.take_all(&mut first, share(3), 5700) && limits.take_all(&mut Counted::new(), share(4), 6000));
+        limits.give_back(&mut first);
+        assert_eq!(left(6100), 6);
+    }
+
+    /// A request that nobody is signed in for, and that writes rows of several accounts, takes the points of each. The second one's aren't taken once the first has none.
+    #[test]
+    fn each_owner_pays() {
+        let limits = Limits::new(true);
+        let purse = pay::purse_of(None, find_route("com.atproto.server.resetPassword").unwrap());
+        let used = |number: u32| {
+            let share = purse.shares(&Payer::account(number), 1).into_iter().next().unwrap();
+            let standing = limits.add(&share.name, 0, share.most, share.window, now_ms());
+            standing.most - standing.left
+        };
+        let both = [Payer::account(1), Payer::account(2)];
+        assert!(limits.charge(&mut Counted::new(), purse, &both, &Weight { records: 0, rest: 1 }));
+        assert_eq!((used(1), used(2), used(3)), (1, 1, 0));
+        while limits.charge(&mut Counted::new(), purse, &both[..1], &Weight { records: 0, rest: 1 }) {}
+        assert!(!limits.charge(&mut Counted::new(), purse, &both, &Weight { records: 0, rest: 1 }));
+        assert_eq!(used(2), 1);
+    }
+
+    #[test]
+    fn how_often_an_app_asks_for_people() {
+        let limits = Limits::new(true);
+        let (here, there) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let count = |may: &dyn Fn() -> bool| (0..5000).filter(|_| may()).count();
+        // Anybody may take the name of an app without a key, so that counts for each address.
+        assert_eq!(count(&|| limits.may_push(here, "https://a.zz/", 0)), 50);
+        assert_eq!(count(&|| limits.may_push(there, "https://a.zz/", 0)), 50);
+        assert_eq!(count(&|| limits.may_push(here, "https://b.zz/", 0)), 50);
+        // One that signs has its own count, wherever it asks from, and what others did in its name isn't in it.
+        assert_eq!(count(&|| limits.may_push_signed("https://a.zz/", 0)), 3000);
+        assert_eq!(count(&|| limits.may_push_signed("https://b.zz/", 0)), 3000);
+        assert_eq!(count(&|| limits.may_push_signed("https://a.zz/", 5 * MINUTE - 1)), 0);
+        assert_eq!(count(&|| limits.may_push_signed("https://a.zz/", 5 * MINUTE)), 3000);
+    }
+
+    /// How many requests get through of those that come `every` so many milliseconds for so long.
+    fn passed(nsid: &str, body: &str, every: u64, during: u64) -> usize {
+        let limits = Limits::new(true);
+        let input = json::parse(body.as_bytes(), &cbor::Limits::RECORD).ok().unwrap();
+        let client = IpAddr::from([192, 0, 2, 1]);
+        let mut count = 0;
+        let mut now = 1000;
+        while now < 1000 + during {
+            let route = find_route(nsid).unwrap();
+            let points = pay::purse_of(None, route).shares(&Payer::account(1), came(route.limit, &input, &[]));
+            let all = points.into_iter().chain(shares(route, client, &Payer::account(1), &input)).collect();
+            if limits.take_all(&mut Counted::new(), all, now) {
+                count += 1;
+            }
+            now += every;
+        }
+        count
+    }
+
+    #[test]
+    fn an_hour_and_a_day_of_each_method() {
+        const SECOND: u64 = 1000;
+        let sign_in = |every, during| passed("com.atproto.server.createSession", r#"{"identifier":"a.zz"}"#, every, during);
+        assert_eq!(sign_in(SECOND, 5 * MINUTE), 30);
+        // No faster than that, but all day long
+        assert_eq!(sign_in(10 * SECOND, DAY), 300);
+        assert_eq!(sign_in(10 * SECOND, 2 * DAY), 600);
+
+        let mail = |every, during| passed("com.atproto.server.requestAccountDelete", "{}", every, during);
+        assert_eq!(mail(SECOND, HOUR), 5);
+        assert_eq!(mail(12 * MINUTE, DAY), 15);
+        // What the hour refuses isn't among those of the day, however often it is tried.
+        assert_eq!((mail(SECOND, 2 * HOUR), mail(SECOND, DAY)), (10, 15));
+        let handle = |every, during| passed("com.atproto.identity.updateHandle", "{}", every, during);
+        assert_eq!((handle(SECOND, 5 * MINUTE), handle(SECOND, 10 * MINUTE)), (10, 20));
+        assert_eq!((handle(SECOND, DAY), handle(10 * MINUTE, DAY)), (50, 50));
+        let reset = |every, during| passed("com.atproto.server.requestPasswordReset", "{}", every, during);
+        assert_eq!(reset(SECOND, HOUR), 15);
+        assert_eq!(reset(4 * MINUTE, DAY), 50);
+
+        let writes = r#"{"writes":[{"$type":"com.atproto.repo.applyWrites#create"},{"$type":"com.atproto.repo.applyWrites#update"},{}]}"#;
+        for (method, body, points) in [("createRecord", "{}", 3), ("putRecord", "{}", 2), ("deleteRecord", "{}", 1), ("applyWrites", writes, 6)] {
+            let write = |every, during| passed(&format!("com.atproto.repo.{}", method), body, every, during);
+            assert_eq!(write(SECOND / 2, HOUR), 5000 / points, "{}", method);
+            // 4,800 points an hour
+            assert_eq!(write(points as u64 * 750, DAY), 35_000 / points, "{}", method);
+            assert_eq!(write(SECOND / 2, 2 * HOUR), 2 * (5000 / points), "{}", method);
+        }
+        assert_eq!(passed("com.atproto.repo.applyWrites", r#"{"writes":[]}"#, SECOND, DAY), 86_400);
+        // A record that takes 1 MB costs 49 points more.
+        let large = format!(r#"{{"record":{{"$type":"a.b.c","x":"{}"}}}}"#, "x".repeat(999_900));
+        assert_eq!(passed("com.atproto.repo.createRecord", &large, SECOND / 2, HOUR), 5000 / 52);
+        assert_eq!(passed("com.atproto.repo.putRecord", &large, 60 * SECOND, DAY), 35_000 / 51);
+        assert_eq!(passed("com.atproto.repo.uploadBlob", "{}", SECOND, DAY), 1000);
+    }
+
+    /// What a request costs, by both windows.
+    fn cost_of(method: &str, body: &str) -> u32 {
+        let input = json::parse(body.as_bytes(), &cbor::Limits::RECORD).ok().unwrap();
+        let route = find_route(&format!("com.atproto.repo.{}", method)).unwrap();
+        assert!(shares(route, IpAddr::from([192, 0, 2, 1]), &Payer::account(1), &input).is_empty());
+        came(route.limit, &input, &[])
+    }
+
+    /// A record whose block has so many bytes.
+    fn record(block: usize) -> String {
+        // A map of two, "$type" with "a.b.c", and "x" with a text that has 3 bytes before it, or 5 beyond 65,535
+        let rest = 1 + (1 + 5) + (1 + 5) + (1 + 1);
+        let length = if block < 60_000 { block - rest - 3 } else { block - rest - 5 };
+        format!(r#"{{"$type":"a.b.c","x":"{}"}}"#, "x".repeat(length))
+    }
+
+    #[test]
+    fn a_large_record_costs_more() {
+        for (block, more) in [
+            (1000, 0),
+            (19_999, 0),
+            (20_000, 0),
+            (20_001, 1),
+            (39_999, 1),
+            (40_000, 1),
+            (40_001, 2),
+            (100_000, 4),
+            (100_001, 5),
+            (1_000_000, 49),
+            (1_920_000, 95),
+        ] {
+            let record = record(block);
+            assert_eq!(write::block_len(&Json::Null, &json::parse(record.as_bytes(), &cbor::Limits::RECORD).ok().unwrap()), block);
+            let body = format!(r#"{{"collection":"a.b.c","record":{}}}"#, record);
+            assert_eq!(cost_of("createRecord", &body), 3 + more, "{}", block);
+            assert_eq!(cost_of("putRecord", &body), 2 + more, "{}", block);
+            // Each of an applyWrites by itself, whatever the others are. A delete writes none, and costs 1 whatever else it says.
+            assert_eq!(cost_of("deleteRecord", &body), 1, "{}", block);
+            let write = |kind: &str, value: &str| format!(r#"{{"$type":"com.atproto.repo.applyWrites#{}","collection":"a.b.c","value":{}}}"#, kind, value);
+            let cases = [
+                (vec![write("create", &record)], 3 + more),
+                (vec![write("update", &record)], 2 + more),
+                (vec![write("delete", &record)], 1),
+                (vec![write("create", &record), write("update", "{}"), write("delete", &record), write("update", &record)], 8 + 2 * more),
+            ];
+            for (writes, points) in cases {
+                assert_eq!(cost_of("applyWrites", &format!(r#"{{"writes":[{}]}}"#, writes.join(","))), points, "{} {}", block, writes.len());
+            }
+        }
+        // Many small ones are no large one.
+        let small = vec![format!(r#"{{"$type":"com.atproto.repo.applyWrites#create","value":{}}}"#, record(20_000)); 40];
+        assert_eq!(cost_of("applyWrites", &format!(r#"{{"writes":[{}]}}"#, small.join(","))), 120);
+    }
+
+    #[test]
+    fn the_block_is_what_counts() {
+        // With the type that the record leaves out: 12 bytes for "$type" and "a.b.c"
+        let text = |length: usize| format!(r#"{{"collection":"a.b.c","record":{{"x":"{}"}}}}"#, "x".repeat(length));
+        let rest = 1 + 2 + 3 + 12;
+        assert_eq!((cost_of("createRecord", &text(20_000 - rest)), cost_of("createRecord", &text(20_001 - rest))), (3, 4));
+        // 9 bytes for each of these numbers, which have 4 characters with the comma. So 10,000 characters are 22,500 bytes.
+        let numbers = format!(r#"{{"collection":"a.b.c","record":{{"x":[{}9]}}}}"#, "9e9,".repeat(2500));
+        assert_eq!(cost_of("createRecord", &numbers), 4);
+        // Blanks and escapes in the body are nothing in the block.
+        let blanks = format!(r#"{{"collection":"a.b.c","record":{{"x":{}"{}"}}}}"#, " ".repeat(30_000), "\\u0078".repeat(10_000));
+        assert_eq!(cost_of("createRecord", &blanks), 3);
+        // What isn't in the record isn't either.
+        let beside = format!(r#"{{"collection":"a.b.c","record":{{}},"pad":"{}"}}"#, "x".repeat(100_000));
+        assert_eq!(cost_of("createRecord", &beside), 3);
+    }
+
+    #[test]
+    fn what_it_would_write_costs_more() {
+        let writes = |count: usize| json::parse(format!(r#"{{"writes":[{}]}}"#, vec!["{}"; count].join(",")).as_bytes(), &cbor::Limits::RECORD).ok().unwrap();
+        let one = Limit::Write { points: Some(1) };
+        let many = Limit::Write { points: None };
+        // The records have cost what they cost before.
+        let of = |limit: Limit, count: usize, rest: usize| price(limit, &writes(count)).of(7, &Weight { records: 1_000_000, rest }) - 7;
+        for (rest, more) in [(0, 0), (49_999, 0), (50_000, 0), (50_001, 1), (70_000, 1), (70_001, 2), (2_000_000, 98)] {
+            assert_eq!(of(one, 0, rest), more, "{}", rest);
+            assert_eq!(of(many, 1, rest), more, "{}", rest);
+            // The first 50 KB of each write are free, and it doesn't matter which one takes them.
+            assert_eq!(of(many, 3, rest + 100_000), more, "{}", rest);
+        }
+        assert_eq!((of(many, 200, 10_000_000), of(many, 200, 10_000_001)), (0, 1));
+
+        let sized = Limit::Sized { points: 2, most: None };
+        let of = |came: u32, records: usize, rest: usize| price(sized, &Json::Null).of(came, &Weight { records, rest }) - came;
+        for (all, more) in [(0, 0), (20_000, 0), (20_001, 1), (40_000, 1), (40_001, 2), (30_000_000, 1499)] {
+            assert_eq!((of(2, 0, all), of(2, all, 0), of(2, all / 2, all - all / 2)), (more, more, more), "{}", all);
+            // What came has cost some of that already, or more than that.
+            assert_eq!((of(3, 0, all), of(5000, 0, all)), (more.saturating_sub(1), 0), "{}", all);
+        }
+        // Whatever a method's own limit is, what it writes costs a point at least.
+        for (all, points) in [(1, 1), (20_000, 1), (20_001, 2), (1_000_000, 50)] {
+            assert_eq!(price(Limit::Mail, &Json::Null).of(0, &Weight { records: 0, rest: all }), points, "{}", all);
+        }
+    }
+
+    #[test]
+    fn a_file_costs_by_its_size() {
+        let import = find_route("com.atproto.repo.importRepo").unwrap().limit;
+        let file = vec![0; 32 << 20];
+        for (length, points) in [(1, 1), (20_000, 1), (20_001, 2), (40_000, 2), (40_001, 3), (30_000_000, 1500), (32 << 20, 1678)] {
+            assert_eq!(came(import, &Json::Null, &file[..length]), points, "{}", length);
+        }
+        // An empty one is no file, but asking costs all the same.
+        assert_eq!(came(import, &Json::Null, &[]), 1);
+        // Preferences by themselves, however they are written
+        let some = |pad: &str, length: usize| {
+            let body = format!(r#"{{"preferences":[{}"{}"]}}"#, pad, "x".repeat(length));
+            json::parse(body.as_bytes(), &cbor::Limits::RECORD).ok().unwrap()
+        };
+        let put = find_route("app.bsky.actor.putPreferences").unwrap().limit;
+        let rest = r#"{"preferences":[""]}"#.len();
+        for (length, points) in [(1, 2), (20_000 - rest, 2), (20_001 - rest, 3), (40_001 - rest, 4), (299_000, 16)] {
+            assert_eq!(came(put, &some("", length), &[]), points, "{}", length);
+            assert_eq!(came(put, &some(&" ".repeat(50_000), length), &[]), points, "{}", length);
+        }
+    }
+
+    /// The windows that a request counts in, by a client and whoever is signed in.
+    fn windows(route: &Route, body: &str, client: u8, payer: &Payer) -> Vec<Share> {
+        let input = json::parse(body.as_bytes(), &cbor::Limits::RECORD).ok().unwrap();
+        let points = pay::purse_of(Some(payer), route).shares(payer, came(route.limit, &input, &[]));
+        points.into_iter().chain(shares(route, IpAddr::from([192, 0, 2, client]), payer, &input)).collect()
+    }
+
+    /// Who shares a limit with whom.
+    fn names(nsid: &str, body: &str, client: u8, account: u32) -> Vec<String> {
+        let route = find_route(nsid).unwrap();
+        windows(route, body, client, &Payer::of_user(route, account, 0)).into_iter().map(|share| share.name).collect()
+    }
+
+    /// Whoever has a session uses up all that they can, and then the owner sets a new password.
+    #[test]
+    fn what_begins_anew_with_a_new_password() {
+        let mut anew = Vec::new();
+        let mut twice = Vec::new();
+        for route in &ROUTES {
+            if !matches!(route.limit, Limit::Account { .. } | Limit::Sized { .. } | Limit::Mail | Limit::MailIfAny | Limit::Handle | Limit::Write { .. }) {
+                continue;
+            }
+            let limits = Limits::new(true);
+            // How many get through of many more than there may be
+            let passed = |account: u32, epoch: u64, now: u64| {
+                let payer = Payer::of_user(route, account, epoch);
+                (0..12_000).filter(|_| limits.take_all(&mut Counted::new(), windows(route, r#"{"writes":[{}]}"#, 1, &payer), now)).count()
+            };
+            let of_first = passed(1, 0, 1000);
+            assert!((5..12_000).contains(&of_first), "{}", route.nsid);
+            assert_eq!((passed(1, 0, 1000), passed(1, 1, 1000)), (0, of_first), "{}", route.nsid);
+            let of_third = passed(1, 2, 1000);
+            if of_third == of_first {
+                anew.push(route.nsid);
+            } else {
+                // That was all of it, however many new passwords there are, but for points that weren't enough for one more.
+                assert!(of_third <= 1 && passed(1, 3, 1000) == 0, "{}", route.nsid);
+                twice.push(route.nsid);
+            }
+            assert_eq!((passed(2, 2, 1000), passed(1, 2, 1000 + DAY)), (of_first, of_first), "{}", route.nsid);
+        }
+        anew.sort();
+        twice.sort();
+        let of_owner = [
+            "com.atproto.identity.requestPlcOperationSignature",
+            "com.atproto.identity.updateHandle",
+            "com.atproto.server.createAppPassword",
+            "com.atproto.server.requestAccountDelete",
+            "com.atproto.server.requestEmailConfirmation",
+            "com.atproto.server.requestEmailUpdate",
+        ];
+        assert_eq!(anew, of_owner);
+        // Also what somebody used up in small steps, so that only the count for the day is full
+        for nsid in of_owner {
+            let (route, limits) = (find_route(nsid).unwrap(), Limits::new(true));
+            let passed = |epoch: u64, now: u64| {
+                let payer = Payer::of_user(route, 1, epoch);
+                (0..1000).take_while(|_| limits.take_all(&mut Counted::new(), windows(route, "{}", 1, &payer), now)).count()
+            };
+            let steps: Vec<usize> = (0..288).map(|step| passed(0, 1000 + step * 5 * MINUTE)).collect();
+            assert!((5..1000).contains(&steps[0]) && steps[287] == 0, "{}", nsid);
+            assert_eq!(passed(1, 1000 + 287 * 5 * MINUTE), steps[0], "{}", nsid);
+        }
+        // What stays on the disk, and two that only read
+        let stored = [
+            "app.bsky.actor.putPreferences",
+            "com.atproto.repo.applyWrites",
+            "com.atproto.repo.createRecord",
+            "com.atproto.repo.deleteRecord",
+            "com.atproto.repo.importRepo",
+            "com.atproto.repo.putRecord",
+            "com.atproto.repo.uploadBlob",
+            "com.atproto.server.getAccountInviteCodes",
+            "com.atproto.temp.checkSignupQueue",
+        ];
+        assert_eq!(twice, stored);
+    }
+
+    /// An hour's end doesn't help either.
+    #[test]
+    fn a_day_with_many_new_passwords() {
+        let (write, import) = (find_route("com.atproto.repo.deleteRecord").unwrap(), find_route("com.atproto.repo.importRepo").unwrap());
+        // The same for whoever moves in
+        for (is_import, hour, day) in [(false, 5000, 35_000), (true, 30_000, 60_000)] {
+            let limits = Limits::new(true);
+            let mut now = 1000;
+            let of_day: Vec<u32> = (0..4)
+                .map(|epoch| {
+                    let payer = if is_import { Payer::of_import(import, 1, epoch, false) } else { Payer::of_user(write, 1, epoch) };
+                    let purse = pay::purse_of(Some(&payer), if is_import { import } else { write });
+                    let mut count = 0;
+                    loop {
+                        let passed = (0..hour / 100 + 1).filter(|_| limits.take_all(&mut Counted::new(), purse.shares(&payer, 100), now)).count() as u32 * 100;
+                        if passed == 0 {
+                            return count;
+                        }
+                        assert_eq!(passed, hour);
+                        count += passed;
+                        now += HOUR;
+                    }
+                })
+                .collect();
+            assert_eq!(of_day, [day, day, 0, 0]);
+            assert!(now < DAY);
+        }
+    }
+
+    #[test]
+    fn each_window_is_somebodys() {
+        // By the account, wherever it asks from
+        let write = names("com.atproto.repo.createRecord", "{}", 1, 1);
+        assert_eq!(write.len(), 4);
+        for (method, body) in [("putRecord", "{}"), ("deleteRecord", "{}"), ("applyWrites", r#"{"writes":[{}]}"#)] {
+            // All that write count together.
+            assert_eq!(names(&format!("com.atproto.repo.{}", method), body, 2, 1), write);
+        }
+        assert_eq!(names("app.bsky.actor.putPreferences", "{}", 1, 1), write);
+        let import = names("com.atproto.repo.importRepo", "{}", 1, 1);
+        assert_eq!((&import[..4], import.len()), (&write[..], 6));
+        // Whoever moves here has points of their own for that, by the password as always, and so many imports as others.
+        let route = find_route("com.atproto.repo.importRepo").unwrap();
+        let moving = |epoch: u64| windows(route, "{}", 1, &Payer::of_import(route, 1, epoch, false)).into_iter().map(|share| share.name).collect::<Vec<_>>();
+        assert!(moving(0).len() == 6 && moving(0).iter().all(|name| !write.contains(name)));
+        assert_eq!(moving(0)[4..], import[4..]);
+        assert_eq!([0, 1, 2, 3].map(|at| moving(0)[at] == moving(1)[at]), [false, true, false, true]);
+        let of_account = ["com.atproto.repo.createRecord", "com.atproto.repo.uploadBlob", "com.atproto.server.requestAccountDelete"];
+        for method in of_account {
+            assert_eq!(names(method, "{}", 1, 1), names(method, "{}", 2, 1));
+            let other = names(method, "{}", 1, 2);
+            assert!(names(method, "{}", 1, 1).iter().all(|name| !other.contains(name)), "{}", method);
+        }
+        // By the client, whoever it says it is
+        let sign_in = |client: u8, name: &str| names("com.atproto.server.createSession", &format!(r#"{{"identifier":"{}"}}"#, name), client, 1);
+        assert_eq!(sign_in(1, "a.zz"), sign_in(1, "A.zz"));
+        for other in [sign_in(2, "a.zz"), sign_in(1, "b.zz")] {
+            assert!(sign_in(1, "a.zz").iter().all(|name| !other.contains(name)));
+        }
+        let mut all = vec![sign_in(1, "a.zz"), write];
+        let of_client = ["createAccount", "deleteAccount", "requestPasswordReset", "resetPassword"].map(|name| format!("com.atproto.server.{}", name));
+        for method in of_client.iter().map(String::as_str).chain(["com.atproto.sync.getRepo"]) {
+            assert_eq!(names(method, "{}", 1, 1), names(method, "{}", 1, 2));
+            assert_ne!(names(method, "{}", 1, 1), names(method, "{}", 2, 1));
+            all.push(names(method, "{}", 1, 1));
+        }
+        all.extend(of_account[1..].iter().map(|method| names(method, "{}", 1, 1)));
+        // Nothing else is shared.
+        let mut all: Vec<String> = all.concat();
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!((all.len(), count), (16, 16));
+    }
+
+    #[test]
+    fn wrong_tokens_ask_for_few_documents() {
+        // Also where clients have no limits
+        for is_on in [true, false] {
+            let limits = Limits::new(is_on);
+            let ask = |did: u32, now: u64| limits.may_ask_again(&format!("did:plc:{}", did), now);
+            for count in 0..20 {
+                assert_eq!(ask(0, 5000 + count), count < 10);
+            }
+            // Others can still be asked for, up to 300 of all of them. What was refused to one DID isn't among those.
+            for count in 10..310 {
+                assert_eq!(ask(count / 5, 6000), count < 300, "{}", count);
+            }
+            // Each window starts with its first question.
+            assert!(!ask(0, 5000 + MINUTE - 1));
+            assert!(ask(0, 5000 + MINUTE));
+        }
+    }
+
+    /// Sets and papers apart, each app for itself, also where clients have no limits.
+    #[test]
+    fn what_one_app_has_us_ask() {
+        for is_on in [true, false] {
+            let limits = Limits::new(is_on);
+            for count in 0..40 {
+                assert_eq!(limits.take_own("a", true, 0).is_some(), count < 30, "{count}");
+            }
+            for count in 0..40 {
+                assert_eq!(limits.take_own("a", false, 0).is_some(), count < 20, "{count}");
+            }
+            // One that comes back is there for somebody else, though many were refused before that. In another window there is nothing for it to come back to.
+            let ours = [limits.take_own("b", true, 0), limits.take_own("b", false, 0)].map(|taken| taken.unwrap());
+            assert_eq!((0..50).filter(|_| limits.take_own("b", true, 0).is_some()).count(), 29);
+            ours.into_iter().for_each(|taken| limits.give_own_back(taken));
+            assert_eq!([true, false].map(|is_set| (0..50).filter(|_| limits.take_own("b", is_set, 0).is_some()).count()), [1, 20]);
+            let late = limits.take_own("c", true, 0).unwrap();
+            assert!(limits.take_own("c", true, 5 * MINUTE).is_some());
+            limits.give_own_back(late);
+            assert_eq!((0..50).filter(|_| limits.take_own("c", true, 5 * MINUTE).is_some()).count(), 29);
+            assert_eq!([5 * MINUTE - 1, 5 * MINUTE].map(|now| limits.take_own("a", true, now).is_some()), [false, true]);
+            assert_eq!([0, HOUR - 1, HOUR].map(|now| limits.is_news("a", now)), [true, false, true]);
+            assert!(limits.is_news("b", 0));
+        }
+    }
+
+    /// A hundred apps a day, and more where clients have no limits. The log hears of the tenth, once for each password.
+    #[test]
+    fn how_many_apps_an_account_lets_in() {
+        for is_on in [true, false] {
+            let limits = Limits::new(is_on);
+            for count in 1..=250 {
+                assert_eq!(limits.let_in(1, 0, 0), (count <= 100 || !is_on, count == 10), "{count}");
+            }
+            let found: Vec<bool> = [(1, 1, 0), (2, 0, 0), (1, 0, DAY)].into_iter().flat_map(|(account, epoch, now)| (0..11).map(move |_| (account, epoch, now))).map(|(account, epoch, now)| limits.let_in(account, epoch, now).1).collect();
+            let tenth = [vec![false; 9], vec![true, false]].concat();
+            assert_eq!(found, tenth.repeat(3));
+        }
+    }
+
+    #[test]
+    fn whom_a_stranger_makes_us_ask() {
+        // Also where clients have no limits
+        for is_on in [true, false] {
+            let limits = Limits::new(is_on);
+            let client = |number: u32| IpAddr::from(number.to_be_bytes());
+            for count in 0..30 {
+                assert_eq!(limits.may_fetch_app(client(1), Some("a.zz"), 1, 0), count < 20);
+            }
+            // What was refused to one doesn't count against the host.
+            for count in 20..150 {
+                assert_eq!(limits.may_fetch_app(client(count), Some("a.zz"), 1, 0), count < 100, "{count}");
+            }
+            assert!(limits.may_fetch_app(client(200), Some("b.zz"), 1, 0));
+            // An app that we know can always be asked again, by somebody who may ask.
+            assert!(limits.may_fetch_app(client(200), None, 1, 0));
+            assert!(!limits.may_fetch_app(client(1), None, 1, 0));
+            // All of them together: 102 so far, as what was refused doesn't count here either.
+            assert!(limits.has_questions(498, 0) && !limits.has_questions(499, 0));
+            for count in 0..166 {
+                assert!(limits.may_fetch_app(client(1000 + count), Some(&format!("{count}.zz")), 3, 0), "{count}");
+            }
+            assert!(!limits.has_questions(1, 0) && limits.has_questions(0, 0));
+            assert!(!limits.may_fetch_app(client(2000), Some("c.zz"), 1, 5 * MINUTE - 1));
+            // For an app that somebody uses there is always one, for whoever may ask.
+            assert!(limits.may_fetch_app(client(2000), Some("c.zz"), 0, 0));
+            assert!(!limits.may_fetch_app(client(1), Some("c.zz"), 0, 0));
+            // Refreshes ask as often as they like, unless the set's server was slow just now.
+            assert!(limits.may_renew_set("com.a", 0) && limits.may_renew_set("com.a", 0));
+            limits.was_slow("com.a", 0);
+            assert!(!limits.may_renew_set("com.a", MINUTE - 1) && limits.may_renew_set("com.b", 1));
+            assert!(limits.may_renew_set("com.a", MINUTE));
+            assert!(limits.may_fetch_app(client(1), Some("a.zz"), 1, 5 * MINUTE) && limits.has_questions(599, 5 * MINUTE));
+        }
+    }
+
+    #[test]
+    fn ten_wrong_guesses() {
+        for is_on in [true, false] {
+            let limits = Limits::new(is_on);
+            let guess = |is_right: bool, now: u64| limits.may_learn("a secret", is_right, 1000, now);
+            for count in 0..10 {
+                // A right one doesn't count.
+                assert!(guess(true, 5000 + count) && guess(true, 5000 + count));
+                assert!(guess(false, 5000 + count));
+            }
+            assert!(!guess(true, 5500) && !guess(false, 5500));
+            // Guesses at others are apart, and once the time is over this one may be tried again.
+            assert!(limits.may_learn("another", false, 1000, 5500));
+            assert!(!guess(true, 5999));
+            assert!(guess(true, 6000) && guess(false, 6000));
+        }
+    }
+
+    #[test]
+    fn ten_wrong_passwords_of_the_operator() {
+        let limits = Limits::new(true);
+        let client = |number: u8| IpAddr::from([192, 0, 2, number]);
+        for count in 0..10 {
+            assert!(limits.may_be_admin(client(1), true, 1000 + count) && limits.may_be_admin(client(1), false, 1000 + count));
+        }
+        for now in [2000, 1000 + HOUR - 1] {
+            assert!(!limits.may_be_admin(client(1), true, now) && !limits.may_be_admin(client(1), false, now));
+            // Nobody keeps the operator out from somewhere else.
+            assert!(limits.may_be_admin(client(2), true, now));
+        }
+        assert!(limits.may_be_admin(client(1), true, 1000 + HOUR));
+        let off = Limits::new(false);
+        assert!((0..20).all(|_| off.may_be_admin(client(1), false, 1000)) && off.may_be_admin(client(1), true, 1000));
+    }
+
+    #[test]
+    fn addresses_without_a_code() {
+        let passed = |every: u64, during: u64| {
+            let limits = Limits::new(true);
+            (0..during / every).filter(|count: &u64| limits.may_readdress(1, 0, 1000 + count * every)).count()
+        };
+        assert_eq!((passed(1000, HOUR), passed(12 * MINUTE, DAY), passed(12 * MINUTE, 2 * DAY), passed(1000, DAY)), (5, 15, 30, 15));
+        let limits = Limits::new(true);
+        for count in 0..10 {
+            assert!(limits.may_readdress(1, 0, 1000) == (count < 5) && Limits::new(false).may_readdress(1, 0, 1000));
+        }
+        assert!(limits.may_readdress(2, 0, 1000) && limits.may_readdress(1, 1, 1000));
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_memory() {
+        let limits = Limits::new(true);
+        for _ in 0..25 {
+            limits.add("one that is attacked", 1, 30, DAY, 1000);
+        }
+        for i in 0..1_000_000 {
+            limits.add(&format!("stranger {}", i), 1, 300, DAY, 1000);
+        }
+        assert!(limits.windows.lock().unwrap().all.len() <= MOST_WINDOWS);
+        for i in 0..1_000_000 {
+            limits.may_ask_again(&format!("did:plc:{}", i), 1000);
+        }
+        assert!(limits.windows.lock().unwrap().all.len() <= MOST_WINDOWS);
+        assert_eq!(limits.add("one that is attacked", 1, 30, DAY, 1000).left, 4);
+        // Once they have ended nothing is left of them.
+        limits.windows.lock().unwrap().sweep(1000 + DAY);
+        assert_eq!(limits.windows.lock().unwrap().all.len(), 0);
+    }
+
+    #[test]
+    fn half_of_a_full_table_stays() {
+        for spread in [1, 2, 3, 1000] {
+            let mut windows = Windows { all: HashMap::with_hasher(RandomState::new()), sweep_at: 0 };
+            for i in 0..MOST_WINDOWS {
+                let window = Window { points: 1 + (i % spread) as u32, ends: 10 };
+                windows.all.insert(sha256(&i.to_be_bytes()), window);
+            }
+            windows.sweep(0);
+            assert_eq!(windows.all.len(), MOST_WINDOWS / 2, "{} kinds of points", spread);
+        }
+    }
+}

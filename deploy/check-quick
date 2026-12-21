@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Tries deploy/quick and deploy/first-account from the first step to the last, without opening a tunnel.
+
+    deploy/edge/build; deploy/check-quick        the last build of deploy/build
+    deploy/check-quick --only tunnel             without an account: the name, the rules, the limits, the logs, the firehose, and how it ends
+    deploy/check-quick --only account            the first account, and what needs one: slow readers, and the firehose with a commit
+    CHECK_NAME=diamondback-quick deploy/..       the same with the name of a real instance, if there is none
+
+All of it is what runs later, cloudflared included. But cloudflared has no network here: deploy/edge stands where Cloudflare would be, gives the names, and
+sends the visitors. In the same way it stands in for the internet that the server asks. What Cloudflare itself does can't be seen here. Exit status 0 only if
+everything passed.
+"""
+
+import base64
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import random
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import paths  # noqa: E402
+
+BUILD = pathlib.Path(os.environ.get("DIAMONDBACK_STATE", paths.WORK / "public/live"))
+# Each build's folder has a name of its own, and the port is one that nobody has, so that two of these can run at the same time, and
+# next to a real instance, whose names begin with diamondback-quick.
+NAME = os.environ.get("CHECK_NAME") or "diamondback-tryquick-" + hashlib.sha256(str(BUILD.resolve()).encode()).hexdigest()[:8]
+
+
+def free_port():
+    """One below those that the system gives to whoever asks for any: it is used only later, and by then another program could have got it."""
+    while True:
+        port = random.randrange(20000, 28000)
+        try:
+            socket.create_server(("127.0.0.1", port)).close()
+            return port
+        except OSError:
+            pass
+
+
+PORT = free_port()
+STATE = BUILD / NAME
+EDGE = pathlib.Path(tempfile.mkdtemp())
+if len(f"{EDGE}/{NAME}-identity-cloudflared.sock") > 107:
+    sys.exit(f"the way to {EDGE} is too long for a socket's name: a shorter TMPDIR, or none")
+ENV = {key: value for key, value in os.environ.items() if key not in ("DIAMONDBACK_STATE", "QUICK_BUILD", "TAG")} | {
+    "NAME": NAME, "DIAMONDBACK_STATE": str(BUILD), "EDGE_STANDIN": str(EDGE), "EDGE_STANDIN_VISITORS": f"127.0.0.1:{PORT}", "QUICK_PATIENCE": "20"}  # fmt: skip
+SMALL = "/xrpc/com.atproto.server.describeServer"
+SCRIPTS = ROOT / "deploy"
+failed = []
+programs = []
+
+
+def report(what, good, text=""):
+    print(f"{'pass' if good else 'FAIL'}  {what}{': ' if text else ''}{text}", flush=True)
+    if not good:
+        failed.append(what)
+
+
+def script(name, *arguments, env={}):
+    done = subprocess.run([SCRIPTS / name, *arguments], env=ENV | env, capture_output=True, text=True)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def docker(*arguments):
+    return subprocess.run(["docker", *arguments], capture_output=True, text=True).stdout.strip()
+
+
+def until(condition, most=120):
+    """Waits until it is so. What has to happen may take long on a busy machine, and a fixed pause would then call it missing."""
+    end = time.monotonic() + most
+    while not (so := condition()) and time.monotonic() < end:
+        time.sleep(0.1)
+    return so
+
+
+def ask(method, path, body=None, host=None, token=None, more=None, timeout=30):
+    """As a visitor, through the edge, cloudflared and the relay."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    headers = {"Host": host or name()} | (more or {})
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if body is not None and not isinstance(body, bytes):
+        body, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    try:
+        c.request(method, path, body, headers)
+        answer = c.getresponse()
+        return answer.status, answer.read()
+    finally:
+        c.close()
+
+
+def name():
+    return (STATE / "name").read_text().strip()
+
+
+def visitors_come_in():
+    """The edge's visitors have a socket. This machine's programs want a port."""
+    programs.append(subprocess.Popen([BUILD / "context/relay", "-in", f"{EDGE}/none=127.0.0.1:1", "-out", f"127.0.0.1:{PORT}={EDGE}/{NAME}-cloudflared.sock"], stderr=open(EDGE / "visitors.log", "w")))
+    time.sleep(0.5)
+    if programs[-1].poll() is not None:
+        raise RuntimeError(f"nobody can come in: {(EDGE / 'visitors.log').read_text().strip()}")
+
+
+def the_internet():
+    """In the place of the egress proxy: only the two names are there."""
+    docker("stop", "-t", "1", f"{NAME}-egress")
+    place = docker("volume", "inspect", "-f", "{{.Mountpoint}}", f"{NAME}-out")
+    relay = docker("inspect", "-f", "{{.State.Pid}}", f"{NAME}-relay")
+    names = [f"{name()}={EDGE}/{NAME}-cloudflared.sock"]
+    # The other name isn't known yet, so all others lead to it.
+    names.append(f"*={EDGE}/{NAME}-identity-cloudflared.sock")
+    programs.append(subprocess.Popen(["nsenter", "--preserve-credentials", "-U", "-t", relay, EDGE / "edge", "egress", f"{place}/egress.sock", *names], stderr=open(EDGE / "egress.log", "w")))
+
+
+def left_over():
+    return docker("ps", "--format", "{{.Names}}", "--filter", f"name=^{NAME}-").split()
+
+
+def opens():
+    code, text = script("quick", "open")
+    good = code == 0 and docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", f"{NAME}-cloudflared") == "none"
+    report("open", good, name() if good else "")
+    if not good:
+        print(text)
+        raise RuntimeError("no instance")
+
+
+def rules():
+    status, body = ask("GET", SMALL)
+    report("it answers as did:web:NAME", status == 200 and json.loads(body)["did"] == f"did:web:{name()}", name())
+    admin = "com.atproto.admin.getAccountInfo?did=did:web:x"
+    paths = [f"/xrpc/{admin}", f"//xrpc/{admin}", f"/xrpc//{admin}", f"/x/../xrpc/{admin}", f"/xrpc/%63om.atproto.%61dmin.getAccountInfo?did=x", f"/%78rpc/{admin}",
+             "/xrpc/com.atproto.server.createInviteCode", "/xrpc/com.atproto.server.createInviteCodes", "/xrpc/com.atproto.admin.updateSubjectStatus"]  # fmt: skip
+    right = secret("admin-password")
+    basic = {"Authorization": "Basic " + base64.b64encode(f"admin:{right}".encode()).decode()}
+    found = {}
+    for path in paths:
+        for method in ("GET", "POST"):
+            status, body = ask(method, path, {"useCount": 1} if method == "POST" else None, more=basic)
+            found[f"{method} {path}"] = (status, body[:60])
+    wrong = {key: value for key, value in found.items() if value[0] == 200 or b"code" in value[1]}
+    report("administration isn't reachable, even with the right password", not wrong, str(wrong or f"{len(found)} ways, statuses {sorted({value[0] for value in found.values()})}"))
+    inside, text = script("ask", "--admin", "POST", "/xrpc/com.atproto.server.createInviteCode", '{"useCount":1}', env=instance())
+    report("control: it is from this machine, with the same password", inside == 0 and '"code"' in text)
+    others = {host: ask("GET", "/xrpc/_health", host=host)[0] for host in ("other.trycloudflare.com", f"alice.{name()}", "pds.example.com", "127.0.0.1", f"{name()}.evil.example")}
+    report("other names get nothing", set(others.values()) == {404}, str(others))
+
+
+def secret(which):
+    tag = (STATE / "tag").read_text().strip()
+    return docker("run", "--rm", "--network", "none", "--user", "10001:10001", "--mount", f"type=volume,src={NAME}-secrets,dst=/secrets,readonly", "--entrypoint", "/tools",
+                  f"diamondback.invalid/diamondback-tools:{tag}", "show", f"/secrets/{which}")  # fmt: skip
+
+
+def visitors():
+    def many(visitor):
+        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+        answers = []
+        for _ in range(3010):
+            c.request("GET", SMALL, headers={"Host": name(), "Test-Visitor": visitor})
+            answer = c.getresponse()
+            answer.read()
+            answers.append(answer.status)
+        return answers
+
+    first = many("203.0.113.70")
+    other = ask("GET", SMALL, more={"Test-Visitor": "203.0.113.71"})[0]
+    liar = ask("GET", SMALL, more={"Test-Visitor": "203.0.113.70", "CF-Connecting-IP": "203.0.113.72"})[0]
+    victim = ask("GET", SMALL, more={"Test-Visitor": "203.0.113.72"})[0]
+    report("limits count visitors, through cloudflared itself", (first.count(200), first[-1], other, victim) == (3000, 429, 200, 200) and liar in (400, 429),
+           f"{first.count(200)} answered, then {first[-1]}; another: {other}; the first as somebody else: {liar}; he: {victim}")  # fmt: skip
+
+
+def places():
+    """A quick tunnel lets 200 requests through at a time. One visitor wants all of them, with requests that never end."""
+
+    def ask_for(visitors, each):
+        sockets = []
+        for visitor in visitors:
+            for _ in range(each):
+                c = socket.create_connection(("127.0.0.1", PORT))
+                c.sendall(f"POST /xrpc/com.atproto.server.createSession HTTP/1.1\r\nHost: {name()}\r\nTest-Visitor: {visitor}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{".encode())
+                sockets.append(c)
+        # The refusals come at once, or when the machine has time for them: until none has come for 2 s.
+        waiting, count, since = [], -1, time.monotonic()
+        while time.monotonic() < since + 2:
+            waiting = select.select(sockets, [], [], 0)[0]
+            if len(waiting) != count:
+                count, since = len(waiting), time.monotonic()
+            time.sleep(0.1)
+        refused = [int(c.recv(12, socket.MSG_WAITALL).split()[1]) for c in waiting]
+        return sockets, len(sockets) - len(refused), {status: refused.count(status) for status in set(refused)}
+
+    small = lambda: ask("GET", SMALL, more={"Test-Visitor": "203.0.113.91"})[0]  # noqa: E731
+    # What a page with many pictures asks for at once has to get through, however the event loops share it.
+    page, first, refused = ask_for(["203.0.113.90"], 40)
+    report("one visitor may have 40 requests under way", first == 40, f"{first} of 40, {refused}")
+    more, second, refused = ask_for(["203.0.113.90"], 220)
+    other = small()
+    report("one visitor can't take all 200 places of a quick tunnel", first + second <= 80 and other == 200, f"he has {first + second}, the others got {refused}; another visitor's request: {other}")
+    # Little by little, as whoever is refused also has a place for a moment.
+    many, under_way = [], first + second
+    for i in range(20):
+        few, got, _ = ask_for([f"203.0.113.{92 + i}"], 30)
+        many, under_way, other = many + few, under_way + got, small()
+        if other == 429:
+            break
+    report("  control: some together can", other == 429, f"{under_way} under way, of {i + 2} visitors; another visitor's request: {other}")
+    for c in page + more + many:
+        c.close()
+    report("  and when they go, there is room again", until(lambda: small() == 200, 30))
+
+
+def crashes():
+    """The server ends six times, as after a panic. Docker starts it again five times, and then the instance's log says so."""
+    look = lambda what: docker("inspect", "-f", what, f"{NAME}-server")  # noqa: E731
+    # It may be there already, from the short stop in quiet().
+    ended = lambda: (STATE / "log").read_text().count("has ended for good")  # noqa: E731
+    seen, before = [], ended()
+    for _ in range(6):
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            confine = look("{{.State.Pid}}")
+            program = subprocess.run(["pgrep", "-P", confine], capture_output=True, text=True).stdout.split() if confine not in ("0", "") else []
+            if program and answers():
+                break
+            time.sleep(0.2)
+        seen.append(ask("GET", "/xrpc/_health")[0])
+        subprocess.run(["nsenter", "--preserve-credentials", "-U", "-t", confine, "kill", "-ABRT", program[0]], check=True)
+        time.sleep(0.5)
+    until(lambda: ended() > before)
+    state = look("{{.State.Status}} {{.RestartCount}}")
+    told = script("quick", "state")[1]
+    report("quick state says how much of the room for data is taken", re.search(r"data: \d+ MB of 50000 MB", told) is not None)
+    report("a server that ends six times stays down, and the log says so", seen == [200] * 6 and state == "exited 5" and ended() == before + 1 and "started again 5 times of 5" in told
+           and not (STATE / "over").exists(), f"{state}; before each: {seen}")  # fmt: skip
+    docker("start", f"{NAME}-server")
+    until(answers)
+    report("  and docker start brings it back", answers() and look("{{.State.Status}} {{.RestartCount}}") == "running 0")
+
+
+def watched():
+    """What the watcher may not take for the end, what it has to write down, and an `end` that can't reach Docker."""
+    log = lambda: (STATE / "log").read_text()  # noqa: E731
+    image = docker("inspect", "-f", "{{.Config.Image}}", f"{NAME}-relay")
+    docker("create", "--name", f"{NAME}-identity", "--network", "none", image)
+    docker("stop", "-t", "1", f"{NAME}-egress")
+    until(lambda: "the egress proxy has ended" in log())
+    # Once, though it looks every 5 s.
+    time.sleep(12)
+    told = script("quick", "state")[1]
+    report("a container that hasn't started yet is no end, and an egress proxy that has ended is written down, once",
+           not (STATE / "over").exists() and log().count("the egress proxy has ended") == 1 and "the first account" not in log() and f"{NAME}-egress HAS ENDED" in told and answers())  # fmt: skip
+    docker("rm", f"{NAME}-identity")
+    code, text = script("quick", "end", env={"DOCKER_HOST": "unix:///nonexistent/docker.sock"})
+    left = [STATE / "credentials.json"]
+    report("quick end without Docker says so, and nothing counts as over", code != 0 and "nobody knows" in text and not (STATE / "over").exists() and all(one.exists() for one in left) and answers(),
+           text.splitlines()[0][:100])  # fmt: skip
+    # A Docker that stops nothing, and warns before it answers.
+    deaf = EDGE / "deaf"
+    deaf.mkdir()
+    (deaf / "docker").write_text(f"""#!/bin/sh
+echo "WARNING: Error loading config file: permission denied" >&2
+case $1 in kill | stop) exit 0 ;; esac
+exec {shutil.which("docker")} "$@"
+""")
+    (deaf / "docker").chmod(0o700)
+    code, text = script("quick", "end", env={"PATH": f"{deaf}:{os.environ['PATH']}"})
+    report("  and so it does if Docker warns, and something still runs", code != 0 and "still runs" in text and not (STATE / "over").exists() and answers(), text.splitlines()[-1][:100])
+
+
+def quiet():
+    """The address of a sign-in has more in its query than a log may keep, and a request that fails is what gets into a log: one that breaks off, and one while the
+    server is away. This is about HTTP/2, which tunnel.yml has. With QUIC it isn't so."""
+    marker = secrets.token_hex(8)
+    path = f"/oauth/authorize?client_id=x&request_uri={marker}"
+    # The sign-in page's form comes with the page's whole address.
+    form = {"Referer": f"https://{name()}{path}", "Content-Type": "application/x-www-form-urlencoded"}
+
+    log = lambda one: subprocess.run(["docker", "logs", f"{NAME}-{one}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout  # noqa: E731
+    before = len(log("cloudflared"))
+    asks = lambda: [ask("GET", path)[0], ask("POST", "/oauth/authorize", b"a=b", more=form)[0]]  # noqa: E731
+    statuses = asks()
+    c = socket.create_connection(("127.0.0.1", PORT))
+    # One whose body the server waits for. To the page itself it answers at once, as long as there is none.
+    c.sendall(f"POST /xrpc/com.atproto.server.createSession?request_uri={marker} HTTP/1.1\r\nHost: {name()}\r\nReferer: {form['Referer']}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{".encode())
+    time.sleep(0.5)
+    c.close()
+    docker("stop", "-t", "5", f"{NAME}-server")
+    statuses += asks()
+    docker("start", f"{NAME}-server")
+    until(answers)
+    logs = {one: log(one) for one in ("cloudflared", "cloudflared-door", "relay", "server", "egress")}
+    found = {one: next(line for line in text.splitlines() if marker in line) for one, text in logs.items() if marker in text}
+    report("no log has the query of a request that failed", not found, str(found or f"statuses {statuses}"))
+    wrote = [line for line in logs["cloudflared"][before:].splitlines() if "failed to serve incoming request" in line]
+    report("  control: cloudflared wrote about both", any("canceled" in line for line in wrote) and any("Unable to reach the origin" in line for line in wrote), "; ".join(line[25:140] for line in wrote))
+
+
+def answers():
+    try:
+        return ask("GET", "/xrpc/_health", timeout=5)[0] == 200
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def cut_off():
+    """deploy/first-account is killed twice, with all that it had started: before the account is there, and before its document has the server's key. The third run
+    makes it active all the same."""
+    done, texts = [], ("the name's documents", "the name's document, with the server's key")
+    for text in texts:
+        run = subprocess.Popen([ROOT / "deploy/first-account"], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        done.append(any(text in line for line in run.stdout))
+        os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+    names = (STATE / "identity").read_text(), (STATE / "invite").read_text()
+    code, text = script("first-account")
+    report("first-account goes on from where it was cut off, twice", done == [True, True] and code == 0 and " is active" in text and "is ours" not in text
+           and names == ((STATE / "identity").read_text(), (STATE / "invite").read_text()), "".join(line for line in text.splitlines() if " is active" in line) or text[-300:])  # fmt: skip
+    code, text = script("first-account")
+    report("  and once more changes nothing", code == 0 and "the account is there already" in text and " is active" in text, "".join(line for line in text.splitlines() if " is active" in line) or text[-300:])
+
+
+def first_account():
+    code, text = script("first-account")
+    report("first-account", code == 0, "".join(line for line in text.splitlines() if " is active" in line))
+    if code:
+        print(text)
+        return None
+    account = dict(line.split(None, 1) for line in (STATE / "account").read_text().splitlines())
+    status, body = ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": account["handle"], "password": account["password"]})
+    token = json.loads(body)["accessJwt"]
+    status, body = ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "app.bsky.feed.post", "record": {
+        "$type": "app.bsky.feed.post", "text": "a test", "createdAt": "2026-01-01T00:00:00.000Z"}}, token=token)  # fmt: skip
+    report("it can write", status == 200, body.decode()[:120])
+    asked = [line for line in (EDGE / "egress.log").read_text().splitlines() if "for the server" in line]
+    report("the server asked for the name's two files and nothing else", asked and all(re.search(r"GET https://stand-in-\w+\.trycloudflare\.com/\.well-known/(did\.json|atproto-did)$", line) for line in asked), f"{len(asked)} requests")
+    # Not the egress proxy, as something else is in its place here. `open` has looked at that one.
+    walls = script("check-walls", "server", "relay", "cloudflared", "cloudflared-door", "identity", "identity-cloudflared", "identity-cloudflared-door", env=instance())[1]
+    report("every wall stands, around the name's two files too", walls.rstrip().endswith("every wall stands") and f"{NAME}-identity-cloudflared" in walls, "" if walls.rstrip().endswith("stands") else walls)
+    return account, token
+
+
+def instance():
+    return dict(each.split("=", 1) for each in subprocess.run([SCRIPTS / "quick", "env"], env=ENV, capture_output=True, text=True).stdout.split()[1:])
+
+
+def slow(account, token):
+    blob = os.urandom(5_000_000)
+    status, body = ask("POST", "/xrpc/com.atproto.repo.uploadBlob", blob, token=token, more={"Content-Type": "video/mp4"})
+    if status != 200:
+        return report("slow readers", False, f"uploadBlob: {status} {body[:200]}")
+    ref = json.loads(body)["blob"]
+    ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "com.example.large", "record": {"$type": "com.example.large", "blob": ref}}, token=token)
+    path = f"/xrpc/com.atproto.sync.getBlob?did={account['did']}&cid={ref['ref']['$link']}"
+    same = ask("GET", path)[1] == blob
+    readers = []
+    # Cloudflare lets 200 through at a time.
+    for i in range(190):
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect(("127.0.0.1", PORT))
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: {name()}\r\nTest-Visitor: 198.18.0.{i + 1}\r\n\r\n".encode())
+        readers.append(c)
+    time.sleep(3)
+    begun = sum(c.recv(12) == b"HTTP/1.1 200" for c in readers)
+    times = []
+    for _ in range(10):
+        began = time.monotonic()
+        status = ask("GET", SMALL, more={"Test-Visitor": "203.0.113.99"})[0]
+        times.append(time.monotonic() - began)
+    for c in readers:
+        c.close()
+    report("190 slow readers of a blob", same and begun == 190 and status == 200 and max(times) < 1, f"{begun} have an answer begun; the small request: {status}, {max(times) * 1000:.0f} ms at most")
+
+
+def uplink(account, token):
+    """Eight who take a large blob slowly, on an uplink that is a little faster than UPLINK in the settings, and as a control on one that is slower."""
+    blob = os.urandom(5_000_000)
+    status, body = ask("POST", "/xrpc/com.atproto.repo.uploadBlob", blob, token=token, more={"Content-Type": "video/mp4"})
+    ref = json.loads(body)["blob"]
+    ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "com.example.large", "record": {"$type": "com.example.large", "blob": ref}}, token=token)
+    path = f"/xrpc/com.atproto.sync.getBlob?did={account['did']}&cid={ref['ref']['$link']}"
+    most = int(subprocess.run(["bash", "-c", '. "$0"; load_settings; echo "$UPLINK"', ROOT / "deploy/common.sh"], env=ENV | instance(), capture_output=True, text=True, check=True).stdout)
+
+    def wait(rate):
+        (EDGE / "uplink").write_text(str(rate))
+        readers = []
+        for i in range(8):
+            c = socket.socket()
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            c.connect(("127.0.0.1", PORT))
+            c.sendall(f"GET {path} HTTP/1.1\r\nHost: {name()}\r\nTest-Visitor: 198.18.1.{i + 1}\r\n\r\n".encode())
+            readers.append(c)
+        times, end = [], time.monotonic() + 10
+        while time.monotonic() < end:
+            began = time.monotonic()
+            ask("GET", SMALL, more={"Test-Visitor": "203.0.113.98"}, timeout=60)
+            times.append(time.monotonic() - began)
+            time.sleep(0.1)
+        for c in readers:
+            c.close()
+        (EDGE / "uplink").unlink()
+        time.sleep(3)
+        return max(times), sum(times) / len(times)
+
+    if not most:
+        return report("small answers on a slow uplink", False, "UPLINK is 0, so nothing keeps them from waiting")
+    fast, slow = wait(most * 1.25), wait(most * 0.5)
+    text = lambda each: f"{each[0]:.2f} s at most, {each[1]:.2f} s on average"  # noqa: E731
+    report("small answers don't wait behind eight downloads, on an uplink of 1.25 times UPLINK", fast[0] < 0.7 and fast[1] < 0.2, text(fast))
+    report("  control: with half of UPLINK they do", slow[0] > 1, text(slow))
+
+
+def firehose(account=None, token=None):
+    c = socket.create_connection(("127.0.0.1", PORT))
+    key = base64.b64encode(os.urandom(16)).decode()
+    c.sendall(f"GET /xrpc/com.atproto.sync.subscribeRepos HTTP/1.1\r\nHost: {name()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n".encode())
+    c.settimeout(100)
+    head = b""
+    while b"\r\n\r\n" not in head:
+        head += c.recv(1)
+    frames = []
+
+    def read():
+        try:
+            while True:
+                first, length = c.recv(2, socket.MSG_WAITALL)
+                length &= 127
+                if length > 125:
+                    length = int.from_bytes(c.recv(2 if length == 126 else 8, socket.MSG_WAITALL), "big")
+                body = c.recv(length, socket.MSG_WAITALL) if length else b""
+                frames.append((first & 15, len(body), time.monotonic()))
+                if first & 15 == 9:
+                    mask = os.urandom(4)
+                    c.sendall(bytes([0x8A, 0x80 | len(body)]) + mask + bytes(one ^ mask[i % 4] for i, one in enumerate(body)))
+        except (OSError, ValueError, TypeError):
+            frames.append((None, 0, time.monotonic()))
+
+    threading.Thread(target=read, daemon=True).start()
+    began = time.monotonic()
+    time.sleep(70)
+    if account:
+        ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": "app.bsky.feed.post", "record": {
+            "$type": "app.bsky.feed.post", "text": "for the firehose", "createdAt": "2026-01-01T00:00:00.000Z"}}, token=token)  # fmt: skip
+        until(lambda: frames[-1][0] in (2, None), 30)
+    pings = [round(at - began) for kind, _, at in frames if kind == 9]
+    good = head.startswith(b"HTTP/1.1 101") and len(pings) >= 2 and (not account or frames[-1][0] == 2) and all(kind is not None for kind, _, _ in frames)
+    report("a firehose that is silent for 70 s stays open" + (", and then has the next commit" if account else ""), good,
+           f"{head.split(b'\r\n')[0].decode()}, pings after {pings} s" + (f", the last frame has {frames[-1][1] if frames else 0} bytes" if account else ""))
+    c.close()
+
+
+def watcher():
+    """The number of the watcher's process. It writes that itself, a moment after `open` has ended."""
+    return int(until(lambda: (STATE / "watcher").exists() and (STATE / "watcher").read_text()))
+
+
+def guarded():
+    """deploy/guard, when the watcher is killed at once, when it hangs, and when Docker doesn't answer."""
+
+    def guard(**more):
+        return subprocess.Popen([ROOT / "deploy/guard"], env=ENV | instance() | {"GUARD_PAUSE": "2"} | more, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    lost = guard(DOCKER_HOST="unix:///nonexistent/docker.sock")
+    well = guard()
+    time.sleep(8)
+    report("the guard lets an instance alone that is watched", lost.poll() is None and well.poll() is None and answers() and not (STATE / "over").exists())
+    well.kill()
+    quiet_so_far = well.communicate()[0]
+    os.kill(watcher(), signal.SIGKILL)
+    time.sleep(15)
+    told = script("quick", "state")[1]
+    report("  control: without it an instance whose watcher was killed goes on, and state says so", answers() and "NOBODY WATCHES IT" in told and not quiet_so_far, quiet_so_far)
+    lost.kill()
+    said = lost.communicate()[0]
+    report("  and a guard that can't reach Docker doesn't call it over", "THAT DIDN'T WORK" in said and "nothing of" not in said, said.splitlines()[0] if said else "")
+    code, said = finish(guard())
+    ends("the watcher is killed, and the guard ends the instance", 1)
+    report("  and says so", code == 0 and "the watcher is gone" in said and f"nothing of {NAME} runs" in said, said.splitlines()[-1] if said else f"status {code}")
+    script("quick", "forget")
+    opens()
+    os.kill(watcher(), signal.SIGSTOP)
+    code, said = finish(guard(GUARD_PATIENCE="8"))
+    ends("the watcher hangs, and the guard ends the instance", 1)
+    report("  and says so", code == 0 and "the watcher hangs" in said and not pathlib.Path(f"/proc/{watcher()}").exists(), said.splitlines()[-1] if said else f"status {code}")
+
+
+def finish(process):
+    try:
+        return process.wait(120), process.stdout.read()
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return "still runs", process.stdout.read()
+
+
+def ends(why, most):
+    began = time.monotonic()
+    tunnels = lambda: [each for each in docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-").split() if "tunnel" in each]  # noqa: E731
+    credentials = lambda: [each.name for each in STATE.glob("*credentials*")]  # noqa: E731
+    while (left_over() or tunnels() or credentials()) and time.monotonic() < began + most:
+        time.sleep(0.5)
+    took, reason = time.monotonic() - began, (STATE / "over").read_text().strip() if (STATE / "over").exists() else "not over"
+    report(why, not left_over() and not credentials() and not tunnels(), f"after {took:.0f} s all has stopped, and no credentials are left ({reason[:120]})")
+    code, text = script("quick", "open")
+    report("  and nothing opens on its data", code != 0 and "already" in text, text[:120])
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--only", "tunnel"], ["--only", "account"]):
+        sys.exit(__doc__)
+    tunnel, account = "account" not in sys.argv, "tunnel" not in sys.argv
+    if subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^{NAME}-"], capture_output=True, text=True).stdout or STATE.exists():
+        sys.exit(f"something of {NAME} is there: NAME={NAME} deploy/quick end, and then forget")
+    edge = BUILD / "edge/edge"
+    if not edge.exists():
+        sys.exit("deploy/edge/build first")
+    (EDGE / "edge").symlink_to(edge)
+    subprocess.run([edge, "ca", EDGE], check=True)
+    try:
+        opens()
+        visitors_come_in()
+        before = (name(), secret("rotation-key"), secret("session-secret"), secret("admin-password"))
+        if tunnel:
+            rules()
+            visitors()
+            places()
+            quiet()
+            crashes()
+            watched()
+        if account:
+            the_internet()
+            if made := first_account():
+                slow(*made)
+                uplink(*made)
+                firehose(*made)
+        if not tunnel:
+            return
+        if not account:
+            firehose()
+        docker("kill", f"{NAME}-cloudflared")
+        ends("cloudflared ends", 120)
+        script("quick", "forget")
+        opens()
+        after = (name(), secret("rotation-key"), secret("session-secret"), secret("admin-password"))
+        report("the next one has another name and other secrets", not set(before) & set(after) and all(len(each) == 64 for each in after[1:]), after[0])
+        the_internet()
+        cut_off()
+        # Cloudflare goes away: the edge ends, and nobody answers cloudflared any more.
+        for pid in (EDGE / "pids").read_text().split():
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        ends("no connection for 20 s", 180)
+        script("quick", "forget")
+        opens()
+        os.kill(watcher(), signal.SIGTERM)
+        ends("the watcher ends", 120)
+        script("quick", "forget")
+        opens()
+        guarded()
+        script("quick", "forget")
+        # The control for all of these: an edge that knows another secret takes no tunnel.
+        (EDGE / "edge").unlink()
+        (EDGE / "edge").write_text(f"""#!/bin/sh
+[ "$1" != serve ] || {{ jq '.TunnelSecret="{base64.b64encode(secrets.token_bytes(32)).decode()}"' "$3" >"$3.other" && set -- serve "$2" "$3.other" "$4"; }}
+exec {edge} "$@"
+""")
+        (EDGE / "edge").chmod(0o700)
+        code, text = script("quick", "open")
+        report("control: with a wrong secret it doesn't open, and stops again", code != 0 and not left_over(), text.splitlines()[-1][:200])
+    except Exception as problem:  # noqa: BLE001: said, and what there is gets stopped
+        report("the check itself", False, repr(problem))
+    finally:
+        clear()
+
+
+def clear():
+    """Ends and removes all of it. Its logs stay."""
+    for one in ("server", "relay", "cloudflared", "identity", "identity-cloudflared"):
+        (EDGE / f"{one}.log").write_text(subprocess.run(["docker", "logs", f"{NAME}-{one}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout)
+    print("logs:", EDGE)
+    script("quick", "end", "--now")
+    script("quick", "forget")
+    for program in programs:
+        program.kill()
+    for pid in (EDGE / "pids").read_text().split() if (EDGE / "pids").exists() else []:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def tell():
+    print(f"{len(failed)} failed" if failed else "all passed")
+    sys.exit(bool(failed))
+
+
+# deploy/check-update has the rest of this file too.
+if __name__ == "__main__":
+    main()
+    tell()

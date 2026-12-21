@@ -1,0 +1,80 @@
+//! Small rows that were read lately. Nearly every request reads its account's row, and mostly nobody has changed it.
+//!
+//! What stands at a place in the log never changes, nor does what a file says of a key. So an entry with its source is right for as long as the process
+//! runs, and a write has nothing to take out: whoever comes after it has another source in hand.
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::Mutex;
+
+/// A longer value isn't kept.
+const LONGEST: usize = 1024;
+
+/// What an entry takes besides its key and its value, about.
+const ENTRY: usize = 128;
+
+/// Which of an owner's rows. The key has `ROW` in front.
+pub(crate) type Row = (u32, Vec<u8>);
+
+/// Who says what a row is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The value at this place in the log.
+    Log(u64),
+    /// The owner's top of this position.
+    Top(u64),
+}
+
+/// `None` if a file doesn't have the key.
+type Value = Option<Vec<u8>>;
+
+pub(crate) struct Rows {
+    /// So many bytes for each half.
+    limit: usize,
+    halves: Mutex<Halves>,
+}
+
+/// Visitors choose keys, as with a handle that they ask for. So these have a random seed, which they don't have by themselves in Rattle.
+type Entries = HashMap<Row, (Origin, Value), RandomState>;
+
+/// When the young ones are too many, they become the old ones, and the old ones go.
+struct Halves {
+    young: Entries,
+    old: Entries,
+    /// What the young ones take.
+    bytes: usize,
+}
+
+impl Rows {
+    pub fn new(bytes: usize) -> Rows {
+        Rows { limit: bytes / 2, halves: Mutex::new(Halves { young: Entries::default(), old: Entries::default(), bytes: 0 }) }
+    }
+
+    pub fn get(&self, row: &Row, from: Origin) -> Option<Value> {
+        let mut halves = self.halves.lock().unwrap();
+        if let Some((source, value)) = halves.young.get(row) {
+            return if *source == from { Some(value.clone()) } else { None };
+        }
+        let (row, (source, value)) = halves.old.remove_entry(row)?;
+        let found = if source == from { Some(value.clone()) } else { None };
+        self.add(&mut halves, row, source, value);
+        found
+    }
+
+    pub fn put(&self, row: Row, from: Origin, value: Value) {
+        if value.as_ref().is_none_or(|value| value.len() <= LONGEST) {
+            self.add(&mut self.halves.lock().unwrap(), row, from, value);
+        }
+    }
+
+    fn add(&self, halves: &mut Halves, row: Row, from: Origin, value: Value) {
+        halves.bytes += ENTRY + row.1.len() + value.as_ref().map_or(0, Vec::len);
+        halves.young.insert(row, (from, value));
+        if halves.bytes > self.limit {
+            halves.old = std::mem::take(&mut halves.young);
+            halves.bytes = 0;
+        }
+    }
+}

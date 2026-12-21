@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Shows that nothing of ours can be written to the real PLC directory, unless the settings allow it (PLC_WRITES), and that no relay is asked to come and read, unless
+# deploy/quick open --connected has started the instance, or deploy/quick connect has connected it.
+#
+#   deploy/check-plc
+#
+# No request can leave this machine here, not even if a wall is missing. The servers under test have a directory whose name
+# can't exist, and the proxy under test has no network: what it would have sent on fails at the lookup of the name
+# ("dns-failure"), and what it refuses never gets that far ("bad-target").
+. "$(dirname "$0")/common.sh"
+load_settings
+TAG=${TAG:-$(cat "$STATE/tag")}
+bad=0
+result() { # what, found, wanted
+	if [[ $2 == "$3" ]]; then printf '  ok    %-62s %s\n' "$1" "$2"; else printf '  WRONG %-62s %s, and not %s\n' "$1" "$2" "$3" && bad=1; fi
+}
+
+clean() { # state folder of the instance diamondback-plc
+	NAME=diamondback-plc "$here/stop" --remove --quiet
+	docker volume rm diamondback-plc-{data,secrets,in,out,tunnel} >/dev/null 2>&1 || true
+	docker network rm diamondback-plc-egress >/dev/null 2>&1 || true
+	rm -r "$1"
+}
+
+# What the instance has of its own is no part of the sandboxes here.
+alone=(CONNECTED=no APPVIEW= CRAWLERS=)
+[[ $OAUTH_APPS != */* ]] || alone+=(OAUTH_APPS= OAUTH_KEYS=)
+
+echo "1. start refuses a directory that may be real while PLC_WRITES is no"
+started() { # settings...: does start take them?
+	local folder out
+	folder=$(mktemp -d)
+	{ cat "$STATE/settings" && printf '%s\n' "${alone[@]}" "$@"; } >"$folder/settings"
+	# A tag that nobody has built, so that it can't start in any case. It gets to that only if it takes the settings.
+	echo none >"$folder/tag"
+	out=$(NAME=diamondback-plc DIAMONDBACK_STATE=$folder "$here/start" 2>&1) || true
+	clean "$folder"
+	case $out in
+	*"may be a real directory"* | *"is in SERVER_ENV"* | *"are for CONNECTED=yes"* | *"only deploy/quick open --connected"*) echo refused ;;
+	*) echo taken ;;
+	esac
+}
+for url in https://plc.directory https://PLC.directory https://plc.directory. https://plc.directory/x.invalid https://a.invalid@plc.directory "https://plc.directory#.invalid" \
+	https://plc.directory:443 https://1.1.1.1 http://plc.invalid; do
+	result "PLC_URL=$url" "$(started "PLC_URL='$url'" PLC_WRITES=no)" refused
+done
+result "control: PLC_URL=https://plc.invalid" "$(started PLC_URL=https://plc.invalid PLC_WRITES=no)" taken
+result "control: PLC_URL=https://plc.directory PLC_WRITES=yes" "$(started PLC_URL=https://plc.directory PLC_WRITES=yes)" taken
+echo "   and it refuses a relay to ask, an AppView, others to hand requests on to, and OAuth, however the settings say it"
+relay=https://relay.example.test view=did:web:view.example.test
+for one in "SERVER_ENV='DIAMONDBACK_CRAWLERS=$relay'" "SERVER_ENV='DIAMONDBACK_LOOPS=2 DIAMONDBACK_CRAWLERS=$relay'" "SERVER_ENV='DIAMONDBACK_APPVIEW=$view'" "SERVER_ENV='DIAMONDBACK_MODERATION=$view'" \
+	"SERVER_ENV='DIAMONDBACK_REPORTS=$view'" "SERVER_ENV=DIAMONDBACK_ANY_SERVICE=true" "SERVER_ENV=DIAMONDBACK_OAUTH=true" "SERVER_ENV='DIAMONDBACK_LOOPS=2
+DIAMONDBACK_OAUTH=true'" "CRAWLERS=$relay" "APPVIEW=$view"; do
+	result "$one" "$(started PLC_URL=https://plc.invalid PLC_WRITES=no "$one")" refused
+done
+result "CONNECTED=yes CRAWLERS=$relay" "$(started PLC_URL=https://plc.example.com PLC_WRITES=no CONNECTED=yes "CRAWLERS=$relay")" refused
+
+echo "2. a server that isn't told to write refuses a sign-up that needs a new DID, and asks nobody"
+domain=example.test
+sign_up() { # PLC_WRITES: the answer's status, and what the proxy was asked for (it logs what fails, and here nothing can succeed)
+	local folder code status
+	folder=$(mktemp -d)
+	{ cat "$STATE/settings" && printf '%s\n' "${alone[@]}" HOSTNAME_PUBLIC=pds.example.test 'HANDLES=*.'$domain PLC_URL=https://plc.example.test "PLC_WRITES=$1"; } >"$folder/settings"
+	echo "$TAG" >"$folder/tag"
+	(
+		export NAME=diamondback-plc DIAMONDBACK_STATE=$folder
+		"$here/start" >"$folder/start" 2>&1 || { tail -3 "$folder/start" && exit; }
+		code=$("$here/ask" --admin POST /xrpc/com.atproto.server.createInviteCode '{"useCount":1}' | grep -o '"code":"[^"]*' | cut -d'"' -f4)
+		status=$("$here/ask" POST /xrpc/com.atproto.server.createAccount \
+			"{\"handle\":\"alice.$domain\",\"email\":\"alice@example.com\",\"password\":\"correct horse battery\",\"inviteCode\":\"$code\"}" | head -1 | cut -d' ' -f1) || true
+		echo "$status, $(docker logs diamondback-plc-egress 2>&1 | grep -c 'https://plc') requests"
+	)
+	clean "$folder"
+}
+result "a sign-up without a DID, PLC_WRITES=no" "$(sign_up no)" "400, 0 requests"
+result "control: PLC_WRITES=yes, to a directory that doesn't exist" "$(sign_up yes)" "500, 1 requests"
+
+echo "3. the egress proxy refuses writes, whatever the server asks for"
+one=diamondback-plc-egress
+finish() { docker rm -f "$one" >/dev/null 2>&1 || true; docker volume rm "$one" >/dev/null 2>&1 || true; }
+trap finish EXIT
+proxied() { # what the proxy says about: METHOD URL
+	docker run --rm "${walls[@]}" --network none --user 10001:10013 --mount "type=volume,src=$one,dst=/out" --entrypoint /tools \
+		"$IMAGES-tools:$TAG" ask -proxy /out/egress.sock "$1" "$2" "${3:-}" 2>&1 | sed -n 's/^Egress-Error: //p' | tr -d '\r'
+}
+with() { # switches: starts the proxy as deploy/start does, but without a network
+	finish
+	docker run --detach --name "$one" "${walls[@]}" --network none --dns 127.0.0.1 --mount "type=volume,src=$one,dst=/out" "$IMAGES-egress:$TAG" \
+		-cpus "$CPU_LIST" -filter go -sockets /out -ro /etc -connect 443 -connect 53 -- /egress "$@" /out/egress.sock >/dev/null
+	wait_for "$one" "egress: ready"
+}
+did=https://plc.directory/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa
+with
+result "POST $did" "$(proxied POST "$did" '{}')" bad-target
+result "PUT, the same" "$(proxied PUT "$did" '{}')" bad-target
+result "POST https://PLC.Directory.:443/" "$(proxied POST https://PLC.Directory.:443/ '{}')" bad-target
+result "control: GET, the same (reading is allowed)" "$(proxied GET "$did")" dns-failure
+result "control: POST https://example.com/ (another host)" "$(proxied POST https://example.com/ '{}')" dns-failure
+crawl=https://relay.example.com/xrpc/com.atproto.sync.requestCrawl
+result "POST $crawl" "$(proxied POST "$crawl" '{}')" bad-target
+result "the same with %43rawl" "$(proxied POST "${crawl/Crawl/%43rawl}" '{}')" bad-target
+result "control: another method there" "$(proxied POST "${crawl/requestCrawl/notifyOfUpdate}" '{}')" dns-failure
+with -only "POST $crawl"
+result "control: the first again, with -only for it" "$(proxied POST "$crawl" '{}')" dns-failure
+result "with that, POST to another relay" "$(proxied POST "${crawl/relay./two.}" '{}')" bad-target
+rule="POST https://plc.directory/did:plc:*"
+with -only "$rule"
+result "POST $did, with -only for it, but without -plc-writes" "$(proxied POST "$did" '{}')" bad-target
+with -plc-writes -only "GET,HEAD https://plc.directory/" -only "$rule" -only "GET https://*/"
+result "control: the same with -plc-writes" "$(proxied POST "$did" '{}')" dns-failure
+result "control: the same as our server writes it" "$(proxied POST "https://plc.directory/did%3Aplc%3Aaaaaaaaaaaaaaaaaaaaaaaaa" '{}')" dns-failure
+for one_more in "$did/log" "$did?a=b" "${did%a}" "${did}a" "${did%a}1" https://plc.directory/ https://plc.directory/export "https://plc.directory:8443/${did##*/}" "https://x.plc.directory/${did##*/}"; do
+	result "with that, POST $one_more" "$(proxied POST "$one_more" '{}')" bad-target
+done
+for method in PUT PATCH DELETE; do result "with that, $method $did" "$(proxied $method "$did" '{}')" bad-target; done
+for ((i = 3; i <= 20; i++)); do proxied POST "$did" '{}' >/dev/null || true; done
+result "the 21st in an hour" "$(proxied POST "$did" '{}'), and the log: $(docker logs "$one" 2>&1 | grep -c "NO MORE THAN 20 WRITES")" "bad-target, and the log: 1"
+result "control: and a GET after that" "$(proxied GET "$did")" dns-failure
+
+if running "$NAME-egress"; then
+	echo "4. what runs now"
+	result "$NAME-egress has -plc-writes" "$(docker inspect -f '{{json .Args}}' "$NAME-egress" | grep -q -e '"-plc-writes"' && echo yes || echo no)" "$PLC_WRITES"
+	result "$NAME-server is told to write" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" | sed -n 's/^DIAMONDBACK_PLC_WRITES=//p')" "$([[ $PLC_WRITES == yes ]] && echo true || echo false)"
+	result "$NAME-server is told of relays to ask" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" | sed -n 's/^DIAMONDBACK_CRAWLERS=//p')" "$CRAWLERS"
+	result "$NAME-egress lets out requests to crawl" "$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$NAME-egress" | grep -c 'requestCrawl$')" "$(grep -c . <<<"${CRAWLERS//,/$'\n'}" || true)"
+	# Reading, and what writes one DID. If it writes it has both, and if it has stopped the first.
+	result "$NAME-egress lets out to a directory" "$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$NAME-egress" | grep -F " $PLC_URL/" | paste -sd';')" \
+		"$(case $PLC_WRITES$([[ $PLC_URL =~ \.(invalid|test)$ ]] && echo " nowhere") in yes) echo "GET,HEAD $PLC_URL/;POST $PLC_URL/did:plc:*" ;; no) echo "GET,HEAD $PLC_URL/" ;; esac)"
+	result "$NAME-server's directory" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" | sed -n 's/^DIAMONDBACK_PLC_URL=//p')" "$PLC_URL"
+fi
+[[ $bad == 0 ]] && echo "as the settings say: PLC_WRITES=$PLC_WRITES$([[ $PLC_WRITES == no ]] || echo ", to $PLC_URL"), and ${CRAWLERS:-no relay} is asked to come"
+exit $bad

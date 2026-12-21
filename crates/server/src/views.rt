@@ -1,0 +1,165 @@
+//! An account's own posts and profile as an AppView would show them: `app.bsky.feed.defs#postView` and what is in it. After
+//! packages/pds/src/read-after-write/viewer.ts.
+
+use crate::clock;
+use crate::config::Config;
+use crate::news::Written;
+use crate::obj::{Obj, set, text_of};
+use json::Json;
+
+/// What it takes to show an account's posts.
+pub struct Viewer<'a> {
+    pub config: &'a Config,
+    pub did: String,
+    pub handle: String,
+    /// Its profile's record, if it has one.
+    pub profile: Option<Json>,
+    /// What the posts quote, by URI, as `quote_of` made it.
+    pub quotes: Vec<(String, Json)>,
+}
+
+/// Whether an object's `$type` is this one.
+pub fn is_a(json: &Json, name: &str) -> bool {
+    match json.get("$type") {
+        Some(Json::Text(kind)) => kind == name,
+        _ => false,
+    }
+}
+
+/// The URI of what a post quotes, if the view of it would show that.
+pub fn quoted(post: &Json) -> Option<String> {
+    let embed = post.get("embed")?;
+    let quote = if is_a(embed, "app.bsky.embed.record") {
+        embed
+    } else if is_a(embed, "app.bsky.embed.recordWithMedia") && media_kind(embed.get("media")?).is_some() {
+        embed.get("record")?
+    } else {
+        return None;
+    };
+    text_of(quote.get("record")?, "uri")
+}
+
+enum Media {
+    Images,
+    External,
+}
+
+/// Videos and the like have no view before somebody has looked at them.
+fn media_kind(embed: &Json) -> Option<Media> {
+    if is_a(embed, "app.bsky.embed.images") {
+        Some(Media::Images)
+    } else if is_a(embed, "app.bsky.embed.external") {
+        Some(Media::External)
+    } else {
+        None
+    }
+}
+
+impl Viewer<'_> {
+    /// Where a picture is that a record names. `kind` is one of the AppView's names for how it is to look.
+    fn picture(&self, kind: &str, blob: Option<&Json>) -> Option<Json> {
+        let cid = text_of(blob?.get("ref")?, "$link")?;
+        let url = match &self.config.appview_images {
+            Some(pattern) => pattern.replacen("%s", kind, 1).replacen("%s", &self.did, 1).replacen("%s", &cid, 1),
+            None => format!("{}/xrpc/com.atproto.sync.getBlob?did={}&cid={}", self.config.url, self.did, cid),
+        };
+        Some(Json::Text(url))
+    }
+
+    /// Puts what a profile's record says into a view of the account, of any of the three kinds.
+    pub fn update(&self, view: &mut Json, record: &Json) {
+        set(view, "displayName", record.get("displayName").cloned());
+        set(view, "avatar", self.picture("avatar", record.get("avatar")));
+    }
+
+    /// The same for the kind that a page of a profile has.
+    pub fn update_all(&self, view: &mut Json, record: &Json) {
+        self.update(view, record);
+        set(view, "description", record.get("description").cloned());
+        set(view, "banner", self.picture("banner", record.get("banner")));
+    }
+
+    fn author(&self) -> Json {
+        let mut author = Obj::new().text("did", &self.did).text("handle", &self.handle).done();
+        if let Some(record) = &self.profile {
+            self.update(&mut author, record);
+        }
+        author
+    }
+
+    /// Nobody has had the time to like it.
+    pub fn post(&self, post: &Written) -> Json {
+        let mut view = Obj::new()
+            .text("uri", &post.uri)
+            .text("cid", &post.cid)
+            .number("likeCount", 0)
+            .number("replyCount", 0)
+            .number("repostCount", 0)
+            .number("quoteCount", 0)
+            .put("author", self.author())
+            .put("record", post.json.clone())
+            .text("indexedAt", &clock::iso(post.at))
+            .done();
+        set(&mut view, "embed", post.json.get("embed").and_then(|embed| self.embed(embed)));
+        view
+    }
+
+    fn embed(&self, embed: &Json) -> Option<Json> {
+        if is_a(embed, "app.bsky.embed.record") {
+            return Some(self.quote(embed));
+        }
+        if is_a(embed, "app.bsky.embed.recordWithMedia") {
+            let media = self.media(embed.get("media")?)?;
+            let view = Obj::new()
+                .text("$type", "app.bsky.embed.recordWithMedia#view")
+                .put("record", self.quote(embed.get("record")?))
+                .put("media", media);
+            return Some(view.done());
+        }
+        self.media(embed)
+    }
+
+    fn media(&self, embed: &Json) -> Option<Json> {
+        match media_kind(embed)? {
+            Media::Images => {
+                let Some(Json::Array(images)) = embed.get("images") else { return None };
+                let mut views = Vec::new();
+                for image in images {
+                    let mut view = Obj::new().text("alt", &text_of(image, "alt").unwrap_or_default()).done();
+                    set(&mut view, "thumb", self.picture("feed_thumbnail", image.get("image")));
+                    set(&mut view, "fullsize", self.picture("feed_fullsize", image.get("image")));
+                    set(&mut view, "aspectRatio", image.get("aspectRatio").cloned());
+                    views.push(view);
+                }
+                Some(Obj::new().text("$type", "app.bsky.embed.images#view").put("images", Json::Array(views)).done())
+            }
+            Media::External => {
+                let page = embed.get("external")?;
+                let mut view = Json::Object(Vec::new());
+                for name in ["uri", "title", "description"] {
+                    set(&mut view, name, page.get(name).cloned());
+                }
+                set(&mut view, "thumb", self.picture("feed_thumbnail", page.get("thumb")));
+                Some(Obj::new().text("$type", "app.bsky.embed.external#view").put("external", view).done())
+            }
+        }
+    }
+
+    fn quote(&self, embed: &Json) -> Json {
+        let uri = embed.get("record").and_then(|record| text_of(record, "uri")).unwrap_or_default();
+        let known = self.quotes.iter().find(|quote| quote.0 == uri).map(|quote| quote.1.clone());
+        let missing = || Obj::new().text("$type", "app.bsky.embed.record#viewNotFound").text("uri", &uri).flag("notFound", true).done();
+        Obj::new().text("$type", "app.bsky.embed.record#view").put("record", known.unwrap_or_else(missing)).done()
+    }
+}
+
+/// How a post that the AppView gave looks inside another.
+pub fn quote_of(post: &Json) -> Json {
+    let mut view = Obj::new().text("$type", "app.bsky.embed.record#viewRecord").done();
+    for name in ["uri", "cid", "author", "labels", "indexedAt"] {
+        set(&mut view, name, post.get(name).cloned());
+    }
+    set(&mut view, "value", post.get("record").cloned());
+    set(&mut view, "embeds", post.get("embed").map(|embed| Json::Array(vec![embed.clone()])));
+    view
+}

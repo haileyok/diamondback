@@ -1,0 +1,150 @@
+//! Why requests were refused, for whoever reads the log: those that got 503 NotEnoughResources, those of nobody, and those that needed
+//! another server's answer, which strangers can spoil as often as they like. And which apps and accounts had this server do much.
+
+use crate::limits::MANY_LET_IN;
+use http::ClientError;
+use say::say;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// No more lines than one in this time, or a full disk would fill the log too.
+pub const PAUSE: Duration = Duration::from_secs(60);
+
+/// How many apps one line names, and how many accounts, and how much of each name: strangers choose those, and a line has 4096 bytes (`say`).
+const MOST_NAMED: usize = 10;
+const LONGEST_NAME: usize = 150;
+
+/// What is known of the apps that a line names. It doesn't say that they are the ones to refuse: somebody with an account here can do this to an app, by letting in others with large documents (OAUTH.md).
+const USED_UP: &str = "apps that people here use have used up their own bound for questions to other servers, and go on with what all apps share. They may ask for much themselves, or large \
+                       documents of others pushed what they need out of memory (lines with \"have let in apps\" say who did that often)";
+
+/// What there wasn't enough of, or what was missing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Store,
+    Disk,
+    Imports,
+    Arrivals,
+    Counts,
+    Passwords,
+    Fetches,
+    Mails,
+    Passages,
+    Streams,
+    Consumers,
+    Client,
+    Room,
+    Conflicts,
+    Apps,
+    /// There was no answer of another server that we could use, though the egress proxy didn't say so.
+    Answer(ClientError),
+}
+
+fn text(why: Why) -> &'static str {
+    match why {
+        Why::Store => "the store took no more, as its disk is full or too slow, or too much waits for it",
+        Why::Disk => "no place among those who wait for the disk",
+        Why::Imports => "no place among the repositories that wait to be imported",
+        Why::Arrivals => "no place among the large repositories that are being received or imported",
+        Why::Counts => "no place among the accounts that wait to be counted",
+        Why::Passwords => "no place among those who wait for a password to be hashed",
+        Why::Fetches => "no place among the requests to other servers",
+        Why::Mails => "no place among the mails",
+        Why::Passages => "no place among the requests that are passed on",
+        Why::Streams => "no place among the exports",
+        Why::Consumers => "no place among the firehose's consumers",
+        Why::Room => "no room for an upload or an import, as the disk is nearly full (DIAMONDBACK_KEEP_FREE)",
+        Why::Conflicts => "others kept changing the same rows first",
+        Why::Apps => "429, as too much was asked of other servers for apps",
+        Why::Client => "400, as the proxy didn't say who the client is in the header that is set for that",
+        Why::Answer(ClientError::TooLarge) => "an answer from another server was too large",
+        Why::Answer(ClientError::Timeout) => "an answer from another server, or from the egress proxy, took too long",
+        Why::Answer(ClientError::Malformed) => "an answer from the egress proxy wasn't HTTP",
+        Why::Answer(_) => "an answer from another server, or from the egress proxy, broke off",
+    }
+}
+
+pub struct Refusals(Mutex<State>);
+
+struct State {
+    /// Since the last line.
+    counts: Vec<(Why, u64)>,
+    /// Those that are used here and have used up their own bound, so that they go on like those that aren't.
+    apps: Vec<String>,
+    /// Those that let in many apps within a day, by their DIDs.
+    accounts: Vec<String>,
+    last: Option<Instant>,
+}
+
+impl Refusals {
+    pub fn new() -> Refusals {
+        Refusals(Mutex::new(State { counts: Vec::new(), apps: Vec::new(), accounts: Vec::new(), last: None }))
+    }
+
+    /// The first one after a pause is logged at once, and the next ones together with whatever comes until the next line.
+    pub fn add(&self, why: Why) {
+        {
+            let mut state = self.0.lock().unwrap();
+            match state.counts.iter().position(|count| count.0 == why) {
+                Some(at) => state.counts[at].1 += 1,
+                None => state.counts.push((why, 1)),
+            }
+        }
+        self.log(false);
+    }
+
+    /// An app that is used here has used up its own bound (`oauth::clients::may_ask`). That refuses nothing, but whoever runs this server may want to know. `is_news` is asked only if there is
+    /// room for the name, since it says so once an hour.
+    pub fn name_app<F: FnOnce() -> bool>(&self, name: &str, is_news: F) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.apps.len() >= MOST_NAMED || !is_news() {
+                return;
+            }
+            state.apps.push(name.chars().take(LONGEST_NAME).collect());
+        }
+        self.log(false);
+    }
+
+    /// An account has let in apps `limits::MANY_LET_IN` times within a day.
+    pub fn name_account(&self, did: &str) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.accounts.len() < MOST_NAMED {
+                state.accounts.push(did.chars().take(LONGEST_NAME).collect());
+            }
+        }
+        self.log(false);
+    }
+
+    /// For somebody who comes now and then, and once with `is_last` at the end.
+    pub fn log(&self, is_last: bool) {
+        if let Some(line) = self.line(Instant::now(), is_last) {
+            say!("{}", line);
+        }
+    }
+
+    /// What wasn't logged yet, if it is time for that.
+    pub fn line(&self, now: Instant, is_last: bool) -> Option<String> {
+        let mut state = self.0.lock().unwrap();
+        let is_soon = match state.last {
+            Some(last) => now < last + PAUSE,
+            None => false,
+        };
+        let is_empty = state.counts.is_empty() && state.apps.is_empty() && state.accounts.is_empty();
+        if is_empty || is_soon && !is_last {
+            return None;
+        }
+        state.last = Some(now);
+        let (counts, apps, accounts) = (std::mem::take(&mut state.counts), std::mem::take(&mut state.apps), std::mem::take(&mut state.accounts));
+        drop(state);
+        let reasons: Vec<String> = counts.iter().map(|count| format!("{} ({})", count.1, text(count.0))).collect();
+        let parts = [
+            ("requests refused since the last such line".to_string(), reasons.join(", ")),
+            (USED_UP.to_string(), apps.join(" ")),
+            (format!("these accounts have let in apps {} times within a day", MANY_LET_IN), accounts.join(" ")),
+        ];
+        let said: Vec<String> = parts.iter().filter(|(_, what)| !what.is_empty()).map(|(words, what)| format!("{}: {}", words, what)).collect();
+        Some(said.join(". "))
+    }
+}

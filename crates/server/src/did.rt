@@ -1,0 +1,692 @@
+//! DID documents, and which DID a handle belongs to.
+
+use crate::clock::{DAY, HOUR, MINUTE};
+use crate::fault::Fault;
+use crate::turn::{Failure, Fetched, Question, Server, Stop, Turn};
+use cbor::Limits;
+use curve::{Curve, PublicKey};
+use encoding::base58_decode;
+use json::Json;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::Arc;
+use syntax::{Did, is_did};
+
+/// A document from a stranger.
+const DOCUMENT: Limits = Limits { depth: 32, items: 10_000 };
+/// How much each of the cache's two halves holds: documents, and bytes that they take up in memory.
+const HALF: usize = 5_000;
+const HALF_BYTES: usize = 16 << 20;
+/// A bigger document is asked for each time. Most take up 2 or 3 KB.
+const LONGEST_KEPT: usize = 128 * 1024;
+/// From this age on it is asked for again.
+const STALE: u64 = HOUR;
+/// Until this age it does if nobody answers.
+const USELESS: u64 = DAY;
+/// How long nobody is asked again who just couldn't answer, whether or not there is an old document. When the directory has begun to refuse us is
+/// the wrong moment to let anybody have it asked as often as they like.
+const PAUSE: u64 = MINUTE;
+/// How long a DID without a document or a handle without a DID isn't asked for again. Anybody can name one, and so choose whom we
+/// ask. It is short, as whoever has just set up their name tries again soon.
+const NOTHING: u64 = MINUTE;
+/// How many of those are remembered, in each of two halves, and how long a name may be for that.
+const HALF_NOTHING: usize = 5_000;
+const LONGEST_NOTHING: usize = 300;
+
+pub struct Document {
+    json: Json,
+    /// When it was fetched.
+    at: u64,
+}
+
+struct Kept {
+    document: Arc<Document>,
+    size: usize,
+    /// Until when it isn't asked for again.
+    rests: u64,
+}
+
+struct Half {
+    all: HashMap<String, Kept, RandomState>,
+    bytes: usize,
+}
+
+/// Why there was nothing for a name.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lack {
+    /// Whoever knows said so.
+    Missing,
+    /// Nobody could say, for this reason.
+    Failed(&'static str),
+}
+
+/// DIDs and handles that nobody had anything for, why, and until when that counts. When the young half is full it becomes the old one.
+struct Nothing {
+    young: HashMap<String, (Lack, u64), RandomState>,
+    old: HashMap<String, (Lack, u64), RandomState>,
+}
+
+impl Nothing {
+    fn new() -> Nothing {
+        Nothing { young: HashMap::with_hasher(RandomState::new()), old: HashMap::with_hasher(RandomState::new()) }
+    }
+
+    /// What was learnt last, if that still counts. If the clock was set back since, nobody knows how long ago that was, and it doesn't.
+    fn find(&self, name: &str, now: u64) -> Option<Lack> {
+        let (lack, until) = self.young.get(name).or(self.old.get(name))?;
+        let left = until.saturating_sub(now);
+        if left > 0 && left <= NOTHING.max(PAUSE) { Some(*lack) } else { None }
+    }
+
+    fn add(&mut self, name: &str, lack: Lack, until: u64) {
+        if name.len() > LONGEST_NOTHING {
+            return;
+        }
+        if self.young.len() >= HALF_NOTHING {
+            self.old = std::mem::replace(&mut self.young, HashMap::with_hasher(RandomState::new()));
+        }
+        self.young.insert(name.to_string(), (lack, until));
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.young.remove(name);
+        self.old.remove(name);
+    }
+}
+
+/// Documents by DID. When the young half is full it becomes the old one, so what nobody asks for goes away.
+pub struct Documents {
+    young: Half,
+    old: Half,
+    nothing: Nothing,
+}
+
+impl Half {
+    fn new() -> Half {
+        Half { all: HashMap::with_hasher(RandomState::new()), bytes: 0 }
+    }
+
+    fn remove(&mut self, did: &str) -> Option<Kept> {
+        let kept = self.all.remove(did)?;
+        self.bytes -= kept.size;
+        Some(kept)
+    }
+}
+
+impl Documents {
+    pub fn new() -> Documents {
+        Documents { young: Half::new(), old: Half::new(), nothing: Nothing::new() }
+    }
+
+    /// The document, and until when it isn't asked for again.
+    fn get(&mut self, did: &str) -> Option<(Arc<Document>, u64)> {
+        if let Some(kept) = self.old.remove(did) {
+            self.insert(did, kept);
+        }
+        self.young.all.get(did).map(|kept| (kept.document.clone(), kept.rests))
+    }
+
+    fn insert(&mut self, did: &str, kept: Kept) {
+        if self.young.all.len() >= HALF || self.young.bytes + kept.size > HALF_BYTES {
+            self.old = std::mem::replace(&mut self.young, Half::new());
+        }
+        self.young.bytes += kept.size;
+        self.young.all.insert(did.to_string(), kept);
+    }
+
+    /// Takes the place of an older one.
+    fn put(&mut self, did: &str, document: Arc<Document>) {
+        self.nothing.remove(did);
+        match self.get(did) {
+            // A slow request may bring what was right before.
+            Some((known, _)) if known.at > document.at => return,
+            Some(_) => self.remove(did),
+            None => {}
+        }
+        let size = did.len() + weight(&document.json);
+        if size <= LONGEST_KEPT {
+            let rests = document.at + STALE;
+            self.insert(did, Kept { document, size, rests });
+        }
+    }
+
+    fn remove(&mut self, did: &str) {
+        self.young.remove(did);
+        self.old.remove(did);
+        self.nothing.remove(did);
+    }
+
+    /// There is none, and for a while nobody is asked.
+    fn miss(&mut self, did: &str, now: u64) {
+        self.remove(did);
+        self.nothing.add(did, Lack::Missing, now + NOTHING);
+    }
+
+    /// Nobody could say, and for a while nobody is asked. An older document stays: that it is too old now doesn't make it wrong.
+    fn fail(&mut self, did: &str, why: &'static str, now: u64) {
+        self.nothing.add(did, Lack::Failed(why), now + PAUSE);
+    }
+
+    fn rest(&mut self, did: &str, until: u64) {
+        if let Some(kept) = self.young.all.get_mut(did) {
+            kept.rests = until;
+        }
+    }
+
+    #[cfg(test)]
+    fn size(&self) -> (usize, usize) {
+        (self.young.all.len() + self.old.all.len(), self.young.bytes + self.old.bytes)
+    }
+}
+
+/// About how many bytes it takes up. That can be 20 times as many as its text has. No document is deeper than `DOCUMENT` says.
+fn weight(json: &Json) -> usize {
+    // A value itself, or a text and what the allocator adds to it
+    const EACH: usize = 48;
+    let mut sum = EACH;
+    match json {
+        Json::Null | Json::Bool(_) => {}
+        Json::Number(text) | Json::Text(text) => sum += text.len(),
+        Json::Surrogates(bytes) => sum += bytes.len(),
+        Json::Array(items) => {
+            for item in items {
+                sum += weight(item);
+            }
+        }
+        Json::Object(members) => {
+            for (name, value) in members {
+                sum += EACH + name.len() + weight(value);
+            }
+        }
+    }
+    sum
+}
+
+pub enum Resolved {
+    Found(Arc<Document>),
+    /// Whoever would know says that there is no such DID.
+    Missing,
+    /// Nobody could be asked, or the answer made no sense. The text is for messages.
+    Failed(&'static str),
+}
+
+const UNKNOWN_METHOD: &str = "Unsupported DID method";
+const NONSENSE: &str = "Poorly formatted DID Document";
+const NO_HELP: &str = "The DID directory can't answer";
+const NO_ANSWER: &str = "The DID directory can't be reached";
+
+/// Whether there may be a document in a moment, although there was none now. Then nobody can say that the DID is wrong.
+pub fn may_pass(reason: &str) -> bool {
+    reason == NO_HELP || reason == NO_ANSWER
+}
+
+/// Whether somebody answered with what is no document.
+pub fn is_nonsense(reason: &str) -> bool {
+    reason == NONSENSE
+}
+
+/// Where the PLC directory has what it knows of a DID.
+pub fn place(plc_url: &str, did: &str) -> String {
+    format!("{}/{}", plc_url, did.replace('%', "%25").replace(':', "%3A"))
+}
+
+/// Where the document of a DID is, or `None` if it can't have one that we know how to find.
+fn question(plc_url: &str, did: &str) -> Option<Question> {
+    let url = if did.starts_with("did:plc:") {
+        place(plc_url, did)
+    } else {
+        format!("https://{}/.well-known/did.json", host_of(did.strip_prefix("did:web:")?)?)
+    };
+    let mut question = Question::get(url);
+    let accept = "application/did+ld+json,application/json";
+    question.headers.push(("Accept".to_string(), accept.to_string()));
+    Some(question)
+}
+
+/// The host that a did:web names. A colon in the DID would start a path, which atproto doesn't allow, and `%3A` stands before a
+/// port: the DID chooses the host, but nobody may choose which of its ports we ask, so that has to be the usual one. Nothing else can be
+/// escaped in a name, so nobody gets a `/`, `@` or `?` into the URL.
+fn host_of(name: &str) -> Option<&str> {
+    let host = name.strip_suffix("%3A443").or(name.strip_suffix("%3a443")).unwrap_or(name);
+    let is_named = !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
+    if is_named { Some(host) } else { None }
+}
+
+/// Whether it is of a method that atproto has: did:plc, or did:web without a path. Only this machine's own name may have a port.
+pub fn is_atproto(did: &str) -> bool {
+    if let Some(name) = did.strip_prefix("did:plc:") {
+        return name.len() == 24 && name.bytes().all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte));
+    }
+    let Some(name) = did.strip_prefix("did:web:") else { return false };
+    let host = match name.strip_prefix("localhost%3A").or(name.strip_prefix("localhost%3a")) {
+        Some(port) if !port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit()) => "localhost",
+        _ => name,
+    };
+    is_did(did.as_bytes()) && !host.contains('%') && host_of(host).is_some()
+}
+
+/// The document of a DID. With `is_fresh` it isn't older than this request, and what somebody else has just failed to get doesn't count.
+pub fn resolve(turn: &Turn, did: &str, is_fresh: bool) -> Result<Resolved, Stop> {
+    let Some(question) = question(&turn.server.config.plc_url, did) else {
+        return Ok(Resolved::Failed(UNKNOWN_METHOD));
+    };
+    let documents = &turn.server.documents;
+    let cached = documents.lock().unwrap().get(did);
+    let answer = match turn.known(&question) {
+        Some(answer) => answer,
+        None => {
+            if let Some((document, rests)) = &cached
+                && !is_fresh
+                && turn.now < *rests
+            {
+                return Ok(Resolved::Found(document.clone()));
+            }
+            let lack = if is_fresh { None } else { documents.lock().unwrap().nothing.find(did, turn.now) };
+            match lack {
+                Some(Lack::Missing) => return Ok(Resolved::Missing),
+                Some(Lack::Failed(why)) => return Ok(Resolved::Failed(why)),
+                None => turn.fetch(question)?,
+            }
+        }
+    };
+    let is_web = did.starts_with("did:web:");
+    let failed = match answer {
+        Ok(answer) if answer.status >= 200 && answer.status < 300 => match parse(did, &answer.body) {
+            Some(json) => {
+                let document = Arc::new(Document { json, at: answer.at });
+                documents.lock().unwrap().put(did, document.clone());
+                return Ok(Resolved::Found(document));
+            }
+            None => NONSENSE,
+        },
+        // The directory says 410 of one that ended. The reference takes any answer of a did:web's host for "there is none", but
+        // it follows no redirects.
+        Ok(answer) if answer.status == 404 || answer.status == 410 || is_web && (answer.status < 300 || answer.status > 399) => {
+            documents.lock().unwrap().miss(did, turn.now);
+            return Ok(Resolved::Missing);
+        }
+        Err(Failure::NoSuchName) if is_web => {
+            documents.lock().unwrap().miss(did, turn.now);
+            return Ok(Resolved::Missing);
+        }
+        Ok(_) => NO_HELP,
+        // Whoever names a did:web chooses whom we ask. So they hear the same whether its name doesn't exist, leads into a network that isn't
+        // public, or to a server that is down: what our network looks like from inside is nobody's business. The reference says 500 to all.
+        Err(Failure::Unreachable | Failure::Other) if is_web && cached.is_none() => {
+            documents.lock().unwrap().miss(did, turn.now);
+            return Ok(Resolved::Missing);
+        }
+        Err(_) => NO_ANSWER,
+    };
+    // While the directory is away, only one request a minute waits for it.
+    match cached {
+        Some((document, _)) if turn.now < document.at + USELESS => {
+            if is_fresh {
+                return Ok(Resolved::Failed(failed));
+            }
+            documents.lock().unwrap().rest(did, turn.now + PAUSE);
+            Ok(Resolved::Found(document))
+        }
+        _ => {
+            documents.lock().unwrap().fail(did, failed, turn.now);
+            Ok(Resolved::Failed(failed))
+        }
+    }
+}
+
+/// Whether nobody is asked for this document now, as there was none a moment ago.
+pub fn is_lacking(turn: &Turn, did: &str) -> bool {
+    turn.server.documents.lock().unwrap().nothing.find(did, turn.now).is_some()
+}
+
+/// For a document that is known to have changed.
+pub fn forget(server: &Server, did: &str) {
+    server.documents.lock().unwrap().remove(did);
+}
+
+/// Whether to ask for a document again because a token doesn't fit the one that we have, or because we had none.
+pub fn may_ask_again(turn: &Turn, did: &str) -> bool {
+    match question(&turn.server.config.plc_url, did) {
+        // What this job has asked already is known, and counts once however often it runs.
+        Some(question) => turn.known(&question).is_some() || turn.server.limits.may_ask_again(did, turn.now),
+        None => false,
+    }
+}
+
+/// The document if it is one, and this DID's.
+fn parse(did: &str, bytes: &[u8]) -> Option<Json> {
+    let json = json::parse(bytes, &DOCUMENT).ok()?;
+    let is_its_own = match json.get("id") {
+        Some(Json::Text(id)) => id == did,
+        _ => false,
+    };
+    if is_its_own && is_document(&json) { Some(json) } else { None }
+}
+
+/// The reference's schema (packages/common-web/src/did-doc.ts), but that it wants URLs in `@context`.
+fn is_document(json: &Json) -> bool {
+    let is_context = |value: &Json| match value {
+        Json::Text(text) => text == "https://www.w3.org/ns/did/v1",
+        value => is_list(Some(value), is_text),
+    };
+    is_absent_or(json.get("@context"), is_context)
+        && is_list(json.get("alsoKnownAs"), is_text)
+        && is_list(json.get("verificationMethod"), is_method)
+        && is_list(json.get("authentication"), |value: &Json| is_text(value) || is_method(value))
+        && is_list(json.get("service"), is_service)
+}
+
+fn is_absent_or<F: Fn(&Json) -> bool>(value: Option<&Json>, is_right: F) -> bool {
+    match value {
+        Some(value) => is_right(value),
+        None => true,
+    }
+}
+
+fn is_list<F: Fn(&Json) -> bool>(value: Option<&Json>, is_right: F) -> bool {
+    match value {
+        Some(Json::Array(items)) => items.iter().all(is_right),
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn is_text(value: &Json) -> bool {
+    matches!(value, Json::Text(_) | Json::Surrogates(_))
+}
+
+fn is_object(value: &Json) -> bool {
+    matches!(value, Json::Object(_))
+}
+
+fn has_texts(value: &Json, names: &[&str]) -> bool {
+    names.iter().all(|name| match value.get(name) {
+        Some(text) => is_text(text),
+        None => false,
+    })
+}
+
+fn is_method(value: &Json) -> bool {
+    has_texts(value, &["id", "type", "controller"])
+        && is_absent_or(value.get("publicKeyJwk"), is_object)
+        && is_absent_or(value.get("publicKeyMultibase"), is_text)
+}
+
+fn is_service(value: &Json) -> bool {
+    let is_place = |value: &Json| is_text(value) || is_object(value);
+    has_texts(value, &["id", "type"]) && value.get("serviceEndpoint").is_some_and(is_place)
+}
+
+impl Document {
+    pub fn json(&self) -> &Json {
+        &self.json
+    }
+
+    /// The first `at://` name.
+    pub fn handle(&self) -> Option<&str> {
+        let Some(Json::Array(names)) = self.json.get("alsoKnownAs") else { return None };
+        names.iter().find_map(|name| match name {
+            Json::Text(name) => name.strip_prefix("at://"),
+            _ => None,
+        })
+    }
+
+    /// The first member of a list whose ID is `#name`.
+    fn find(&self, list: &str, did: &str, name: &str) -> Option<&Json> {
+        let Some(Json::Array(items)) = self.json.get(list) else { return None };
+        let short = format!("#{}", name);
+        let long = format!("{}#{}", did, name);
+        items.iter().find(|item| match item.get("id") {
+            Some(Json::Text(id)) => *id == short || *id == long,
+            _ => false,
+        })
+    }
+
+    /// The URL of the server that has the account.
+    pub fn home(&self, did: &str) -> Option<&str> {
+        self.service_of(did, "atproto_pds", "AtprotoPersonalDataServer")
+    }
+
+    /// The URL of the service whose ID is `#name`, if it is of this type.
+    pub fn service_of(&self, did: &str, name: &str, kind: &str) -> Option<&str> {
+        let service = self.find("service", did, name)?;
+        match (service.get("type"), service.get("serviceEndpoint")) {
+            (Some(Json::Text(known)), Some(Json::Text(url))) if known == kind => Some(url),
+            _ => None,
+        }
+    }
+
+    /// The URL of the service whose ID is `#name`, whatever its type is.
+    pub fn service(&self, did: &str, name: &str) -> Option<&str> {
+        match self.find("service", did, name)?.get("serviceEndpoint") {
+            Some(Json::Text(url)) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// The key whose ID is `#name`.
+    pub fn key(&self, did: &str, name: &str) -> Option<PublicKey> {
+        let method = self.find("verificationMethod", did, name)?;
+        let (Some(Json::Text(kind)), Some(Json::Text(key))) = (method.get("type"), method.get("publicKeyMultibase")) else {
+            return None;
+        };
+        match kind.as_str() {
+            "Multikey" => PublicKey::from_did_key(&format!("did:key:{}", key)),
+            "EcdsaSecp256k1VerificationKey2019" => bare_key(Curve::K256, key),
+            "EcdsaSecp256r1VerificationKey2019" => bare_key(Curve::P256, key),
+            _ => None,
+        }
+    }
+}
+
+/// A point whose text doesn't say its curve, compressed or not.
+fn bare_key(curve: Curve, multibase: &str) -> Option<PublicKey> {
+    PublicKey::from_sec1(curve, &base58_decode(multibase.strip_prefix('z')?)?)
+}
+
+// ---- Handles
+
+/// The DID that a handle's domain names, if it does and can be asked.
+pub fn owner_of(turn: &Turn, handle: &str) -> Result<Option<String>, Stop> {
+    let documents = &turn.server.documents;
+    let names = Question::get(format!("http://egress/dns/txt?name=_atproto.{}", handle));
+    // What this job has asked already counts for it.
+    if turn.known(&names).is_none() && documents.lock().unwrap().nothing.find(handle, turn.now).is_some() {
+        return Ok(None);
+    }
+    let owner = look_up(turn, names, handle)?;
+    if owner.is_none() {
+        documents.lock().unwrap().nothing.add(handle, Lack::Missing, turn.now + NOTHING);
+    }
+    Ok(owner)
+}
+
+/// What the one record says that names a DID, whether that is one or not. Two are none.
+pub fn named_in(answer: Result<Fetched, Failure>) -> Result<Option<String>, Stop> {
+    let Some(answer) = answer.ok().filter(|answer| answer.status == 200) else { return Ok(None) };
+    let records = json::parse(&answer.body, &DOCUMENT).ok();
+    let Some(Json::Array(records)) = records.as_ref().and_then(|json| json.get("records")) else {
+        return Err(Fault::internal("the egress proxy's DNS answer isn't one").into());
+    };
+    let mut named = records.iter().filter_map(|record| match record {
+        Json::Text(record) => record.strip_prefix("did="),
+        _ => None,
+    });
+    Ok(match (named.next(), named.next()) {
+        (Some(named), None) if !named.is_empty() => Some(named.to_string()),
+        _ => None,
+    })
+}
+
+/// By DNS, and then by `/.well-known/atproto-did`.
+fn look_up(turn: &Turn, names: Question, handle: &str) -> Result<Option<String>, Stop> {
+    // One is the last word, also if it isn't a DID.
+    if let Some(named) = named_in(turn.fetch(names)?)? {
+        return Ok(Did::parse(&named).map(|did| did.into_string()));
+    }
+    let mut question = Question::get(format!("https://{}/.well-known/atproto-did", handle));
+    question.redirects = 5;
+    // Many sites answer with a page of their own. One that is too long would look like a site that can't be asked.
+    question.most = 512 * 1024;
+    let Ok(answer) = turn.fetch(question)? else { return Ok(None) };
+    // As in the reference, whatever the status is.
+    let line = answer.body.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
+    // A DID has at most 2,048 characters.
+    let line = String::from_utf8_lossy(&line[..line.len().min(4096)]).into_owned();
+    Ok(Did::parse(line.trim_start_matches('\u{feff}').trim()).map(|did| did.into_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(at: u64, length: usize) -> Arc<Document> {
+        Arc::new(Document { json: Json::Text("x".repeat(length)), at })
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_memory() {
+        // Many small ones, some of the longest that are kept, and all lengths
+        for (count, length) in [(40_000u64, 10), (1000, LONGEST_KEPT - 100), (3_000, 0)] {
+            let mut documents = Documents::new();
+            for i in 0..count {
+                let length = if length == 0 { i as usize * 7919 % LONGEST_KEPT } else { length };
+                documents.put(&format!("did:plc:{}", i), document(1, length));
+                // One that is asked for stays, whoever else comes.
+                if i == 0 {
+                    documents.put("did:plc:friend", document(2, 500));
+                }
+                assert!(documents.get("did:plc:friend").is_some(), "gone after {}", i);
+                let (all, bytes) = documents.size();
+                assert!(all <= 2 * HALF && bytes <= 2 * HALF_BYTES, "{} documents of {} bytes", all, bytes);
+            }
+            let (all, bytes) = documents.size();
+            assert!(all >= HALF || bytes >= HALF_BYTES / 2, "{} documents of {} bytes", all, bytes);
+        }
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_memory_with_nothing() {
+        let mut documents = Documents::new();
+        for i in 0..40_000u64 {
+            documents.miss(&format!("did:web:{}.zz", i), i);
+            let nothing = &documents.nothing;
+            assert!(nothing.young.len() + nothing.old.len() <= 2 * HALF_NOTHING);
+        }
+        let find = |documents: &Documents, name: &str, now: u64| documents.nothing.find(name, now);
+        assert_eq!(find(&documents, "did:web:39999.zz", 39_999 + NOTHING - 1), Some(Lack::Missing));
+        assert_eq!(find(&documents, "did:web:39999.zz", 39_999 + NOTHING), None);
+        assert_eq!(find(&documents, "did:web:35001.zz", 40_000), Some(Lack::Missing));
+        assert_eq!(find(&documents, "did:web:1.zz", 40_000), None);
+        let long = format!("did:web:{}", "x".repeat(LONGEST_NOTHING));
+        documents.miss(&long, 0);
+        assert_eq!(find(&documents, &long, 1), None);
+        // One that is there now
+        documents.put("did:web:39999.zz", document(1, 10));
+        assert_eq!(find(&documents, "did:web:39999.zz", 40_000), None);
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_memory_with_failures() {
+        let mut documents = Documents::new();
+        for i in 0..40_000u64 {
+            // They share the room with those that there are none of.
+            let name = format!("did:plc:{}", i);
+            if i % 2 == 0 { documents.fail(&name, NO_HELP, i) } else { documents.miss(&name, i) }
+            let nothing = &documents.nothing;
+            assert!(nothing.young.len() + nothing.old.len() <= 2 * HALF_NOTHING);
+        }
+        assert_eq!(documents.nothing.find("did:plc:39998", 40_000), Some(Lack::Failed(NO_HELP)));
+        assert_eq!(documents.nothing.find("did:plc:39999", 40_000), Some(Lack::Missing));
+        documents.fail(&format!("did:plc:{}", "x".repeat(LONGEST_NOTHING)), NO_HELP, 0);
+        assert_eq!(documents.nothing.find(&format!("did:plc:{}", "x".repeat(LONGEST_NOTHING)), 1), None);
+    }
+
+    #[test]
+    fn the_last_word_on_a_did_counts() {
+        let did = "did:plc:a";
+        let mut documents = Documents::new();
+        let find = |documents: &Documents, now: u64| documents.nothing.find(did, now);
+        documents.fail(did, NO_HELP, 1);
+        assert_eq!(find(&documents, 1), Some(Lack::Failed(NO_HELP)));
+        assert_eq!(find(&documents, PAUSE), Some(Lack::Failed(NO_HELP)));
+        assert_eq!(find(&documents, 1 + PAUSE), None);
+        // The clock was set back.
+        assert_eq!(find(&documents, 0), None);
+        // Another answer, before the minute is over and also once the first is in the older half
+        documents.fail(did, NO_ANSWER, 2);
+        assert_eq!(find(&documents, 3), Some(Lack::Failed(NO_ANSWER)));
+        for i in 0..HALF_NOTHING {
+            documents.miss(&format!("did:web:{}.zz", i), 3);
+        }
+        assert!(documents.nothing.old.contains_key(did));
+        assert_eq!(find(&documents, 3), Some(Lack::Failed(NO_ANSWER)));
+        documents.fail(did, NONSENSE, 3);
+        assert!(documents.nothing.old.contains_key(did));
+        assert_eq!(find(&documents, 4), Some(Lack::Failed(NONSENSE)));
+        documents.miss(did, 4);
+        assert_eq!(find(&documents, 5), Some(Lack::Missing));
+        documents.fail(did, NO_HELP, 4);
+        assert_eq!(find(&documents, 5), Some(Lack::Failed(NO_HELP)));
+        // A document ends all of them, and a failure ends no document.
+        documents.put(did, document(5, 10));
+        assert_eq!(find(&documents, 5), None);
+        documents.fail(did, NO_HELP, 6);
+        assert_eq!(documents.get(did).map(|found| found.0.at), Some(5));
+        documents.remove(did);
+        assert_eq!((find(&documents, 6), documents.size()), (None, (0, 0)));
+    }
+
+    #[test]
+    fn a_weight_is_what_a_document_takes_up() {
+        // The most memory for a text of this length
+        let text = format!("{{\"id\":\"did:web:a\",\"x\":[{}0]}}", "0,".repeat(9_000));
+        let Some(json) = parse("did:web:a", text.as_bytes()) else { panic!("not a document") };
+        // Each number is a value and a text of its own, and the allocator gives no less than 24 bytes and 8 of its own.
+        assert!(weight(&json) >= 9_000 * std::mem::size_of::<Json>().max(32), "{}", weight(&json));
+        assert!(weight(&json) > 20 * text.len());
+    }
+
+    #[test]
+    fn a_long_document_is_not_kept() {
+        let mut documents = Documents::new();
+        documents.put("did:web:a", document(1, 100));
+        documents.put("did:web:a", document(2, LONGEST_KEPT));
+        // Nor the one before it, which is out of date
+        assert!(documents.get("did:web:a").is_none());
+        assert_eq!(documents.size(), (0, 0));
+    }
+
+    #[test]
+    fn the_newest_stays() {
+        let mut documents = Documents::new();
+        documents.put("did:web:a", document(5, 100));
+        documents.put("did:web:a", document(4, 100));
+        assert_eq!(documents.get("did:web:a").map(|found| (found.0.at, found.1)), Some((5, 5 + STALE)));
+        documents.rest("did:web:a", 9);
+        assert_eq!(documents.get("did:web:a").map(|found| found.1), Some(9));
+        documents.put("did:web:a", document(6, 200));
+        assert_eq!(documents.get("did:web:a").map(|found| (found.0.at, found.1)), Some((6, 6 + STALE)));
+        assert_eq!(documents.size(), (1, "did:web:a".len() + weight(&document(6, 200).json)));
+        documents.remove("did:web:a");
+        assert_eq!(documents.size(), (0, 0));
+    }
+
+    #[test]
+    fn no_did_leads_anywhere_else() {
+        let url = |did: &str| question("https://plc.test", did).map(|question| question.url);
+        assert_eq!(url("did:plc:abc").as_deref(), Some("https://plc.test/did%3Aplc%3Aabc"));
+        assert_eq!(url("did:plc:%2e%2E").as_deref(), Some("https://plc.test/did%3Aplc%3A%252e%252E"));
+        assert_eq!(url("did:web:a.zz").as_deref(), Some("https://a.zz/.well-known/did.json"));
+        assert_eq!(url("did:web:a.zz%3A443").as_deref(), Some("https://a.zz/.well-known/did.json"));
+        assert_eq!(url("did:web:a.zz%3a443").as_deref(), Some("https://a.zz/.well-known/did.json"));
+        for did in [
+            "did:web:a.zz%3A8443", "did:web:a.zz%3a80", "did:web:a.zz%3A443%3A443", "did:web:%3A443",
+            "did:web:", "did:web:%3A80", "did:web:a.zz%3A", "did:web:a.zz%3Ab", "did:web:a.zz%3A123456", "did:web:a.zz%3A1%3A2",
+            "did:web:a.zz:path", "did:web:a.zz%2Fpath", "did:web:a.zz%3Fquery", "did:web:a.zz%23x", "did:web:me%40a.zz", "did:web:a%25b",
+            "did:web:%5B::1%5D", "did:web:a%0D%0Ab", "did:web:%61.zz", "did:key:zQ3sh", "did:PLC:abc", "did:webs:a.zz",
+        ] {
+            assert_eq!(url(did), None, "{}", did);
+        }
+    }
+}

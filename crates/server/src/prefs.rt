@@ -1,0 +1,166 @@
+//! What an account has set for app.bsky: its feeds, its muted words, its birth date. The AppView leaves that to whoever has the
+//! account, and nobody else may see it.
+//!
+//! An app password or an app neither sees nor sets what is in `PERSONAL`. What it may know is whether the account's owner is old enough, and
+//! that is worked out for each answer.
+
+use crate::account::{self, Found};
+use crate::auth::Who;
+use crate::clock;
+use crate::fault::Fault;
+use crate::input::{DEPTH, MOST_ON_LOOP};
+use crate::obj::{Obj, text_of};
+use crate::proxy;
+use crate::route::MANY;
+use crate::rows;
+use crate::tokens::Scope;
+use crate::turn::{Done, Stop, Turn, batch};
+use cbor::Limits;
+use http::{Body, Response};
+use json::Json;
+use store::Reads;
+use syntax::{is_datetime, is_did};
+
+pub const GET: &str = "app.bsky.actor.getPreferences";
+pub const PUT: &str = "app.bsky.actor.putPreferences";
+
+const NAMESPACE: &str = "app.bsky";
+/// The birth date
+const PERSONAL: &str = "app.bsky.actor.defs#personalDetailsPref";
+/// How old that makes somebody. Nobody can set it.
+const AGE: &str = "app.bsky.actor.defs#declaredAgePref";
+
+/// app.bsky.actor.getPreferences
+pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
+    // The moderation service, for its moderators
+    let is_moderator = matches!(turn.who, Who::Service { .. });
+    let (did, is_whole) = if is_moderator { (subject(turn)?, true) } else { owner(turn)? };
+    if proxy::is_elsewhere(turn) {
+        if is_moderator {
+            return Err(Fault::invalid("Moderator requests cannot be proxied to other app views").into());
+        }
+        return proxy::pass_as(turn, GET, false);
+    }
+    if !is_moderator {
+        proxy::may_ask(turn, GET, None)?;
+    }
+    let Some(found) = account::find(turn, &did)? else {
+        return Err(Fault::named("NotFound", "Repo not found").into());
+    };
+    let stored = stored(&found, turn.reads)?;
+    let age = age_of(&stored, turn.now);
+    let mut seen: Vec<Json> = stored.into_iter().filter(|pref| is_allowed(&kind_of(pref), is_whole)).collect();
+    seen.extend(age);
+    Ok(Done::read(Obj::new().put("preferences", Json::Array(seen)).response()))
+}
+
+/// Whose preferences they are, and whether whoever asks may see all of them: only the account's owner may, and neither an app password nor an app.
+fn owner(turn: &Turn) -> Result<(String, bool), Fault> {
+    match &turn.who {
+        Who::User { did, scope, .. } => Ok((did.clone(), *scope == Scope::Access)),
+        Who::App(app) => Ok((app.did.clone(), false)),
+        _ => Err(Fault::internal("a method that needs a session ran without one")),
+    }
+}
+
+/// Whose preferences a moderator wants. No lexicon knows of this parameter.
+fn subject(turn: &Turn) -> Result<String, Fault> {
+    let named: Vec<&String> = turn.head.query.iter().filter(|pair| pair.0 == "did" && !pair.1.is_empty()).map(|pair| &pair.1).collect();
+    match named.as_slice() {
+        [did] if is_did(did.as_bytes()) => Ok(did.to_string()),
+        _ => Err(Fault::invalid("Invalid or missing did parameter")),
+    }
+}
+
+/// app.bsky.actor.putPreferences
+pub fn put(turn: &mut Turn) -> Result<Done, Stop> {
+    if proxy::is_elsewhere(turn) {
+        return proxy::pass_as(turn, PUT, false);
+    }
+    // An app was asked for its permission before anything was counted.
+    proxy::service_of(turn, PUT)?;
+    let (did, is_whole) = owner(turn)?;
+    let found = account::usable(turn, &did, false)?;
+    let sent: &[Json] = match turn.input.get("preferences") {
+        Some(Json::Array(sent)) => sent,
+        _ => &[],
+    };
+    let mut kinds: Vec<String> = Vec::with_capacity(sent.len());
+    for pref in sent {
+        match text_of(pref, "$type") {
+            Some(kind) => kinds.push(kind),
+            None => return Err(Fault::invalid("Preference is missing a $type").into()),
+        }
+    }
+    if !kinds.iter().all(|kind| is_ours(kind)) {
+        return Err(Fault::invalid(&format!("Some preferences are not in the {} namespace", NAMESPACE)).into());
+    }
+    let denied: Vec<&str> = kinds.iter().filter(|kind| !is_allowed(kind, is_whole)).map(|kind| kind.as_str()).collect();
+    if !denied.is_empty() {
+        let message = format!("Do not have authorization to set preferences: {}", denied.join(", "));
+        return Err(Fault::invalid(&message).into());
+    }
+
+    let before = found.view.meta(rows::PREFERENCES)?;
+    let stored = stored(&found, turn.reads)?;
+    let mut row = b"[".to_vec();
+    // Whoever may not see one leaves it as it is.
+    let kept = stored.iter().filter(|pref| !is_allowed(&kind_of(pref), is_whole));
+    let new = sent.iter().zip(&kinds).filter(|pair| pair.1 != AGE).map(|pair| pair.0);
+    for pref in kept.chain(new) {
+        if row.len() > 1 {
+            row.push(b',');
+        }
+        json::write(pref, &mut row);
+    }
+    row.push(b']');
+    let answer = Response::new(200, Body::Empty);
+    if before.as_deref() == Some(row.as_slice()) {
+        // Clients send them all whenever one may have changed.
+        return Ok(Done::read(answer));
+    }
+    let mut batch = batch();
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.expect.push((found.number, rows::PREFERENCES.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::PREFERENCES.to_vec(), Some(row)));
+    Ok(Done::write(answer, batch))
+}
+
+/// All of an account's preferences, in the order in which they were set.
+fn stored(found: &Found, reads: Reads) -> Result<Vec<Json>, Stop> {
+    let Some(row) = found.view.meta(rows::PREFERENCES)? else { return Ok(Vec::new()) };
+    // As much as a body may have there.
+    if row.len() > MOST_ON_LOOP && reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    match json::parse(&row, &Limits { depth: DEPTH, items: MANY }) {
+        Ok(Json::Array(stored)) => Ok(stored),
+        _ => Err(Fault::internal(&format!("the preferences of account {} can't be read", found.number)).into()),
+    }
+}
+
+fn kind_of(pref: &Json) -> String {
+    text_of(pref, "$type").unwrap_or_default()
+}
+
+fn is_ours(kind: &str) -> bool {
+    match kind.strip_prefix(NAMESPACE) {
+        Some(rest) => rest.is_empty() || rest.starts_with('.'),
+        None => false,
+    }
+}
+
+/// `is_whole` is the owner's.
+fn is_allowed(kind: &str, is_whole: bool) -> bool {
+    is_whole || kind != PERSONAL
+}
+
+/// How old the account's owner is, if they said when they were born.
+fn age_of(stored: &[Json], now: u64) -> Option<Json> {
+    let details = stored.iter().find(|pref| kind_of(pref) == PERSONAL)?;
+    let born = text_of(details, "birthDate").filter(|born| !born.is_empty())?;
+    let age = if is_datetime(born.as_bytes()) { clock::years(clock::read_iso(&born), now) } else { 0 };
+    let is_over = |years: u64| age >= years;
+    let answer = Obj::new().flag("isOverAge13", is_over(13)).flag("isOverAge16", is_over(16)).flag("isOverAge18", is_over(18));
+    Some(answer.text("$type", AGE).done())
+}

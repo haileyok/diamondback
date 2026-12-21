@@ -1,0 +1,297 @@
+# diamondback
+
+An [atproto](https://atproto.com) Personal Data Server written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose
+contracts are checked by a proof assistant.
+
+It does what a PDS does: accounts, repositories, blobs, the firehose, OAuth, moving accounts in and out. It links no C and no database. The HTTP server, the
+storage engine, the hashes, the curves and the parsers are all here, in Rattle, and what comes out is one static binary of about 8 MB.
+
+> [!WARNING]
+> **This is an experiment. Don't put an account on it that you'd be sorry to lose.** Rattle is a research preview without a security audit, and says itself that it
+> shouldn't be used for deployment. This server is days old, has never carried real traffic, and has no backup function yet.
+
+- [What works](#what-works)
+- [What is proved, and what isn't](#what-is-proved-and-what-isnt)
+- [How fast it is](#how-fast-it-is)
+- [Getting started](#getting-started)
+- [Settings](#settings)
+- [Putting it on the internet](#putting-it-on-the-internet)
+- [How it's built](#how-its-built)
+- [Tests](#tests)
+- [Where to read on](#where-to-read-on)
+
+## What works
+
+79 of the reference PDS's 112 methods. We compare the two request by request, in 217 scenarios with 3,311 steps, and the only differences left are ones that we made on purpose.
+
+| | |
+|---|---|
+| Accounts | sign-up with or without invite codes, sessions, app passwords, mails, deactivation and deletion |
+| Records | create, put, delete, `applyWrites`, reads, lists, validation against lexicons |
+| Blobs | uploads, reads, limits for each account |
+| Sync | the firehose with backfill, `getRepo` and the other exports, asking relays to crawl |
+| Identity | `did:plc` and `did:web`, handle changes, PLC operations |
+| Moving | accounts in and out, with their repositories, blobs and preferences |
+| OAuth | any app, as in the reference, or only those that you name; permission sets; a page where people see which apps have access and end it |
+| Other services | requests passed on to an AppView or a moderation service, service tokens |
+| Administration | takedowns, invite codes, account changes, by password or by a moderation service |
+
+**What's missing:**
+
+- **Spaces.** `com.atproto.space.*` and `com.atproto.memberspace.*` are 29 of the 33 methods that aren't here. The other four are `internal.pds.*`.
+- **Backups.** The only safe one today is to stop the server and copy its folder and its secrets.
+- **TLS.** The server listens on loopback only. A reverse proxy or a tunnel in front has the certificate, and a small egress proxy, in Go, makes all outgoing requests.
+- **Any system but Linux on x86-64.**
+
+[docs/SURFACE.md](docs/SURFACE.md) says where we differ from the reference on purpose, and why.
+
+## What is proved, and what isn't
+
+### Memory safety, down to the machine code
+
+Rattle's compiler gives a program a verdict only if its proof checker has accepted a proof about the very bytes of the file. For the whole server it says:
+
+> For the program that we serve there is a machine-checked proof, down to its machine code, that nothing anybody sends it can make it read or write memory that isn't its own.
+
+It doesn't say that the answers are right, or that the program never stops: a wrong index or an overflow still ends the process. It rests on things that people have to trust, such as
+Rattle's proof checker, its model of the processor and of Linux, and what its library's contracts say. And it holds for one file, known by its SHA-256, not for any other build.
+[docs/MEMORY-SAFETY.md](docs/MEMORY-SAFETY.md) has all of it.
+
+### That the answers are right, in part
+
+13 crates have proofs of what they promise: `encoding`, `hash`, `syntax`, `cbor`, `car`, `json`, `lexicon`, `mst`, `repo`, `token`, `password`, `http_wire` and `store`. Three examples:
+
+- Whoever follows an account through our firehose from its first commit on has exactly the account's records: none missing, none too many, each with its content.
+- After a crash, the storage engine finds every group of writes that was synced, whole and in order. How a disk behaves in a crash is an assumption there, and is written down as one.
+- An HTTP request's body ends where its head says, and nothing behind it is ever taken for a part of it. Request smuggling lives on the opposite.
+
+### What isn't proved
+
+- **Signatures.** Most of `curve` is proved. That a signature which we make passes a check of it isn't, as that takes the mathematics of the curves. Tests cover it, with vectors that others made.
+- **`server`, `http`, `oauth` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
+- **Much of `store`.** 340 of its 702 functions have a contract.
+
+[docs/STATUS.md](docs/STATUS.md) says for each crate what is proved, what is only tested, and which faults and limits are known.
+
+## How fast it is
+
+CPU time for one request in microseconds, the median, measured on 2026-12-18. The cocoon in this table is a development version that isn't published yet:
+
+| | reference PDS | [cocoon](https://github.com/haileyok/cocoon) | diamondback | less than the reference |
+|---|---|---|---|---|
+| `createRecord` | 8,674 | 684 | 197 | 44 times |
+| `createRecord`, 16 clients at once | 5,848 | 425 | 101 | 58 times |
+| `applyWrites` of 200 | 258,351 | 9,593 | 2,139 | 121 times |
+| `getRecord` | 1,244 | 102 | 32 | 39 times |
+| `listRecords` of 100 | 4,103 | 331 | 136 | 30 times |
+| `getRepo`, once the data are in the account's files | 206,806 | 13,902 | 9,259 | 22 times |
+| `getRepo`, all written within the last day | 206,806 | 13,902 | 30,904 | 6.7 times |
+| `uploadBlob` of 1 MB | 8,444 | 4,107 | 4,472 | 1.9 times |
+
+`createSession` is only 2 times cheaper, as nearly all of it is password hashing. The export of an account that has just been written costs twice what it costs cocoon. The server has grown since that
+day and hasn't been measured again. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the ranges and the rest.
+
+## Getting started
+
+You need Linux on x86-64, Python 3, Go 1.27 and a Rattle compiler. Rattle is built from its source by its own bootstrap, which took five hours here on a busy machine. We use its commit `3237c1496`.
+
+**1. Build the server.** This takes half a minute:
+
+```bash
+export RATTLE_REPO=/path/to/rattle
+python3 tools/rattle/compile.py $RATTLE_REPO/rattle/build/rattle --checked --link --optimize 3 --out /tmp/diamondback-build all
+```
+
+The program is `/tmp/diamondback-build/checked/diamondback.link`. It checks bounds and overflow at run time, and **no proof speaks of it**. It's for trying things out.
+
+**2. Build and start the egress proxy.** All requests to other servers go through it:
+
+```bash
+(cd conformance && go build -o /tmp/diamondback-build/egress ./egress)
+/tmp/diamondback-build/egress -listen 127.0.0.1:2584 &
+```
+
+**3. Make a folder and the secrets:**
+
+```bash
+umask 077
+mkdir -p ~/diamondback/data && cd ~/diamondback
+openssl rand -hex 32 > rotation-key
+openssl rand -hex 32 > session-secret
+openssl rand -hex 16 > admin-password
+```
+
+Keep a copy of `rotation-key` somewhere else. It controls the DIDs of all accounts that are made here.
+
+**4. Start the server:**
+
+```bash
+export DIAMONDBACK_HOSTNAME=pds.example.com
+export DIAMONDBACK_DATA=$PWD/data
+export DIAMONDBACK_EGRESS=127.0.0.1:2584
+export DIAMONDBACK_PLC_URL=https://plc.example.test
+export DIAMONDBACK_ROTATION_KEY_FILE=$PWD/rotation-key
+export DIAMONDBACK_SESSION_SECRET_FILE=$PWD/session-secret
+export DIAMONDBACK_ADMIN_PASSWORD_FILE=$PWD/admin-password
+/tmp/diamondback-build/checked/diamondback.link
+```
+
+**5. Ask it something,** from another terminal, and make an invite code:
+
+```bash
+curl http://127.0.0.1:2583/xrpc/_health
+curl -u "admin:$(cat ~/diamondback/admin-password)" -H 'Content-Type: application/json' \
+  -d '{"useCount":1}' http://127.0.0.1:2583/xrpc/com.atproto.server.createInviteCode
+```
+
+**Nobody can get a new DID yet, and that's on purpose.** A sign-up writes one into the PLC directory, where it stays for good. So the server does it only when you say so, with
+`DIAMONDBACK_PLC_URL=https://plc.directory` and `DIAMONDBACK_PLC_WRITES=true`. For trying things out, use a directory of your own.
+
+### A build with a proof
+
+```bash
+tools/rattle/build-proved COMMIT FOLDER     # 15 to 30 minutes, 8 GB of memory: the program, its SHA-256 and the verdict
+tools/rattle/try-proved FOLDER OUT          # two hours: the tests of the whole server, on that very file
+```
+
+The same commit gives the same bytes each time.
+
+## Settings
+
+All are environment variables that start with `DIAMONDBACK_`. A mistake in one stops the program at its start, and so does a name that it doesn't know.
+
+**Needed**
+
+| | |
+|---|---|
+| `HOSTNAME` | the server's public name, such as `pds.example.com` |
+| `DATA` | the folder for everything that it keeps. Nobody else may be able to look into it |
+| `EGRESS` | the egress proxy, on loopback |
+| `PLC_URL` | the PLC directory |
+| `ROTATION_KEY` | a secp256k1 key as 64 hex digits. It signs PLC operations |
+| `SESSION_SECRET` | at least 32 bytes. With another one all sessions end |
+| `ADMIN_PASSWORD` | for the admin methods |
+
+The last three can come from a file instead: `ROTATION_KEY_FILE` and so on.
+
+**Who may do what**
+
+| | Default | |
+|---|---|---|
+| `PLC_WRITES` | `false` | whether anything may be written to the PLC directory. Without it nobody gets a new `did:plc` |
+| `INVITE_REQUIRED` | `true` | whether a sign-up needs a code |
+| `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
+| `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
+| `RATE_LIMITS` | `true` | whether clients are limited |
+| `LOOKUPS_ACCOUNTS_ONLY` | `false` | whether records and handles from elsewhere are looked up only for people who are signed in. Good for a public server |
+| `ANY_SERVICE` | `false` | whether an `atproto-proxy` header may name any service, and not only those below |
+
+**Other services**
+
+| | |
+|---|---|
+| `APPVIEW` | the AppView, by its DID. It gets the methods that aren't ours |
+| `APPVIEW_IMAGES` | where the AppView has our pictures, with a `%s` each for the style, the DID and the CID |
+| `CRAWLERS` | relays that are asked to read our firehose, with commas between them |
+| `MODERATION`, `REPORTS` | the service that may take things down here, and the one that gets reports |
+| `MAIL_FROM` | the sender of mails. Without it none are sent. The egress proxy is told the mail server |
+| `RECOVERY_KEY` | a `did:key` that stands before ours in new DIDs, for a key that you keep elsewhere |
+
+**Limits, and the rest**
+
+| | Default | |
+|---|---|---|
+| `LISTEN` | `127.0.0.1:2583` | has to be on loopback |
+| `CLIENT_HEADER` | | the header in which the proxy in front names the client, such as `CF-Connecting-IP`. **Set it behind a proxy,** or all visitors together have the limits of one |
+| `BLOB_LIMIT` | 5 MB | the largest upload |
+| `ACCOUNT_BLOBS` | no limit | bytes of blobs for one account |
+| `KEEP_FREE` | 1 GB | uploads are refused when the disk would have less left |
+| `PASS_LIMIT` | 10 MB | the longest body that is passed on |
+| `CONNECTIONS`, `CLIENT_CONNECTIONS` | | how many connections in all, and for one client |
+| `LOOPS` | one per core, 8 at most | event loops |
+| `HANDLE_DOMAINS` | below the host's name | where people get a handle |
+| `DID` | `did:web:` and the host's name | the server's own DID |
+| `DID_DOC_IN_SESSIONS` | `false` | whether session methods also give the DID document |
+| `END_DIDS` | | DIDs that an interrupted sign-up left behind and that are to be ended for good. Read [crates/server/DESIGN.md](crates/server/DESIGN.md) first |
+| `CONTACT_EMAIL`, `PRIVACY_URL`, `TERMS_URL` | | for `describeServer` |
+
+## Putting it on the internet
+
+`deploy/` has a sandbox for a public server: containers without privileges or a writable system, a filter for system calls, a firewall around the egress proxy, a Cloudflare tunnel in
+front, and updates that can be taken back. Read [docs/PUBLIC.md](docs/PUBLIC.md) before you use it, above all what it says can't be undone.
+
+```bash
+deploy/check-all                 # the whole list, on the images that will run. An hour or more
+deploy/quick open                # a public server under a throwaway name that Cloudflare gives away
+deploy/quick state
+deploy/quick apps --let any      # OAuth for any app. `apps --stop all` ends it
+deploy/quick plc --write FILE    # whoever has an invite code gets a did:plc in the real directory, FOR GOOD. FILE is a copy of its secrets. `plc --stop` ends it
+deploy/quick connect FILE        # Bluesky's app works with it, and its posts show there. FILE names the AppView and the relay. `connect --stop` ends it
+deploy/quick update BUILD        # another build under the same name, with the same data
+deploy/quick back                # what taking that back would lose, and how to do it
+deploy/quick end
+```
+
+A throwaway name is gone when its tunnel ends, so also when the machine restarts. Accounts that should last need a name of your own.
+
+## How it's built
+
+**Storage.** One append-only log, in which a repository's commit is also its firehose event. All commits that are waiting get synced together, and nobody gets an answer before their write is on disk.
+A second thread writes each account's data into at most two files of its own. [crates/store/DESIGN.md](crates/store/DESIGN.md) has the format, what happens in a crash, and what is proved about it.
+
+**Serving.** A few event loops with `epoll`, which never wait for a disk. What needs one goes to a worker thread.
+
+**Two kinds of code.** Plain Rattle has no bounds checks at run time: a proof has to show that they aren't needed. Its Rust dialect has the checks, and panics. In the program that we serve,
+only `encoding` goes without them.
+
+| Crates | |
+|---|---|
+| `encoding`, `hash`, `curve`, `password`, `gzip` | encodings, SHA-2, secp256k1 and P-256, scrypt, compression |
+| `cbor`, `json`, `car`, `syntax`, `lexicon` | the data formats, and the grammar and schemas of atproto |
+| `mst`, `repo`, `token`, `oauth` | the search tree, commits, JWTs, and the part of OAuth that needs no server |
+| `store` | the storage engine |
+| `http_wire`, `http` | HTTP/1.1 and WebSockets: the parsing, and the event loops |
+| `server`, `diamondback`, `say` | the XRPC methods, the program and its settings, and the log |
+
+That is about 71,000 lines of Rattle, some of them tests, and 157,000 lines of specifications and proofs in AnTT, Rattle's proof assistant.
+
+```
+crates/        the server. Each crate has src/, and most have specs/ (what is promised) and proofs/
+conformance/   the comparison with the reference PDS, and the egress proxy
+deploy/        the sandbox for a public server
+docs/          see below
+tools/         building, proving, and the tests that need a whole server
+vectors/       test files that other implementations made
+```
+
+## Tests
+
+| | |
+|---|---|
+| `tools/rig/check-all.sh` | every crate's own tests |
+| `conformance/run.sh diff SERVER` | the same requests to the reference and to us, and every difference |
+| `tools/surface/life.py` | one account's whole life, with the server killed between the scenes |
+| `tools/oauth/library.py`, `browser.py` | sign-ins with the reference's own client library, and in a real browser |
+| `tools/rig/crash.py` | kills at random moments under load, and whether anything that was confirmed is lost |
+| `tools/net/attack/` | hostile clients: slow ones, half-sent requests, floods, random bytes |
+| `tools/rattle/prove.py CRATE` | the proofs of a crate |
+
+A test is only as good as what it notices. So we planted hundreds of faults in the code on purpose, to see whether a test fails. The documents name those that nothing noticed.
+
+## Where to read on
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the decisions, the crates and what each one promises
+- [docs/STATUS.md](docs/STATUS.md): what is written, tested and proved, crate by crate, with nothing rounded up
+- [docs/MEMORY-SAFETY.md](docs/MEMORY-SAFETY.md): the proof about memory, and what it rests on
+- [docs/SURFACE.md](docs/SURFACE.md): each endpoint, and where we differ from others
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the measurements
+- [docs/PUBLIC.md](docs/PUBLIC.md): running it where strangers can reach it
+- [docs/INTERFACES.md](docs/INTERFACES.md) and [docs/WORKING.md](docs/WORKING.md): for whoever works on it
+- [crates/server/OAUTH.md](crates/server/OAUTH.md) and the `DESIGN.md` of `server`, `store` and `http`: why each part is as it is
+
+diamondback is a sibling of [cocoon](https://github.com/haileyok/cocoon), a PDS in Go. Its performance lessons and its comparison with the reference come from there. The code here was written
+by Claude agents.
+
+## License
+
+[MIT](LICENSE), but for what comes from other projects: [THIRD-PARTY.md](THIRD-PARTY.md) says what that is and under which license. The largest part of it is in `crates/gzip`, which has code of Rattle's under Apache-2.0.

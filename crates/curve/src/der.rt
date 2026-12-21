@@ -1,0 +1,111 @@
+//! ECDSA signatures in DER, exactly as leniently as noble's curves 1.8.0 reads them (`DER.toSig` in its weierstrass.js).
+//! Only service tokens may come that way, since the reference takes them there.
+
+/// What was wrong with some bytes as DER.
+pub(crate) enum DerError {
+    /// They aren't DER. The reference then reads them as r and s side by side.
+    Syntax,
+    /// They are DER, and hold a number that no signature has. The reference stops there, even if they are 64 bytes.
+    Range,
+}
+
+/// A tag, a length and as many bytes, and whatever follows them.
+fn field(tag: u8, bytes: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some found ↦ specs.der.field tag bytes.now ≡ Some (found.0.now, found.1.now)
+          | None ↦ specs.der.field tag bytes.now ≡ None
+        ]
+    }
+{
+    let &[first, size, ..] = bytes else { return None };
+    if first != tag {
+        return None;
+    }
+    let rest = &bytes[2..];
+    let (size, rest) = if size < 0x80 {
+        (size as usize, rest)
+    } else {
+        // The long form: how many bytes the length has, from 1 to 4, and the length, which has to need them all.
+        let digits = (size & 0x7f) as usize;
+        if digits == 0 || digits > 4 || rest.len() < digits {
+            return None;
+        }
+        let (length, rest) = rest.split_at(digits);
+        if length[0] == 0 {
+            return None;
+        }
+        let mut size = 0u64;
+        for &byte in length {
+            size = size << 8 | byte as u64;
+        }
+        // noble shifts in 32 signed bits, so a length from 2 ^ 31 up is negative, which it calls not minimal.
+        if size < 0x80 || size >= 1 << 31 {
+            return None;
+        }
+        (size as usize, rest)
+    };
+    if rest.len() < size {
+        return None;
+    }
+    Some(rest.split_at(size))
+}
+
+/// An integer that isn't negative and has no needless zero in front. An empty one passes, as 0.
+fn is_integer(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.der.is_integer bytes.now }
+{
+    match bytes {
+        [] => true,
+        [0] => false,
+        [0, second, ..] => *second >= 0x80,
+        [first, ..] => *first < 0x80,
+    }
+}
+
+/// The last 32 bytes, if whatever comes before them is 0.
+fn number(bytes: &[u8]) -> Option<[u8; 32]>
+    ensures {
+        elim result [
+          | Some digits ↦ specs.of_big_endian digits ≡ specs.of_big_endian bytes.now
+          | None ↦ 2 ^ 256 ≤ specs.of_big_endian bytes.now
+        ]
+    }
+{
+    let mut digits = [0u8; 32];
+    if bytes.len() <= 32 {
+        digits[32 - bytes.len()..].copy_from_slice(bytes);
+        return Some(digits);
+    }
+    let (front, last) = bytes.split_at(bytes.len() - 32);
+    for &byte in front {
+        if byte != 0 {
+            return None;
+        }
+    }
+    digits.copy_from_slice(last);
+    Some(digits)
+}
+
+/// r and s.
+pub(crate) fn parse(bytes: &[u8]) -> Result<([u8; 32], [u8; 32]), DerError>
+    ensures {
+        elim result [
+          | Ok numbers ↦ specs.der.signature bytes.now ≡ Some (specs.of_big_endian numbers.0, specs.of_big_endian numbers.1)
+          | Err types.Syntax ↦ specs.der.signature bytes.now ≡ None
+          | Err types.Range ↦ (pair : ℕ × ℕ) × (specs.der.signature bytes.now ≡ Some pair)
+              × ((2 ^ 256 ≤ pair.0) ⊎ (2 ^ 256 ≤ pair.1))
+        ]
+    }
+{
+    let Some((sequence, [])) = field(0x30, bytes) else { return Err(DerError::Syntax) };
+    let Some((r, rest)) = field(0x02, sequence) else { return Err(DerError::Syntax) };
+    let Some((s, [])) = field(0x02, rest) else { return Err(DerError::Syntax) };
+    if !is_integer(r) || !is_integer(s) {
+        return Err(DerError::Syntax);
+    }
+    match (number(r), number(s)) {
+        (Some(r), Some(s)) => Ok((r, s)),
+        _ => Err(DerError::Range),
+    }
+}

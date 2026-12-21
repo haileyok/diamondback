@@ -1,0 +1,150 @@
+//! What is around a deflate stream: the header and trailer of gzip (RFC 1952) and of zlib (RFC 1950).
+
+use bytes::{load16, load32};
+use crate::Problem::{self, Cut, Damaged};
+use crate::crc32;
+
+/// A gzip member's header with no time and no name, from Unix, as node writes it.
+pub(crate) const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+
+/// The input has to go on to `end`.
+fn need(bytes: &[u8], end: usize) -> Result<(), Problem>
+    ensures { elim result [ Ok _ ↦ end ≤ length bytes.now | Err _ ↦ length bytes.now < end ] }
+{
+    if end <= bytes.len() { Ok(()) } else { Err(Cut(0)) }
+}
+
+/// Where the text that starts at `at` ends, which is after its zero.
+fn text_end(bytes: &[u8], mut at: usize) -> Result<usize, Problem>
+    requires { at ≤ length bytes.now }
+    ensures {
+        elim result [
+          | Ok end ↦ (at < end) × specs.Takes specs.text bytes.now at end
+          | Err _ ↦ specs.Refuses specs.text bytes.now at
+        ]
+    }
+{
+    'text: while at < bytes.len() {
+        at += 1;
+        if bytes[at - 1] == 0 {
+            return Ok(at);
+        }
+    }
+    Err(Cut(0))
+}
+
+/// How long the header of the gzip member at the start is.
+pub(crate) fn gzip_header(bytes: &[u8]) -> Result<usize, Problem>
+    ensures {
+        elim result [
+          | Ok end ↦ specs.Takes specs.gzip_header bytes.now 0 end
+          | Err _ ↦ specs.Refuses specs.gzip_header bytes.now 0
+        ]
+    }
+{
+    need(bytes, 2)?;
+    if bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return Err(Damaged("incorrect header check"));
+    }
+    need(bytes, 4)?;
+    let flags = bytes[3];
+    if bytes[2] != 8 {
+        return Err(Damaged("unknown compression method"));
+    }
+    if flags >= 32 {
+        return Err(Damaged("unknown header flags set"));
+    }
+    need(bytes, 10)?;
+    let mut at = 10;
+    if flags / 4 % 2 == 1 {
+        need(bytes, at + 2)?;
+        assert!(at <= bytes.len() && 2 <= bytes.len() - at);
+        at += 2 + load16(bytes, at) as usize;
+        need(bytes, at)?;
+    }
+    // The file's name, and a comment.
+    if flags / 8 % 2 == 1 {
+        at = text_end(bytes, at)?;
+    }
+    if flags / 16 % 2 == 1 {
+        at = text_end(bytes, at)?;
+    }
+    if flags / 2 % 2 == 1 {
+        need(bytes, at + 2)?;
+        let crc = !crc32::update(crc32::START, &bytes[..at]);
+        assert!(at <= bytes.len() && 2 <= bytes.len() - at);
+        if load16(bytes, at) as u32 != crc % 65536 {
+            return Err(Damaged("header crc mismatch"));
+        }
+        at += 2;
+    }
+    Ok(at)
+}
+
+/// Checks the trailer of a gzip member with this content, which is 8 bytes at `at`.
+pub(crate) fn gzip_trailer(bytes: &[u8], at: usize, content: &[u8]) -> Result<(), Problem>
+    requires { at ≤ length bytes.now }
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.Takes (specs.gzip_trailer content.now) bytes.now at (at + 8)
+          | Err _ ↦ specs.Refuses (specs.gzip_trailer content.now) bytes.now at
+        ]
+    }
+{
+    need(bytes, at + 4)?;
+    assert!(at <= bytes.len() && 4 <= bytes.len() - at);
+    if load32(bytes, at) != !crc32::update(crc32::START, content) {
+        return Err(Damaged("incorrect data check"));
+    }
+    need(bytes, at + 8)?;
+    assert!(8 <= bytes.len() - at);
+    if load32(bytes, at + 4) as usize != content.len() % 0x1_0000_0000 {
+        return Err(Damaged("incorrect length check"));
+    }
+    Ok(())
+}
+
+/// Checks the two bytes of a zlib header.
+pub(crate) fn zlib_header(bytes: &[u8]) -> Result<(), Problem>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.Takes specs.zlib_header bytes.now 0 2
+          | Err _ ↦ specs.Refuses specs.zlib_header bytes.now 0
+        ]
+    }
+{
+    need(bytes, 2)?;
+    let (cmf, flg) = (bytes[0], bytes[1]);
+    if (cmf as u32 * 256 + flg as u32) % 31 != 0 {
+        return Err(Damaged("incorrect header check"));
+    }
+    if cmf % 16 != 8 {
+        return Err(Damaged("unknown compression method"));
+    }
+    if cmf / 16 > 7 {
+        return Err(Damaged("invalid window size"));
+    }
+    if flg / 32 % 2 == 1 {
+        need(bytes, 6)?;
+        return Err(Damaged("Missing dictionary"));
+    }
+    Ok(())
+}
+
+/// Checks the trailer of a zlib stream with this content, which is 4 bytes at `at`.
+pub(crate) fn zlib_trailer(bytes: &[u8], at: usize, content: &[u8]) -> Result<(), Problem>
+    requires { at ≤ length bytes.now }
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.Takes (specs.zlib_trailer content.now) bytes.now at (at + 4)
+          | Err _ ↦ specs.Refuses (specs.zlib_trailer content.now) bytes.now at
+        ]
+    }
+{
+    need(bytes, at + 4)?;
+    assert!(at <= bytes.len() && 4 <= bytes.len() - at);
+    if load32(bytes, at).swap_bytes() != checksum::adler32(content) {
+        return Err(Damaged("incorrect data check"));
+    }
+    Ok(())
+}

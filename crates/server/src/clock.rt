@@ -1,0 +1,176 @@
+//! Time and chance.
+
+use std::os::linux;
+use std::time::{SystemTime, UNIX_EPOCH};
+use syntax::Datetime;
+
+pub const SECOND: u64 = 1000;
+pub const MINUTE: u64 = 60 * SECOND;
+pub const HOUR: u64 = 60 * MINUTE;
+pub const DAY: u64 = 24 * HOUR;
+
+/// Milliseconds since 1970.
+pub fn now_ms() -> u64 {
+    now_micros() / 1000
+}
+
+pub fn now_micros() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_micros() as u64,
+        Err(_) => 0,
+    }
+}
+
+/// The year, month and day that is so many days after 1970-01-01.
+fn civil(days: u64) -> (u64, u64, u64) {
+    // Years that start in March, so that a leap day is the last of its year. 719,468 days before 1970 one began.
+    let day = days + 719_468;
+    let era = day / 146_097;
+    let of_era = day % 146_097;
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let first = era * 400 + year;
+    (if month <= 2 { first + 1 } else { first }, month, of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+/// For somebody who reads a mail: `2026-12-19 01:40 UTC`
+pub fn plain(ms: u64) -> String {
+    format!("{} UTC", iso(ms)[..16].replace('T', " "))
+}
+
+/// As JavaScript's `toISOString`, `2026-12-18T01:02:03.004Z`.
+pub fn iso(ms: u64) -> String {
+    let (year, month, day) = civil(ms / DAY);
+    let of_day = ms % DAY;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year,
+        month,
+        day,
+        of_day / HOUR,
+        of_day / MINUTE % 60,
+        of_day / SECOND % 60,
+        of_day % SECOND
+    )
+}
+
+/// The other way round, for a text that `is_datetime` takes. What was before 1970 is 0, and what is smaller than a millisecond is
+/// left out.
+pub fn read_iso(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let number = |from: usize, to: usize| -> u64 {
+        let mut value = 0;
+        for byte in &bytes[from..to] {
+            value = value * 10 + (byte - b'0') as u64;
+        }
+        value
+    };
+    let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
+    let (year, shifted) = if month > 2 { (year, month - 3) } else { (year.saturating_sub(1), month + 9) };
+    // Days since 0000-03-01. A day that isn't in its month is one of the next.
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * shifted + 2) / 5 + day - 1;
+    let mut ms = days * DAY + number(11, 13) * HOUR + number(14, 16) * MINUTE + number(17, 19) * SECOND;
+    let mut at = 19;
+    if bytes[at] == b'.' {
+        at += 1;
+        let mut unit = 100;
+        while bytes[at].is_ascii_digit() {
+            ms += unit * (bytes[at] - b'0') as u64;
+            unit /= 10;
+            at += 1;
+        }
+    }
+    let mut before = 719_468 * DAY;
+    if bytes[at] != b'Z' {
+        let offset = number(at + 1, at + 3) * HOUR + number(at + 4, at + 6) * MINUTE;
+        if bytes[at] == b'+' {
+            before += offset;
+        } else {
+            ms += offset;
+        }
+    }
+    ms.saturating_sub(before)
+}
+
+/// How many years somebody has lived who was born then, by the calendar in UTC. As `read_iso` says 0 for all who were born before 1970,
+/// they are as old as whoever was born that year.
+pub fn years(born: u64, now: u64) -> u64 {
+    let (first, month, day) = civil(born / DAY);
+    let (year, this_month, today) = civil(now / DAY);
+    let had_birthday = this_month > month || this_month == month && today >= day;
+    year.saturating_sub(if had_birthday { first } else { first + 1 })
+}
+
+pub fn datetime(ms: u64) -> Datetime {
+    match Datetime::parse(&iso(ms)) {
+        Some(it) => it,
+        None => unreachable!(),
+    }
+}
+
+/// From the kernel. Without randomness no key and no session would be safe, so it ends the program if there is none.
+pub fn random(count: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; count];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let got = linux::getrandom(&mut bytes[filled..], 0);
+        if got <= 0 {
+            panic!("the kernel gives no random bytes");
+        }
+        filled += got as usize;
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_year_is_over_on_the_birthday() {
+        for (born, now, age) in [
+            ("2006-05-04T23:59:59Z", "2024-05-03T23:59:59Z", 17),
+            ("2006-05-04T23:59:59Z", "2024-05-04T00:00:00Z", 18),
+            ("2006-05-31T00:00:00Z", "2024-06-01T00:00:00Z", 18),
+            ("2006-12-31T00:00:00Z", "2024-01-01T00:00:00Z", 17),
+            ("2004-02-29T00:00:00Z", "2022-02-28T00:00:00Z", 17),
+            ("2004-02-29T00:00:00Z", "2022-03-01T00:00:00Z", 18),
+            // In UTC this is the 3rd.
+            ("2006-05-04T01:00:00+02:00", "2024-05-03T00:00:00Z", 18),
+            ("2024-05-04T00:00:00Z", "2024-05-04T00:00:00Z", 0),
+            ("2025-05-04T00:00:00Z", "2024-05-04T00:00:00Z", 0),
+            ("1920-05-04T00:00:00Z", "2024-05-04T00:00:00Z", 54),
+        ] {
+            assert_eq!(years(read_iso(born), read_iso(now)), age, "{} {}", born, now);
+        }
+    }
+
+    #[test]
+    fn times_are_read_as_they_are_written() {
+        // Every five days or so up to the year 9999
+        let last = 253_402_300_799_999;
+        for i in 0..540_000u64 {
+            let ms = i * 469_259_871;
+            assert!(ms <= last);
+            assert_eq!(read_iso(&iso(ms)), ms);
+        }
+        assert_eq!(iso(last), "9999-12-31T23:59:59.999Z");
+        assert_eq!(read_iso(&iso(last)), last);
+        for (text, ms) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:01.5Z", 1500),
+            ("1970-01-01T00:00:00.123456789Z", 123),
+            ("1970-01-01T01:00:00.007+01:00", 7),
+            ("1970-01-01T00:59:59+01:00", 0),
+            ("1969-12-31T23:30:00-01:45", 75 * MINUTE),
+            ("0000-01-01T00:00:00Z", 0),
+            ("2000-02-29T12:00:00Z", 951_825_600_000),
+            ("2030-01-01T00:00:00.000Z", 1_893_456_000_000),
+        ] {
+            assert!(syntax::is_datetime(text.as_bytes()));
+            assert_eq!(read_iso(text), ms, "{}", text);
+        }
+    }
+}

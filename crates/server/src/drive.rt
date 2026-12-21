@@ -1,0 +1,980 @@
+//! Runs jobs on the event loop, and off it where something has to wait. `DESIGN.md`, "The driver", has the picture.
+//!
+//! A `Run` is a request that is under way. It is a value that one thread has at a time: an event loop, a thread of a lane, or
+//! a callback of the store or of the HTTP client. Whoever has it takes it as far as it goes, and then answers or hands it on.
+//! So it needs no lock, and it goes on when its client has left: what was begun is finished, and everything that it holds is
+//! let go when it is dropped.
+
+use crate::after::{self, Theirs};
+use crate::answer::{self, Asker};
+use crate::auth;
+use crate::clock;
+use crate::crawlers::{self, Crawlers};
+use crate::crowds::Joined;
+use crate::fault::Fault;
+use crate::hose::{self, Hose};
+use crate::import;
+use crate::input;
+use crate::job::{Asked, Job, Sent, Step};
+use crate::lanes::{self, Lane};
+use crate::later::Later;
+use crate::mail;
+use crate::moving;
+use crate::oauth::{self, grants};
+use crate::orphans;
+use crate::pace;
+use crate::packing::Packer;
+use crate::proxy::{self, Passage};
+use crate::refusals::Why;
+use crate::route::{Body as Takes, Route, Verb, route_for};
+use crate::shares::{Outgoing, Passing};
+use crate::staged;
+use crate::turn::{Failure, Fetched, Hashed, Hashing, Question, Server};
+use crate::warnings;
+use http::{Admit, Body, Client, ClientError, ClientLimits, ClientOptions, ClientRequest};
+use http::{Handler, Head, Headers, Method, Reply, Request, RequestBody, Response};
+use say::say;
+use std::io;
+use std::net::IpAddr;
+use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use store::{Reads, Ticket};
+
+/// How many mails may be under way, for everybody and for one client. They aren't among the other questions to servers, which strangers can make last long: nobody must be
+/// kept from a new password by that. An account has few at once, as each purpose has a hold and a pause (mail.rt).
+const MAILS: usize = 64;
+const MAILS_EACH: usize = 8;
+
+/// A run gives its place back when it ends. This is far longer than any takes, and for one that was lost.
+const LONGEST: Duration = Duration::from_secs(600);
+/// Whoever has waited so long for a thread that hashes has given up.
+const TOO_LATE: Duration = Duration::from_secs(10);
+
+/// The egress proxy keeps a question's time. This much more is for when it doesn't.
+const SLACK_MS: u64 = 2000;
+
+/// The longest body for another server that is read before that server is asked.
+const SHORT: u64 = 64 * 1024;
+
+/// How often somebody looks whether refusals are to be logged.
+const LOOK: Duration = Duration::from_secs(10);
+
+/// The handler that `http::serve` gets.
+pub struct Pds(Arc<Shared>);
+
+struct Shared {
+    server: Arc<Server>,
+    client: Client,
+    /// Places among the requests to other servers
+    questions: Outgoing,
+    /// It has no threads, only places.
+    mails: Lane,
+    hose: Hose,
+    later: Later,
+    sweeper: Sweeper,
+    runs: Runs,
+    packer: Arc<Packer>,
+    is_closing: AtomicBool,
+}
+
+impl Pds {
+    pub fn new(server: Arc<Server>) -> Pds {
+        let client = Client::new(server.config.egress, &ClientOptions::new());
+        // Before the relays, so that whoever is connected hears of an event first.
+        let hose = Hose::start(server.clone());
+        ask_relays(&server, &client);
+        Pds(Arc::new(Shared {
+            sweeper: Sweeper::start(server.clone(), client.clone()),
+            client,
+            questions: Outgoing::questions(),
+            mails: Lane::start("mail", 0, MAILS, MAILS_EACH, 0),
+            hose,
+            later: Later::start(),
+            runs: Runs::new(),
+            packer: Arc::new(Packer::new()),
+            is_closing: AtomicBool::new(false),
+            server,
+        }))
+    }
+
+    /// For after `http::serve` has returned. Waits up to `most` for the requests that go on without their clients, and closes
+    /// the store. When it returns `Ok`, all that anybody was told is on disk.
+    pub fn close(&self, most: Duration) -> io::Result<()> {
+        self.0.sweeper.stop();
+        let left = self.0.runs.wait(most);
+        self.0.server.refusals.log(true);
+        if left > 0 {
+            say!("{} requests were given up", left);
+        }
+        // What such a request still wants to write is refused from here on, and that is no reason to end the process.
+        self.0.is_closing.store(true, Ordering::SeqCst);
+        self.0.server.store.close()
+    }
+
+    /// Who asks, or the answer if the proxy in front doesn't say. To take the proxy's own address then would make all visitors one,
+    /// and each of them could use up what is meant for all.
+    fn client_of(&self, head: &Head) -> Result<IpAddr, Response> {
+        head.client.ok_or_else(|| {
+            self.0.server.refusals.add(Why::Client);
+            let fault = Fault::invalid("The proxy in front of this server doesn't say who the client is");
+            Asker::of(head).finish(fault.response())
+        })
+    }
+}
+
+impl Pds {
+    /// An app's proof is good for two or three minutes, and what it sends may take longer to come. So the proof is checked before that, as the reference does. `Some`: the app
+    /// doesn't get in, and hears it now, or whoever uses it would wait twice. A body that isn't waited for has its job begin at once, and that looks at the proof itself.
+    fn greet(&self, route: &Route, head: &Head, admit: &Admit) -> Option<Admit> {
+        let server = &self.0.server;
+        let Admit::Body { max } = *admit else { return None };
+        let is_to_come = is_endless(head) || head.content_length().is_some_and(|length| length > 0);
+        let (true, Some(token), Some(client)) = (is_to_come, auth::app_token(server, route, head), head.client) else { return None };
+        // The job says so, before it looks at any proof.
+        if server.limits.is_client_full(client, route, head) {
+            return None;
+        }
+        let found = oauth::greet(server, head, token);
+        if found.is_ok() && head.note.get().is_none() {
+            return None;
+        }
+        // A proof was looked at, or none is wanted any more. It counts now, or whoever never sends the body could have as many looked at as it likes.
+        server.limits.count_client(client, route, head);
+        let mut response = found.err()?.response();
+        answer::set_private(&mut response);
+        oauth::add_nonce(&mut response, &oauth::next_nonce(server));
+        // An app may look for this only when it has sent all, and what it needs for its next try is in it.
+        Some(Admit::Refuse { max, response: Asker::of(head).finish(response) })
+    }
+}
+
+impl Handler for Pds {
+    fn admit(&self, head: &Head) -> Admit {
+        // Whoever looks from this machine whether we are alive doesn't come through the proxy.
+        if answer::path_of(head) != answer::HEALTH
+            && let Err(response) = self.client_of(head)
+        {
+            return Admit::Answer(response);
+        }
+        let response = match answer::aside(&self.0.server, head, Reads::Cached) {
+            Ok(Some(response)) => response,
+            // `handle` asks once more, on a thread that may wait.
+            Err(_) => return admit_body(head, 0),
+            Ok(None) => match route_of(&self.0.server, head) {
+                // These are large, so nobody's is read who couldn't have a session. `Job::run` says what is wrong.
+                Ok(Route { body: Takes::Car { .. }, .. }) if !auth::may_have_session(&self.0.server, head) || is_endless(head) && input::is_plain(head) => return Admit::Stream,
+                Ok(route) => {
+                    let admit = if is_unread(route) { admit_unread(head) } else { admit_body(head, input::most_sent(&self.0.server, route, head)) };
+                    return self.greet(route, head, &admit).unwrap_or(admit);
+                }
+                Err(response) => response,
+            },
+        };
+        Admit::Answer(Asker::of(head).finish(response))
+    }
+
+    fn handle(&self, request: Request, reply: Reply) {
+        let Request { head, body } = request;
+        let client = match self.client_of(&head) {
+            Ok(client) => client,
+            Err(response) => return reply.answer(response),
+        };
+        let Ok(route) = route_of(&self.0.server, &head) else { return answer_aside(&self.0, head, client, reply) };
+        if head.upgrades && is_firehose(&head) {
+            return match self.0.hose.connect(client, &head.query) {
+                Some(consumer) => reply.upgrade(Box::new(consumer)),
+                None => {
+                    self.0.server.refusals.add(Why::Consumers);
+                    reply.answer(Asker::of(&head).finish(Fault::busy().response()))
+                }
+            };
+        }
+        let sent = match body {
+            RequestBody::Bytes(bytes) => Sent::Whole(bytes),
+            RequestBody::Stream(incoming) if is_unread(route) => Sent::Coming(incoming),
+            RequestBody::Stream(incoming) if is_kept(route, &head) => Sent::Coming(incoming),
+            // `admit_body` asked for this so that it can be left unread.
+            RequestBody::Stream(_) => Sent::TooLong,
+        };
+        let run = Run {
+            asker: Asker::of_method(&head, route, &self.0.packer),
+            due: if route.floor_ms == 0 { None } else { Some(Instant::now() + Duration::from_millis(route.floor_ms)) },
+            client,
+            job: Job::new(Asked { route, head, body: sent, client }),
+            reply,
+            room: None,
+            mail: None,
+            import: None,
+            token: self.0.runs.begin(),
+            shared: self.0.clone(),
+        };
+        run.go(Place::Loop);
+    }
+
+    /// A chunked body has turned out to be too long. `admit_body` sees to it that others don't come here.
+    fn too_large(&self, head: &Head) -> Response {
+        let asker = Asker::of(head);
+        let client = match self.client_of(head) {
+            Ok(client) => client,
+            Err(response) => return response,
+        };
+        if let Ok(route) = route_of(&self.0.server, head) {
+            let copy = Head {
+                method: head.method,
+                target: head.target.clone(),
+                path: head.path.clone(),
+                query: head.query.clone(),
+                headers: head.headers.clone(),
+                peer: head.peer,
+                client: head.client,
+                upgrades: head.upgrades,
+                // `admit` may have used up a proof for it.
+                note: head.note.clone(),
+            };
+            let mut job = Job::new(Asked { route, head: copy, body: Sent::TooLong, client });
+            // It ends before the handler, unless a token takes more than memory to check. The answer has to come now, so then
+            // the client hears of the length and not of the token. For the same reason this one doesn't wait for the disk: it
+            // says that nothing was done.
+            if let Step::Answer(response) = job.run(&self.0.server, Reads::Cached) {
+                return asker.finish(response);
+            }
+        }
+        asker.finish(Fault::new(413, "PayloadTooLargeError", "request entity too large").response())
+    }
+}
+
+/// The route, or the answer when there is none to run.
+fn route_of(server: &Server, head: &Head) -> Result<&'static Route, Response> {
+    let path = answer::path_of(head);
+    if let Some(route) = oauth::route_for(server, path, head.method) {
+        return route;
+    }
+    let Some(name) = answer::method_of(path) else { return Err(Fault::invalid("invalid xrpc path").response()) };
+    let is_read = head.method == Method::Get || head.method == Method::Head;
+    if !is_read && head.method != Method::Post {
+        return Err(Fault::invalid("XRPC requests only supports GET and POST").response());
+    }
+    let route = route_for(name);
+    match route.verb {
+        Verb::Get if !is_read => Err(answer::wrong_verb(head, "GET")),
+        Verb::Post if is_read => Err(answer::wrong_verb(head, "POST")),
+        _ => Ok(route),
+    }
+}
+
+fn is_firehose(head: &Head) -> bool {
+    match answer::method_of(answer::path_of(head)) {
+        Some(name) => name.eq_ignore_ascii_case(hose::NSID),
+        None => false,
+    }
+}
+
+/// A body that says that it is too long isn't read, but its request is still run: a bad token or parameter comes first.
+fn admit_body(head: &Head, most: usize) -> Admit {
+    match head.content_length() {
+        Some(length) if length > most as u64 => Admit::Stream,
+        _ => Admit::Body { max: most },
+    }
+}
+
+/// Whether its head doesn't say how long the body is.
+fn is_endless(head: &Head) -> bool {
+    head.content_length().is_none() && head.headers.bytes("transfer-encoding").is_some()
+}
+
+/// A repository that is too long for memory goes into a file, once it is clear that it may come.
+fn is_kept(route: &Route, head: &Head) -> bool {
+    matches!(route.body, Takes::Car { .. }) && head.content_length().is_none_or(|length| length <= import::MOST_FILE)
+}
+
+fn is_unread(route: &Route) -> bool {
+    matches!(route.body, Takes::Unread)
+}
+
+/// A body for somebody else goes on as it comes, but a short one is there before anybody has to wait for it.
+fn admit_unread(head: &Head) -> Admit {
+    match head.content_length() {
+        Some(length) if length <= SHORT => Admit::Body { max: SHORT as usize },
+        None if head.headers.bytes("transfer-encoding").is_none() => Admit::Body { max: 0 },
+        _ => Admit::Stream,
+    }
+}
+
+/// The answer to a request that isn't for a method, from rows that weren't in memory.
+fn answer_aside(shared: &Arc<Shared>, head: Head, client: IpAddr, reply: Reply) {
+    let asker = Asker::of(&head);
+    let disk = &shared.server.disk;
+    let Some(room) = disk.place(client, None) else {
+        shared.server.refusals.add(Why::Disk);
+        return reply.answer(asker.finish(Fault::busy().response()));
+    };
+    let server = shared.server.clone();
+    let token = shared.runs.begin();
+    let work = move |is_on: bool| {
+        if !is_on {
+            server.refusals.add(Why::Disk);
+            return reply.answer(asker.finish(Fault::busy().response()));
+        }
+        let response = match answer::aside(&server, &head, Reads::Wait) {
+            Ok(Some(response)) => response,
+            _ => Fault::internal("a request was neither a method's nor anybody else's").response(),
+        };
+        reply.answer(asker.finish(response));
+        drop(token);
+    };
+    disk.run(room, Box::new(work));
+}
+
+// ---- A request that is under way
+
+struct Run {
+    shared: Arc<Shared>,
+    job: Job,
+    asker: Asker,
+    reply: Reply,
+    /// Whose places it takes.
+    client: IpAddr,
+    /// When its answer may go out at the soonest.
+    due: Option<Instant>,
+    /// Its place among the requests to other servers or among the mails, while `Job::keeps_its_place` says so.
+    room: Option<Passing>,
+    mail: Option<lanes::Place>,
+    /// Its place in the lane for imports, from the first of its parts to its end.
+    import: Option<lanes::Place>,
+    token: Token,
+}
+
+/// On what kind of thread a run is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// It serves everybody, so it waits for nothing.
+    Loop,
+    Disk,
+    Import,
+    Arrival,
+    Count,
+    Scrypt,
+}
+
+/// What a job waits for that takes a thread.
+enum Work {
+    Read,
+    Import,
+    Receive,
+    Count,
+    Keep,
+    Hash(Hashing),
+}
+
+impl Work {
+    fn place(&self) -> Place {
+        match self {
+            Work::Read | Work::Keep => Place::Disk,
+            Work::Import => Place::Import,
+            Work::Receive => Place::Arrival,
+            Work::Count => Place::Count,
+            Work::Hash(_) => Place::Scrypt,
+        }
+    }
+}
+
+impl Place {
+    fn reads(self) -> Reads {
+        if self == Place::Loop { Reads::Cached } else { Reads::Wait }
+    }
+}
+
+impl Run {
+    /// Whose work this is, if somebody is signed in.
+    fn account(&self) -> Option<String> {
+        self.job.holder().map(|did: &str| did.to_string())
+    }
+
+    fn go(mut self, place: Place) {
+        let step = self.job.run(&self.shared.server, place.reads());
+        self.go_on(place, step);
+    }
+
+    fn go_on(self, place: Place, first: Step) {
+        let mut run = self;
+        let mut step = first;
+        loop {
+            let work = match step {
+                Step::Answer(response) => return run.answer(response),
+                Step::Commit(ticket, response) => return run.answer_after(ticket, response),
+                // The handler has said that a mail is on its way, so it has to hear that none is.
+                Step::Fetch(question) if question.url == mail::OUT && !run.has_room(true) => {
+                    run.job.fetched(question, Err(Failure::NoRoom));
+                    step = run.job.run(&run.shared.server, place.reads());
+                    continue;
+                }
+                Step::Fetch(question) => match run.ask(question) {
+                    Some(refused) => {
+                        run = refused;
+                        step = run.job.refuse(&run.shared.server);
+                        continue;
+                    }
+                    None => return,
+                },
+                Step::Join(name) => match run.join(&name) {
+                    Some((refused, Joined::Full)) => {
+                        run = refused;
+                        run.shared.server.refusals.add(Why::Fetches);
+                        step = run.job.refuse(&run.shared.server);
+                        continue;
+                    }
+                    Some((back, _)) => {
+                        run = back;
+                        step = run.job.run(&run.shared.server, place.reads());
+                        continue;
+                    }
+                    None => return,
+                },
+                Step::Pass(passage) => match run.pass(passage) {
+                    Some(refused) => {
+                        run = refused;
+                        step = run.job.refuse(&run.shared.server);
+                        continue;
+                    }
+                    None => return,
+                },
+                Step::Publish(ticket, question) => match run.publish(ticket, question) {
+                    Some(refused) => {
+                        run = refused;
+                        step = run.job.refuse(&run.shared.server);
+                        continue;
+                    }
+                    None => return,
+                },
+                Step::Again => {
+                    // Others may have waited for long.
+                    let (lane, client, account) = (run.shared.server.imports.clone(), run.client, run.account());
+                    return lane.go_on(client, account.as_deref(), Box::new(move || run.go(place)));
+                }
+                Step::Later(pause) => return run.wait(pause),
+                Step::Exit => {
+                    if run.shared.is_closing.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    end("the store is closed")
+                }
+                Step::Cold if matches!(run.job.asked().route.body, Takes::Car { .. }) => Work::Import,
+                Step::Cold if moving::COUNTS.contains(&run.job.asked().route.nsid) => Work::Count,
+                Step::Cold => Work::Read,
+                Step::Keep => Work::Keep,
+                Step::Receive => Work::Receive,
+                Step::Hash(question) => Work::Hash(question),
+            };
+            // A thread that is right for it goes on. If each part of a job took a place of its own, one that still has its
+            // first could be refused the second.
+            if place == work.place() {
+                step = run.work(work);
+                continue;
+            }
+            let server = run.shared.server.clone();
+            let (client, account) = (run.client, run.account());
+            if work.place() == Place::Import && run.job.has_place() {
+                // Nobody is refused who has sent so much, and there are few of them.
+                return server.imports.go_on(client, account.as_deref(), Box::new(move || run.go(Place::Import)));
+            }
+            if work.place() == Place::Arrival {
+                // While it comes in, which can take long, others may have the place among the imports.
+                run.import = None;
+                return server.receivers.go_on(client, account.as_deref(), Box::new(move || {
+                    let step = run.work(work);
+                    run.go_on(Place::Arrival, step);
+                }));
+            }
+            let (lane, why) = match work.place() {
+                Place::Scrypt => (&server.scrypt, Why::Passwords),
+                Place::Import => (&server.imports, Why::Imports),
+                Place::Count => (&server.counts, Why::Counts),
+                Place::Loop | Place::Disk | Place::Arrival => (&server.disk, Why::Disk),
+            };
+            let room = match work {
+                Work::Hash(_) => room_to_hash(&server, client, run.job.trusted()),
+                _ => lane.place(client, account.as_deref()),
+            };
+            match room {
+                Some(room) => {
+                    if work.place() == Place::Import {
+                        run.import = Some(room);
+                        return lane.go_on(client, account.as_deref(), Box::new(move || run.go(Place::Import)));
+                    }
+                    let since = Instant::now();
+                    let there = move |is_on: bool| {
+                        // Nobody waits so long for an answer to their password, and those who came later still do.
+                        if !is_on || matches!(work, Work::Hash(_)) && since.elapsed() > TOO_LATE {
+                            let server = run.shared.server.clone();
+                            server.refusals.add(why);
+                            let step = run.job.refuse(&server);
+                            return run.go_on(Place::Loop, step);
+                        }
+                        let place = work.place();
+                        let step = run.work(work);
+                        run.go_on(place, step);
+                    };
+                    return lane.run(room, Box::new(there));
+                }
+                None => {
+                    server.refusals.add(why);
+                    step = run.job.refuse(&server);
+                }
+            }
+        }
+    }
+
+    /// Runs the job again after a pause. Until then it takes no thread, whether it came from an event loop or a lane, and then it gets one of a lane, behind those who wait there. An
+    /// import keeps its place among the others.
+    fn wait(self, pause: Duration) {
+        let run = self;
+        let (server, later) = (run.shared.server.clone(), run.shared.later.clone());
+        let (client, account) = (run.client, run.account());
+        let is_import = matches!(run.job.asked().route.body, Takes::Car { .. });
+        let there = move || {
+            let (lane, place) = if is_import { (&server.imports, Place::Import) } else { (&server.disk, Place::Disk) };
+            lane.go_on(client, account.as_deref(), Box::new(move || run.go(place)));
+        };
+        later.go(Box::new(there), Instant::now() + pause);
+    }
+
+    /// Does what the job waits for, and runs it again. Only for a lane's thread.
+    fn work(&mut self, work: Work) -> Step {
+        let server = &self.shared.server;
+        match work {
+            Work::Read | Work::Import | Work::Count => {}
+            Work::Receive => {
+                // What comes next has a thread of its own.
+                return match self.job.receive(server) {
+                    Ok(()) => self.job.run(server, Reads::Cached),
+                    Err(fault) => self.job.give_up(server, fault),
+                };
+            }
+            Work::Keep => {
+                if !self.job.keep(server) {
+                    return self.job.refuse(server);
+                }
+            }
+            Work::Hash(question) => {
+                let answer = hash(&question);
+                self.job.hashed(question, answer);
+            }
+        }
+        self.job.run(server, Reads::Wait)
+    }
+
+    /// Asks another server, and goes on when it has answered. Gives the run back if there is no room.
+    fn ask(self, question: Question) -> Option<Run> {
+        let mut run = self;
+        if !run.has_room(question.url == mail::OUT) {
+            return Some(run);
+        }
+        let (request, limits) = request_of(&question);
+        let client = run.shared.client.clone();
+        let done = move |result| {
+            let answer = read_answer(&run.shared.server, result);
+            run.job.fetched(question, answer);
+            if !run.job.keeps_its_place() {
+                (run.room, run.mail) = (None, None);
+            }
+            run.go(Place::Loop);
+        };
+        client.send(request, limits, Box::new(done));
+        None
+    }
+
+    /// Waits until somebody else has found something out. Gives the run back if it can't.
+    fn join(self, name: &str) -> Option<(Run, Joined)> {
+        let (server, client) = (self.shared.server.clone(), self.client);
+        let mut run = Some(self);
+        let joined = server.crowds.join(name, client, |place| {
+            let run = run.take();
+            Box::new(move || {
+                drop(place);
+                if let Some(run) = run {
+                    run.go(Place::Disk);
+                }
+            })
+        });
+        run.map(|run| (run, joined))
+    }
+
+    /// Hands the request on to another server, and that server's answer to the client. Neither body is ever here as a whole, unless
+    /// it is short. Gives the run back if there is no room.
+    fn pass(self, passage: Box<Passage>) -> Option<Run> {
+        let mut run = self;
+        let server = run.shared.server.clone();
+        let now = Instant::now();
+        let Some(place) = server.passages.take(passage.account.as_deref(), run.client, now, now + proxy::PLACE) else {
+            server.refusals.add(Why::Passages);
+            return Some(run);
+        };
+        let (is_silent, watch) = (passage.is_silent, passage.watch);
+        let (body, trouble) = pace::watch(run.job.take_body(), server.config.pass_limit, &run.shared.later);
+        let (request, limits) = passage.request(body);
+        let client = run.shared.client.clone();
+        let done = move |result| {
+            if let (Err(_), Some(fault)) = (&result, trouble.fault()) {
+                drop(place);
+                let response = run.job.passed(fault.response());
+                return run.answer(response);
+            }
+            let result = match (result, watch) {
+                (Ok(response), Some(watch)) => match after::hold(&run.shared.server, &watch, run.client, response) {
+                    Ok((theirs, body)) => return run.read(place, theirs, body),
+                    Err(response) => Ok(response),
+                },
+                (result, _) => result,
+            };
+            // Nothing here waits for the disk: what the other server says was never ours to keep.
+            let Run { job, asker, reply, token, .. } = run;
+            let response = asker.pass_on(job.passed(proxy::answer_of(result, is_silent)));
+            reply.answer(proxy::keep(place, response));
+            drop(token);
+        };
+        client.send(request, limits, Box::new(done));
+        None
+    }
+
+    /// Reads all of another server's answer, and goes on with the job, which may add something to it.
+    fn read(self, place: Passing, theirs: Theirs, body: Body) {
+        let mut run = self;
+        let done = move |result| {
+            drop(place);
+            match result {
+                Ok(bytes) => {
+                    run.job.heard(theirs.with(bytes));
+                    run.go(Place::Loop);
+                }
+                Err(error) => {
+                    let response = run.job.passed(proxy::answer_of(Err(error), false));
+                    run.answer(response);
+                }
+            }
+        };
+        body.gather(proxy::MOST, Box::new(done));
+    }
+
+    /// Takes a place among the requests to other servers, or among the mails, unless it has one. `false`: there is none.
+    fn has_room(&mut self, is_mail: bool) -> bool {
+        if self.room.is_some() || self.mail.is_some() {
+            return true;
+        }
+        let why = if is_mail {
+            self.mail = self.shared.mails.place(self.client, None);
+            Why::Mails
+        } else {
+            let now = Instant::now();
+            self.room = self.shared.questions.take(self.job.holder(), self.client, now, now + LONGEST);
+            Why::Fetches
+        };
+        let has_room = self.room.is_some() || self.mail.is_some();
+        if !has_room {
+            self.shared.server.refusals.add(why);
+        }
+        has_room
+    }
+
+    /// The same as `ask`, once the ticket is on disk. The sync thread only hands the question on.
+    fn publish(self, ticket: Ticket, question: Question) -> Option<Run> {
+        let mut run = self;
+        if !run.has_room(false) {
+            return Some(run);
+        }
+        let server = run.shared.server.clone();
+        let done = move |result: io::Result<()>| {
+            if let Err(error) = result {
+                end(&format!("a sync failed: {}", error));
+            }
+            run.go_on(Place::Loop, Step::Fetch(question));
+        };
+        server.store.when_durable(ticket, Box::new(done));
+        None
+    }
+
+    /// The answer of a job that wrote nothing. It may still tell of what others wrote, and that isn't always on disk yet.
+    fn answer(self, response: Response) {
+        if is_lasting(self.job.asked()) {
+            // The job has read all that it will, so whatever it saw is before this.
+            let ticket = self.shared.server.store.now();
+            return self.answer_after(ticket, response);
+        }
+        let Run { shared, job, asker, reply, due, room, mail, token, .. } = self;
+        let response = asker.finish(response);
+        // Before the answer: whoever has that may ask for the same name again, and must find it free.
+        drop((room, mail));
+        drop(job);
+        shared.later.answer(reply, response, due);
+        drop(token);
+    }
+
+    /// The answer waits for the sync thread, which gets as little to do as can be, or goes out now if all is on disk. The holds
+    /// end here: from now on the batch's rows say who has the names, or nobody has them.
+    fn answer_after(self, ticket: Ticket, response: Response) {
+        let account = self.account();
+        let Run { shared, mut job, asker, reply, client, due, room, mail, token, .. } = self;
+        let response = asker.finish(response);
+        drop((room, mail));
+        let unclean = if job.needs_cleaning() {
+            job.let_go();
+            Some(job)
+        } else {
+            drop(job);
+            None
+        };
+        let server = shared.server.clone();
+        let done = move |result: io::Result<()>| {
+            if let Err(error) = result {
+                end(&format!("a sync failed: {}", error));
+            }
+            shared.later.answer(reply, response, due);
+            let Some(mut job) = unclean else { return drop(token) };
+            let server = shared.server.clone();
+            let work = move || {
+                job.clean(&server);
+                drop(token);
+            };
+            shared.server.disk.go_on(client, account.as_deref(), Box::new(work));
+        };
+        server.store.when_durable(ticket, Box::new(done));
+    }
+}
+
+/// Whether an answer may only tell what a crash can't take back. For a POST: who deletes what is gone, or puts what is there, hears
+/// that it is done, though the write that did it may still be under way. For com.atproto.sync: a relay must not see a commit that
+/// then never was.
+fn is_lasting(asked: &Asked) -> bool {
+    asked.head.method == Method::Post || asked.route.nsid.starts_with("com.atproto.sync.")
+}
+
+/// A place among those who wait for a thread that hashes. Whoever is known has one of theirs, or else one that a stranger would have too.
+fn room_to_hash(server: &Server, client: IpAddr, trusted: Option<&str>) -> Option<lanes::Place> {
+    if let Some(name) = trusted
+        && let Some(room) = server.scrypt.place_known(client, name)
+    {
+        return Some(room);
+    }
+    if server.limits.is_often_wrong(client, clock::now_ms()) { server.scrypt.place_last(client) } else { server.scrypt.place(client, None) }
+}
+
+fn hash(question: &Hashing) -> Hashed {
+    match question {
+        Hashing::Make { password, salt } => Hashed::Made(password::hash_password(password.as_bytes(), salt)),
+        Hashing::Check { password, stored } => Hashed::Checked(password::verify_password(password.as_bytes(), stored)),
+    }
+}
+
+/// Memory is ahead of the disk. Nobody may read it any more, or hear that something was written.
+pub fn end(why: &str) -> ! {
+    say!("the process ends: {}", why);
+    process::exit(1)
+}
+
+// ---- Other servers
+
+/// To the egress proxy, which keeps the limits and refuses what isn't on the public internet.
+fn request_of(question: &Question) -> (ClientRequest, ClientLimits) {
+    let mut headers = Headers::new();
+    for (name, value) in &question.headers {
+        headers.add(name, value);
+    }
+    headers.set("Egress-Timeout-Ms", &question.timeout_ms.to_string());
+    headers.set("Egress-Max-Body", &question.most.to_string());
+    headers.set("Egress-Redirects", &question.redirects.to_string());
+    let (method, body) =
+        if question.is_post { (Method::Post, Body::Bytes(question.body.clone())) } else { (Method::Get, Body::Empty) };
+    let limits = ClientLimits {
+        head_ms: question.timeout_ms + SLACK_MS,
+        pause_ms: question.timeout_ms,
+        whole_ms: None,
+        gather: Some(question.most),
+    };
+    (ClientRequest { method, url: question.url.clone(), headers, body }, limits)
+}
+
+fn read_answer(server: &Server, result: Result<Response, ClientError>) -> Result<Fetched, Failure> {
+    let response = match result {
+        Ok(response) => response,
+        // Not even the proxy heard of it.
+        Err(ClientError::Connect) | Err(ClientError::Url) => return Err(Failure::Unsent),
+        // The proxy logs what fails behind it. This is what fails between us and the proxy, and what fails once it passes an answer on.
+        Err(error) => {
+            server.refusals.add(Why::Answer(error));
+            return Err(Failure::Other);
+        }
+    };
+    match response.headers.get("egress-error") {
+        Some("no-such-name" | "no-such-mailbox") => return Err(Failure::NoSuchName),
+        Some("mail-refused") => return Err(Failure::Refused),
+        Some("bad-target" | "dns-failure" | "forbidden-address" | "connect-failure" | "tls-failure") => {
+            return Err(Failure::Unreachable);
+        }
+        Some(_) => return Err(Failure::Other),
+        None => {}
+    }
+    let mime = response.headers.get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let body = match response.body {
+        Body::Bytes(bytes) => bytes,
+        Body::Empty => Vec::new(),
+        _ => return Err(Failure::Other),
+    };
+    Ok(Fetched { status: response.status, mime, body, at: clock::now_ms() })
+}
+
+// ---- What nobody asks for
+
+/// From here on relays are asked to come, from time to time, after an event is on disk. The store's sync thread only hands the requests to an event loop. Nobody waits
+/// for the answers: no write, no thread, and not the end of the process.
+fn ask_relays(server: &Server, client: &Client) {
+    if server.config.crawlers.is_empty() {
+        return;
+    }
+    let (relays, client) = (Crawlers::new(&server.config), client.clone());
+    server.store.on_events(Box::new(move || {
+        for (relay, question) in relays.told(Instant::now()) {
+            let (request, limits) = request_of(&question);
+            let done = move |result| {
+                if let Some(why) = crawlers::refusal(result) {
+                    say!("{} didn't take our request to crawl us: {}", relay, why);
+                }
+            };
+            client.send(request, limits, Box::new(done));
+        }
+    }));
+}
+
+/// Two threads. One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what was refused. The other one sends
+/// warnings, which must not wait for the PLC directory.
+struct Sweeper(Arc<Closing>);
+
+struct Closing {
+    is_closing: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Sweeper {
+    fn start(server: Arc<Server>, client: Client) -> Sweeper {
+        let closing = Arc::new(Closing { is_closing: Mutex::new(false), changed: Condvar::new() });
+        let (also_server, also_client, also_closing) = (server.clone(), client.clone(), closing.clone());
+        let shared = closing.clone();
+        if let Err(error) = thread::Builder::new().name("orphans".to_string()).spawn(move || sweep(&server, &client, &shared)) {
+            panic!("can't start a thread: {}", error);
+        }
+        if let Err(error) = thread::Builder::new().name("warnings".to_string()).spawn(move || warn(&also_server, &also_client, &also_closing)) {
+            panic!("can't start a thread: {}", error);
+        }
+        Sweeper(closing)
+    }
+
+    /// It asks for nothing more, but for what it is waiting for.
+    fn stop(&self) {
+        *self.0.is_closing.lock().unwrap() = true;
+        self.0.changed.notify_all();
+    }
+}
+
+fn warn(server: &Server, client: &Client, closing: &Closing) {
+    let ask = |question: Question| {
+        let (request, limits) = request_of(&question);
+        read_answer(server, client.send_and_wait(request, limits))
+    };
+    let mut is_closing = closing.is_closing.lock().unwrap();
+    while !*is_closing {
+        drop(is_closing);
+        warnings::sweep(server, clock::now_ms(), &ask);
+        is_closing = closing.is_closing.lock().unwrap();
+        if !*is_closing {
+            is_closing = closing.changed.wait_timeout(is_closing, Duration::from_millis(warnings::PAUSE)).unwrap().0;
+        }
+    }
+}
+
+fn sweep(server: &Server, client: &Client, closing: &Closing) {
+    let ask = |question: Question| {
+        let (request, limits) = request_of(&question);
+        read_answer(server, client.send_and_wait(request, limits))
+    };
+    let sync = |ticket: Ticket| server.wait_for_disk(ticket);
+    let mut is_first = true;
+    loop {
+        staged::clear_all(server, &sync);
+        staged::sweep(server, clock::now_ms(), &sync);
+        grants::sweep(server, clock::now_ms());
+        // This one may wait for the directory.
+        orphans::sweep(server, clock::now_ms(), is_first, &ask, &sync);
+        is_first = false;
+        let until = Instant::now() + Duration::from_millis(orphans::PAUSE);
+        let mut is_closing = closing.is_closing.lock().unwrap();
+        loop {
+            if *is_closing {
+                return;
+            }
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            is_closing = closing.changed.wait_timeout(is_closing, (until - now).min(LOOK)).unwrap().0;
+            server.refusals.log(false);
+        }
+    }
+}
+
+// ---- Counting
+
+/// How many requests are under way, with or without their clients.
+pub struct Runs(Arc<Count>);
+
+struct Count {
+    going: Mutex<Going>,
+    is_none: Condvar,
+}
+
+struct Going {
+    count: usize,
+    /// Whether anybody has begun to wait. The last request wakes nobody otherwise: that is a system call, and after most requests there are none.
+    is_awaited: bool,
+}
+
+/// Counts as a request until it is dropped.
+pub struct Token(Arc<Count>);
+
+impl Runs {
+    pub fn new() -> Runs {
+        Runs(Arc::new(Count { going: Mutex::new(Going { count: 0, is_awaited: false }), is_none: Condvar::new() }))
+    }
+
+    pub fn begin(&self) -> Token {
+        self.0.going.lock().unwrap().count += 1;
+        Token(self.0.clone())
+    }
+
+    /// Waits until there are none, but not longer than `most`. Gives how many are left.
+    pub fn wait(&self, most: Duration) -> usize {
+        let until = Instant::now() + most;
+        let mut going = self.0.going.lock().unwrap();
+        // Before the first look, and with the lock held until the sleep begins. So the last request either is gone at that look, or finds
+        // this when it takes the lock.
+        going.is_awaited = true;
+        while going.count > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            going = self.0.is_none.wait_timeout(going, left).unwrap().0;
+        }
+        going.count
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        let mut going = self.0.going.lock().unwrap();
+        going.count -= 1;
+        if going.count == 0 && going.is_awaited {
+            self.0.is_none.notify_all();
+        }
+    }
+}

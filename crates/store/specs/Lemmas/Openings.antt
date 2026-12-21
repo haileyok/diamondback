@@ -1,0 +1,502 @@
+-- `opens`: what a start gives after a crash. `survives` says which groups it finds, and `restarts` what comes of them. Here is what lies between: where each
+-- batch stands, and that a history may be longer or shorter than the one a checkpoint was taken of.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.store.specs.Crash use AllFit, Chained, TellsTorn, end_of
+from Rattle.store.specs.Disk use RenameKeeps
+from Rattle.store.specs.Lemmas.Files use honest-all
+from Rattle.store.specs.Lemmas.Groups use length-encode, length-join
+from Rattle.store.specs.Lemmas.Recovery use zeros-tell
+from Rattle.store.specs.Lemmas.Replays use leb-isnt, left-out
+from Rattle.store.specs.Lemmas.Starts use restarts
+from Rattle.store.specs.Lemmas.Writes use all-is-there, reopens, survives-starts
+from Rattle.store.specs.Log use Group, Recovery, Segment, after_sum, before_sum, behind, encode, fine, join, little, log, page, pages, place, recover_all
+from Rattle.store.specs.Opening use
+    AllAllowed, AllMean, AllStand, AllThere, CanBe, Life, Means, Opened, Opens, Places, TakenAtFirst, history, if_any, killed_between, now, parts_of, room, rooms, steps_in, submitted, synced
+from Rattle.store.specs.Replay use
+    Accepted, All, Checkpoint, Index, Part, Replay, Same, Step, Taken, apply, empty, finish, image, index_at, replay_all, restore, run, start, up_to
+from Rattle.store.specs.Writing use Began, Holds, Leaves, Left, MayAll, Start, Written, after, groups_in, groups_of, step, writes
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, leb, length, take, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, length-append, length-replicate, replicate, take_left
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+-- ---- All of a list
+
+all-weaker : {A : Type 0} {P Q : A → Type 0} → ((it : A) → P it → Q it) → (list : List A) → All P list → All Q list
+all-weaker weaker [] all = tt
+all-weaker weaker (it ∷ rest) (first, all) = (weaker it first, all-weaker weaker rest all)
+
+all-append : {A : Type 0} {P : A → Type 0} (first second : List A) → All P first → All P second → All P (first ++ second)
+all-append [] second one other = other
+all-append (it ∷ first) second (here, one) other = (here, all-append first second one other)
+
+all-map : {A B : Type 0} {P : B → Type 0} (f : A → B) (list : List A) → ((it : A) → P (f it)) → All P (map f list)
+all-map f [] each = tt
+all-map f (it ∷ rest) each = (each it, all-map f rest each)
+
+-- ---- Where the groups stand
+
+rooms-append : (first second : List Group) → rooms (first ++ second) ≡ rooms first + rooms second
+rooms-append [] second = omega
+rooms-append (group ∷ first) second = omega (rooms-append first second)
+
+pub rooms-are : (sum : List ℕ → ℕ) (position : ℕ) (groups : List Group) → end_of sum position groups ≡ position + rooms groups
+rooms-are sum position [] = refl
+rooms-are sum position (group ∷ rest) =
+    let next : ℕ = position + length (encode sum position group) in
+    omega (length-append (encode sum position group) (log sum next rest), length-encode sum position group, rooms-are sum next rest)
+
+-- So what `recover_all` finds ends where its groups do.
+chained-ends : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (others : List Segment) (groups : List Group) (end : ℕ)
+    → Chained sum position bytes others groups end
+    → end ≡ position + rooms groups
+chained-ends sum position bytes [] groups end (_, is) = is ∙ rooms-are sum position groups
+chained-ends sum position bytes ((next, more) ∷ others) groups end (first, later, all, _, begins, behind) =
+    let last = chained-ends sum next more others later end behind in
+    omega (last, begins, rooms-are sum position first, rooms-append first later, ap rooms all)
+
+room-has : (group : Group) → 32 + length (join group) ≤ room group
+room-has group = omega
+
+mod _ {Kept : Type 0} (means : Means Kept) where
+  pub history-append : (at : ℕ) (first second : List Group)
+      → history means at (first ++ second) ≡ history means at first ++ history means (at + rooms first) second
+  history-append at [] second = ap (λ n. history means n second) (let same : at ≡ at + 0 = omega in same)
+  history-append at (group ∷ first) second =
+      let steps : List (Step Kept) = steps_in means at 0 group in
+      let here : List (Step Kept) = history means (at + room group) first in
+      ap (λ rest. steps ++ rest) (history-append (at + room group) first second)
+      ∙ ap (λ n. steps ++ (here ++ history means n second)) (let same : at + room group + rooms first ≡ at + (room group + rooms first) = omega in same)
+      ∙ sym (append_assoc steps here (history means (at + (room group + rooms first)) second))
+
+  -- A batch ends behind the group's head, and not behind the last batch.
+  steps-within : (at before : ℕ) (group : Group)
+      → All (λ step. (at < step.end) × (step.end ≤ at + 32 + before + length (join group))) (steps_in means at before group)
+  steps-within at before [] = tt
+  steps-within at before (batch ∷ rest) =
+      let long = length-join batch rest in
+      all-append (map (λ part. record { start = at + 32 + before + 4; end = at + 32 + before + 4 + length batch; part = part }) (parts_of means (at + 32 + before + 4) batch))
+        (steps_in means at (before + 4 + length batch) rest)
+        (all-map (λ part. record { start = at + 32 + before + 4; end = at + 32 + before + 4 + length batch; part = part }) (parts_of means (at + 32 + before + 4) batch)
+          (λ part. (omega, omega (long))))
+        (all-weaker (λ step it. (it.0, omega (it.1, long))) (steps_in means at (before + 4 + length batch) rest)
+          (steps-within at (before + 4 + length batch) rest))
+
+  history-within : (at : ℕ) (groups : List Group)
+      → All (λ step. (at < step.end) × (step.end ≤ at + rooms groups)) (history means at groups)
+  history-within at [] = tt
+  history-within at (group ∷ rest) =
+      let has = room-has group in
+      all-append (steps_in means at 0 group) (history means (at + room group) rest)
+        (all-weaker (λ step it. (it.0, omega (it.1, has))) (steps_in means at 0 group) (steps-within at 0 group))
+        (all-weaker (λ step it. (omega (it.0), omega (it.1))) (history means (at + room group) rest) (history-within (at + room group) rest))
+
+  -- No batch ends before one that comes earlier.
+  abbrev Rising : (at : ℕ) → List (Step Kept) → Type 0
+  Rising _ [] = Unit {0}
+  Rising at (step ∷ rest) = (at ≤ step.end) × Rising step.end rest
+
+  rising-from : (at next : ℕ) (steps : List (Step Kept)) → at ≤ next → Rising next steps → Rising at steps
+  rising-from at next [] less rising = tt
+  rising-from at next (step ∷ rest) less (first, rising) = (omega (less, first), rising)
+
+  rising-append : (at next : ℕ) (first second : List (Step Kept))
+      → at ≤ next
+      → All (λ step. step.end ≤ next) first
+      → Rising at first
+      → Rising next second
+      → Rising at (first ++ second)
+  rising-append at next [] second less ends one other = rising-from at next second less other
+  rising-append at next (step ∷ first) second less (end, ends) (here, one) other =
+      (here, rising-append step.end next first second end ends one other)
+
+  rising-map : (at begins end : ℕ) (parts : List (Part Kept))
+      → at ≤ end
+      → Rising at (map (λ part. record { start = begins; end = end; part = part }) parts)
+  rising-map at begins end [] less = tt
+  rising-map at begins end (part ∷ parts) less = (less, rising-map end begins end parts omega)
+
+  steps-rise : (at before : ℕ) (group : Group) → Rising (at + 32 + before) (steps_in means at before group)
+  steps-rise at before [] = tt
+  steps-rise at before (batch ∷ rest) =
+      let begins : ℕ = at + 32 + before + 4 in
+      let end : ℕ = begins + length batch in
+      rising-append (at + 32 + before) end (map (λ part. record { start = begins; end = end; part = part }) (parts_of means begins batch))
+        (steps_in means at (before + 4 + length batch) rest) omega
+        (all-map (λ part. record { start = begins; end = end; part = part }) (parts_of means begins batch) (λ part. omega))
+        (rising-map (at + 32 + before) begins end (parts_of means begins batch) omega)
+        (rising-from end (at + 32 + (before + 4 + length batch)) (steps_in means at (before + 4 + length batch) rest) omega
+          (steps-rise at (before + 4 + length batch) rest))
+
+  history-rises : (at : ℕ) (groups : List Group) → Rising at (history means at groups)
+  history-rises at [] = tt
+  history-rises at (group ∷ rest) =
+      let has = room-has group in
+      rising-append at (at + room group) (steps_in means at 0 group) (history means (at + room group) rest) omega
+        (all-weaker (λ step it. omega (it.1, has)) (steps_in means at 0 group) (steps-within at 0 group))
+        (rising-from at (at + 32 + 0) (steps_in means at 0 group) omega (steps-rise at 0 group))
+        (history-rises (at + room group) rest)
+
+  accepted : (new : Kept) (at : ℕ) (steps : List (Step Kept)) (index : Index Kept)
+      → Rising at steps
+      → AllAllowed new steps index
+      → Accepted new at steps index
+  accepted new at [] index rising allowed = tt
+  accepted new at (step ∷ rest) index (less, rising) (may, allowed) =
+      (less, may, accepted new step.end rest (apply new step index) rising allowed)
+
+  pub allowed-first : (new : Kept) (first second : List (Step Kept)) (index : Index Kept)
+      → AllAllowed new (first ++ second) index
+      → AllAllowed new first index
+  allowed-first new [] second index allowed = tt
+  allowed-first new (step ∷ first) second index (may, allowed) = (may, allowed-first new first second (apply new step index) allowed)
+
+  mean-first : (first second : List Group) → AllMean means (first ++ second) → AllMean means first
+  mean-first [] second all = tt
+  mean-first (group ∷ first) second (here, all) = (here, mean-first first second all)
+
+  mean-second : (first second : List Group) → AllMean means (first ++ second) → AllMean means second
+  mean-second [] second all = all
+  mean-second (group ∷ first) second (_, all) = mean-second first second all
+
+  -- ---- More and fewer batches
+
+  -- What ends behind a position doesn't count there.
+  up-to-first : (position : ℕ) (first more : List (Step Kept))
+      → All (λ step. position < step.end) more
+      → up_to position (first ++ more) ≡ up_to position first
+  up-to-first position [] [] later = refl
+  up-to-first position [] (step ∷ more) (later, _) = ap (λ b. cond b (step ∷ up_to position more) []) (leb-isnt step.end position later)
+  up-to-first position (step ∷ first) more later =
+      ap (λ rest. cond (leb step.end position) (step ∷ rest) []) (up-to-first position first more later)
+
+  -- A checkpoint stays one when more batches come.
+  taken-more : (new : Kept) (first more : List (Step Kept)) (checkpoint : Checkpoint Kept)
+      → Taken new first checkpoint
+      → All (λ step. (checkpoint.end < step.end) × (checkpoint.from < step.end)) more
+      → Taken new (first ++ more) checkpoint
+  taken-more new first more checkpoint taken later = record {
+    seen = taken.seen;
+    not_before = λ number.
+        all-append first more (taken.not_before number) (all-weaker (λ step it less. absurd (omega (it.1, less))) more later);
+    not_behind = taken.not_behind;
+    images = λ number.
+        taken.images number
+        ∙ ap (λ (index : Index Kept). image (taken.seen number) (index.accounts number)) (sym (same (taken.seen number) (taken.not_behind number)));
+    events = taken.events ∙ ap (λ (index : Index Kept). index.events) (sym (same checkpoint.end omega));
+    deletions = taken.deletions ∙ ap (λ (index : Index Kept). index.deletions) (sym (same checkpoint.end omega));
+    next_account = subst (λ (index : Index Kept). index.next_account ≤ checkpoint.next_account) (sym (same checkpoint.end omega)) taken.next_account;
+  }
+    where
+      same : (position : ℕ) → position ≤ checkpoint.end → index_at new (first ++ more) position ≡ index_at new first position
+      same position less =
+          ap (λ steps. run new steps (empty new)) (up-to-first position first more (all-weaker (λ step it. omega (it.0, less)) more later))
+
+  -- A start needs none of the batches that the checkpoint has for sure.
+  passes-over : (new : Kept) (first more : List (Step Kept)) (checkpoint : Checkpoint Kept) (replay : Replay Kept)
+      → All (λ step. step.end ≤ checkpoint.from) first
+      → replay_all (apply new) checkpoint (first ++ more) replay ≡ replay_all (apply new) checkpoint more replay
+  passes-over new [] more checkpoint replay ends = refl
+  passes-over new (step ∷ first) more checkpoint replay (end, ends) =
+      left-out new checkpoint step (first ++ more) replay end ∙ passes-over new first more checkpoint replay ends
+
+pub taken-at-first : TakenAtFirst
+taken-at-first Kept new means origin groups = record {
+  seen = λ _. 0;
+  not_before = λ number. all-weaker (λ step it less. absurd (omega (it.0, less))) (history means origin groups) (history-within means origin groups);
+  not_behind = λ _. omega;
+  images = λ number. ap (λ (index : Index Kept). image 0 (index.accounts number)) (sym nothing);
+  events = ap (λ (index : Index Kept). index.events) (sym nothing);
+  deletions = ap (λ (index : Index Kept). index.deletions) (sym nothing);
+  next_account = subst (λ (index : Index Kept). index.next_account ≤ 1) (sym nothing) omega;
+}
+  where
+    nothing : index_at new (history means origin groups) 0 ≡ empty new
+    nothing =
+        ap (λ steps. run new steps (empty new))
+          (up-to-first means 0 [] (history means origin groups)
+            (all-weaker (λ step it. omega (it.0)) (history means origin groups) (history-within means origin groups)))
+
+-- ---- THE THEOREM
+
+pub opens : (sum : List ℕ → ℕ) → Opens sum
+opens sum Kept new means life trusted = go (
+    survives-starts sum life.position life.floor life.opened life.steps life.writing life.starts life.left trusted.holds trusted.may trusted.crashes trusted.claimed)
+  where
+    there : List Group
+    there = synced life
+
+    core : List Group
+    core = life.passed ++ there
+
+    unsynced : List Group
+    unsynced = if_any life.writing ++ life.waiting
+
+    at : ℕ
+    at = (now sum life).at
+
+    past : List Group → List (Step Kept)
+    past groups = history means life.origin groups
+
+    result : Recovery
+    result = recover_all sum life.floor life.position life.left.0 life.left.1
+
+    ends : (groups : List Group) (end : ℕ) → result ≡ fine groups end → end ≡ life.position + rooms groups
+    ends groups end is =
+        chained-ends sum life.position life.left.0 life.left.1 groups end
+          (honest-all sum life.position life.floor life.left.0 life.left.1 groups end is).0
+
+    -- With some of the groups that aren't synced: what they add to the history ends behind all that was synced.
+    longer : at ≡ life.position + rooms there → (more : List Group) → past (core ++ more) ≡ past core ++ history means at more
+    longer is more =
+        history-append means life.origin core more
+        ∙ ap (λ n. past core ++ history means n more)
+            (let same : life.origin + rooms core ≡ at = omega (is, trusted.joined, rooms-append life.passed there) in same)
+
+    make : at ≡ life.position + rooms there
+        → (last rest : List Group)
+        → (last ≡ []) ⊎ ((group : Group) × (life.writing ≡ Some group) × (last ≡ [ group ]))
+        → unsynced ≡ last ++ rest
+        → (end : ℕ)
+        → result ≡ fine (there ++ last) end
+        → Opened sum new means life
+    make is last rest is_last split end found = record {
+      last = last;
+      is_last = is_last;
+      end = end;
+      found = found;
+      meant =
+          mean-second means life.passed (there ++ last)
+            (subst (AllMean means) (append_assoc life.passed there last) (mean-first means (core ++ last) rest (subst (AllMean means) whole trusted.meant)));
+      same =
+          subst (λ after. Same life.checkpoint after (run new full (empty new))) shorter
+            (restarts Kept new full life.checkpoint
+              (accepted means new 0 full (empty new) (rising-from means 0 life.origin full omega (history-rises means life.origin (core ++ last)))
+                (allowed-first means new full (history means (life.origin + rooms (core ++ last)) rest) (empty new)
+                  (subst (λ steps. AllAllowed new steps (empty new)) in_steps trusted.allowed)))
+              (subst (λ steps. Taken new steps life.checkpoint) (sym (longer is last))
+                (taken-more means new (past core) (history means at last) life.checkpoint trusted.taken
+                  (all-weaker (λ step it. (omega (it.0, trusted.ended), omega (it.0, trusted.begun))) (history means at last)
+                    (history-within means at last)))));
+      in_order = (rest, whole);
+      none_lost =
+          ap (λ groups. up_to life.told (past groups)) (append_assoc core (if_any life.writing) life.waiting)
+          ∙ ap (up_to life.told) (longer is unsynced)
+          ∙ untold unsynced
+          ∙ sym (untold last)
+          ∙ ap (up_to life.told) (sym (longer is last));
+      goes_on = goes_on;
+      stays = λ floor after kept less.
+          let (it, holds, groups, stops) = goes_on in
+          all-is-there sum life.position floor it after holds kept (omega (less, stops)) ∙ ap₂ (λ groups at. fine groups at) groups stops;
+    }
+      where
+        goes_on : (it : Written) × Holds sum life.position it × (groups_in it ≡ there ++ last) × (it.at ≡ end)
+        goes_on =
+            let (it, _, holds, _, _, groups, stops, _) = reopens sum life.position life.floor life.left.0 life.left.1 (there ++ last) end found in
+            (it, holds, sym groups, sym stops)
+
+        full : List (Step Kept)
+        full = past (core ++ last)
+
+        whole : submitted life ≡ (core ++ last) ++ rest
+        whole = append_assoc core (if_any life.writing) life.waiting ∙ ap (λ more. core ++ more) split ∙ sym (append_assoc core last rest)
+
+        in_steps : past (submitted life) ≡ full ++ history means (life.origin + rooms (core ++ last)) rest
+        in_steps = ap past whole ∙ history-append means life.origin (core ++ last) rest
+
+        untold : (more : List Group) → up_to life.told (past core ++ history means at more) ≡ up_to life.told (past core)
+        untold more =
+            up-to-first means life.told (past core) (history means at more)
+              (all-weaker (λ step it. omega (it.0, trusted.heard)) (history means at more) (history-within means at more))
+
+        shorter : start new life.checkpoint full ≡ start new life.checkpoint (history means life.position (there ++ last))
+        shorter =
+            ap (start new life.checkpoint)
+              (ap past (append_assoc life.passed there last)
+                ∙ history-append means life.origin life.passed (there ++ last)
+                ∙ ap (λ n. past life.passed ++ history means n (there ++ last)) (sym trusted.joined))
+            ∙ ap
+                (λ (after : Replay Kept). record { index = finish after.index; unknown = after.unknown })
+                (passes-over means new (past life.passed) (history means life.position (there ++ last)) life.checkpoint
+                  (record { index = restore life.checkpoint; unknown = λ _. false })
+                  (all-weaker (λ step it. omega (it.1, trusted.joined, trusted.kept)) (past life.passed) (history-within means life.origin life.passed)))
+
+    first_of : (group : Group) → life.writing ≡ Some group → unsynced ≡ [ group ] ++ life.waiting
+    first_of group is = ap (λ writing. if_any writing ++ life.waiting) is
+
+    go :
+        (result ≡ fine there at)
+        ⊎ ((group : Group) × (life.writing ≡ Some group) × (result ≡ fine (there ++ [ group ]) (at + length (encode sum at group))))
+        → Opened sum new means life
+    go (inl is) = make (ends there at is) [] unsynced (inl refl) refl at (is ∙ ap (λ groups. fine groups at) (sym (append-nil there)))
+    go (inr (group, was, is)) =
+        let end : ℕ = at + length (encode sum at group) in
+        make
+          (omega (ends (there ++ [ group ]) end is, rooms-append there [ group ], length-encode sum at group))
+          [ group ] life.waiting (inr (group, was, refl)) (first_of group was) end is
+
+-- ---- The premises can be true
+
+after-writes : (sum : List ℕ → ℕ) (groups : List Group) (it : Written)
+    → after sum it (map writes groups) ≡ record { older = it.older; synced = it.synced ++ groups; first = it.first; at = end_of sum it.at groups }
+after-writes sum [] it =
+    ap₂ (λ all at. record { older = it.older; synced = all; first = it.first; at = at }) (sym (append-nil it.synced))
+      (let same : it.at ≡ end_of sum it.at [] = omega in same)
+after-writes sum (group ∷ rest) it =
+    let next : ℕ = it.at + length (encode sum it.at group) in
+    after-writes sum rest (step sum it (writes group))
+    ∙ ap₂ (λ all at. record { older = it.older; synced = all; first = it.first; at = at }) (append_assoc it.synced [ group ] rest)
+        (let same : end_of sum next rest ≡ end_of sum it.at (group ∷ rest) = omega (length-append (encode sum it.at group) (log sum next rest)) in same)
+
+groups-of-writes : (groups : List Group) → groups_of (map writes groups) ≡ groups
+groups-of-writes [] = refl
+groups-of-writes (group ∷ rest) = ap (λ all. group ∷ all) (groups-of-writes rest)
+
+may-all-write : (sum : List ℕ → ℕ) (groups : List Group) (it : Written) → AllFit groups → MayAll sum it (map writes groups)
+may-all-write sum [] it fit = tt
+may-all-write sum (group ∷ rest) it (one, fit) = (one, may-all-write sum rest (step sum it (writes group)) fit)
+
+-- The same start, ended again and again.
+often : (sum : List ℕ → ℕ) (position : ℕ) (now : Written) (writing : Option Group) (left : List ℕ × List Segment) (start : Start)
+    → Left sum position now writing left
+    → ((earlier : List Start) → Leaves sum position now writing earlier left → Began sum position now.at start (Leaves sum position now writing earlier) left)
+    → (n : ℕ) → Leaves sum position now writing (replicate n start) left
+unfolding replicate
+often sum position now writing left start kept began zero = kept
+often sum position now writing left start kept began (suc n) = began (replicate n start) (often sum position now writing left start kept began n)
+
+pub can-be : (sum : List ℕ → ℕ) → CanBe sum
+can-be sum Kept new means origin zeros killed is_synced groups fit meant allowed = record {
+  crashes = subst (λ now. Leaves sum origin now None life.starts life.left) (sym is) (often sum origin there None life.left start kept began killed);
+  holds = record { before = refl; fit = tt; end = omega };
+  may = may-all-write sum groups (record { older = []; synced = []; first = origin; at = origin }) fit;
+  joined = omega;
+  claimed = at_least;
+  heard = at_least;
+  meant = subst (AllMean means) (sym all) meant;
+  allowed = subst (λ groups. AllAllowed new (history means origin groups) (empty new)) (sym all) allowed;
+  taken = taken-at-first Kept new means origin (synced life);
+  ended = omega;
+  begun = omega (at_least);
+  kept = omega;
+}
+  where
+    life : Life Kept
+    life = killed_between sum new origin zeros killed is_synced groups
+
+    there : Written
+    there = record { older = []; synced = groups; first = origin; at = end_of sum origin groups }
+
+    start : Start
+    start = record { found = life.left; floor = there.at; it = there; is_synced = is_synced }
+
+    is : now sum life ≡ there
+    is = after-writes sum groups (record { older = []; synced = []; first = origin; at = origin })
+
+    at_least : end_of sum origin groups ≤ (now sum life).at
+    at_least = omega (ap (λ (it : Written). it.at) is)
+
+    all : submitted life ≡ groups
+    all = append-nil (synced life ++ []) ∙ append-nil (synced life) ∙ groups-of-writes groups
+
+    front : List ℕ
+    front = replicate page 0 ++ log sum origin groups
+
+    last : List ℕ
+    last = replicate page 0 ++ log sum origin groups ++ replicate zeros 0
+
+    long : length (replicate {A = ℕ} page 0) ≡ page
+    long = length-replicate page 0
+
+    behind : drop (page + (end_of sum origin groups - origin)) last ≡ replicate zeros 0
+    behind =
+        ap (λ n. drop n last)
+          (let same : page + (end_of sum origin groups - origin) ≡ length front =
+                omega (length-append (replicate page 0) (log sum origin groups), long) in same)
+        ∙ drop_left front (replicate zeros 0)
+
+    without_page : drop page last ≡ log sum origin groups ++ replicate zeros 0
+    without_page =
+        ap (drop page) {x = last} (append_assoc (replicate page 0) (log sum origin groups) (replicate zeros 0))
+        ∙ ap (λ n. drop n (replicate page 0 ++ (log sum origin groups ++ replicate zeros 0))) (sym long)
+        ∙ drop_left (replicate page 0) (log sum origin groups ++ replicate zeros 0)
+
+    kept : Left sum origin there None life.left
+    kept = record {
+      disk = record {
+        start = replicate page 0;
+        more = replicate zeros 0;
+        is_page = long;
+        last = last;
+        kept = λ place _ _. refl;
+        names = ap (λ bytes. (bytes, [])) (sym without_page);
+      };
+      tells = subst (TellsTorn sum (end_of sum origin groups) None) (sym behind) (zeros-tell sum (end_of sum origin groups) None zeros);
+    }
+
+    -- What a start finds there.
+    took : recover_all sum there.at origin life.left.0 life.left.1 ≡ fine groups there.at
+    took = all-is-there sum origin there.at there life.left (record { before = refl; fit = fit; end = refl }) kept omega
+
+    began : (earlier : List Start)
+        → Leaves sum origin there None earlier life.left
+        → Began sum origin there.at start (Leaves sum origin there None earlier) life.left
+    began earlier before = record {
+      before = before;
+      took = took;
+      holds = record { before = refl; fit = fit; end = refl };
+      claimed = omega;
+      rename = either is_synced;
+    }
+      where
+        either : (is_synced : Bool) → RenameKeeps is_synced (Leaves sum origin there None earlier) (Left sum origin there None) life.left
+        either true = kept
+        either false = inr kept
+
+-- ---- The places of the batches
+
+stand : (first at before : ℕ) (front rest : List ℕ) (group : Group)
+    → first ≤ at
+    → length front ≡ at - first + 32 + before
+    → AllStand (front ++ (join group ++ rest)) first at before group
+stand first at before front rest [] less long = tt
+stand first at before front rest (batch ∷ group) less long =
+    let size : List ℕ = little 4 (length batch) in
+    let start : List ℕ = front ++ size in
+    let more : List ℕ = join group ++ rest in
+    let long_start : length start ≡ length front + 4 = length-append front size in
+    let split : front ++ (join (batch ∷ group) ++ rest) ≡ start ++ (batch ++ more) =
+      ap (λ r. front ++ (size ++ r)) (append_assoc batch (join group) rest) ∙ sym (append_assoc front size (batch ++ more)) in
+    let here : take (length batch) (drop (place at before - first) (front ++ (join (batch ∷ group) ++ rest))) ≡ batch =
+      ap₂ (λ n bytes. take (length batch) (drop n bytes)) (let same : place at before - first ≡ length start = omega (long, long_start, less) in same) split
+      ∙ ap (take (length batch)) (drop_left start (batch ++ more))
+      ∙ take_left batch more in
+    (here,
+      subst (λ bytes. AllStand bytes first at (behind before (length batch)) group) (sym (split ∙ sym (append_assoc start batch more)))
+        (stand first at (behind before (length batch)) (start ++ batch) rest group less (omega (length-append start batch, long_start, long))))
+
+-- `front` is the log up to `at`.
+all-there : (sum : List ℕ → ℕ) (first at : ℕ) (front : List ℕ) (groups : List Group)
+    → first ≤ at
+    → length front ≡ at - first
+    → AllThere (front ++ log sum at groups) first at groups
+all-there sum first at front [] less long = tt
+all-there sum first at front (group ∷ groups) less long =
+    let next : ℕ = at + length (encode sum at group) in
+    let size : ℕ = 32 + length (join group) in
+    let head : List ℕ = before_sum at group ++ little 8 (sum (before_sum at group ++ after_sum group)) in
+    let zeros : List ℕ = replicate (page * pages size - size) 0 in
+    let more : List ℕ = zeros ++ log sum next groups in
+    let split : front ++ (encode sum at group ++ log sum next groups) ≡ (front ++ head) ++ (join group ++ more) =
+      ap (λ r. front ++ (head ++ r)) (append_assoc (join group) zeros (log sum next groups)) ∙ sym (append_assoc front head (join group ++ more)) in
+    let there : at + room group ≡ next = omega (length-encode sum at group) in
+    (subst (λ bytes. AllStand bytes first at 0 group) (sym split) (stand first at 0 (front ++ head) more group less (omega (length-append front head, long))),
+      subst (λ n. AllThere (front ++ log sum at (group ∷ groups)) first n groups) (sym there)
+        (subst (λ bytes. AllThere bytes first next groups) (append_assoc front (encode sum at group) (log sum next groups))
+          (all-there sum first next (front ++ encode sum at group) groups omega (omega (length-append front (encode sum at group), long, less)))))
+
+pub places : (sum : List ℕ → ℕ) → Places sum
+places sum first groups = all-there sum first first [] groups omega omega

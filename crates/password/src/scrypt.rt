@@ -1,0 +1,88 @@
+//! BlockMix, ROMix and scrypt: RFC 7914, sections 4 to 6.
+
+use crate::salsa::{Block, read, salsa, write, xor};
+use hash::pbkdf2_sha256;
+use std::mem::swap;
+
+ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows };
+
+/// Section 4: fills `y` with BlockMix of `b`.
+pub(crate) fn block_mix(b: &[Block], y: &mut [Block])
+    requires pairs { (r : ℕ) × 0 < r × (length b.now ≡ 2 * r) }
+    requires room { length y.old ≡ length b.now }
+    ensures { specs.rows.blocks_of y.new ≡ specs.scrypt.block_mix (specs.rows.blocks_of b.now) }
+{
+    let (pairs, _) = b.as_chunks::<2>();
+    let (evens, odds) = y.split_at_mut(pairs.len());
+    let mut x = b[b.len() - 1];
+    for i in 0..pairs.len() {
+        let [even, odd] = &pairs[i];
+        x = salsa(xor(&x, even));
+        evens[i] = x;
+        x = salsa(xor(&x, odd));
+        odds[i] = x;
+    }
+}
+
+fn xor_blocks(x: &mut [Block], y: &[Block])
+    requires { length x.old ≡ length y.now }
+    ensures {
+        specs.rows.blocks_of x.new
+        ≡ specs.scrypt.xor_blocks (specs.rows.blocks_of x.old) (specs.rows.blocks_of y.now)
+    }
+{
+    for i in 0..x.len() {
+        x[i] = xor(&x[i], &y[i]);
+    }
+}
+
+/// Section 5, on the 128 * r octets of `b`. `v` lends its memory, and what it had in it is lost. As `n` divides 2 ^ 32, the
+/// last block modulo `n` is its first word modulo `n`.
+pub(crate) fn ro_mix(n: usize, b: &mut [u8], v: &mut Vec<Block>)
+    ghost r: { ℕ }
+    requires fits { specs.Fits n r 1 }
+    requires size { length b.old ≡ 128 * r }
+    ensures { b.new ≡ flattened (specs.scrypt.ro_mix n (rows 64 (2 * r) b.old)) }
+{
+    let (blocks, _) = b.as_chunks::<64>();
+    let len = blocks.len();
+    let mut x = Vec::with_capacity(len);
+    for block in blocks {
+        x.push(read(block));
+    }
+    let mut y = x.clone();
+
+    v.clear();
+    'fill: for _ in 0..n {
+        v.extend_from_slice(&x);
+        block_mix(&x, &mut y);
+        swap(&mut x, &mut y);
+    }
+    'mix: for _ in 0..n {
+        let start = x[len - 1][0].to_array()[0] as usize % n * len;
+        xor_blocks(&mut x, &v[start..start + len]);
+        block_mix(&x, &mut y);
+        swap(&mut x, &mut y);
+    }
+
+    // `as_chunks_mut` would read better, but its contract doesn't say what gets back into `b`. rustc's release build
+    // makes the same program of both, byte for byte. CPU time of one `hash_password`, medians of 20 pairs on a busy
+    // machine: 32.0 ms with `as_chunks_mut`, 31.4 with this, and 31.4 against 31.9 for one program against itself.
+    for i in 0..len {
+        b[64 * i..64 * i + 64].copy_from_slice(&write(&x[i]));
+    }
+}
+
+/// Section 6. `out` plays the part of the RFC's `dkLen`. It takes 128 * r * (n + p + 2) octets of memory.
+pub(crate) fn scrypt(password: &[u8], salt: &[u8], n: usize, r: usize, p: usize, out: &mut [u8])
+    requires { specs.Fits n r p }
+    ensures { out.new ≡ specs.scrypt.scrypt password.now salt.now n r p (length out.old) }
+{
+    let mut b = vec![0u8; p * 128 * r];
+    pbkdf2_sha256(password, salt, 1, &mut b);
+    let mut v = Vec::with_capacity(n * 2 * r);
+    for piece in b.chunks_mut(128 * r) {
+        ro_mix(n, piece, &mut v);
+    }
+    pbkdf2_sha256(password, &b, 1, out);
+}

@@ -1,0 +1,831 @@
+//! What the store remembers of its events: a note for each that is still in the log, and the last ones themselves.
+
+#![dialect(Rattle)]
+
+use crate::batch::Part;
+use crate::checkpoint::Outline;
+use crate::pen::Synced;
+use crate::types::{Events, Gap, Position, ReadError};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+ghost { from Rattle.core.specs.Traits.Cmp use nat_cmp };
+ghost { from Rattle.std.specs.Collections.BTree use Ascends };
+ghost { use Rattle.store.specs.Events as told };
+ghost { from Rattle.store.specs.Events use Answers, Before, Climbs, Each, Good, Holds, In, Stands, ahead, behind, from_place, head_of, is_deleted, is_older, last_of, since, until_place };
+ghost { from Rattle.store.specs.Events use Begins, Forgets, Lasts, LosesOnly, Nothing, Tidied, Within, announced, batch_told, given_up, hidden, is_lost, is_news, no_gap, paired, pushed, reopened, shown_since, waiting, with_deletions };
+ghost { from Rattle.store.specs.Replay use filter };
+ghost { from Rattle.store.specs.Types use Given, IsFor, batch_of, blocks_of, feed_data, feed_of, gap_data, next_is, note_of, notes_of, option_map, outline_feed, positions_in };
+ghost { from Rattle.store.types use Answer, Further, events-Cursor as events_Cursor };
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+
+/// An event in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub position: u64,
+    pub time_ms: u64,
+    pub account: u32,
+    pub length: u32,
+}
+
+/// Notes in the order of their positions, in blocks, so that old ones go cheaply and a search by time passes over most.
+#[derive(Drop)]
+pub struct Notes {
+    /// None is empty.
+    blocks: VecDeque<Block>,
+}
+
+#[derive(Drop)]
+struct Block {
+    notes: Vec<Note>,
+    /// The latest time in it.
+    latest: u64,
+    /// No time in it is earlier.
+    earliest: u64,
+}
+
+const NOTES: usize = 512;
+
+/// A place among the notes, to go on from. It is only good until notes are dropped.
+#[derive(Clone, Copy)]
+pub struct Place {
+    block: usize,
+    note: usize,
+}
+
+impl Notes {
+    #[total]
+    pub fn new() -> Notes
+        ensures { result.blocks ≡ [] }
+    {
+        Notes { blocks: VecDeque::new() }
+    }
+
+    /// `note` stands behind all others.
+    #[total]
+    pub fn push(&mut self, note: Note)
+        ensures adds { notes_of self.new ≡ notes_of self.old ++ [ note_of note ] }
+        ensures keeps {
+            Good (blocks_of self.old) → 0 < note.position → Each (λ it. it.position < note.position) (notes_of self.old)
+            → Good (blocks_of self.new)
+        }
+    {
+        if let Some(last) = self.blocks.back_mut()
+            && last.notes.len() < NOTES
+        {
+            last.notes.push(note);
+            last.latest = last.latest.max(note.time_ms);
+            last.earliest = last.earliest.min(note.time_ms);
+            return;
+        }
+        let mut notes = Vec::with_capacity(NOTES);
+        notes.push(note);
+        self.blocks.push_back(Block { notes, latest: note.time_ms, earliest: note.time_ms });
+    }
+
+    #[total]
+    pub fn first(&self) -> Option<Note>
+        ensures { Good (blocks_of self.now) → option_map note_of result ≡ head_of (notes_of self.now) }
+    {
+        self.blocks.front()?.notes.first().copied()
+    }
+
+    /// The place of the first note behind `position`.
+    #[total]
+    pub fn behind(&self, position: u64) -> Place
+        ensures finds {
+            let blocks = blocks_of self.now in
+            Good blocks
+            → Before position (until_place blocks result.block result.note)
+              × (from_place blocks result.block result.note ≡ behind position (notes_of self.now))
+              × Stands blocks result.block result.note
+        }
+        ensures inside {
+            (result.block ≤ length self.now.blocks)
+            × elim (get_elem? self.now.blocks result.block) [ | Some it ↦ result.note ≤ length it.notes | None ↦ result.note ≡ 0 ]
+        }
+    {
+        let mut low = 0;
+        let mut high = self.blocks.len();
+        'blocks: while low < high {
+            let middle = low + (high - low) / 2;
+            let is_before = match self.blocks.get(middle) {
+                Some(block) => block.notes.last().is_some_and(|note| note.position <= position),
+                None => false,
+            };
+            if is_before {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let note = match self.blocks.get(low) {
+            Some(block) => block.notes.partition_point(|note| note.position <= position),
+            None => 0,
+        };
+        Place { block: low, note }
+    }
+
+    /// The last note before `position`.
+    #[total]
+    pub fn before(&self, position: u64) -> Option<Note>
+        ensures {
+            Good (blocks_of self.now) → option_map note_of result ≡ last_of (filter (λ it. ltb it.position position) (notes_of self.now))
+        }
+    {
+        let Place { block, note } = self.behind(position.checked_sub(1)?);
+        if note > 0 {
+            return self.blocks.get(block)?.notes.get(note - 1).copied();
+        }
+        self.blocks.get(block.checked_sub(1)?)?.notes.last().copied()
+    }
+
+    /// The note at a place, and the place behind it.
+    #[total]
+    pub fn next(&self, place: Place) -> Option<(Note, Place)>
+        ensures is {
+            let blocks = blocks_of self.now in
+            Each Holds blocks → Stands blocks place.block place.note
+            → elim result [
+                | Some it ↦
+                  (from_place blocks place.block place.note ≡ note_of it.0 ∷ from_place blocks it.1.block it.1.note)
+                  × Stands blocks it.1.block it.1.note
+                | None ↦ from_place blocks place.block place.note ≡ []
+              ]
+        }
+        ensures nearer {
+            let counts = map (λ block. length block.notes) self.now.blocks in
+            elim result [ | Some it ↦ ahead counts it.1.block it.1.note < ahead counts place.block place.note | None ↦ ⊤ ]
+        }
+    {
+        let block = self.blocks.get(place.block)?;
+        let note = *block.notes.get(place.note)?;
+        let is_last = place.note + 1 == block.notes.len();
+        let next = if is_last { Place { block: place.block + 1, note: 0 } } else { Place { block: place.block, note: place.note + 1 } };
+        Some((note, next))
+    }
+
+    /// The first note from `place` on that isn't older than `time_ms`, and the place behind it.
+    #[total]
+    pub fn next_since(&self, time_ms: u64, place: Place) -> Option<(Note, Place)>
+        ensures is {
+            let blocks = blocks_of self.now in
+            Each Holds blocks → Stands blocks place.block place.note
+            → elim result [
+                | Some it ↦
+                  (since time_ms (from_place blocks place.block place.note)
+                      ≡ note_of it.0 ∷ since time_ms (from_place blocks it.1.block it.1.note))
+                  × (time_ms ≤ it.0.time_ms)
+                  × Stands blocks it.1.block it.1.note
+                | None ↦ since time_ms (from_place blocks place.block place.note) ≡ []
+              ]
+        }
+        ensures nearer {
+            let counts = map (λ block. length block.notes) self.now.blocks in
+            elim result [ | Some it ↦ ahead counts it.1.block it.1.note < ahead counts place.block place.note | None ↦ ⊤ ]
+        }
+    {
+        let mut place = place;
+        'blocks: while let Some(block) = self.blocks.get(place.block) {
+            if block.latest < time_ms {
+                place = Place { block: place.block + 1, note: 0 };
+                continue;
+            }
+            let (note, next) = self.next(place)?;
+            if note.time_ms >= time_ms {
+                return Some((note, next));
+            }
+            place = next;
+        }
+        None
+    }
+
+    /// The last note of a block.
+    #[total]
+    pub fn last_in(&self, block: usize) -> Option<Note>
+        ensures { elim result [ | Some note ↦ In (note_of note) (notes_of self.now) | None ↦ ⊤ ] }
+    {
+        self.blocks.get(block)?.notes.last().copied()
+    }
+
+    /// The last note before `end` that is older than `time_ms`. Some before it may have later times, as clocks go back.
+    #[total]
+    pub fn last_older(&self, time_ms: u64, end: u64) -> Option<Note>
+        ensures {
+            Good (blocks_of self.now) → option_map note_of result ≡ last_of (filter (is_older time_ms end) (notes_of self.now))
+        }
+    {
+        let mut number = self.blocks.len();
+        'from_the_end: while number > 0 {
+            number -= 1;
+            let block = self.blocks.get(number)?;
+            if block.earliest >= time_ms {
+                continue;
+            }
+            let mut left = block.notes.len();
+            'notes: while left > 0 {
+                left -= 1;
+                let note = *block.notes.get(left)?;
+                if note.time_ms < time_ms && note.position < end {
+                    return Some(note);
+                }
+            }
+        }
+        None
+    }
+
+    /// Drops all notes up to `position`.
+    #[total]
+    pub fn drop_until(&mut self, position: u64)
+        ensures {
+            Good (blocks_of self.old) → Good (blocks_of self.new) × (notes_of self.new ≡ behind position (notes_of self.old))
+        }
+    {
+        let Place { block, note } = self.behind(position);
+        if let Some(first) = self.blocks.get_mut(block) {
+            first.notes.drain(..note);
+        }
+        self.blocks.drain(..block);
+    }
+
+    /// All of them, for a checkpoint.
+    #[total]
+    pub fn all(&self) -> Vec<Note>
+        ensures { map note_of result ≡ notes_of self.now }
+    {
+        let mut all = Vec::new();
+        'blocks: for block in &self.blocks {
+            all.extend_from_slice(&block.notes);
+        }
+        all
+    }
+}
+
+/// The events that were submitted, and which of them consumers may see. Every batch is told once, in the order of the log, and none at a place that consumers
+/// may have passed over: then an event would be lost, and nobody would hear of it. `tell` looks at that.
+#[derive(Drop)]
+pub struct Feed {
+    notes: Notes,
+    /// The last ones, with their positions.
+    recent: VecDeque<(u64, Arc<Vec<u8>>)>,
+    recent_bytes: usize,
+    room: usize,
+    /// An account that is gone, and where the batch starts that deleted it. What stands before that is hidden once the batch is durable.
+    deletions: BTreeMap<u32, u64>,
+    /// Consumers see what stands before this.
+    durable: u64,
+    /// Everything before this was told. The next batch begins here, or behind it.
+    end: u64,
+    /// The last one that was ever durable, whatever became of it.
+    last: Option<u64>,
+    /// The last one that was forgotten while consumers could see it. One that is further behind than this has missed something.
+    forgotten: u64,
+    /// The events that can't be read any more, as ranges: where the last one of each stands, and the first. None that can be read is in one.
+    lost: BTreeMap<u64, u64>,
+    ghost sorted: { Ascends nat_cmp deletions },
+    ghost good: { Good (blocks_of notes) },
+    ghost behind: { Each (λ note. note.position < end) (notes_of notes) },
+    ghost seen: { durable ≤ end },
+}
+
+/// The feed was told of a batch that ends here. Only `tell` makes one, and `Checked::apply` in index.rt has to give one for a batch that it put into the log.
+/// So it can't forget to tell the feed, and lose the batch's events with that.
+#[derive(Drop)]
+pub struct Told {
+    end: u64,
+}
+
+impl Told {
+    #[total]
+    pub fn end(&self) -> u64
+        ensures { result ≡ self.now.end }
+    {
+        self.end
+    }
+}
+
+/// A checkpoint's outline of a moment ago. A crash could still undo some of what it says, so it isn't one yet: a start that read it would take new batches for
+/// ones that it had already, and nobody would hear of their events.
+#[derive(Drop)]
+pub struct Unsynced {
+    pub(crate) outline: Outline,
+    /// Everything that was told before it was taken stands before this.
+    pub(crate) end: u64,
+}
+
+impl Unsynced {
+    #[total]
+    pub fn end(&self) -> u64
+        ensures { result ≡ self.now.end }
+    {
+        self.end
+    }
+
+    /// `from`: where the replay will begin. `None`: the log isn't synced up to its end.
+    #[total]
+    pub fn synced(self, from: u64, synced: Synced) -> Option<Outline>
+        ensures {
+            elim result [
+              | Some it ↦ (it ≡ record self.outline { «from» = from; end = self.end }) × (self.end ≤ synced)
+              | None ↦ synced < self.end
+            ]
+        }
+    {
+        let end = synced.back_to(self.end)?;
+        Some(Outline { from, end, ..self.outline })
+    }
+}
+
+/// An event that a consumer gets next.
+#[derive(Drop)]
+pub enum Next {
+    Here(u64, Arc<Vec<u8>>),
+    /// It has to be read from the log.
+    InLog(Note),
+}
+
+/// How many notes one call looks at. It has the feed's lock for as long, 0.1 ms, and a stranger can ask for it as often as they like. Without this a consumer that
+/// begins with the first event would walk over all events of deleted accounts at once.
+const LOOKED: usize = 2048;
+
+/// So many ranges of lost events are noted, and no more: some 2 MB. That is more than every second event of a file of the log. Who comes to one that has no place among them
+/// waits there until it is forgotten.
+const RANGES: usize = 1 << 16;
+
+/// The notes of how many blocks are forgotten at once. That takes four times as long for each as to look at it.
+const BLOCKS: usize = 2;
+
+/// From where somebody asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// It has all that there was up to here.
+    at: u64,
+    /// But for these.
+    gap: Gap,
+}
+
+impl Cursor {
+    #[total]
+    pub fn new(position: u64) -> Cursor
+        ensures { (result.at ≡ position) × (gap_data result.gap ≡ no_gap) }
+    {
+        Cursor { at: position, gap: Gap::None }
+    }
+}
+
+/// What one look at the feed gives somebody who asks.
+#[derive(Drop)]
+pub enum Look {
+    Answer(Answer),
+    /// So many were passed over that nobody gets, and there may be more. It has to ask again from here, and let others have their turn before that.
+    Further(Cursor),
+}
+
+/// The next events for somebody, or that there are none. `read` makes the events of it that `Store::events_after` gives.
+#[derive(Drop)]
+pub struct Answer {
+    /// The first ones that are due. None: there is none.
+    events: Vec<Next>,
+    /// What is missing before them.
+    gap: Gap,
+    /// From where to ask again if none of `events` is given.
+    next: u64,
+}
+
+impl Answer {
+    /// `read` gets what isn't in memory. The first event that can't be read ends the answer, so the next question begins with it. If it is the first of all,
+    /// the error is the answer.
+    pub fn read<F>(self, read: F) -> Result<Events, ReadError>
+    where
+        F: Fn(&Note) -> Result<Vec<u8>, ReadError> + Drop,
+        requires { (note : _) → F-Fn.pre read note }
+        ensures gives {
+            (it : _) → result ≡ Ok it → (first : _) × (left : _) × (self.events ≡ first ++ left) × Given (F-Fn.post read) first it.events
+        }
+        ensures tells {
+            elim result [
+              | Ok it ↦
+                (feed : told.Feed) (from : events_Cursor) → IsFor feed from self
+                → Answers feed from.at (gap_data from.gap) (positions_in it) (gap_data it.gap) it.next.field-0
+                  × (positions_in it ≡ [] → waiting feed it.next.field-0 ≡ [])
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let mut events = Vec::with_capacity(self.events.len());
+        let mut next = self.next;
+        'events: for event in self.events {
+            let (position, bytes) = match event {
+                Next::Here(position, bytes) => (position, bytes),
+                Next::InLog(note) => match read(&note) {
+                    Ok(bytes) => (note.position, Arc::new(bytes)),
+                    Err(_) if !events.is_empty() => break,
+                    Err(error) => return Err(error),
+                },
+            };
+            next = position;
+            events.push((Position(position), bytes));
+        }
+        Ok(Events { events, gap: self.gap, next: Position(next) })
+    }
+}
+
+impl Feed {
+    /// `room`: how many bytes of events to keep in memory.
+    #[total]
+    pub fn new(room: usize) -> Feed
+        ensures { feed_data result ≡ Nothing }
+    {
+        Feed {
+            notes: Notes::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+            room,
+            deletions: BTreeMap::new(),
+            durable: 0,
+            end: 0,
+            last: None,
+            forgotten: 0,
+            lost: BTreeMap::new(),
+        }
+    }
+
+    /// As a checkpoint has it. `first`: where the log starts now. Consumers see nothing until the log was read and its end is announced. `None`: the notes
+    /// aren't in order, and no checkpoint is written like that.
+    #[total]
+    pub fn again(room: usize, outline: &Outline, first: u64) -> Option<Feed>
+        ensures { elim result [ | Some it ↦ feed_data it ≡ reopened first outline.now.end (outline_feed outline.now) | None ↦ ⊤ ] }
+    {
+        let mut feed = Feed::new(room);
+        feed.end = outline.end.position();
+        'deletions: for &(account, start) in &outline.deletions {
+            feed.deletions.insert(account, start);
+        }
+        feed.forgotten = outline.forgotten;
+        let mut last = 0;
+        'notes: for &note in &outline.notes {
+            if note.position <= last || note.position >= feed.end {
+                return None;
+            }
+            last = note.position;
+            if note.position >= first {
+                feed.push(note, None);
+            } else if !feed.is_deleted(&note, feed.end) {
+                // Its file has gone since, and with it the event. A deletion that the replay has yet to meet may have hidden it before.
+                feed.forgotten = feed.forgotten.max(note.position);
+            }
+        }
+        feed.last = outline.last_event;
+        Some(feed)
+    }
+
+    /// What a checkpoint has besides the accounts, once it is durable. `applied`: the end of the last batch that the accounts have.
+    #[total]
+    pub fn outline(&self, next_account: u32, applied: u64) -> Unsynced
+        ensures is { feed_of result ≡ record (feed_data self.now) { durable = result.end; end = result.end; lost = [] } }
+        ensures end { result.end ≡ max self.now.end applied }
+        ensures next { result.outline.next_account ≡ next_account }
+    {
+        let outline = Outline {
+            from: 0,
+            end: Synced::nothing(),
+            next_account,
+            last_event: self.last,
+            forgotten: self.forgotten,
+            notes: self.notes.all(),
+            deletions: self.deletions(),
+        };
+        Unsynced { outline, end: self.end.max(applied) }
+    }
+
+    /// What the batch from `start` to `end` in the log says of events, and of accounts that it deletes. `bytes`: the events as consumers get them, or none
+    /// at a start. `None`: it doesn't stand behind everything that was told before, or an event isn't where it can be. Then the store has to stop, as
+    /// somebody would miss an event and not hear of it.
+    #[total]
+    pub fn tell(&mut self, start: u64, end: u64, parts: &[Part], bytes: Vec<Arc<Vec<u8>>>) -> Option<Told>
+        ensures tells {
+            let batch = batch_of start end parts.now in
+            elim result [
+              | Some it ↦
+                (feed_data self.new ≡ batch_told batch (feed_data self.old))
+                × (self.old.end ≤ start) × (start ≤ end) × Within start start end batch.says × (it.end ≡ end)
+              | None ↦ ⊤
+            ]
+        }
+        ensures recent {
+            elim result [ | Some _ ↦ Lasts self.new.recent (self.old.recent ++ paired (batch_of start end parts.now).says bytes) | None ↦ ⊤ ]
+        }
+    {
+        if start < self.end || end < start {
+            return None;
+        }
+        self.end = end;
+        let mut bytes = bytes.into_iter();
+        // The event before.
+        let mut last = start;
+        'parts: for part in parts {
+            match part {
+                Part::Event { time_ms, account, at, length } => {
+                    let position = start.checked_add(*at as u64)?;
+                    if position <= last || position >= end {
+                        return None;
+                    }
+                    last = position;
+                    self.push(Note { position, time_ms: *time_ms, account: *account, length: *length }, bytes.next());
+                }
+                Part::Deletion { account } => {
+                    if end <= start {
+                        return None;
+                    }
+                    self.hide(*account, start);
+                }
+                Part::Account { .. } | Part::Commit { .. } | Part::Row { .. } | Part::Files(_) => {}
+            }
+        }
+        Some(Told { end })
+    }
+
+    /// `bytes`: the event as consumers get it, unless it is an old one, at a start.
+    #[total]
+    fn push(&mut self, note: Note, bytes: Option<Arc<Vec<u8>>>)
+        requires some { 0 < note.position }
+        requires behind { Each (λ it. it.position < note.position) (notes_of self.old.notes) }
+        requires before { note.position < self.old.end }
+        ensures knows { feed_data self.new ≡ pushed (note_of note) (feed_data self.old) }
+        ensures recent {
+            elim bytes [
+              | Some it ↦ Lasts self.new.recent (self.old.recent ++ [ (note.position, it) ])
+              | None ↦ self.new.recent ≡ self.old.recent
+            ]
+        }
+    {
+        self.notes.push(note);
+        let Some(bytes) = bytes else { return };
+        self.recent_bytes = self.recent_bytes.saturating_add(bytes.len());
+        self.recent.push_back((note.position, bytes));
+        'full: while self.recent_bytes > self.room && self.recent.len() > 1 {
+            if let Some((_, old)) = self.recent.pop_front() {
+                self.recent_bytes = self.recent_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
+    /// The batch that starts at `start` deletes `account`. No number is deleted twice, by what `check` in accounts.rt lets through (`OnlyOnce` in specs/Events.antt).
+    /// A second start would take the place of the first, and until it is durable, events would come back that consumers have gone past (`StaysHidden`).
+    #[total]
+    fn hide(&mut self, account: u32, start: u64)
+        ensures knows { feed_data self.new ≡ hidden account start (feed_data self.old) }
+        ensures keeps { self.new.recent ≡ self.old.recent }
+    {
+        self.deletions.insert(account, start);
+    }
+
+    /// The log was synced up to here, so consumers may see what stands before it. Whether that makes events visible. Nothing can come before it any more.
+    #[total]
+    pub fn announce(&mut self, synced: Synced) -> bool
+        ensures knows { feed_data self.new ≡ announced synced (feed_data self.old) }
+        ensures says { result ≡ is_news synced (feed_data self.old) }
+    {
+        let before = self.durable;
+        self.durable = before.max(synced.position());
+        self.end = self.end.max(synced.position());
+        match self.notes.before(synced.position()) {
+            Some(note) => {
+                let is_new = note.position >= before;
+                if is_new {
+                    self.last = Some(note.position);
+                }
+                is_new
+            }
+            None => false,
+        }
+    }
+
+    #[total]
+    pub fn last(&self) -> Option<u64> {
+        self.last
+    }
+
+    /// Whether consumers don't get it as its account was deleted. A deletion counts once it is durable: a crash could undo it, and whoever
+    /// had passed over the events until then would never hear of them.
+    #[total]
+    fn is_hidden(&self, note: &Note) -> bool
+        ensures { result ≡ is_deleted (feed_data self.now).deletions self.now.durable (note_of note.now) }
+    {
+        self.is_deleted(note, self.durable)
+    }
+
+    /// Whether a batch before `end` deleted the account after this event.
+    #[total]
+    fn is_deleted(&self, note: &Note, end: u64) -> bool
+        ensures { result ≡ is_deleted (feed_data self.now).deletions end (note_of note.now) }
+    {
+        self.deletions.get(&note.account).is_some_and(|start| note.position < *start && *start < end)
+    }
+
+    /// Whether nobody can read it any more.
+    #[total]
+    fn is_lost(&self, position: u64) -> bool
+        ensures { result ≡ is_lost (feed_data self.now).lost position }
+    {
+        self.lost.range(position..).next().is_some_and(|(_, first)| *first <= position)
+    }
+
+    /// These events can't be read any more, from the first to the last of each range. Whoever asks for them is told so from now on, and gets what is behind them. Between
+    /// the two there must be none that can be read, as nobody would get that one. Whether they were noted: there is room for `RANGES` in all.
+    #[total]
+    pub fn lose(&mut self, ranges: &[(u64, u64)]) -> bool
+        ensures { LosesOnly (feed_data self.old) (feed_data self.new) }
+    {
+        if self.lost.len().saturating_add(ranges.len()) > RANGES {
+            return false;
+        }
+        'ranges: for &(first, last) in ranges {
+            self.lost.insert(last, first);
+        }
+        true
+    }
+
+    /// For how many more ranges `lose` has room.
+    #[total]
+    pub fn room_for_lost(&self) -> usize {
+        RANGES.saturating_sub(self.lost.len())
+    }
+
+    /// The next events for somebody who asks from there, as many as have `most` bytes together, but at least one if there is any. They end in front of one that is lost.
+    #[total]
+    pub fn answer(&self, from: Cursor, most: usize) -> Look
+        ensures {
+            let feed = feed_data self.now in
+            elim result [
+              | Answer it ↦ IsFor feed from it
+              | Further it ↦ Answers feed from.at (gap_data from.gap) [] (gap_data it.gap) it.at × (from.at < it.at)
+            ]
+        }
+    {
+        let mut gap = if from.at < self.forgotten { Gap::Forgotten } else { from.gap };
+        // The last one that was looked at.
+        let mut at = from.at.max(self.forgotten);
+        let mut place = self.notes.behind(at);
+        let mut events = Vec::new();
+        let mut size = 0usize;
+        let mut looked = 0;
+        'notes: while let Some((note, next)) = self.notes.next(place) {
+            if note.position >= self.durable {
+                break;
+            }
+            if looked == LOOKED {
+                if events.is_empty() {
+                    return Look::Further(Cursor { at, gap });
+                }
+                break;
+            }
+            looked += 1;
+            if !self.is_hidden(&note) {
+                if self.is_lost(note.position) {
+                    if !events.is_empty() {
+                        break;
+                    }
+                    if let Gap::None = gap {
+                        gap = Gap::Lost;
+                    }
+                } else {
+                    size = size.saturating_add(note.length as usize);
+                    if size > most && !events.is_empty() {
+                        break;
+                    }
+                    events.push(self.get(note));
+                }
+            }
+            place = next;
+            at = note.position;
+        }
+        Look::Answer(Answer { events, gap, next: at })
+    }
+
+    #[total]
+    fn get(&self, note: Note) -> Next
+        ensures { next_is self.now.recent (note_of note) result }
+    {
+        let at = self.recent.partition_point(|(position, _)| *position < note.position);
+        match self.recent.get(at) {
+            Some((position, bytes)) if *position == note.position => Next::Here(*position, bytes.clone()),
+            _ => Next::InLog(note),
+        }
+    }
+
+    /// Where the visible events begin that aren't older than `time_ms`: the first one, or a place before it if more than `LOOKED` hidden ones come first.
+    #[total]
+    pub fn first_since(&self, time_ms: u64) -> Option<u64>
+        ensures {
+            let feed = feed_data self.now in
+            elim result [ | Some position ↦ Begins feed time_ms position | None ↦ shown_since time_ms feed ≡ [] ]
+        }
+    {
+        let mut place = self.notes.behind(0);
+        let mut looked = 0;
+        'notes: while let Some((note, next)) = self.notes.next_since(time_ms, place) {
+            if note.position >= self.durable {
+                return None;
+            }
+            if looked == LOOKED || !self.is_hidden(&note) {
+                return Some(note.position);
+            }
+            looked += 1;
+            place = next;
+        }
+        None
+    }
+
+    /// Forgets events from before this time, but no more than those of `BLOCKS` at once, as there may be a million. Whether there are more.
+    #[total]
+    pub fn forget(&mut self, before_ms: u64) -> bool
+        ensures { Forgets before_ms (feed_data self.old) (feed_data self.new) result }
+    {
+        // One that isn't durable yet stays, however old it is: nobody could get it so far, and nobody would hear of it.
+        let Some(oldest) = self.notes.last_older(before_ms, self.durable) else { return false };
+        let (last, has_more) = match self.notes.last_in(BLOCKS - 1) {
+            Some(note) if note.position < oldest.position => (note, true),
+            _ => (oldest, false),
+        };
+        self.give_up(last);
+        self.notes.drop_until(last.position);
+        has_more
+    }
+
+    /// Forgets deletions that hide no event any more, as none stands before them. It looks at `LOOKED` of them from this account on, and gives the account
+    /// from which to go on, if there are more.
+    #[total]
+    pub fn tidy(&mut self, from: u32) -> Option<u32>
+        ensures { Tidied (feed_data self.old) (feed_data self.new) }
+    {
+        let oldest = self.oldest().unwrap_or(self.durable);
+        let mut next = from;
+        'deletions: for _ in 0..LOOKED {
+            let Some((&account, &start)) = self.deletions.range(next..).next() else { return None };
+            if start <= oldest {
+                self.deletions.remove(&account);
+            }
+            next = account.checked_add(1)?;
+        }
+        Some(next)
+    }
+
+    /// Forgets the lost ranges that end before every event that is kept. It looks at `LOOKED` of them. Whether there may be more.
+    #[total]
+    pub fn tidy_lost(&mut self) -> bool
+        ensures { LosesOnly (feed_data self.old) (feed_data self.new) }
+    {
+        let oldest = self.oldest().unwrap_or(self.durable);
+        'ranges: for _ in 0..LOOKED {
+            let Some((&last, _)) = self.lost.range(..oldest).next() else { return false };
+            self.lost.remove(&last);
+        }
+        true
+    }
+
+    /// `last` and all before it are about to go.
+    #[total]
+    fn give_up(&mut self, last: Note)
+        ensures gives {
+            In (note_of last) (notes_of self.old.notes)
+            → self.new.forgotten ≡ (given_up (Some (note_of last)) (feed_data self.old)).forgotten
+        }
+        ensures keeps { (self.new.notes ≡ self.old.notes) × (self.new.deletions ≡ self.old.deletions) × (self.new.durable ≡ self.old.durable) × (self.new.end ≡ self.old.end) × (self.new.lost ≡ self.old.lost) }
+    {
+        let mut note = last;
+        'hidden: while note.position > self.forgotten {
+            if !self.is_hidden(&note) {
+                self.forgotten = note.position;
+                return;
+            }
+            let Some(before) = self.notes.before(note.position) else { return };
+            // It always is, as the notes are in order.
+            if before.position >= note.position {
+                return;
+            }
+            note = before;
+        }
+    }
+
+    /// The position of the oldest event that is kept.
+    #[total]
+    pub fn oldest(&self) -> Option<u64>
+        ensures { result ≡ option_map (λ note. note.position) (head_of (notes_of self.now.notes)) }
+    {
+        self.notes.first().map(|note| note.position)
+    }
+
+    /// For a checkpoint.
+    #[total]
+    fn deletions(&self) -> Vec<(u32, u64)>
+        ensures { with_deletions result (λ _. None) ≡ (feed_data self.now).deletions }
+    {
+        let mut all = Vec::with_capacity(self.deletions.len());
+        'deletions: for (&account, &start) in &self.deletions {
+            all.push((account, start));
+        }
+        all
+    }
+}

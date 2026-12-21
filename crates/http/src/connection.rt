@@ -1,0 +1,756 @@
+//! One connection's state. The event loop moves it from stage to stage.
+
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+
+use crate::body::{Pipe, Room};
+use crate::client::{ClientError, ClientLimits, ClientOptions, ClientRequest, Done};
+use crate::headers::Headers;
+use crate::message::{Head, Next, Source};
+use crate::output::Output;
+use crate::sys;
+use crate::websocket::{Handshake, close_payload};
+use crate::wheel::Turn;
+use http_wire::{BodyReader, Inbox, Opcode, Part};
+
+/// How much is pulled from a source before it goes out.
+const ROOM: u64 = 64 * 1024;
+
+/// A source that gives more at once has failed: `write_size` takes no more than 32 bits.
+const LONGEST_CHUNK: usize = 0x7fff_ffff;
+
+/// How much of a body that nobody wants is read for the sake of the next request.
+pub(crate) const UNWANTED: u64 = 256 * 1024;
+
+/// A request may take its time for so long, whatever it brings.
+const FIRST: u64 = 1_000;
+
+/// How far ahead a request or an answer can pay for its place. At 4 KiB a second it's as long as a client needs for the 64 KiB that its kernel usually keeps: over loopback, as from a
+/// proxy, Linux says that it has room again only when most of that is read.
+const AHEAD: u64 = 16_000;
+
+/// Linux waits no longer than this between two tries to send something.
+const LONGEST_RETRY: u64 = 120_000;
+
+/// If the inbox holds more than this, no more is read behind a request whose answer is still under way. One read more may double it. With half of this a few clients were still stuck: Linux had 250 KB
+/// for them, and wanted most of that read before it had room again.
+const READ_AHEAD: usize = 256 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stage {
+    // ---- With a client of ours
+    /// Waits for a request's head.
+    Head,
+    /// Gathers a request's body.
+    Body,
+    /// A handler has the request, or its `Reply`.
+    Handling,
+    Answering,
+    WebSocket,
+    /// All is sent, and what still comes is thrown away until the client has closed its side. Closing at once could make
+    /// the client lose the answer.
+    Lingering,
+    // ---- With the proxy
+    Connecting,
+    Idle,
+    /// Waits for a response's head.
+    Waiting,
+    Receiving,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    No,
+    /// Our close frame is out, or queued.
+    Sent,
+    /// It is out, and the time runs in which the peer's has to come.
+    Waits,
+    /// And the peer's has come.
+    Both,
+}
+
+pub(crate) struct Connection {
+    pub stream: TcpStream,
+    pub peer: SocketAddr,
+    /// Whose account it is in. Behind a proxy, it is in one only while there is a request.
+    pub client: Option<IpAddr>,
+    /// It is with a client, and not with the proxy.
+    pub is_served: bool,
+    pub stage: Stage,
+    /// What epoll watches for, once it does.
+    pub interest: u32,
+    pub is_watched: bool,
+    /// Something came while nothing was wanted, so epoll shouldn't tell of it again.
+    pub is_overfull: bool,
+    /// In milliseconds. 0 is none.
+    pub deadline: u64,
+    pub turn: Turn,
+
+    /// Bytes that came and couldn't be used yet: a head or a frame that isn't whole, and behind it no more than one read brought. As it grows by doubling, it
+    /// may take up to twice that. `memory` counts all of it.
+    pub inbox: Inbox,
+    /// How many of them have been looked at in vain.
+    pub scanned: usize,
+    pub incoming: Option<Box<Taking>>,
+    /// The other side sends no more.
+    pub has_ended: bool,
+
+    pub output: Output,
+    pub is_blocked: bool,
+    pub pull: Option<Pull>,
+    /// The source failed, so the connection closes once the rest is out. The other side then sees a message cut short.
+    pub breaks: bool,
+    /// The answer under way has no length and no chunks, as HTTP/1.0 has none, so its end is the connection's. If it is cut, only a reset says so.
+    pub ends_by_closing: bool,
+    /// How many bytes our kernel has ever taken from us, and how many of them the other side's hadn't when a reset that waits for it last looked.
+    pub sent: u64,
+    pub left: u64,
+
+    /// When this transfer began, when it last moved, and by how many bytes in all.
+    pub began: u64,
+    pub moved_at: u64,
+    pub moved: u64,
+    /// Up to then this transfer has paid with its bytes. If places or memory run out after that, it goes before those that have.
+    pub paid_until: u64,
+    /// How much of `sent` the other side was seen to have, and how much of `sent` was before this transfer.
+    pub taken: u64,
+    pub before: u64,
+    /// When that was seen.
+    pub counted_at: u64,
+    /// Since when there is something that we don't read. 0 if there is nothing.
+    pub unread_since: u64,
+    /// Until then it isn't the client's fault if nothing comes.
+    pub excused_until: u64,
+    /// How much the kernel holds of what goes out and of what comes in, when the one who reads it doesn't.
+    pub kernel: (usize, usize),
+    /// What it counts for in the loop's memory.
+    pub held: usize,
+    /// How much of that the request's head takes, while no handler has it yet.
+    pub lent: usize,
+    /// How long it may linger in all after its last answer, if that is longer than usual: for the rest of a body that was refused.
+    pub allowed: u64,
+    /// A request's body that has come whole, and that a handler may still be reading.
+    pub passed_on: Option<Arc<Pipe>>,
+
+    // ---- Of the current request
+    pub minor: u8,
+    pub to_head: bool,
+    pub keeps_alive: bool,
+    /// `None` if the request asks for no WebSocket.
+    pub handshake: Option<Box<Handshake>>,
+    pub head: Option<Box<Head>>,
+
+    // ---- Of a WebSocket
+    pub closing: Closing,
+    /// It said what isn't a frame, and may go on with that. So our close has to wait for the client's.
+    pub lingers: bool,
+    /// Between a message's first frame and its last.
+    pub in_message: bool,
+    /// How much of a frame's payload is still to come. We use none of it.
+    pub unread: u64,
+    pub heard_at: u64,
+
+    /// Of a connection to the proxy.
+    pub job: Option<Box<Job>>,
+}
+
+pub(crate) struct Job {
+    pub proxy: SocketAddr,
+    pub options: Arc<ClientOptions>,
+    pub limits: ClientLimits,
+    pub done: Option<Done>,
+    /// Kept while the request may be sent once more, on another connection.
+    pub request: Option<ClientRequest>,
+    pub status: u16,
+    pub headers: Option<Headers>,
+    /// The connection has served another request before.
+    pub is_reused: bool,
+    /// All of the request is out.
+    pub is_sent: bool,
+    /// How many bytes of heads have come that aren't the response's yet, such as a 100's.
+    pub interim: usize,
+    /// When all of it has to be over, in milliseconds. 0 is never.
+    pub ends_at: u64,
+}
+
+pub(crate) struct Pull {
+    pub source: Box<dyn Source + Send>,
+    pub waits: bool,
+    pub framing: Sending,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sending {
+    Counted(u64),
+    Chunked,
+    /// Up to the connection's end.
+    Raw,
+    Messages,
+}
+
+/// A body that comes in, and where it goes.
+pub(crate) struct Taking {
+    pub reader: BodyReader,
+    pub to: Goal,
+}
+
+pub(crate) enum Goal {
+    Gather(Vec<u8>, usize),
+    Pipe(Arc<Pipe>, bool),
+    /// Nowhere. It says how much more is read.
+    Nowhere(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    More,
+    /// Whoever reads the body is behind.
+    Full,
+    Done,
+    TooLarge,
+    Refused,
+    /// Nobody reads the body.
+    Unwanted,
+}
+
+impl Connection {
+    pub fn new(stream: TcpStream, peer: SocketAddr, is_served: bool, now: u64) -> Connection {
+        let stage = if is_served { Stage::Head } else { Stage::Connecting };
+        Connection {
+            stream,
+            peer,
+            client: None,
+            is_served,
+            stage,
+            interest: 0,
+            is_watched: false,
+            is_overfull: false,
+            deadline: 0,
+            turn: 0,
+            inbox: Inbox::new(),
+            scanned: 0,
+            incoming: None,
+            has_ended: false,
+            output: Output::new(),
+            is_blocked: false,
+            pull: None,
+            breaks: false,
+            ends_by_closing: false,
+            sent: 0,
+            left: 0,
+            began: now,
+            moved_at: now,
+            moved: 0,
+            paid_until: 0,
+            taken: 0,
+            before: 0,
+            counted_at: 0,
+            unread_since: 0,
+            excused_until: 0,
+            kernel: (0, 0),
+            held: 0,
+            lent: 0,
+            allowed: 0,
+            passed_on: None,
+            minor: 1,
+            to_head: false,
+            keeps_alive: true,
+            lingers: false,
+            handshake: None,
+            head: None,
+            closing: Closing::No,
+            in_message: false,
+            unread: 0,
+            heard_at: now,
+            job: None,
+        }
+    }
+
+    pub fn wants_input(&self) -> bool {
+        if self.has_ended {
+            return false;
+        }
+        if self.stage == Stage::Lingering {
+            return true;
+        }
+        if let Some(taking) = &self.incoming {
+            return match &taking.to {
+                Goal::Gather(_, _) => true,
+                Goal::Pipe(_, is_full) => !*is_full,
+                Goal::Nowhere(left) => *left > 0,
+            };
+        }
+        match self.stage {
+            Stage::Connecting => false,
+            // One look ahead: the client may leave, or send its next request.
+            Stage::Handling | Stage::Answering => self.inbox.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Whether what comes is put together before anybody sees it.
+    pub fn is_gathered(&self) -> bool {
+        match &self.incoming {
+            Some(taking) => match &taking.to {
+                Goal::Gather(_, _) => true,
+                Goal::Pipe(pipe, _) => pipe.is_gathered(),
+                Goal::Nowhere(_) => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The memory that this connection holds. What is on its way from the proxy to a client counts for the client's.
+    pub fn memory(&self) -> usize {
+        let mut held = self.lent + self.inbox.held() + self.output.held();
+        // A WebSocket that is closing is gone in a few seconds, whatever its client does.
+        let is_unread = self.is_blocked && self.stage != Stage::Connecting && self.closing == Closing::No;
+        if is_unread || self.stage == Stage::Lingering && self.ends_by_closing {
+            held += self.kernel.0;
+        }
+        if let Some(taking) = &self.incoming {
+            held += match &taking.to {
+                Goal::Gather(bytes, _) => bytes.capacity(),
+                Goal::Pipe(pipe, is_full) => {
+                    let kernel = if *is_full { self.kernel.1 } else { 0 };
+                    // What was gathered isn't in the pipe any more, but still there.
+                    let gathered = if pipe.is_gathered() { self.moved as usize } else { 0 };
+                    kernel + gathered + if self.is_served || !pipe.is_passed_on() { pipe.held() } else { 0 }
+                }
+                Goal::Nowhere(_) => 0,
+            };
+        }
+        if let Some(pipe) = &self.passed_on {
+            held += pipe.held();
+        }
+        if let Some(pull) = &self.pull {
+            held += pull.source.held();
+        }
+        held
+    }
+
+    /// How much is won by ending this connection: the memory that it gives back, times how slow the other side is.
+    pub fn cost(&self, now: u64) -> u64 {
+        // Somebody still reads this.
+        let kept = match &self.passed_on {
+            Some(pipe) => pipe.held(),
+            None => 0,
+        };
+        let held = self.held.saturating_sub(kept) as u64 / 1024;
+        if !self.is_served || held == 0 || self.closing != Closing::No {
+            return 0;
+        }
+        // In milliseconds for each MiB. The pace since the start says nothing in the first second, nor for a WebSocket, which
+        // may have had nothing to send. A pause counts as if each 64 KiB took as long.
+        let age = now - self.began;
+        let whole = if age < 1000 || self.stage == Stage::WebSocket { 0 } else { age * 1024 / (self.moved / 1024 + 1) };
+        held * (whole.max((now - self.moved_at) * 16).min(1 << 20) + 1)
+    }
+
+    /// Takes no more of the body that was coming, and tells whoever reads it that it was cut short. They still get what there is of
+    /// a response, as its client does, but nothing more of a request, since nobody would count it.
+    pub fn drop_body(&mut self, why: ClientError) {
+        if let Some(taking) = self.incoming.take() {
+            if let Goal::Pipe(pipe, _) = &taking.to {
+                if self.is_served {
+                    pipe.discard(why);
+                } else {
+                    pipe.fail(why);
+                }
+            }
+        }
+    }
+
+    /// A body that came whole isn't this connection's any more, though somebody may still read it.
+    pub fn give_over(&mut self) {
+        if let Some(pipe) = self.passed_on.take() {
+            pipe.give_over();
+        }
+    }
+
+    /// Starts to count a transfer for its time limit.
+    pub fn begin_transfer(&mut self, now: u64) {
+        self.began = now;
+        self.moved_at = now;
+        self.moved = 0;
+        self.paid_until = now + FIRST;
+        self.before = self.sent;
+        self.counted_at = now;
+    }
+
+    /// So many bytes have come from the client, or got to it, at some time after `since`. Each `least` of them pay for a second. Not much can be paid ahead, and what
+    /// wasn't paid before `since` is forgotten, so what counts is the pace of the last few seconds.
+    pub fn pay(&mut self, bytes: u64, since: u64, now: u64, least: u64) {
+        self.paid_until = (self.paid_until.max(since) + bytes * 1000 / least.max(1)).min(now + AHEAD).max(self.paid_until);
+    }
+
+    /// Has the bytes pay that the other side has got since the last time, also those of earlier answers: this one can't get there before them. What our kernel has taken doesn't count, since
+    /// that is the first 256 KiB of an answer, whether or not anybody reads them.
+    fn pay_for_taken(&mut self, now: u64, least: u64) {
+        let taken = sys::tcp_info(self.descriptor()).map_or(self.sent, |it| it.acknowledged).max(self.taken);
+        let bytes = taken - self.taken;
+        self.taken = taken;
+        self.pay(bytes, self.counted_at, now, least);
+        self.counted_at = now;
+    }
+
+    /// The kernel takes no more. A WebSocket's source may have been silent before, which isn't its client's fault.
+    pub fn block(&mut self, now: u64) {
+        self.is_blocked = true;
+        if self.stage == Stage::WebSocket {
+            self.moved_at = now;
+            self.counted_at = now;
+            self.paid_until = self.paid_until.max(now + FIRST);
+        }
+    }
+
+    /// Whether an answer waits for its client while there is something from him that we don't read, and that isn't the rest of this request.
+    pub fn may_be_stuck(&self) -> bool {
+        self.stage == Stage::Answering && self.is_blocked && self.unread_since != 0 && self.incoming.is_none()
+    }
+
+    /// Whether something more may be read behind a request whose answer is still under way.
+    pub fn has_room_ahead(&mut self) -> bool {
+        if !self.keeps_alive {
+            // Nobody needs what comes behind the last answer.
+            self.inbox = Inbox::new();
+        }
+        self.inbox.held() <= READ_AHEAD
+    }
+
+    /// Whether the client has to take something before we get on. A reset waits until it has what was sent before.
+    fn waits_for_taking(&self) -> bool {
+        match self.stage {
+            Stage::Answering | Stage::WebSocket => self.is_blocked,
+            Stage::Lingering => self.ends_by_closing,
+            _ => false,
+        }
+    }
+
+    /// Whether we wait for the other side, and it hasn't kept up `least` bytes a second.
+    pub fn is_behind(&mut self, now: u64, least: u64) -> bool {
+        if self.waits_for_taking() {
+            if self.paid_until <= now {
+                self.pay_for_taken(now, least);
+            }
+            return self.paid_until <= now;
+        }
+        match self.stage {
+            Stage::Head => if self.inbox.is_empty() {
+                return false;
+            },
+            Stage::Body | Stage::Handling => if !self.is_receiving() {
+                return false;
+            },
+            _ => return false,
+        }
+        self.paid_until.max(self.excused_until) <= now
+    }
+
+    /// How many bytes a second it has moved since the transfer began.
+    pub fn pace(&self, now: u64) -> u64 {
+        let moved = if self.stage == Stage::Answering { self.taken.saturating_sub(self.before) } else { self.moved };
+        moved * 1000 / (now - self.began).max(1)
+    }
+
+    /// Whether more of a body is to come, and somebody waits for it.
+    pub fn is_receiving(&self) -> bool {
+        match &self.incoming {
+            Some(taking) => match &taking.to {
+                Goal::Pipe(_, is_full) => !*is_full,
+                _ => true,
+            },
+            None => false,
+        }
+    }
+
+    /// Notes whether there is something that we don't read. Once we do, the client has as much time again before it's blamed for sending nothing: what came when the kernel
+    /// had no more room for it was thrown away, and its own kernel tries again only after about as long as we didn't read.
+    pub fn note_unread(&mut self, now: u64) {
+        if self.wants_input() {
+            if self.unread_since != 0 {
+                self.excused_until = now + (now - self.unread_since).min(LONGEST_RETRY);
+                self.unread_since = 0;
+            }
+        } else if self.is_overfull && self.unread_since == 0 {
+            self.unread_since = now;
+        }
+    }
+
+    /// Nothing could move since the last bytes, and that was up to us: the source had nothing to send, or nobody took what had come. The other side isn't blamed for that time.
+    pub fn forgive(&mut self, now: u64) {
+        let waited = now - self.moved_at;
+        self.began += waited;
+        self.paid_until += waited;
+        self.counted_at = (self.counted_at + waited).min(now);
+        self.moved_at = now;
+    }
+
+    /// Passes on what `bytes` have of the body from `at` on.
+    pub fn take_body(&mut self, bytes: &[u8], at: &mut usize) -> Taken {
+        let taken = self.take_parts(bytes, at);
+        if let Some(taking) = &self.incoming {
+            if let Goal::Pipe(pipe, _) = &taking.to {
+                pipe.tell();
+            }
+        }
+        taken
+    }
+
+    fn take_parts(&mut self, bytes: &[u8], at: &mut usize) -> Taken {
+        let Some(taking) = &mut self.incoming else {
+            return Taken::Done;
+        };
+        loop {
+            // A body with a length is whole with its last byte. If its end had to wait for room, nothing more would come that
+            // brings us back to it. The other two may wait: after a chunk's data at least `CRLF 0 CRLF CRLF` is to come,
+            // which either stands in the inbox, where the wake looks, or is still to be read, as is the end of a connection.
+            if taking.reader.left() != Some(0) {
+                match &taking.to {
+                    Goal::Pipe(_, true) => return Taken::Full,
+                    Goal::Nowhere(0) => return Taken::Unwanted,
+                    _ => {}
+                }
+            }
+            match taking.reader.part(bytes, at) {
+                Part::More => return Taken::More,
+                Part::Refused => return Taken::Refused,
+                Part::Done => return Taken::Done,
+                Part::Data(piece) => {
+                    self.moved += piece.len() as u64;
+                    let is_dropped = match &mut taking.to {
+                        Goal::Gather(gathered, most) => {
+                            if piece.len() > *most - gathered.len() {
+                                return Taken::TooLarge;
+                            }
+                            gathered.extend_from_slice(piece);
+                            false
+                        }
+                        Goal::Pipe(pipe, is_full) => match pipe.push(piece) {
+                            Room::Open => false,
+                            Room::Full => {
+                                *is_full = true;
+                                false
+                            }
+                            Room::Dropped => true,
+                        },
+                        Goal::Nowhere(left) => {
+                            *left = left.saturating_sub(piece.len() as u64);
+                            false
+                        }
+                    };
+                    if is_dropped {
+                        // A response that nobody reads isn't worth the wait.
+                        taking.to = Goal::Nowhere(if self.is_served { UNWANTED } else { 0 });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves what the source has to the output.
+    pub fn pull_more(&mut self) {
+        loop {
+            let left = self.output.left();
+            let Some(pull) = &mut self.pull else {
+                return;
+            };
+            if left >= ROOM || pull.waits {
+                return;
+            }
+            // The source failed, or gave another length than was promised.
+            let mut has_failed = false;
+            match pull.source.next((ROOM - left) as usize) {
+                Next::Data(bytes) => match &mut pull.framing {
+                    Sending::Counted(promised) => {
+                        if bytes.len() as u64 > *promised {
+                            has_failed = true;
+                        } else {
+                            *promised -= bytes.len() as u64;
+                            self.output.push_shared(bytes);
+                        }
+                    }
+                    Sending::Chunked => if bytes.len() > LONGEST_CHUNK {
+                        has_failed = true;
+                    } else {
+                        self.output.push_chunk(bytes);
+                    },
+                    Sending::Raw => self.output.push_shared(bytes),
+                    Sending::Messages => self.output.push_frame(Opcode::Binary, bytes),
+                },
+                Next::Wait => pull.waits = true,
+                Next::Fail => has_failed = true,
+                Next::End => {
+                    match pull.framing {
+                        Sending::Counted(promised) => self.breaks = promised > 0,
+                        Sending::Chunked => self.output.push(b"0\r\n\r\n".to_vec()),
+                        Sending::Raw => {}
+                        Sending::Messages => {
+                            let (code, reason) = pull.source.close();
+                            self.output.push_frame(Opcode::Close, Arc::new(close_payload(code, &reason)));
+                            self.closing = Closing::Sent;
+                        }
+                    }
+                    self.pull = None;
+                }
+            }
+            if has_failed {
+                self.breaks = true;
+                self.pull = None;
+            }
+        }
+    }
+
+    pub fn send_close(&mut self, code: u16, reason: &str) {
+        if self.closing == Closing::No {
+            self.output.push_frame(Opcode::Close, Arc::new(close_payload(code, reason)));
+            self.closing = Closing::Sent;
+        }
+        self.pull = None;
+    }
+
+    pub fn descriptor(&self) -> u32 {
+        self.stream.as_raw_fd() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::mem;
+    use std::net::TcpListener;
+
+    const LEAST: u64 = 4096;
+
+    /// A request that brings so many bytes each time, so often. Gives in how many of the tenths of a second after its first one, up to a minute, it is behind.
+    fn behind(bytes: u64, each: u64) -> usize {
+        let mut it = connection();
+        it.begin_transfer(10_000);
+        (10_000..70_000).filter(|now| {
+            if (now - 10_000) % each == 0 {
+                it.pay(bytes, *now, *now, LEAST);
+            }
+            now % 100 == 99 && *now > 11_000 && it.paid_until <= *now
+        }).count()
+    }
+
+    fn connection() -> Connection {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut it = Connection::new(TcpStream::connect(address).unwrap(), address, true, 0);
+        it.stage = Stage::Body;
+        it
+    }
+
+    #[test]
+    fn who_pays_for_a_place() {
+        // Who has 4 KiB a second is never behind, also if they come in pieces.
+        assert_eq!([behind(41, 10), behind(410, 100), behind(4096, 1000), behind(8192, 2000), behind(65_536, 16_000)], [0; 5]);
+        // Less isn't enough, and a byte now and then is as good as nothing.
+        assert!((100..200).contains(&behind(3072, 1000)), "{}", behind(3072, 1000));
+        assert!(behind(1, 1000) > 580 && behind(1, 10) > 580 && behind(0, 1000) == 590, "{} {}", behind(1, 1000), behind(1, 10));
+
+        let mut it = connection();
+        it.begin_transfer(1_000);
+        assert_eq!(it.paid_until, 2_000);
+        it.pay(1_000_000, 1_500, 1_500, LEAST);
+        assert_eq!(it.paid_until, 17_500, "sixteen seconds ahead, however much came");
+        // A pause of ours moves everything on by as much.
+        it.moved_at = 1_500;
+        it.forgive(61_500);
+        assert_eq!((it.began, it.moved_at, it.paid_until), (61_000, 61_500, 77_500));
+        // What wasn't paid is forgotten.
+        it.pay(4096, 100_000, 100_000, LEAST);
+        assert_eq!(it.paid_until, 101_000);
+    }
+
+    /// The kernel takes far more of an answer than its client does.
+    #[test]
+    fn who_reads_nothing_pays_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        sys::set_buffers(listener.as_raw_fd() as u32, 0, 4096);
+        let address = listener.local_addr().unwrap();
+        let mut it = Connection::new(TcpStream::connect(address).unwrap(), address, true, 0);
+        let mut client = listener.accept().unwrap().0;
+        let fill = |it: &mut Connection| {
+            loop {
+                let sent = sys::send(it.descriptor(), &[0; 65536], false);
+                if sent <= 0 {
+                    break;
+                }
+                it.sent += sent as u64;
+            }
+        };
+        it.stage = Stage::Answering;
+        fill(&mut it);
+        it.begin_transfer(10_000);
+        it.is_blocked = true;
+        assert!(it.sent > 100_000 && !it.is_behind(10_999, LEAST) && it.is_behind(14_000, LEAST) && it.taken < 12_000, "{} {}", it.sent, it.taken);
+
+        let mut left = it.sent;
+        let mut read = |bytes: u64| client.read_exact(&mut vec![0; bytes as usize]).unwrap();
+        while left > 0 {
+            read(left.min(4096));
+            left -= left.min(4096);
+        }
+        // That was an earlier answer's. This one couldn't get there before it, so it counts, but not for how fast this one is.
+        assert!(!it.is_behind(15_000, LEAST) && !it.is_behind(30_999, LEAST) && it.is_behind(31_000, LEAST) && it.pace(31_000) == 0);
+        fill(&mut it);
+        read(40_960);
+        // These are ten seconds' worth, from when it was looked at last.
+        assert!(!it.is_behind(34_000, LEAST) && !it.is_behind(40_999, LEAST));
+        assert!(it.is_behind(44_000, LEAST) && it.pace(50_000) >= 1024 && it.taken - it.before < 50_000, "{}", it.taken - it.before);
+        // One that isn't held up waits for us.
+        it.is_blocked = false;
+        assert!(!it.is_behind(60_000, LEAST));
+        // A WebSocket's source may say nothing for a while, and then more at once than the kernel takes. That begins a new second.
+        it.stage = Stage::WebSocket;
+        it.block(70_000);
+        assert!(!it.is_behind(70_999, LEAST) && it.is_behind(75_000, LEAST));
+    }
+
+    #[test]
+    fn who_was_not_read_is_excused() {
+        let mut it = connection();
+        let goal = |left| Some(Box::new(Taking { reader: BodyReader::new(http_wire::Framing::Length(10)), to: Goal::Nowhere(left) }));
+        it.incoming = goal(0);
+        it.begin_transfer(1_000);
+        it.note_unread(5_000);
+        assert_eq!(it.unread_since, 0, "nothing has come");
+        it.is_overfull = true;
+        it.note_unread(6_000);
+        it.is_overfull = false;
+        it.note_unread(7_000);
+        assert_eq!((it.unread_since, it.excused_until), (6_000, 0));
+        it.incoming = goal(10);
+        it.note_unread(16_000);
+        assert_eq!((it.unread_since, it.excused_until), (0, 26_000));
+        it.note_unread(17_000);
+        assert_eq!(it.excused_until, 26_000);
+        assert!(!it.is_behind(25_999, LEAST) && it.is_behind(26_000, LEAST));
+        // Linux waits for two minutes at most.
+        it.unread_since = 30_000;
+        it.note_unread(530_000);
+        assert_eq!(it.excused_until, 650_000);
+    }
+
+    #[test]
+    fn little_is_kept_for_the_next_request() {
+        let mut it = connection();
+        let piece = [b'x'; 64 << 10];
+        let mut reads = 0;
+        while reads < 100 && it.has_room_ahead() {
+            let mut inbox = mem::replace(&mut it.inbox, Inbox::new());
+            inbox.show(&piece);
+            inbox.keep(&piece, 0);
+            it.inbox = inbox;
+            reads += 1;
+        }
+        assert!(reads == 5 && it.inbox.held() <= 512 << 10, "{reads} times, {} bytes", it.inbox.held());
+        // Behind the last answer nothing is of use.
+        it.keeps_alive = false;
+        assert!(it.has_room_ahead() && it.inbox.is_empty());
+    }
+}

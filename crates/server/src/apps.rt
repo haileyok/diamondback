@@ -1,0 +1,167 @@
+//! App passwords: one for each program that somebody lets into their account. What such a program may do, its session's scope says.
+
+use crate::account::{self, Found};
+use crate::clock;
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows::{self, AppPassword};
+use crate::turn::{Done, Server, Stop, Turn, batch};
+use encoding::{base32_encode, hex_encode};
+use http::{Body, Response};
+use json::Json;
+use store::Batch;
+
+/// So many can an account have. Every sign-in reads all of them.
+pub const MOST: usize = 100;
+/// The longest name, in bytes. It is part of a key, which may have 1,024.
+const LONGEST_NAME: usize = 1000;
+
+pub fn key(name: &str) -> Vec<u8> {
+    let mut key = rows::APP_PASSWORDS.to_vec();
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// What an app password's row has of it. This takes a microsecond, unlike the hash of a password that somebody has chosen: `create` draws 80 random bits for each. The key isn't among
+/// the data, so whoever has only the rows can't try a single one. DESIGN.md, "App passwords".
+fn digest(server: &Server, did: &str, password: &str) -> String {
+    format!("hmac-sha256:{}", hex_encode(&server.app_key.mac(format!("{}\0{}", did, password).as_bytes())))
+}
+
+/// The app password that this is, with its name. A row from before it was so has a slow hash, and is none that anybody can sign in with. Its sessions go on.
+pub fn find(server: &Server, found: &Found, password: &str) -> Result<Option<(String, AppPassword)>, Stop> {
+    let digest = digest(server, &found.did, password);
+    for (key, value) in found.view.scan_meta(rows::APP_PASSWORDS, None, MOST)? {
+        if let Some(app) = AppPassword::read(&value)
+            && app.hash == digest
+        {
+            return Ok(Some((name_of(&key), app)));
+        }
+    }
+    Ok(None)
+}
+
+fn name_of(key: &[u8]) -> String {
+    String::from_utf8_lossy(&key[rows::APP_PASSWORDS.len()..]).into_owned()
+}
+
+/// com.atproto.server.createAppPassword
+pub fn create(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let name = text_of(turn.input, "name").unwrap_or_default();
+    if name.len() > LONGEST_NAME {
+        return Err(Fault::invalid("name is too long").into());
+    }
+    let key = key(&name);
+    if found.view.meta(&key)?.is_some() {
+        return Err(Fault::invalid("there is already an app password with this name").into());
+    }
+    if count(&found)? >= MOST {
+        return Err(Fault::invalid(&format!("an account can have {} app passwords", MOST)).into());
+    }
+    let password = grouped(&base32_encode(&turn.draw("an app password", 10)));
+    let app = AppPassword { hash: digest(turn.server, &found.did, &password), is_privileged: flag_of(turn.input, "privileged") == Some(true), created: turn.now };
+
+    let mut batch = batch();
+    batch.expect.push((found.number, key.clone(), found.version()));
+    batch.meta.push((found.number, key, Some(app.write())));
+    // The account stays as it is, but this counts as a change of it. So a batch that ends all app passwords and doesn't know of this one yet has to look
+    // again, and of two that make the last one that there is room for, one has to.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::ACCOUNT.to_vec(), Some(found.account.write())));
+    let answer = Obj::new().text("name", &name).text("password", &password);
+    Ok(Done::write(about(answer, &app).response(), batch))
+}
+
+/// The mark for a session's access token. The session's batch has to expect this app password's row: the row that it gets here says that no one has revoked it.
+///
+/// A name may have 1,000 bytes, and a token goes with every request. So the token has the mark, and `auth::has_app` looks at this row.
+pub fn mark(found: &Found, app: &AppPassword, batch: &mut Batch) -> Result<String, Stop> {
+    let mark = app.mark();
+    let key = rows::mark_key(&mark);
+    // Another write of it would count as a change, and whatever the app is doing would have to begin again.
+    if found.view.meta(&key)?.is_none() {
+        batch.meta.push((found.number, key, Some(Vec::new())));
+    }
+    Ok(mark)
+}
+
+/// Ends the access tokens of the sessions that began with these app passwords, by their rows. The batch has to see to it that none of them begins meanwhile.
+fn end_tokens(found: &Found, all: &[(Vec<u8>, Vec<u8>)], batch: &mut Batch) -> Result<(), Stop> {
+    let mut is_known = true;
+    for (_, row) in all {
+        match AppPassword::read(row) {
+            // Whether or not it has one: the first session may just have begun.
+            Some(app) => batch.meta.push((found.number, rows::mark_key(&app.mark()), None)),
+            None => is_known = false,
+        }
+    }
+    if !is_known {
+        // Nobody can say any more which mark it had. So all go, and the other apps refresh.
+        for (key, _) in found.view.scan_meta(rows::MARKS, None, MOST)? {
+            batch.meta.push((found.number, key, None));
+        }
+    }
+    Ok(())
+}
+
+/// How many an account has.
+pub fn count(found: &Found) -> Result<usize, Stop> {
+    Ok(found.view.scan_meta(rows::APP_PASSWORDS, None, MOST)?.len())
+}
+
+/// Removes all of an account's. The batch has to expect the account's row as it was read: `create` writes that row too, so none that is made meanwhile
+/// is left.
+pub fn clear(found: &Found, batch: &mut Batch) -> Result<(), Stop> {
+    let all = found.view.scan_meta(rows::APP_PASSWORDS, None, MOST)?;
+    end_tokens(found, &all, batch)?;
+    for (key, _) in all {
+        batch.meta.push((found.number, key, None));
+    }
+    Ok(())
+}
+
+/// 16 letters and digits as `abcd-efgh-2345-ijkl`.
+fn grouped(text: &str) -> String {
+    format!("{}-{}-{}-{}", &text[..4], &text[4..8], &text[8..12], &text[12..16])
+}
+
+fn about(answer: Obj, app: &AppPassword) -> Obj {
+    answer.text("createdAt", &clock::iso(app.created)).flag("privileged", app.is_privileged)
+}
+
+/// com.atproto.server.listAppPasswords
+pub fn list(turn: &mut Turn) -> Result<Done, Stop> {
+    let mut all: Vec<(String, AppPassword)> = Vec::new();
+    if let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? {
+        for (key, value) in found.view.scan_meta(rows::APP_PASSWORDS, None, MOST)? {
+            let Some(app) = AppPassword::read(&value) else {
+                return Err(Fault::internal("an app password's row can't be read").into());
+            };
+            all.push((name_of(&key), app));
+        }
+    }
+    // The newest first
+    all.sort_by(|a, b| b.1.created.cmp(&a.1.created));
+    let shown: Vec<Json> = all.iter().map(|(name, app)| about(Obj::new().text("name", name), app).done()).collect();
+    Ok(Done::read(Obj::new().put("passwords", Json::Array(shown)).response()))
+}
+
+/// com.atproto.server.revokeAppPassword
+///
+/// The sessions that began with it end too: `session::refresh` looks for its row, and `auth::has_app` for the one of its mark. So do the uploads that no record names. Any of the account's sessions
+/// may do this, also one that began with an app password, and also to another one.
+pub fn revoke(turn: &mut Turn) -> Result<Done, Stop> {
+    let response = Response::new(200, Body::Empty);
+    let name = text_of(turn.input, "name").unwrap_or_default();
+    let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? else { return Ok(Done::read(response)) };
+    let key = key(&name);
+    let row = if name.len() > LONGEST_NAME { None } else { found.view.meta(&key)? };
+    let Some(row) = row else { return Ok(Done::read(response)) };
+    let mut batch = batch();
+    // Whoever signs in with it expects its row too, so no session begins after this. And meanwhile another one may have got its name, with another mark.
+    batch.expect.push((found.number, key.clone(), found.version()));
+    batch.meta.push((found.number, key.clone(), None));
+    end_tokens(&found, &[(key, row)], &mut batch)?;
+    Ok(Done { ended: Some(found.number), ..Done::write(response, batch) })
+}

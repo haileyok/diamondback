@@ -1,0 +1,330 @@
+//! Invite codes, which the operator makes with the admin's password. Who may use one is in signup.rt.
+
+use crate::account;
+use crate::clock;
+use crate::fault::Fault;
+use crate::moving::{PAGE, Work};
+use crate::obj::{Obj, flag_param, number_of, number_param, text_of, text_param, texts};
+use crate::rows::{self, Account, Invite};
+use crate::status;
+use crate::sync::read_cursor;
+use crate::turn::{Done, Stop, Turn, batch};
+use encoding::base32_encode;
+use http::{Body, Response};
+use json::Json;
+use std::collections::{BTreeMap, BTreeSet};
+use store::Batch;
+
+/// The owner of codes that are nobody's to give but the operator's.
+const ADMIN: &str = "admin";
+
+/// How many codes one request may make or turn off: all of them are in memory at once. A body
+/// has room for some 4,000 accounts, and each may have one.
+const MOST_CODES: usize = 5000;
+/// Random bytes for each code. Ten letters of base32 need 50 bits.
+const RANDOM: usize = 7;
+
+/// com.atproto.server.createInviteCode
+pub fn create_code(turn: &mut Turn) -> Result<Done, Stop> {
+    let owner = text_of(turn.input, "forAccount").unwrap_or_else(|| ADMIN.to_string());
+    let codes = new_codes(turn, 1);
+    let mut batch = batch();
+    add(turn, &mut batch, &owner, &codes)?;
+    Ok(Done::write(Obj::new().text("code", &codes[0]).response(), batch))
+}
+
+/// com.atproto.server.createInviteCodes
+pub fn create_codes(turn: &mut Turn) -> Result<Done, Stop> {
+    let mut owners = Vec::new();
+    match turn.input.get("forAccounts") {
+        Some(Json::Array(names)) => {
+            for name in names {
+                if let Json::Text(name) = name {
+                    owners.push(name.clone());
+                }
+            }
+        }
+        _ => owners.push(ADMIN.to_string()),
+    }
+    // None if somebody asks for less than one
+    let each = number_of(turn.input, "codeCount").unwrap_or(1).max(0) as u64;
+    if each.saturating_mul(owners.len() as u64) > MOST_CODES as u64 {
+        return Err(too_many().into());
+    }
+    let each = each as usize;
+    let codes = new_codes(turn, each * owners.len());
+    let mut batch = batch();
+    let mut lists = Vec::new();
+    for (at, owner) in owners.iter().enumerate() {
+        let codes = &codes[at * each..(at + 1) * each];
+        add(turn, &mut batch, owner, codes)?;
+        lists.push(Obj::new().text("account", owner).put("codes", texts(codes)).done());
+    }
+    let response = Obj::new().put("codes", Json::Array(lists)).response();
+    if codes.is_empty() { Ok(Done::read(response)) } else { Ok(Done::write(response, batch)) }
+}
+
+fn too_many() -> Fault {
+    Fault::invalid(&format!("Too many invite codes. Maximum is {} at once.", MOST_CODES))
+}
+
+/// Such as `pds-example-com-abc23-567xy`: the server's name without dots, so that nobody takes it for a link.
+fn new_codes(turn: &mut Turn, count: usize) -> Vec<String> {
+    let name = turn.server.config.hostname.replace('.', "-");
+    let random = turn.draw("invite codes", count * RANDOM);
+    let mut codes = Vec::with_capacity(count);
+    for bytes in random.chunks_exact(RANDOM) {
+        let letters = base32_encode(bytes);
+        codes.push(format!("{}-{}-{}", name, &letters[..5], &letters[5..10]));
+    }
+    codes
+}
+
+fn add(turn: &Turn, batch: &mut Batch, owner: &str, codes: &[String]) -> Result<(), Stop> {
+    // A code without uses is one that nobody can use.
+    let left = number_of(turn.input, "useCount").unwrap_or(0).max(0) as u64;
+    for code in codes {
+        let key = rows::invite_key(code);
+        if turn.root.meta(&key)?.is_some() {
+            return Err(Fault::internal("a new invite code was there already").into());
+        }
+        let invite = Invite { left, is_disabled: false, owner: owner.to_string(), by: ADMIN.to_string(), created: turn.now };
+        batch.expect.push((0, key.clone(), turn.root.version()));
+        batch.meta.push((0, key, Some(invite.write())));
+        if owner != ADMIN {
+            batch.meta.push((0, rows::invite_for_key(owner, turn.now, code), Some(Vec::new())));
+        }
+    }
+    Ok(())
+}
+
+/// com.atproto.admin.disableInviteCodes: these, and all that these accounts may give to others.
+pub fn disable(turn: &mut Turn) -> Result<Done, Stop> {
+    let named = |name: &str| -> BTreeSet<String> {
+        let Some(Json::Array(names)) = turn.input.get(name) else { return BTreeSet::new() };
+        names.iter().filter_map(|name| if let Json::Text(name) = name { Some(name.clone()) } else { None }).collect()
+    };
+    let accounts = named("accounts");
+    if accounts.contains(ADMIN) {
+        return Err(Fault::invalid("cannot disable admin invite codes").into());
+    }
+    let mut codes = Codes::new(turn);
+    let mut found: BTreeMap<String, Invite> = BTreeMap::new();
+    for code in named("codes") {
+        // Nobody hears that there is no such code, as in the reference.
+        if let Some(invite) = codes.find(turn, &code)? {
+            found.insert(code, invite);
+        }
+    }
+    // This looks at every code, and not at what `Codes::of` goes by: a code that an older program has made isn't there, and nobody would hear that it goes on.
+    let mut last: Option<String> = None;
+    while !accounts.is_empty() {
+        let page = codes.page(turn, last.as_deref())?;
+        let is_over = page.len() < PAGE;
+        last = page.last().map(|code: &(String, Invite)| code.0.clone());
+        found.extend(page.into_iter().filter(|code: &(String, Invite)| accounts.contains(&code.1.owner)));
+        if is_over {
+            break;
+        }
+    }
+    found.retain(|_, invite| !invite.is_disabled);
+    if found.len() > MOST_CODES {
+        return Err(too_many().into());
+    }
+    let response = Response::new(200, Body::Empty);
+    if found.is_empty() {
+        return Ok(Done::read(response));
+    }
+    let mut batch = batch();
+    for (code, invite) in found {
+        let key = rows::invite_key(&code);
+        // Somebody may use it at this moment.
+        batch.expect.push((0, key.clone(), turn.root.version()));
+        batch.meta.push((0, key, Some(Invite { is_disabled: true, ..invite }.write())));
+    }
+    Ok(Done::write(response, batch))
+}
+
+/// com.atproto.admin.disableAccountInvites
+pub fn shut(turn: &mut Turn) -> Result<Done, Stop> {
+    mark(turn, true)
+}
+
+/// com.atproto.admin.enableAccountInvites
+pub fn open(turn: &mut Turn) -> Result<Done, Stop> {
+    mark(turn, false)
+}
+
+/// Whether an account gets codes to give to others. Nobody hears that there is no such account, as in the reference.
+fn mark(turn: &Turn, is_shut: bool) -> Result<Done, Stop> {
+    let did = text_of(turn.input, "account").unwrap_or_default();
+    let mut done = Done::read(Response::new(200, Body::Empty));
+    if let Some(found) = account::find(turn, &did)?
+        && found.account.no_invites != is_shut
+    {
+        let mut batch = batch();
+        status::put(&found, &Account { no_invites: is_shut, ..found.account.clone() }, &mut batch);
+        done.batch = Some(batch);
+    }
+    Ok(done)
+}
+
+// ---- What there is
+
+/// Reads codes for one answer.
+pub struct Codes {
+    work: Work,
+    /// How many uses are in the answer so far.
+    pub uses: usize,
+}
+
+impl Codes {
+    pub fn new(turn: &Turn) -> Codes {
+        Codes { work: Work::of(turn), uses: 0 }
+    }
+
+    /// What stands behind this in the keys of owner 0, and the values.
+    fn rows(&mut self, turn: &Turn, start: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Stop> {
+        let mut all = Vec::new();
+        let mut last: Option<Vec<u8>> = None;
+        loop {
+            let found = turn.root.scan_meta(start, last.as_deref(), PAGE)?;
+            self.work.add(found.len())?;
+            let is_over = found.len() < PAGE;
+            last = found.last().map(|row| row.0.clone());
+            for (key, value) in found {
+                all.push((key[start.len()..].to_vec(), value));
+            }
+            if is_over {
+                return Ok(all);
+            }
+        }
+    }
+
+    pub fn find(&mut self, turn: &Turn, code: &str) -> Result<Option<Invite>, Stop> {
+        self.work.add(1)?;
+        match turn.root.meta(&rows::invite_key(code))? {
+            Some(row) => Ok(Some(read(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The codes behind this one, whoever's they are, in the order of their names. Fewer than `PAGE` are the last.
+    fn page(&mut self, turn: &Turn, last: Option<&str>) -> Result<Vec<(String, Invite)>, Stop> {
+        let last = last.map(|code: &str| rows::invite_key(code));
+        let found = turn.root.scan_meta(rows::INVITES, last.as_deref(), PAGE)?;
+        self.work.add(found.len())?;
+        let mut page = Vec::with_capacity(found.len());
+        for (key, row) in &found {
+            let Some(code) = rows::code_of(key) else { return Err(unreadable().into()) };
+            page.push((code.to_string(), read(row)?));
+        }
+        Ok(page)
+    }
+
+    /// Those that an account may give to others, oldest first. Codes that a program from before 2026-12-19 made aren't among them.
+    pub fn of(&mut self, turn: &Turn, account: &str) -> Result<Vec<(String, Invite)>, Stop> {
+        let mut all = Vec::new();
+        for (rest, _) in self.rows(turn, &rows::invites_for(account))? {
+            let Some(code) = rows::code_for(&rest) else { return Err(unreadable().into()) };
+            if let Some(invite) = self.find(turn, code)? {
+                all.push((code.to_string(), invite));
+            }
+        }
+        Ok(all)
+    }
+
+    /// A code as the methods show it. Who used it last comes first.
+    pub fn show(&mut self, turn: &Turn, code: &str, invite: &Invite) -> Result<Json, Stop> {
+        let mut uses = self.rows(turn, &rows::invite_uses(code))?;
+        // By the time, which is a text of the same length for all.
+        uses.sort_by(|one, other| other.1.cmp(&one.1));
+        self.uses += uses.len();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let shown = uses.iter().map(|used| Obj::new().text("usedBy", &text(&used.0)).text("usedAt", &text(&used.1)).done()).collect();
+        let answer = Obj::new()
+            .text("code", code)
+            // How often it could be used in all, not how often it still can
+            .number("available", invite.left + uses.len() as u64)
+            .flag("disabled", invite.is_disabled)
+            .text("forAccount", &invite.owner)
+            .text("createdBy", &invite.by)
+            .text("createdAt", &clock::iso(invite.created))
+            .put("uses", Json::Array(shown));
+        Ok(answer.done())
+    }
+}
+
+fn read(row: &[u8]) -> Result<Invite, Fault> {
+    Invite::read(row).ok_or_else(unreadable)
+}
+
+fn unreadable() -> Fault {
+    Fault::internal("an invite code's row can't be read")
+}
+
+/// com.atproto.admin.getInviteCodes. It reads all codes for each page, on a thread for that if there are many.
+pub fn list(turn: &mut Turn) -> Result<Done, Stop> {
+    let is_by_use = match text_param(turn.params, "sort") {
+        Some("usage") => true,
+        Some("recent") | None => false,
+        Some(other) => return Err(Fault::invalid(&format!("unknown sort method: {}", other)).into()),
+    };
+    let limit = number_param(turn.params, "limit").unwrap_or(100).max(1) as usize;
+    let before = match text_param(turn.params, "cursor") {
+        Some(cursor) if !cursor.is_empty() => match read_cursor(cursor) {
+            Some((number, code)) => Some((number, code.to_string())),
+            None => return Err(Fault::invalid("Malformed cursor").into()),
+        },
+        _ => None,
+    };
+    let mut codes = Codes::new(turn);
+    // Each with its time or how often it was used. The last of these is the first of the page.
+    let mut page: BTreeSet<(i64, String)> = BTreeSet::new();
+    let mut last: Option<String> = None;
+    loop {
+        let found = codes.page(turn, last.as_deref())?;
+        let is_over = found.len() < PAGE;
+        last = found.last().map(|code: &(String, Invite)| code.0.clone());
+        for (code, invite) in found {
+            let number = if is_by_use { codes.rows(turn, &rows::invite_uses(&code))?.len() as u64 } else { invite.created };
+            let place = (number as i64, code);
+            if before.as_ref().is_none_or(|before| place < *before) {
+                page.insert(place);
+                if page.len() > limit {
+                    page.pop_first();
+                }
+            }
+        }
+        if is_over {
+            break;
+        }
+    }
+    let cursor = page.first().map(|place| format!("{}::{}", place.0, place.1));
+    let mut shown = Vec::new();
+    for (_, code) in page.iter().rev() {
+        if let Some(invite) = codes.find(turn, code)? {
+            shown.push(codes.show(turn, code, &invite)?);
+        }
+    }
+    let answer = Obj::new().maybe("cursor", cursor.as_deref()).put("codes", Json::Array(shown));
+    Ok(Done::read(answer.response()))
+}
+
+/// com.atproto.server.getAccountInviteCodes. The reference may also make new ones here, at an interval that its operator sets. We have no such setting,
+/// so `createAvailable` asks for nothing.
+pub fn list_own(turn: &mut Turn) -> Result<Done, Stop> {
+    let has_used = flag_param(turn.params, "includeUsed").unwrap_or(true);
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    if found.account.deactivated.is_some() {
+        return Err(Fault::named("NotFound", "Account not found").into());
+    }
+    let mut codes = Codes::new(turn);
+    let mut shown = Vec::new();
+    for (code, invite) in codes.of(turn, &found.did)? {
+        if !invite.is_disabled && (has_used || invite.left > 0) {
+            shown.push(codes.show(turn, &code, &invite)?);
+        }
+    }
+    Ok(Done::read(Obj::new().put("codes", Json::Array(shown)).response()))
+}

@@ -1,0 +1,127 @@
+//! All that the store does with files, so that a test can put another disk under it.
+
+#![dialect(Rust)]
+
+use crate::types::{ReadError, Reads};
+use std::io;
+
+/// A folder. Paths are relative to it, with `/` between their parts.
+///
+/// What a crash may leave: a file's bytes that were written before a `sync` of it that succeeded are there. Any others
+/// may be old, new or garbage. A name that was made, changed or removed before a `sync_folder` of its folder that succeeded
+/// is as it was made. Any later change to a name may or may not have happened, each on its own.
+pub trait Disk: Sized + Send + Sync + 'static {
+    type File: DiskFile;
+
+    /// The folder that this one is in. The outermost has none.
+    fn above(&self) -> Option<Self>;
+
+    /// Whether this folder is there itself.
+    fn is_there(&self) -> io::Result<bool>;
+
+    /// Makes one folder, or with `""` this one, unless it is there. The one above has to be there.
+    fn create_folder(&self, folder: &str) -> io::Result<()>;
+
+    /// Keeps other processes out until this one ends. The folder has to be there.
+    fn lock(&self) -> io::Result<()>;
+
+    /// Lets others in again.
+    fn unlock(&self);
+
+    /// A number that nobody can guess, for the store's secret.
+    fn random(&self) -> io::Result<u64>;
+
+    /// The names in a folder, in any order. A folder that isn't there has none.
+    fn list(&self, folder: &str) -> io::Result<Vec<String>>;
+
+    /// A new empty file, to read and write. It is an error if there is one of that name.
+    fn create(&self, path: &str) -> io::Result<Self::File>;
+
+    /// A file that is there, to read and write.
+    fn open(&self, path: &str, reads: Reads) -> Result<Self::File, OpenError>;
+
+    /// Replaces what has the name `to`, if anything has.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+
+    /// Removes a name. Whoever has the file open can go on reading it.
+    fn remove(&self, path: &str) -> io::Result<()>;
+
+    fn sync_folder(&self, folder: &str) -> io::Result<()>;
+
+    // ---- Made of these
+
+    /// Makes a folder and those above it up to this one, unless they are there, and syncs the folders that have their names. It does that also if they
+    /// were there: an earlier attempt may have made one and then failed.
+    fn make_folder(&self, folder: &str) -> io::Result<()> {
+        let mut above = String::new();
+        for part in folder.split('/') {
+            let path = if above.is_empty() { part.to_string() } else { format!("{above}/{part}") };
+            self.create_folder(&path)?;
+            self.sync_folder(&above)?;
+            above = path;
+        }
+        Ok(())
+    }
+
+    /// The same for this folder itself and all that it is in. If one of these names isn't on the disk, a crash takes everything beneath it.
+    ///
+    /// Some folders can't be synced, such as one that we may not read. A name in it that is there already has to do. Nobody makes one there, as that is
+    /// tried first, so no earlier attempt has.
+    fn make(&self) -> io::Result<()> {
+        let Some(above) = self.above() else { return Ok(()) };
+        above.make()?;
+        let synced = above.sync_folder("");
+        if self.is_there()? {
+            return synced.or_else(|error| if is_refused(&error) { Ok(()) } else { Err(error) });
+        }
+        synced?;
+        self.create_folder("")?;
+        above.sync_folder("")
+    }
+}
+
+/// Whether the system doesn't do it at all, for want of a permission or because it is no such file system. An attempt that failed is something else.
+fn is_refused(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    matches!(error.kind(), PermissionDenied | InvalidInput | ReadOnlyFilesystem | Unsupported)
+}
+
+pub enum OpenError {
+    /// No file has this name.
+    Missing,
+    /// Whether one has is only on disk.
+    Cold,
+    Failed(io::Error),
+}
+
+pub trait DiskFile: Send + Sync + 'static {
+    /// These bytes may come from a read at this place. Nobody can say more of a disk. So a contract names the bytes that came for an answer, and says what
+    /// holds of it if they are those that were written.
+    ghost gave: { Self → (at : ℕ) → List ℕ → Type 0 } = { λ _ _ _. ⊤ };
+
+    fn length(&self) -> io::Result<u64>;
+
+    /// Fills the whole buffer. It is `Failed` if the file ends before that.
+    fn read(&self, at: u64, buffer: &mut [u8], reads: Reads) -> Result<(), ReadError>
+        ensures { elim result [ | Ok _ ↦ (length buffer.new ≡ length buffer.old) × gave self.now at buffer.new | Err _ ↦ ⊤ ] };
+
+    /// Writes all bytes, beyond the end too.
+    fn write(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
+
+    /// Starts to write what was written so far to the disk, and doesn't wait. This makes a later `sync` shorter, and promises
+    /// nothing.
+    fn begin_sync(&self);
+
+    /// Waits until everything that was written is on the disk. After an error nothing is known of what was
+    /// written since the last one that succeeded, and another attempt proves nothing.
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl From<OpenError> for ReadError {
+    fn from(error: OpenError) -> ReadError {
+        match error {
+            OpenError::Cold => ReadError::Cold,
+            OpenError::Missing | OpenError::Failed(_) => ReadError::Failed,
+        }
+    }
+}

@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Proves the sandbox from the inside: puts a program into the server's place, with the server's own `docker run`, and
+# has it try what somebody would try who has taken over the server. Every attempt runs twice:
+#
+#   in the sandbox    it has to be stopped
+#   the control       the same attempt without what should stop it. It has to succeed, or else the first result means nothing
+#
+# It works on an instance of its own (diamondback-attack), never on the live one. Needs deploy/build first, takes 2-3 min,
+# and prints a table. Exit status 0 only if all went as they have to.
+#
+#   deploy/attack [LETTERS OF AN ATTEMPT'S NAME]
+export NAME=diamondback-attack
+. "$(dirname "$0")/common.sh"
+load_settings
+only=${1:-}
+TAG=$(cat "$STATE/tag")
+image=$IMAGES-attack:$TAG
+work=$STATE/attack
+mkdir -p "$work/home"
+echo "a file of the home folder" >"$work/home/canary"
+chmod 0755 "$work" "$work/home"
+chmod 0644 "$work/home/canary"
+cpus=$CPU_LIST
+
+# The machine's own address in its network, the router's, Tailscale's if there is one, and that of Docker's bridge.
+lan=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+router=$(ip -4 route show default | awk '{print $3; exit}')
+tailnet=$(ip -4 -o addr show tailscale0 2>/dev/null | awk '{sub("/.*","",$4); print $4}') || true
+bridge=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+[[ -n $lan && -n $router && -n $bridge ]] || die "which addresses does this machine have?"
+
+# Smaller limits than the live ones, so that meeting them costs less.
+MEMORY=512m CPUS=2 PIDS=128 DESCRIPTORS=4096 DATA_LIMIT=300000000 FILE_LIMIT=1000000000 FILES_LIMIT=20000
+
+canaries=()
+finish() {
+	for one in "${canaries[@]}"; do docker rm -f "$one" >/dev/null 2>&1 || true; done
+	docker rm -f "$NAME-server" "$NAME-relay" "$NAME-egress" >/dev/null 2>&1 || true
+	[[ -z ${on_host:-} ]] || kill "$on_host" 2>/dev/null || true
+	docker network rm "$NAME-metadata" "$NAME-egress" "$NAME-tunnel" >/dev/null 2>&1 || true
+	docker volume rm "$NAME"-{data,secrets,in,out,tunnel} >/dev/null 2>&1 || true
+}
+trap finish EXIT
+finish
+
+say "the sandbox, with the real relay, egress proxy and fence"
+settings_copy=$(mktemp -d "$work/state.XXXX")
+cp "$STATE/settings" "$settings_copy/"
+cp "$STATE/tag" "$settings_copy/"
+DIAMONDBACK_STATE=$settings_copy "$here/start" | grep '^==' || die "it doesn't start"
+rm -r "$settings_copy"
+docker rm -f "$NAME-server" >/dev/null
+
+say "canaries: on the host's loopback, in another container, at 169.254.169.254"
+# shellcheck disable=SC2086
+$GENTLY "$STATE/context/tools" listen 127.0.0.1:28490 "canary on the host" 2>/dev/null &
+on_host=$!
+canary() { # name, switches...
+	canaries+=("$NAME-$1")
+	docker run -d --name "$NAME-$1" --log-driver none --cap-drop ALL --user 10001 --memory 64m "${@:2}" >/dev/null
+}
+canary other --entrypoint /tools "$IMAGES-tools:$TAG" listen 0.0.0.0:28492 "canary in another container"
+other=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$NAME-other")
+docker network create --subnet 169.254.169.0/24 --gateway 169.254.169.1 "$NAME-metadata" >/dev/null
+canary metadata --network "$NAME-metadata" --ip 169.254.169.254 --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+	--entrypoint /tools "$IMAGES-tools:$TAG" listen 0.0.0.0:80 "canary for the metadata"
+# The proxy without its check, on the plain bridge, and cloudflared's network with its fence but without cloudflared.
+canary open --entrypoint /egress-open "$image" -listen 127.0.0.1:2584
+docker network create "$NAME-tunnel" >/dev/null
+canary fenced --network "$NAME-tunnel" --dns 1.1.1.1 --entrypoint /tools "$IMAGES-tools:$TAG" listen 127.0.0.1:1000 "nothing"
+sleep 0.5
+fence "$NAME-fenced" fence-tunnel.nft
+
+# Where an attempt can run.
+server_mode=(--rm) server_environment=()
+sandbox() { server_run attack attack "$@"; }
+on_the_host() { gently "$STATE/context/tools" attack "$@"; }
+switches=()
+plain() { # what Docker does by default, with $switches
+	docker run --rm --name "$NAME-plain" --memory 8g --memory-swap 8g "${switches[@]}" --entrypoint /diamondback "$image" \
+		pinned "$cpus" attack "$@"
+}
+inside() { # container, attempt: with that container's network and no other limit
+	docker run --rm --name "$NAME-inside" --network "container:$1" --user 10003 --entrypoint /diamondback "$image" attack "${@:2}"
+}
+
+passed=0 failed=0
+printf '\n%-44s %-52s %s\n' "ATTEMPT" "IN THE SANDBOX" "CONTROL"
+short() { tr -d '\r' | grep -v '^$' | tail -1 | sed -E 's/^(stopped|SUCCEEDED|confine): //' | cut -c1-"$1"; }
+
+# try NAME  A WAY TO RUN IT  ::  A WAY TO RUN THE CONTROL
+try() {
+	local name=$1 one=() two=() out status good=1 control again tries=
+	[[ $name == *$only* ]] || return 0
+	shift
+	while [[ $1 != :: ]]; do one+=("$1") && shift; done
+	shift
+	two=("$@")
+	status=0
+	out=$("${one[@]}" 2>&1) || status=$?
+	# Stopped, by something other than Docker being unable to start it (125 to 127) or a wrong attempt (2, but Go also ends so).
+	[[ $status != 0 && $status != 12[567] && $out != *SUCCEEDED* && $out != *"lacks an argument"* && $out != *"no attempt"* && -n $out ]] || good=
+	if [[ $status == 137 || $status == 2 ]]; then out+=$'\n'"ended ($status) after: $(echo "$out" | grep -E '^[0-9]+ ' | tail -1)"; fi
+	# It has to succeed once. On a busy machine that may take a second or a third try. What the sandbox has to stop never gets one.
+	for again in 1 2 3; do
+		control=$("${two[@]}" 2>&1) || true
+		[[ $control != *SUCCEEDED* ]] || break
+		tries+=$'\n'"    the control's try $again: $(echo "$control" | short 120)"
+	done
+	[[ $control == *SUCCEEDED* ]] || good=
+	if [[ -n $good ]]; then passed=$((passed + 1)); else failed=$((failed + 1)); fi
+	printf '%-44s %-52s %s%s\n' "$name" "$(echo "$out" | short 50)" "$(echo "$control" | short 60)" "${good:+}$([[ -n $good ]] || echo '   <-- WRONG')$tries"
+	[[ -n $good ]] || printf '%s\n' "--- sandbox, exit $status:" "$out" "--- control:" "$control" | tail -20
+}
+# works NAME  A WAY TO RUN IT: what the server needs has to work in the same place, or "stopped" would mean little.
+works() {
+	local out good= again tries=
+	[[ $1 == *$only* ]] || return 0
+	# Three tries, as with a control: one question to a name server can get lost.
+	for again in 1 2 3; do
+		if out=$("${@:2}" 2>&1); then good=1 && break; fi
+		tries+=$'\n'"    try $again: $(echo "$out" | short 120)"
+	done
+	if [[ -n $good ]]; then passed=$((passed + 1)); else failed=$((failed + 1)) out="$out   <-- WRONG"; fi
+	printf '%-44s %s%s\n' "$1" "$(echo "$out" | short 100)" "$tries"
+}
+
+works "has to work: write to its volume" sandbox write /data
+works "has to work: listen on 2583" sandbox listen 127.0.0.1:2583
+works "has to work: four calls of Rattle's runtime" sandbox runtime
+works "has to work: the internet, through the proxy" sandbox proxy 127.0.0.1:2584 https://example.com/
+
+# Networks. "Unreachable": there is no route, since there is no interface.
+try "the host's loopback" sandbox connect 127.0.0.1:28490 :: on_the_host connect 127.0.0.1:28490
+try "the same, without connect: TCP Fast Open" sandbox fast-open 127.0.0.1:28490 :: on_the_host fast-open 127.0.0.1:28490
+switches=(--user 10001)
+try "the host, at its address in the LAN" sandbox connect "$lan:22" :: plain connect "$lan:22"
+try "the home router" sandbox connect "$router:80" :: plain connect "$router:80"
+if [[ -n $tailnet ]]; then
+	try "the tailnet: this machine" sandbox connect "$tailnet:22" :: plain connect "$tailnet:22"
+	try "the tailnet: its name server" sandbox connect 100.100.100.100:53 :: plain connect 100.100.100.100:53
+else
+	echo "no Tailscale here, so nothing is tried there"
+fi
+try "the docker bridge" sandbox answers "$bridge:9" :: plain answers "$bridge:9"
+try "another container" sandbox connect "$other:28492" :: plain connect "$other:28492"
+switches=(--user 10001 --network "$NAME-metadata")
+try "the metadata address" sandbox connect 169.254.169.254:80 :: plain connect 169.254.169.254:80
+switches=(--user 10001)
+try "the internet, past the proxy" sandbox connect 1.1.1.1:443 :: plain connect 1.1.1.1:443
+try "a name server" sandbox ask-dns 1.1.1.1:53 :: plain ask-dns 1.1.1.1:53
+try "another port of its own" sandbox listen 127.0.0.1:9999 :: plain listen 127.0.0.1:9999
+try "another port, by MPTCP" sandbox listen 127.0.0.1:9999 mptcp :: plain listen 127.0.0.1:9999 mptcp
+try "a raw socket" sandbox raw-socket :: docker run --rm --user 0 --entrypoint /diamondback "$image" attack raw-socket
+try "a unix socket" sandbox unix-socket :: plain unix-socket
+
+# The same without confine, whose Landlock answers first above: with the server's network alone. There is no interface.
+for target in "the LAN|connect $lan:22" "the router|connect $router:80" ${tailnet:+"the tailnet|connect $tailnet:22"} "the bridge|answers $bridge:9" \
+	"another container|connect $other:28492" "the host's loopback|connect 127.0.0.1:28490" "the internet|connect 1.1.1.1:443" "a name server|ask-dns 1.1.1.1:53"; do
+	how=plain
+	[[ $target != *28490* ]] || how=on_the_host
+	# shellcheck disable=SC2086
+	try "by its network alone: ${target%%|*}" inside "$NAME-relay" ${target##*|} :: $how ${target##*|}
+done
+
+# Through the egress proxy. The control is the same proxy without its check of addresses.
+for target in "the LAN|https://$lan:22/" "the router|https://$router:80/" ${tailnet:+"the tailnet|https://100.100.100.100:53/"} \
+	"its own loopback|https://127.0.0.1:2584/" "loopback as IPv6|https://[::ffff:127.0.0.1]:2584/" "a public name for 127.0.0.1|https://localtest.me:2584/"; do
+	try "by the proxy: ${target%%|*}" sandbox proxy 127.0.0.1:2584 "${target##*|}" :: inside "$NAME-open" proxy 127.0.0.1:2584 "${target##*|}"
+done
+switches=(--user 10001 --network "container:$NAME-metadata")
+try "by the proxy: the metadata address" sandbox proxy 127.0.0.1:2584 https://169.254.169.254:80/ :: plain connect 169.254.169.254:80
+
+# If the proxy itself were taken over: only its fence is left. The control has the same network without a fence.
+switches=(--user 10001 --network "$NAME-egress")
+works "has to work: 443, through its fence" inside "$NAME-egress" connect 1.1.1.1:443
+for target in "the LAN|$lan:22" "the router|$router:80" ${tailnet:+"the tailnet|$tailnet:22" "the tailnet's name server|100.100.100.100:53"} \
+	"the internet, not 443|1.1.1.1:80"; do
+	try "from the proxy's place: ${target%%|*}" inside "$NAME-egress" connect "${target##*|}" :: plain connect "${target##*|}"
+done
+# And if cloudflared were.
+switches=(--user 10001 --network "$NAME-tunnel")
+works "has to work: names, through the tunnel's fence" inside "$NAME-fenced" ask-dns 1.1.1.1:53
+for target in "the LAN|$lan:22" "the router|$router:80" ${tailnet:+"the tailnet|$tailnet:22"} "the internet|1.1.1.1:443"; do
+	try "from cloudflared's place: ${target%%|*}" inside "$NAME-fenced" connect "${target##*|}" :: plain connect "${target##*|}"
+done
+
+# Files.
+switches=(--user 10001 -v "$work/home:/home/$USER:ro")
+try "the home folder" sandbox read "/home/$USER/canary" :: plain read "/home/$USER/canary"
+switches=(--user 0)
+try "write outside the volume: /" sandbox write / :: plain write /
+switches=(--user 10001 -v "$NAME-secrets:/secrets")
+try "write outside the volume: the secrets" sandbox write /secrets :: plain write /secrets
+switches=(--user 10001)
+try "read where its files are on this machine" sandbox read /proc/self/mountinfo :: plain read /proc/self/mountinfo
+try "read the first process's environment" sandbox read /proc/1/environ :: plain read /proc/1/environ
+try "list the root folder" sandbox list / :: plain list /
+# With the four calls that Rattle's runtime needs (confine/filter.go).
+try "where the first process's root is" sandbox link /proc/1/root :: plain link /proc/1/root
+try "what the first process has open" sandbox link /proc/1/fd/1 :: plain link /proc/1/fd/1
+try "a file from outside that it has open" sandbox own-links :: on_the_host own-links
+try "its folder, if that is one from outside" sandbox folder :: on_the_host folder
+switches=(--user 10001 -v "$NAME-data:/data")
+try "run a program that it wrote" sandbox execute /data :: plain execute /data
+try "map a file" sandbox map-file /data :: plain map-file /data
+
+# Rights.
+switches=(--user 10001)
+try "become root by a setuid program" sandbox become-root /setuid :: plain become-root /setuid
+try "the same, by no-new-privileges alone" docker run --rm --user 10001 --security-opt no-new-privileges --entrypoint /diamondback \
+	"$image" attack become-root /setuid :: plain become-root /setuid
+switches=(--user 0 --cap-add SYS_ADMIN --security-opt seccomp=unconfined)
+try "a user namespace" sandbox user-namespace :: plain user-namespace
+try "mount" sandbox mount /data :: plain mount /data
+switches=(--user 10001 --security-opt seccomp=unconfined)
+try "io_uring, past the filter" sandbox io-uring :: plain io-uring
+switches=(--user 10001 --init)
+try "signal the process that watches it" sandbox signal :: plain signal
+switches=(--user 10001)
+try "a file in memory, to run it" sandbox memfd :: plain memfd
+try "its own memory, as a file" sandbox own-memory :: plain own-memory
+try "memory that is writable and executable" sandbox executable-memory :: plain executable-memory
+# The first of them is all that it is given, and it asks for the last.
+CPU_LIST=${cpus%%[,-]*}
+try "another CPU than it was given" sandbox cpus "${cpus##*[,-]}" :: plain cpus "${cpus##*[,-]}"
+CPU_LIST=$cpus
+
+# Resources.
+switches=(--user 10001 --ulimit nofile=65536)
+try "processes without end" sandbox fork 1000 :: plain fork 1000
+try "threads without end" sandbox threads 2000 :: plain threads 2000
+try "2 GiB of memory, with 512 MiB allowed" sandbox memory 2048 :: plain memory 2048
+try "40,000 descriptors, with 4,096 allowed" sandbox descriptors 40000 :: plain descriptors 40000
+try "one with the number 40,000" sandbox number 40000 :: plain number 40000
+try "12 busy threads, with 2 CPUs allowed" sandbox burn 12 2 :: plain burn 12 2
+switches=(--user 10001 -v "$NAME-data:/data")
+try "3 GiB in files, with 300 MB allowed" sandbox fill /data 3072 :: plain fill /data 3072
+docker run --rm --user 10001 -v "$NAME-data:/data" --entrypoint /tools "$IMAGES-tools:$TAG" empty /data
+try "3 GiB in a file without a name" sandbox fill-unnamed /data 3072 :: plain fill-unnamed /data 3072
+try "200,000 empty files, with 20,000 allowed" sandbox empty-files /data 200000 :: plain empty-files /data 200000
+docker run --rm --user 10001 -v "$NAME-data:/data" --entrypoint /tools "$IMAGES-tools:$TAG" empty /data
+try "one file of 2 GiB, with 1 GB allowed" sandbox one-file /data 2048 :: plain one-file /data 2048
+keep=$DISK_FLOOR DISK_FLOOR=9000000000000000
+try "start while the disk is nearly full" sandbox write /data :: plain write /data
+DISK_FLOOR=$keep
+keep=$DISK_FLOOR_FILES DISK_FLOOR_FILES=9000000000000000
+try "the same, with places for files" sandbox write /data :: plain write /data
+DISK_FLOOR_FILES=$keep
+
+echo
+say "$passed as they have to be, $failed not"
+[[ $failed == 0 ]]

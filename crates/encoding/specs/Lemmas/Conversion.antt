@@ -1,0 +1,1101 @@
+-- What the loops of `src/base58.rt` do in one turn, said of the specs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.encoding.specs use
+    All, AreBytes, AreSymbols, Decodes, DigitOf, IsReverse, IsShortEnough, base58, in_base_within,
+    leading, leading_zeros, spell, value
+from Rattle.encoding.specs.Lemmas.Digits use symbols_differ
+from native.Bool use all_below, eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, of_all_below
+from native.List use
+    drop, drop-eq-get_or-cons, drop-length, drop-set_of_lt, drop_of_length-le, get_elem?,
+    get_elem?-eq-get_or, get_or, get_or-replicate, get_or-set_same, length, length-append,
+    length-replicate, length-set, length-take_of_le, replicate, set, take, take-length,
+    take-set_of_le, take-suc
+from native.Nat use
+    add-mul, add_comm, div-add-mod, div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, div-lt_self,
+    eq-or-lt_of_le, mod-eq_of_lt, mod-lt, mul-add-div, mul-add-mod_self_left, mul-le-mul,
+    mul-le-mul_right, mul-pos, mul_assoc, pow-suc, pow-zero, suc-mul
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use
+    List, [], append-nil, append_assoc, head-eq_of_cons-eq, reverse, reverse-cons, reverse-reverse,
+    tail-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Digits with the lowest first, as `convert` keeps them
+
+-- The number that they are
+abbrev pub number_of : (base : ℕ) → List ℕ → ℕ
+number_of _ [] = 0
+number_of base (digit ∷ rest) = digit + base * number_of base rest
+
+-- The highest digit, or 1 if there is none, so that "it isn't zero" says that no digit could be left out.
+abbrev pub top : List ℕ → ℕ
+top [] = 1
+top [ digit ] = digit
+top (_ ∷ next ∷ rest) = top (next ∷ rest)
+
+-- `'digits` goes from the digits before this one to those with it.
+pub value-append : (base : ℕ) (xs : List ℕ) (digit : ℕ)
+    → value base (xs ++ [ digit ]) ≡ value base xs * base + digit
+value-append base [] digit = grind pow-zero
+value-append base (x ∷ xs) digit =
+    rw (size, pow-suc, value-append base xs digit, add-mul, mul_assoc) omega
+  where
+    size : length (xs ++ [ digit ]) ≡ suc (length xs)
+    size = omega (length-append xs [ digit ])
+
+pub value-reverse :
+    (base : ℕ) (number : List ℕ) → value base (reverse number) ≡ number_of base number
+value-reverse base [] = refl
+value-reverse base (digit ∷ rest) = rw (reverse-cons, value-append, value-reverse base rest) omega
+
+number_of-append : (base : ℕ) (xs : List ℕ) (digit : ℕ)
+    → number_of base (xs ++ [ digit ]) ≡ number_of base xs + base ^ length xs * digit
+number_of-append base [] digit = grind pow-zero
+number_of-append base (x ∷ xs) digit = rw (number_of-append base xs digit, pow-suc) omega
+
+top-append : (xs : List ℕ) (digit : ℕ) → top (xs ++ [ digit ]) ≡ digit
+top-append [] digit = refl
+top-append [ x ] digit = refl
+top-append (x ∷ y ∷ xs) digit = top-append (y ∷ xs) digit
+
+top-at : (xs : List ℕ) (place : ℕ) → suc place ≡ length xs → get_or xs place 0 ≡ top xs
+top-at [] place is = absurd omega
+top-at [ x ] zero is = refl
+top-at [ x ] (suc place) is = absurd omega
+top-at (x ∷ y ∷ xs) zero is = absurd omega
+top-at (x ∷ y ∷ xs) (suc place) is = top-at (y ∷ xs) place omega
+
+top-set :
+    (xs : List ℕ) (place digit : ℕ) → suc place ≢ length xs → top (set xs place digit) ≡ top xs
+top-set [] place digit isn't = refl
+top-set [ x ] zero digit isn't = absurd (isn't refl)
+top-set [ x ] (suc place) digit isn't = refl
+top-set (x ∷ y ∷ xs) zero digit isn't = refl
+top-set [ x, y ] (suc zero) digit isn't = absurd (isn't refl)
+top-set [ x, y ] (suc (suc place)) digit isn't = refl
+top-set (x ∷ y ∷ z ∷ xs) (suc zero) digit isn't = refl
+top-set (x ∷ y ∷ z ∷ xs) (suc (suc place)) digit isn't =
+    top-set (y ∷ z ∷ xs) (suc place) digit λ is. isn't (ap suc is)
+
+-- ---- `'number`: from the lowest digit up, multiply by `from` and add what is carried
+
+-- A carry stays below `from`, whatever the bases: below 256 or 58, so a `u32` holds `carry + digit * from`, which is less
+-- than 256 * 58.
+abbrev pub Carrying : (from to target : ℕ) (number : List ℕ) (place carry : ℕ) → Type 0
+Carrying from to target number place carry =
+    (place ≤ length number)
+    × (number_of to (take place number)
+          + to ^ place * (carry + from * number_of to (drop place number))
+        ≡ target)
+    × (All (λ digit. digit < to) number × (carry < from))
+    × ((0 < top number) ⊎ ((place ≡ length number) × (0 < carry)))
+
+-- The product is made before it is divided.
+pub carry_fits :
+    (from to digit carry : ℕ) → digit < to → carry < from → carry + digit * from < to * from
+carry_fits from to digit carry digit_small carry_small =
+    omega (carry_small, suc-mul digit from, mul-le-mul_right from less)
+  where
+    less : suc digit ≤ to
+    less = omega
+
+all-append :
+    (Holds : ℕ → Type 0) (xs ys : List ℕ) → All Holds xs → All Holds ys → All Holds (xs ++ ys)
+all-append Holds [] ys are are' = are'
+all-append Holds (x ∷ xs) ys are are' = (are.0, all-append Holds xs ys are.1 are')
+
+all-set : (Holds : ℕ → Type 0) (xs : List ℕ) (place x : ℕ)
+    → All Holds xs
+    → Holds x
+    → All Holds (set xs place x)
+all-set Holds [] place x are is = tt
+all-set Holds (y ∷ xs) zero x are is = (is, are.1)
+all-set Holds (y ∷ xs) (suc place) x are is = (are.0, all-set Holds xs place x are.1 is)
+
+all-get_or : (Holds : ℕ → Type 0) (xs : List ℕ) (place default : ℕ)
+    → All Holds xs
+    → place < length xs
+    → Holds (get_or xs place default)
+all-get_or Holds [] place default are within = absurd omega
+all-get_or Holds (x ∷ xs) zero default are within = are.0
+all-get_or Holds (x ∷ xs) (suc place) default are within =
+    all-get_or Holds xs place default are.1 omega
+
+some_left : (to sum : ℕ) → 0 < to → 0 < sum → (0 < sum % to) ⊎ (0 < sum / to)
+some_left to sum to_some positive = which (sum % to) (sum / to) (div-add-mod sum to)
+  where
+    which : (rest times : ℕ) → to * times + rest ≡ sum → (0 < rest) ⊎ (0 < times)
+    which (suc rest) times is = inl omega
+    which zero (suc times) is = inr omega
+    which zero zero is = absurd (omega is)
+
+pub number_turn : (from to target : ℕ) (number : List ℕ) (place carry : ℕ)
+    → 0 < from
+    → 0 < to
+    → place < length number
+    → Carrying from to target number place carry
+    → Carrying from to target
+        (set number place ((carry + get_or number place 0 * from) % to))
+        (suc place)
+        ((carry + get_or number place 0 * from) / to)
+number_turn from to target number place carry from_some to_some within
+      (_, is, (small, carry_small), highest) =
+    (rw length-set omega, same_number,
+      (all-set _ number place _ small (mod-lt sum to_some), carried), still_high highest)
+  where
+    digit : ℕ
+    digit = get_or number place 0
+
+    sum : ℕ
+    sum = carry + digit * from
+
+    rest : ℕ
+    rest = number_of to (drop (suc place) number)
+
+    front : take (suc place) (set number place (sum % to)) ≡ take place number ++ [ sum % to ]
+    front =
+        rw (take-suc (set number place (sum % to)) place 0 (rw length-set within),
+            get_or-set_same number place _ 0 within,
+            take-set_of_le place number place (sum % to) omega)
+          refl
+
+    same_number :
+        number_of to (take (suc place) (set number place (sum % to)))
+          + to ^ suc place
+            * (sum / to + from * number_of to (drop (suc place) (set number place (sum % to))))
+        ≡ target
+    same_number =
+        rw (front, number_of-append, length-take_of_le place number omega,
+            drop-set_of_lt (suc place) number place _ omega, pow-suc)
+          (parts (number_of to (take place number)) (to ^ place)
+            ∙ ap
+                (λ all.
+                  number_of to (take place number) + to ^ place * (carry + from * number_of to all))
+                (sym (drop-eq-get_or-cons number place 0 within))
+            ∙ is)
+      where
+        parts : (low size : ℕ)
+            → low + size * (sum % to) + size * to * (sum / to + from * rest)
+              ≡ low + size * (carry + from * (digit + to * rest))
+        parts low size = omega (ap (λ it. size * it) (div-add-mod sum to))
+
+    carried : sum / to < from
+    carried = (div-lt_iff_lt-mul to_some).1 (
+        omega
+          (carry_fits from to digit carry (all-get_or _ number place 0 small within) carry_small))
+
+    still_high :
+        (0 < top number) ⊎ ((place ≡ length number) × (0 < carry))
+        → (0 < top (set number place (sum % to)))
+          ⊎ ((suc place ≡ length (set number place (sum % to))) × (0 < sum / to))
+    still_high (inr (at_end, _)) = absurd omega
+    still_high (inl positive) = grind (at_top, some_left to sum to_some, top-at number place,
+        top-set number place (sum % to), positive, sum_some, length-set)
+      where
+        at_top : suc place ≡ length number → top (set number place (sum % to)) ≡ sum % to
+        at_top is =
+            sym (top-at (set number place (sum % to)) place (rw length-set is))
+            ∙ get_or-set_same number place _ 0 within
+
+        sum_some : 0 < digit → 0 < sum
+        sum_some is = omega (mul-pos is from_some)
+
+-- `'carry`: what is still carried becomes digits above the others. It goes on while the carry isn't zero, and that falls.
+abbrev pub Pushing : (from to target : ℕ) (number : List ℕ) (carry : ℕ) → Type 0
+Pushing from to target number carry =
+    (number_of to number + to ^ length number * carry ≡ target)
+    × (All (λ digit. digit < to) number × (carry < from))
+    × ((0 < top number) ⊎ (0 < carry))
+
+-- After the last digit
+pub number_end : (from to target : ℕ) (number : List ℕ) (carry : ℕ)
+    → Carrying from to target number (length number) carry
+    → Pushing from to target number carry
+number_end from to target number carry (_, is, small, high) =
+    (rw (← whole) omega, small, highest high)
+  where
+    whole :
+        number_of to (take (length number) number)
+          + to ^ length number * (carry + from * number_of to (drop (length number) number))
+        ≡ number_of to number + to ^ length number * carry
+    whole = rw (take-length, drop-length) omega
+
+    highest :
+        (0 < top number) ⊎ ((length number ≡ length number) × (0 < carry))
+        → (0 < top number) ⊎ (0 < carry)
+    highest (inl positive) = inl positive
+    highest (inr (_, positive)) = inr positive
+
+pub carry_turn : (from to target : ℕ) (number : List ℕ) (carry : ℕ)
+    → 1 < to
+    → 0 < carry
+    → Pushing from to target number carry
+    → Pushing from to target (number ++ [ carry % to ]) (carry / to) × (carry / to < carry)
+carry_turn from to target number carry to_more positive (is, (small, carry_small), _) =
+    ((same_number, (all-append _ number _ small (mod-lt carry to_some, tt), omega falls),
+        rw top-append (some_left to carry to_some positive)),
+      falls)
+  where
+    to_some : 0 < to
+    to_some = omega
+
+    falls : carry / to < carry
+    falls = div-lt_self positive to_more
+
+    size : length (number ++ [ carry % to ]) ≡ suc (length number)
+    size = omega (length-append number [ carry % to ])
+
+    same_number :
+        number_of to (number ++ [ carry % to ])
+          + to ^ length (number ++ [ carry % to ]) * (carry / to)
+        ≡ target
+    same_number =
+        rw (number_of-append, size, pow-suc)
+          (omega (is, ap (λ it. to ^ length number * it) (div-add-mod carry to)))
+
+-- Both loops are over: the digits are a number's, and none could be left out.
+abbrev pub AreDigitsOf : (to target : ℕ) (number : List ℕ) → Type 0
+AreDigitsOf to target number =
+    (number_of to number ≡ target) × All (λ digit. digit < to) number × (0 < top number)
+
+pub carry_end : (from to target : ℕ) (number : List ℕ)
+    → Pushing from to target number 0
+    → AreDigitsOf to target number
+carry_end from to target number (is, (small, _), high) = (omega is, small, highest high)
+  where
+    highest : (0 < top number) ⊎ (0 < 0) → 0 < top number
+    highest (inl positive) = positive
+    highest (inr positive) = absurd omega
+
+-- `'digits`: before the first digit, and the inner loop's start with each
+pub no_digits : (to : ℕ) → AreDigitsOf to 0 []
+no_digits to = (refl, tt, omega)
+
+pub digits_turn : (from to target : ℕ) (number : List ℕ) (digit : ℕ)
+    → digit < from
+    → AreDigitsOf to target number
+    → Carrying from to (target * from + digit) number 0 digit
+digits_turn from to target number digit small (is, are, high) =
+    (omega, rw (pow-zero, is) omega, (are, small), inl high)
+
+-- ---- The digits of a number, as the spec has them
+
+some_number : (to digit : ℕ) (rest : List ℕ)
+    → 0 < to
+    → 0 < top (digit ∷ rest)
+    → 0 < number_of to (digit ∷ rest)
+some_number to digit [] to_some high = omega
+some_number to digit (next ∷ rest) to_some high =
+    omega (mul-pos to_some (some_number to next rest to_some high))
+
+digits_are : (to most : ℕ) (number : List ℕ)
+    → 1 < to
+    → All (λ digit. digit < to) number
+    → 0 < top number
+    → number_of to number < to ^ most
+    → in_base_within most to (number_of to number) ≡ reverse number
+digits_are to zero [] to_more small high enough = refl
+digits_are to zero (digit ∷ rest) to_more small high enough =
+    absurd (omega (some_number to digit rest omega high, pow-zero to))
+digits_are to (suc most) [] to_more small high enough = refl
+digits_are to (suc most) (digit ∷ rest) to_more small high enough =
+    rw (reverse-cons, ← digits_are to most rest to_more small.1 (high_rest rest high) fewer)
+      (grind (positive, others, last))
+  where
+    to_some : 0 < to
+    to_some = omega
+
+    whole : ℕ
+    whole = digit + to * number_of to rest
+
+    positive : 0 < whole
+    positive = some_number to digit rest to_some high
+
+    high_rest : (rest : List ℕ) → 0 < top (digit ∷ rest) → 0 < top rest
+    high_rest [] high = omega
+    high_rest (next ∷ rest) high = high
+
+    others : whole / to ≡ number_of to rest
+    others = rw (add_comm, mul-add-div to_some, div-eq_of_lt small.0) omega
+
+    last : whole % to ≡ digit
+    last = rw (add_comm, mul-add-mod_self_left, mod-eq_of_lt small.0) refl
+
+    fewer : number_of to rest < to ^ most
+    fewer = rw (← others) ((div-lt_iff_lt-mul to_some).1 (rw (← pow-suc) enough))
+
+value_small : (from : ℕ) (digits : List ℕ)
+    → All (λ digit. digit < from) digits
+    → value from digits < from ^ length digits
+value_small from [] small = omega (pow-zero from)
+value_small from (digit ∷ rest) small = omega (value_small from rest small.1,
+    pow-suc from (length rest), mul-le-mul_right (from ^ length rest) less,
+    suc-mul digit (from ^ length rest))
+  where
+    less : suc digit ≤ from
+    less = omega small.0
+
+two_for_each : (from to size : ℕ) → from ≤ to * to → from ^ size ≤ to ^ (2 * size)
+two_for_each from to zero enough = grind pow-zero
+two_for_each from to (suc size) enough =
+    rw (two_more, pow-suc from size, pow-suc to (suc (2 * size)), pow-suc to (2 * size), mul_assoc)
+      (mul-le-mul (two_for_each from to size enough) enough)
+  where
+    two_more : 2 * suc size ≡ suc (suc (2 * size))
+    two_more = omega
+
+-- What `convert` asks of its bases, and what follows
+abbrev pub AreBases : (from to : ℕ) → Type 0
+AreBases from to = ((from ≡ 256) × (to ≡ 58)) ⊎ ((from ≡ 58) × (to ≡ 256))
+
+pub bases_fit : (from to : ℕ) → AreBases from to → (1 < from) × (1 < to) × (from ≤ to * to)
+bases_fit from to (inl (from_is, to_is)) = rw (from_is, to_is) (omega, omega, omega)
+bases_fit from to (inr (from_is, to_is)) = rw (from_is, to_is) (omega, omega, omega)
+
+-- After the last digit: turned round, they are what `convert` promises.
+pub digits_end : (from to : ℕ) (digits number : List ℕ)
+    → AreBases from to
+    → All (λ digit. digit < from) digits
+    → AreDigitsOf to (value from digits) number
+    → reverse number ≡ in_base_within (2 * length digits) to (value from digits)
+digits_end from to digits number bases small (is, are, high) =
+    sym (digits_are to (2 * length digits) number fit.1 are high (rw is enough))
+    ∙ ap (in_base_within (2 * length digits) to) is
+  where
+    fit : (1 < from) × (1 < to) × (from ≤ to * to)
+    fit = bases_fit from to bases
+
+    enough : value from digits < to ^ (2 * length digits)
+    enough = omega (value_small from digits small, two_for_each from to (length digits) fit.2)
+
+-- ---- All of `convert`, as a function
+
+abbrev pub pass : (from to left : ℕ) (number : List ℕ) (place carry : ℕ) → List ℕ × ℕ
+pass from to zero number place carry = (number, carry)
+pass from to (suc left) number place carry =
+    pass from to left (set number place ((carry + get_or number place 0 * from) % to)) (suc place)
+      ((carry + get_or number place 0 * from) / to)
+
+abbrev pub push : (to most : ℕ) (number : List ℕ) (carry : ℕ) → List ℕ
+push to zero number carry = number
+push to (suc most) number carry =
+    cond (eqb carry 0) number (push to most (number ++ [ carry % to ]) (carry / to))
+
+abbrev pub convert_all : (from to : ℕ) (digits number : List ℕ) → List ℕ
+convert_all from to [] number = number
+convert_all from to (digit ∷ rest) number = convert_all from to rest (
+    push to from (pass from to (length number) number 0 digit).0
+      (pass from to (length number) number 0 digit).1)
+
+abbrev pub convert : (from to : ℕ) (digits : List ℕ) → List ℕ
+convert from to digits = reverse (convert_all from to digits [])
+
+pass_ends : (from to target left : ℕ) (number : List ℕ) (place carry : ℕ)
+    → 0 < from
+    → 0 < to
+    → place + left ≡ length number
+    → Carrying from to target number place carry
+    → Pushing from to target
+        (pass from to left number place carry).0
+        (pass from to left number place carry).1
+pass_ends from to target zero number place carry from_some to_some size it =
+    number_end from to target number carry
+      (subst (λ place. Carrying from to target number place carry) at_end it)
+  where
+    at_end : place ≡ length number
+    at_end = omega size
+pass_ends from to target (suc left) number place carry from_some to_some size it =
+    pass_ends from to target left _ (suc place) _ from_some to_some (rw length-set (omega size))
+      (number_turn from to target number place carry from_some to_some (omega size) it)
+
+push_ends : (from to target most : ℕ) (number : List ℕ) (carry : ℕ)
+    → 1 < to
+    → carry ≤ most
+    → Pushing from to target number carry
+    → AreDigitsOf to target (push to most number carry)
+push_ends from to target zero number zero to_more enough it = carry_end from to target number it
+push_ends from to target (suc most) number zero to_more enough it =
+    carry_end from to target number it
+push_ends from to target zero number (suc carry) to_more enough it = absurd omega
+push_ends from to target (suc most) number (suc carry) to_more enough it =
+    rw is_some (push_ends from to target most _ _ to_more (omega turn.1) turn.0)
+  where
+    is_some : eqb (suc carry) 0 ≡ false
+    is_some = grind
+
+    turn :
+        Pushing from to target (number ++ [ suc carry % to ]) (suc carry / to)
+        × (suc carry / to < suc carry)
+    turn = carry_turn from to target number (suc carry) to_more omega it
+
+all_ends : (from to : ℕ) (before digits number : List ℕ)
+    → 0 < from
+    → 1 < to
+    → All (λ digit. digit < from) digits
+    → AreDigitsOf to (value from before) number
+    → AreDigitsOf to (value from (before ++ digits)) (convert_all from to digits number)
+all_ends from to before [] number from_some to_more small it = rw append-nil it
+all_ends from to before (digit ∷ rest) number from_some to_more small it =
+    subst (λ all. AreDigitsOf to (value from all) (convert_all from to (digit ∷ rest) number))
+      (append_assoc before [ digit ] rest)
+      (all_ends from to (before ++ [ digit ]) rest _ from_some to_more small.1
+        (rw value-append (push_ends from to _ from _ _ to_more (omega passed.1.1) passed)))
+  where
+    passed :
+        Pushing from to
+          (value from before * from + digit)
+          (pass from to (length number) number 0 digit).0
+          (pass from to (length number) number 0 digit).1
+    passed =
+        pass_ends from to _ (length number) number 0 digit from_some omega omega
+          (digits_turn from to (value from before) number digit small.0 it)
+
+pub converts : (from to : ℕ) (digits : List ℕ)
+    → AreBases from to
+    → All (λ digit. digit < from) digits
+    → convert from to digits ≡ in_base_within (2 * length digits) to (value from digits)
+converts from to digits bases small =
+    digits_end from to digits (convert_all from to digits []) bases small
+      (all_ends from to [] digits [] (omega fit.0) fit.1 small (no_digits to))
+  where
+    fit : (1 < from) × (1 < to) × (from ≤ to * to)
+    fit = bases_fit from to bases
+
+-- ---- `leading`: the first `count` are all `what`
+
+abbrev pub Counting : (what : ℕ) (items : List ℕ) (count : ℕ) → Type 0
+Counting what items count =
+    (count ≤ length items) × (leading what items ≡ count + leading what (drop count items))
+
+pub leading_start : (what : ℕ) (items : List ℕ) → Counting what items 0
+leading_start what items = (omega, omega)
+
+pub leading_turn : (what : ℕ) (items : List ℕ) (count : ℕ)
+    → count < length items
+    → get_or items count 0 ≡ what
+    → Counting what items count
+    → Counting what items (suc count)
+leading_turn what items count within is (_, so_far) = (omega,
+    so_far
+      ∙ ap (λ rest. count + leading what rest) (drop-eq-get_or-cons items count 0 within)
+      ∙ one_more)
+  where
+    one_more :
+        count + leading what (get_or items count 0 ∷ drop (suc count) items)
+        ≡ suc count + leading what (drop (suc count) items)
+    one_more = grind is
+
+-- The loop ends at the end of the items, or at one that is something else.
+pub leading_end : (what : ℕ) (items : List ℕ) (count : ℕ)
+    → (count < length items → get_or items count 0 ≢ what)
+    → Counting what items count
+    → count ≡ leading what items
+leading_end what items count other (within, so_far) =
+    grind (so_far, other, drop-eq-get_or-cons items count 0, drop_of_length-le items)
+
+pub leading_within : (what : ℕ) (items : List ℕ) → leading what items ≤ length items
+leading_within what [] = omega
+leading_within what (x ∷ rest) = grind (leading_within what rest)
+
+-- ---- Zeros at the front
+
+one_leads : (rest : List ℕ) → leading 0 (0 ∷ rest) ≡ suc (leading 0 rest)
+one_leads rest = omega
+
+none_leads : (x : ℕ) (rest : List ℕ) → leading 0 (suc x ∷ rest) ≡ 0
+none_leads x rest = grind
+
+-- They are what `leading` counts, `1`s in the text of bytes and zeros before the bytes of a text.
+pub zeros_counted : (them : List ℕ) → leading_zeros them ≡ replicate (leading 0 them) 0
+unfolding replicate
+zeros_counted [] = refl
+zeros_counted (zero ∷ rest) =
+    ap (λ them. 0 ∷ them) (zeros_counted rest)
+    ∙ ap (λ count. replicate count 0) (sym (one_leads rest))
+zeros_counted (suc x ∷ rest) = rw (none_leads, lead) refl
+  where
+    lead : leading_zeros (suc x ∷ rest) ≡ []
+    lead = grind
+
+pub zeros_and_rest :
+    (them : List ℕ) → replicate (leading 0 them) 0 ++ drop (leading 0 them) them ≡ them
+unfolding replicate
+zeros_and_rest [] = refl
+zeros_and_rest (zero ∷ rest) = rw one_leads (ap (λ them. 0 ∷ them) (zeros_and_rest rest))
+zeros_and_rest (suc x ∷ rest) = rw none_leads refl
+
+-- What follows them doesn't start with one.
+pub rest_starts : (them : List ℕ) → leading 0 (drop (leading 0 them) them) ≡ 0
+rest_starts [] = refl
+rest_starts (zero ∷ rest) = rw one_leads (rest_starts rest)
+rest_starts (suc x ∷ rest) = rw none_leads (none_leads x rest)
+
+value_after_zeros :
+    (base count : ℕ) (rest : List ℕ) → value base (replicate count 0 ++ rest) ≡ value base rest
+unfolding replicate
+value_after_zeros base zero rest = refl
+value_after_zeros base (suc count) rest = omega (value_after_zeros base count rest)
+
+leading_after :
+    (count : ℕ) (rest : List ℕ) → leading 0 (replicate count 0 ++ rest) ≡ count + leading 0 rest
+unfolding replicate
+leading_after zero rest = omega
+leading_after (suc count) rest =
+    one_leads (replicate count 0 ++ rest) ∙ omega (leading_after count rest)
+
+pub value_of_rest :
+    (base : ℕ) (them : List ℕ) → value base (drop (leading 0 them) them) ≡ value base them
+value_of_rest base them =
+    sym (value_after_zeros base (leading 0 them) _) ∙ ap (value base) (zeros_and_rest them)
+
+-- ---- From the lists that `convert` is given to those of the spec
+
+all-reverse : (Holds : ℕ → Type 0) (xs : List ℕ) → All Holds xs → All Holds (reverse xs)
+all-reverse Holds [] are = tt
+all-reverse Holds (x ∷ xs) are =
+    rw reverse-cons (all-append Holds (reverse xs) [ x ] (all-reverse Holds xs are.1) (are.0, tt))
+
+all-drop : (Holds : ℕ → Type 0) (count : ℕ) (xs : List ℕ) → All Holds xs → All Holds (drop count xs)
+all-drop Holds zero xs are = are
+all-drop Holds (suc count) [] are = tt
+all-drop Holds (suc count) (x ∷ xs) are = all-drop Holds count xs are.1
+
+-- `digits_are` with the highest digit first
+digits_are_first : (to most : ℕ) (digits : List ℕ)
+    → 1 < to
+    → All (λ digit. digit < to) digits
+    → leading 0 digits ≡ 0
+    → value to digits < to ^ most
+    → in_base_within most to (value to digits) ≡ digits
+digits_are_first to most digits to_more small starts enough =
+    ap (in_base_within most to) (sym same)
+    ∙ digits_are to most (reverse digits) to_more (all-reverse _ digits small) (high digits starts)
+        (rw same enough)
+    ∙ reverse-reverse digits
+  where
+    same : number_of to (reverse digits) ≡ value to digits
+    same = sym (value-reverse to (reverse digits)) ∙ ap (value to) (reverse-reverse digits)
+
+    high : (digits : List ℕ) → leading 0 digits ≡ 0 → 0 < top (reverse digits)
+    high [] starts = omega
+    high (zero ∷ rest) starts = absurd (omega (one_leads rest, starts))
+    high (suc x ∷ rest) starts = rw (reverse-cons, top-append) omega
+
+one_less : (most base n : ℕ) → 0 < base → n < base ^ suc most → n / base < base ^ most
+one_less most base n positive small = (div-lt_iff_lt-mul positive).1 (rw (← pow-suc) small)
+
+value_of_in_base :
+    (most base n : ℕ) → 1 < base → n < base ^ most → value base (in_base_within most base n) ≡ n
+value_of_in_base zero base n more small = grind (pow-zero, small)
+value_of_in_base (suc most) base n more small =
+    grind (value_of_in_base most base (n / base) more (one_less most base n omega small),
+      value-append base (in_base_within most base (n / base)) (n % base), div-add-mod' n base)
+
+pub in_base_small :
+    (most base n : ℕ) → 0 < base → All (λ digit. digit < base) (in_base_within most base n)
+in_base_small zero base n positive = tt
+in_base_small (suc most) base n positive =
+    either (eqb n 0) (in_base_small most base (n / base) positive)
+  where
+    either : (is_zero : Bool)
+        → All (λ digit. digit < base) (in_base_within most base (n / base))
+        → All
+            (λ digit. digit < base)
+            (cond is_zero [] (in_base_within most base (n / base) ++ [ n % base ]))
+    either true others = tt
+    either false others =
+        all-append _ (in_base_within most base (n / base)) _ others (mod-lt n positive, tt)
+
+in_base_starts :
+    (most base n : ℕ) → 1 < base → n < base ^ most → leading 0 (in_base_within most base n) ≡ 0
+in_base_starts zero base n more small = refl
+in_base_starts (suc most) base n more small = grind (
+    starts (in_base_within most base (n / base)) (value_of_in_base most base (n / base) more less)
+      (in_base_starts most base (n / base) more less))
+  where
+    less : n / base < base ^ most
+    less = one_less most base n omega small
+
+    starts : (xs : List ℕ)
+        → value base xs ≡ n / base
+        → leading 0 xs ≡ 0
+        → n ≢ 0
+        → leading 0 (xs ++ [ n % base ]) ≡ 0
+    starts [] is lead positive = grind (some_left base n omega, is, positive)
+    starts (x ∷ xs) is lead positive = grind lead
+
+-- Enough is enough: a shorter list of digits with the same number needs no other text.
+pub fuel_same : (most more base n : ℕ)
+    → 1 < base
+    → n < base ^ most
+    → n < base ^ more
+    → in_base_within most base n ≡ in_base_within more base n
+fuel_same most more base n base_more small small' =
+    sym (
+      digits_are_first base more (in_base_within most base n) base_more
+        (in_base_small most base n omega) (in_base_starts most base n base_more small)
+        (rw (value_of_in_base most base n base_more small) small'))
+    ∙ ap (in_base_within more base) (value_of_in_base most base n base_more small)
+
+-- ---- `base58_encode`
+
+-- A `1`, which stands for a zero, and the others
+abbrev pub symbols58 : List ℕ
+symbols58 = bytes "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+-- `'zeros`: one more `1`
+pub zeros_turn : (count x : ℕ) → replicate count x ++ [ x ] ≡ replicate (suc count) x
+unfolding replicate
+zeros_turn zero x = refl
+zeros_turn (suc count) x = ap (λ them. x ∷ them) (zeros_turn count x)
+
+pub zeros_spelled : (count : ℕ) → spell symbols58 (replicate count 0) ≡ replicate count 49
+unfolding replicate
+zeros_spelled zero = refl
+zeros_spelled (suc count) = ap (λ them. 49 ∷ them) (zeros_spelled count)
+
+-- `'digits`: one more symbol
+pub spell-append :
+    (symbols xs ys : List ℕ) → spell symbols (xs ++ ys) ≡ spell symbols xs ++ spell symbols ys
+spell-append symbols [] ys = refl
+spell-append symbols (x ∷ xs) ys =
+    ap (λ them. get_or symbols x 0 ∷ them) (spell-append symbols xs ys)
+
+-- What it hands to `convert` are the bytes after the zeros, and what it writes is the spec's text.
+pub encodes : (them : List ℕ)
+    → AreBytes them
+    → replicate (leading 0 them) 49 ++ spell symbols58 (convert 256 58 (drop (leading 0 them) them))
+      ≡ base58 them
+encodes them are =
+    ap (λ digits. replicate (leading 0 them) 49 ++ spell symbols58 digits) converted
+    ∙ ap (λ front. front ++ spell symbols58 (in_base_within (2 * length them) 58 (value 256 them)))
+        (sym (zeros_spelled (leading 0 them)))
+    ∙ sym (spell-append symbols58 (replicate (leading 0 them) 0) _)
+    ∙ ap (λ zeros. spell symbols58 (zeros ++ in_base_within (2 * length them) 58 (value 256 them)))
+        (sym (zeros_counted them))
+  where
+    rest : List ℕ
+    rest = drop (leading 0 them) them
+
+    rest_are : AreBytes rest
+    rest_are = all-drop _ (leading 0 them) them are
+
+    fits : (positive : List ℕ) → AreBytes positive → value 256 positive < 58 ^ (2 * length positive)
+    fits positive are =
+        omega (value_small 256 positive are, two_for_each 256 58 (length positive) omega)
+
+    converted : convert 256 58 rest ≡ in_base_within (2 * length them) 58 (value 256 them)
+    converted =
+        converts 256 58 rest (inl (refl, refl)) rest_are
+        ∙ ap (in_base_within (2 * length rest) 58) (value_of_rest 256 them)
+        ∙ fuel_same (2 * length rest) (2 * length them) 58 (value 256 them) omega
+            (rw (← value_of_rest 256 them) (fits rest rest_are)) (fits them are)
+
+-- ---- `base58_decode`
+
+found_within : (xs : List ℕ) (place x : ℕ)
+    → get_elem? xs place ≡ some x
+    → (place < length xs) × (get_or xs place 0 ≡ x)
+found_within [] place x is = absurd (grind only is)
+found_within (y ∷ xs) zero x is = (omega, grind only is)
+found_within (y ∷ xs) (suc place) x is =
+    let found = found_within xs place x is in (omega found.0, found.1)
+
+-- `'symbols`: one more digit, which spells the symbol
+pub symbol_turn : (text digits rest : List ℕ) (symbol digit : ℕ)
+    → DigitOf symbol (some digit)
+    → All (λ digit. digit < 58) digits
+    → text ≡ spell symbols58 digits ++ symbol ∷ rest
+    → All (λ digit. digit < 58) (digits ++ [ digit ])
+      × (text ≡ spell symbols58 (digits ++ [ digit ]) ++ rest)
+symbol_turn text digits rest symbol digit is small so_far =
+    (all-append _ digits _ small (found.0, tt),
+      so_far
+        ∙ sym (append_assoc (spell symbols58 digits) [ symbol ] rest)
+        ∙ ap (λ front. front ++ rest) (sym spelled))
+  where
+    found : (digit < 58) × (get_or symbols58 digit 0 ≡ symbol)
+    found = found_within symbols58 digit symbol is
+
+    spelled : spell symbols58 (digits ++ [ digit ]) ≡ spell symbols58 digits ++ [ symbol ]
+    spelled =
+        spell-append symbols58 digits [ digit ]
+        ∙ ap (λ it. spell symbols58 digits ++ [ it ]) found.1
+
+spelled_by_one : (symbols digits before rest : List ℕ) (symbol : ℕ)
+    → All (λ digit. digit < length symbols) digits
+    → before ++ symbol ∷ rest ≡ spell symbols digits
+    → (digit : ℕ) × (get_elem? symbols digit ≡ some symbol)
+spelled_by_one symbols [] [] rest symbol small same = absurd (grind only same)
+spelled_by_one symbols [] (x ∷ before) rest symbol small same = absurd (grind only same)
+spelled_by_one symbols (digit ∷ digits) [] rest symbol small same =
+    (digit, get_elem?-eq-get_or symbols 0 small.0 ∙ ap some (sym (head-eq_of_cons-eq same)))
+spelled_by_one symbols (digit ∷ digits) (x ∷ before) rest symbol small same =
+    spelled_by_one symbols digits before rest symbol small.1 (tail-eq_of_cons-eq same)
+
+all-zeros : (base count : ℕ) → 0 < base → All (λ digit. digit < base) (replicate count 0)
+unfolding replicate
+all-zeros base zero positive = tt
+all-zeros base (suc count) positive = (positive, all-zeros base count positive)
+
+-- A symbol with no digit is in no text.
+pub no_digit : (before rest : List ℕ) (symbol : ℕ)
+    → DigitOf symbol none
+    → (them : List ℕ) → ¬ (before ++ symbol ∷ rest ≡ base58 them)
+no_digit before rest symbol none_is them same =
+    let one =
+      spelled_by_one symbols58
+        (leading_zeros them ++ in_base_within (2 * length them) 58 (value 256 them)) before rest
+        symbol digits_small same in
+    none_is one.0 one.1
+  where
+    digits_small :
+        All
+          (λ digit. digit < 58)
+          (leading_zeros them ++ in_base_within (2 * length them) 58 (value 256 them))
+    digits_small =
+        all-append _ (leading_zeros them) _ (rw zeros_counted (all-zeros 58 (leading 0 them) omega))
+          (in_base_small (2 * length them) 58 (value 256 them) omega)
+
+-- What it finds, from the digits of the whole text
+abbrev pub decoded : (digits : List ℕ) → List ℕ
+decoded digits = replicate (leading 0 digits) 0 ++ convert 58 256 (drop (leading 0 digits) digits)
+
+pub decodes : (text digits : List ℕ)
+    → length text ≤ 256
+    → All (λ digit. digit < 58) digits
+    → text ≡ spell symbols58 digits
+    → IsShortEnough (decoded digits) × (text ≡ base58 (decoded digits))
+decodes text digits short small spells = ((are_bytes, rw (← same) short), same)
+  where
+    zeros : ℕ
+    zeros = leading 0 digits
+
+    rest : List ℕ
+    rest = drop zeros digits
+
+    rest_small : All (λ digit. digit < 58) rest
+    rest_small = all-drop _ zeros digits small
+
+    number : ℕ
+    number = value 58 rest
+
+    back : convert 58 256 rest ≡ in_base_within (2 * length rest) 256 number
+    back = converts 58 256 rest (inr (refl, refl)) rest_small
+
+    enough : number < 256 ^ (2 * length rest)
+    enough = omega (value_small 58 rest rest_small, two_for_each 58 256 (length rest) omega)
+
+    are_bytes : AreBytes (decoded digits)
+    are_bytes =
+        all-append _ (replicate zeros 0) _ (all-zeros 256 zeros omega)
+          (rw back (in_base_small (2 * length rest) 256 number omega))
+
+    number_same : value 256 (decoded digits) ≡ number
+    number_same =
+        value_after_zeros 256 zeros (convert 58 256 rest)
+        ∙ ap (value 256) back
+        ∙ value_of_in_base (2 * length rest) 256 number omega enough
+
+    digits_same :
+        in_base_within (2 * length (decoded digits)) 58 (value 256 (decoded digits)) ≡ rest
+    digits_same = rw number_same (
+        digits_are_first 58 (2 * length (decoded digits)) rest omega rest_small (rest_starts digits)
+          (rw (← number_same) (
+            omega (value_small 256 (decoded digits) are_bytes,
+              two_for_each 256 58 (length (decoded digits)) omega))))
+
+    zeros_same : leading_zeros (decoded digits) ≡ replicate zeros 0
+    zeros_same =
+        zeros_counted (decoded digits)
+        ∙ ap (λ count. replicate count 0)
+            (leading_after zeros (convert 58 256 rest)
+              ∙ rw (back, in_base_starts (2 * length rest) 256 number omega enough) omega)
+
+    same : text ≡ base58 (decoded digits)
+    same =
+        spells
+        ∙ ap (spell symbols58) (
+            sym (zeros_and_rest digits)
+            ∙ ap₂ (λ front back. front ++ back) (sym zeros_same) (sym digits_same))
+
+pub too_long : (text : List ℕ)
+    → 256 < length text
+    → (them : List ℕ) → IsShortEnough them
+    → ¬ (text ≡ base58 them)
+too_long text long them (_, short) same = omega (ap length same, long, short)
+
+-- ---- `digit_of`: each range of symbols, and the rest
+
+abbrev pub in_range : (first last symbol : ℕ) → Bool
+in_range first last symbol = leb first symbol && leb symbol last
+
+abbrev pub digit_of : (symbol : ℕ) → Option ℕ
+digit_of symbol = cond (in_range 49 57 symbol) (some (symbol - 49)) (
+    cond (in_range 65 72 symbol) (some (symbol - 65 + 9)) (
+      cond (in_range 74 78 symbol) (some (symbol - 74 + 17)) (
+        cond (in_range 80 90 symbol) (some (symbol - 80 + 22)) (
+          cond (in_range 97 107 symbol) (some (symbol - 97 + 33))
+            (cond (in_range 109 122 symbol) (some (symbol - 109 + 44)) none)))))
+
+-- What `DigitOf` says of `digit_of`, as a test of each symbol
+abbrev is_digit : (symbol : ℕ) → Option ℕ → Bool
+is_digit symbol (some digit) = ltb digit 58 && eqb (get_or symbols58 digit 0) symbol
+is_digit symbol none = all_below 58 λ digit. not (eqb (get_or symbols58 digit 0) symbol)
+
+is_digit_is : (symbol : ℕ) (digit : Option ℕ) → is_digit symbol digit ≡ true → DigitOf symbol digit
+is_digit_is symbol (some digit) test = get_elem?-eq-get_or symbols58 0 within ∙ ap some spelled
+  where
+    within : digit < 58
+    within = grind test
+
+    spelled : get_or symbols58 digit 0 ≡ symbol
+    spelled = grind test
+is_digit_is symbol none test = λ digit is.
+    let found = found_within symbols58 digit symbol is in
+    grind
+      (of_all_below 58 (λ digit. not (eqb (get_or symbols58 digit 0) symbol)) test digit found.0,
+        found.1)
+
+pub digit_of_is : (symbol : ℕ) → symbol < 256 → DigitOf symbol (digit_of symbol)
+digit_of_is symbol small =
+    is_digit_is symbol (digit_of symbol)
+      (of_all_below 256 (λ symbol. is_digit symbol (digit_of symbol)) refl symbol small)
+
+-- All of `base58_decode`, as a function
+abbrev pub with_digit : Option ℕ → (go : ℕ → Option (List ℕ)) → Option (List ℕ)
+with_digit (some digit) go = go digit
+with_digit none _ = none
+
+abbrev pub read_digits : (text before : List ℕ) → Option (List ℕ)
+read_digits [] before = some before
+read_digits (symbol ∷ rest) before =
+    with_digit (digit_of symbol) λ digit. read_digits rest (before ++ [ digit ])
+
+abbrev pub from_digits : Option (List ℕ) → Option (List ℕ)
+from_digits (some digits) = some (decoded digits)
+from_digits none = none
+
+abbrev pub read58 : (text : List ℕ) → Option (List ℕ)
+read58 text = cond (ltb 256 (length text)) none (from_digits (read_digits text []))
+
+-- What the loop found: the digits of the whole text, or a symbol that has none.
+abbrev HasRead : (text : List ℕ) → Option (List ℕ) → Type 0
+HasRead text (some digits) = All (λ digit. digit < 58) digits × (text ≡ spell symbols58 digits)
+HasRead text none = (them : List ℕ) → ¬ (text ≡ base58 them)
+
+read_digits_is : (text before rest : List ℕ)
+    → AreBytes rest
+    → All (λ digit. digit < 58) before
+    → text ≡ spell symbols58 before ++ rest
+    → HasRead text (read_digits rest before)
+read_digits_is text before [] are small so_far =
+    (small, so_far ∙ append-nil (spell symbols58 before))
+read_digits_is text before (symbol ∷ rest) are small so_far =
+    go (digit_of symbol) (digit_of_is symbol are.0) λ digit is.
+      let turn = symbol_turn text before rest symbol digit is small so_far in
+      read_digits_is text (before ++ [ digit ]) rest are.1 turn.0 turn.1
+  where
+    go : (found : Option ℕ)
+        → DigitOf symbol found
+        → ((digit : ℕ)
+            → DigitOf symbol (some digit)
+            → HasRead text (read_digits rest (before ++ [ digit ])))
+        → HasRead text (with_digit found λ digit. read_digits rest (before ++ [ digit ]))
+    go (some digit) is others = others digit is
+    go none is others =
+        λ them same. no_digit (spell symbols58 before) rest symbol is them (sym so_far ∙ same)
+
+pub reads58 : (text : List ℕ) → AreBytes text → Decodes IsShortEnough base58 text (read58 text)
+reads58 text are = size (ltb 256 (length text)) refl
+  where
+    found : (digits : Option (List ℕ))
+        → length text ≤ 256
+        → HasRead text digits
+        → Decodes IsShortEnough base58 text (from_digits digits)
+    found (some digits) short (small, spells) = decodes text digits short small spells
+    found none short refused = λ them _. refused them
+
+    size : (test : Bool)
+        → ltb 256 (length text) ≡ test
+        → Decodes IsShortEnough base58 text (cond test none (from_digits (read_digits text [])))
+    size true is = too_long text (grind is)
+    size false is = found (read_digits text []) (grind is) (read_digits_is text [] text are tt refl)
+
+-- ---- `alphabet`: the table so far has the digits below `count`
+
+abbrev pub Tabled : (symbols digits : List ℕ) (count : ℕ) → Type 0
+Tabled symbols digits count =
+    (length digits ≡ 256)
+    × ((symbol digit : ℕ)
+        → digit < count
+        → get_elem? symbols digit ≡ some symbol
+        → get_elem? digits symbol ≡ some digit)
+    × ((symbol digit : ℕ)
+        → get_elem? digits symbol ≡ some digit
+        → (digit ≡ 255) ⊎ (get_elem? symbols digit ≡ some symbol))
+
+pub table_start : (symbols : List ℕ) → Tabled symbols (replicate 256 255) 0
+table_start symbols =
+    (size, λ symbol digit less _. absurd omega, λ symbol digit is. inl (blank symbol digit is))
+  where
+    size : length {A = ℕ} (replicate 256 255) ≡ 256
+    size = length-replicate {A = ℕ} 256 255
+
+    blank : (symbol digit : ℕ) → get_elem? (replicate 256 255) symbol ≡ some digit → digit ≡ 255
+    blank symbol digit is =
+        let found = found_within (replicate 256 255) symbol digit is in
+        sym found.1 ∙ get_or-replicate 255 0 256 (rw (← size) found.0)
+
+set_there :
+    (xs : List ℕ) (place x : ℕ) → place < length xs → get_elem? (set xs place x) place ≡ some x
+set_there [] place x within = absurd omega
+set_there (y ∷ xs) zero x within = refl
+set_there (y ∷ xs) (suc place) x within = set_there xs place x omega
+
+set_elsewhere : (xs : List ℕ) (place other x : ℕ)
+    → place ≢ other
+    → get_elem? (set xs place x) other ≡ get_elem? xs other
+set_elsewhere [] place other x differ = refl
+set_elsewhere (y ∷ xs) zero zero x differ = absurd (differ refl)
+set_elsewhere (y ∷ xs) zero (suc other) x differ = refl
+set_elsewhere (y ∷ xs) (suc place) zero x differ = refl
+set_elsewhere (y ∷ xs) (suc place) (suc other) x differ =
+    set_elsewhere xs place other x λ is. differ (ap suc is)
+
+pub table_turn : (symbols digits : List ℕ) (count : ℕ)
+    → AreSymbols symbols
+    → count < length symbols
+    → Tabled symbols digits count
+    → Tabled symbols (set digits (get_or symbols count 0) count) (suc count)
+table_turn symbols digits count (are, _, differ) within (size, there, back) = (rw length-set size,
+    λ symbol digit less is. there' symbol digit is (eq-or-lt_of_le (within_one digit less)),
+    λ symbol digit. back' symbol digit (eqb own symbol) refl)
+  where
+    own : ℕ
+    own = get_or symbols count 0
+
+    own_is : get_elem? symbols count ≡ some own
+    own_is = get_elem?-eq-get_or symbols 0 within
+
+    own_fits : own < length digits
+    own_fits = rw size (all-get_or _ symbols count 0 are within)
+
+    within_one : (digit : ℕ) → digit < suc count → digit ≤ count
+    within_one digit less = omega
+
+    there' : (symbol digit : ℕ)
+        → get_elem? symbols digit ≡ some symbol
+        → (digit ≡ count) ⊎ (digit < count)
+        → get_elem? (set digits own count) symbol ≡ some digit
+    there' symbol digit is (inl last) =
+        ap (get_elem? (set digits own count)) (sym owned)
+        ∙ set_there digits own count own_fits
+        ∙ ap some (sym last)
+      where
+        owned : own ≡ symbol
+        owned = grind (own_is, is, last)
+    there' symbol digit is (inr earlier) =
+        set_elsewhere digits own symbol count other ∙ there symbol digit earlier is
+      where
+        other : own ≢ symbol
+        other same = grind (differ digit count symbol is (own_is ∙ ap some same), earlier)
+
+    back' : (symbol digit : ℕ) (test : Bool)
+        → eqb own symbol ≡ test
+        → get_elem? (set digits own count) symbol ≡ some digit
+        → (digit ≡ 255) ⊎ (get_elem? symbols digit ≡ some symbol)
+    back' symbol digit true test is =
+        inr (ap (get_elem? symbols) (sym counted) ∙ own_is ∙ ap some owned)
+      where
+        owned : own ≡ symbol
+        owned = (eqb-eq-true_iff own symbol).0 test
+
+        counted : count ≡ digit
+        counted = grind (
+            sym (set_there digits own count own_fits)
+            ∙ ap (get_elem? (set digits own count)) owned
+            ∙ is)
+    back' symbol digit false test is =
+        back symbol digit
+          (sym (set_elsewhere digits own symbol count ((eqb-eq-false_iff own symbol).0 test)) ∙ is)
+
+pub table_end :
+    (symbols digits : List ℕ) → Tabled symbols digits (length symbols) → IsReverse symbols digits
+table_end symbols digits (size, there, back) =
+    (size, λ symbol digit is. there symbol digit (found_within symbols digit symbol is).0 is, back)
+
+-- All of `alphabet`, as a function
+abbrev pub table : (symbols : List ℕ) (left : ℕ) (digits : List ℕ) (count : ℕ) → List ℕ
+table symbols zero digits count = digits
+table symbols (suc left) digits count =
+    table symbols left (set digits (get_or symbols count 0) count) (suc count)
+
+table_ends : (symbols : List ℕ) (left : ℕ) (digits : List ℕ) (count : ℕ)
+    → AreSymbols symbols
+    → count + left ≡ length symbols
+    → Tabled symbols digits count
+    → IsReverse symbols (table symbols left digits count)
+table_ends symbols zero digits count are size it =
+    table_end symbols digits (subst (λ count. Tabled symbols digits count) whole it)
+  where
+    whole : count ≡ length symbols
+    whole = omega size
+table_ends symbols (suc left) digits count are size it =
+    table_ends symbols left _ (suc count) are (omega size)
+      (table_turn symbols digits count are (omega size) it)
+
+pub alphabet_is : (symbols : List ℕ)
+    → AreSymbols symbols
+    → IsReverse symbols (table symbols (length symbols) (replicate 256 255) 0)
+alphabet_is symbols are = table_ends symbols (length symbols) _ 0 are omega (table_start symbols)
+
+-- That a constant alphabet is as `AreSymbols` asks, by a test: `symbols_are symbols refl refl refl`.
+abbrev pub test_bytes : List ℕ → Bool
+test_bytes [] = true
+test_bytes (x ∷ rest) = ltb x 256 && test_bytes rest
+
+tested_bytes : (them : List ℕ) → test_bytes them ≡ true → AreBytes them
+tested_bytes [] test = tt
+tested_bytes (x ∷ rest) test = (grind test, tested_bytes rest (grind test))
+
+pub symbols_are : (symbols : List ℕ)
+    → test_bytes symbols ≡ true
+    → ltb (length symbols) 255 ≡ true
+    → symbols_differ (length symbols) symbols ≡ true
+    → AreSymbols symbols
+symbols_are symbols small few differ = (tested_bytes symbols small, grind few, same)
+  where
+    same : (place other symbol : ℕ)
+        → get_elem? symbols place ≡ some symbol
+        → get_elem? symbols other ≡ some symbol
+        → place ≡ other
+    same place other symbol is is' =
+        let found = found_within symbols place symbol is in
+        let found' = found_within symbols other symbol is' in
+        grind
+          (of_all_below (length symbols) _ (of_all_below (length symbols) _ differ place found.0)
+              other found'.0,
+            found.1, found'.1)
+
+pub hex_symbols : AreSymbols (bytes "0123456789abcdef")
+hex_symbols = symbols_are (bytes "0123456789abcdef") refl refl refl
+
+pub base32_symbols : AreSymbols (bytes "abcdefghijklmnopqrstuvwxyz234567")
+base32_symbols = symbols_are (bytes "abcdefghijklmnopqrstuvwxyz234567") refl refl refl
+
+pub base64_symbols :
+    AreSymbols (bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+base64_symbols =
+    symbols_are (bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") refl refl
+      refl
+
+pub base64url_symbols :
+    AreSymbols (bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+base64url_symbols =
+    symbols_are (bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") refl refl
+      refl

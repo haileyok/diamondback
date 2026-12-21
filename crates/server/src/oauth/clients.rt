@@ -1,0 +1,819 @@
+//! What apps say of themselves, the keys of those that sign, and the permission sets that they name (sets.rt), fetched from where they are and kept for a
+//! while. **Strangers choose these URLs**, by asking for an app: what they may be is in `oauth::Known` and `Signs::At`, and how many in
+//! `Limits::may_fetch_app`.
+
+use crate::clock::{DAY, MINUTE};
+use crate::config::Config;
+use crate::fault::Fault;
+use crate::limits;
+use crate::oauth::refuse;
+use crate::refusals::Why;
+use crate::rows::{self, InUse};
+use crate::turn::{Failure, Fetched, Question, Stop, Turn};
+use cbor::Limits;
+use hash::sha256;
+use oauth::{Client, Keys, Known, Set, Signs, is_about, read_https};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+/// How long we go by what an app said, and by its having said nothing that we can use.
+const LASTS: u64 = 10 * MINUTE;
+const FAILS: u64 = MINUTE;
+/// How long the others go on with what we have while one asks again.
+const PATIENCE: u64 = 10_000;
+/// How often we look before that time is up, for a key that an app signed with and that we don't know.
+const OFTEN: u64 = MINUTE;
+/// A permission set changes seldom, so we look once a day, and if it can't be had we go by the old one for so long, looking again now and then. The
+/// specification asks for both.
+const SET_LASTS: u64 = DAY;
+const SET_KEEPS: u64 = 90 * DAY;
+const SET_FAILS: u64 = 10 * MINUTE;
+
+/// How many there may be, and their bytes together, and those that one address made us fetch. Then the one goes that nobody has wanted for the
+/// longest time, and those that never had a request that was right go before all others.
+const MOST: usize = 1000;
+const MOST_BYTES: usize = 8 << 20;
+const MOST_OF_ONE: usize = 1 << 20;
+
+/// How many apps we know, which is no more than their marks. The table has 2^16 places at most then, of 25 bytes.
+const MOST_KNOWN: usize = 28_672;
+
+/// The longest reason that we keep, and give. The rest could be 64 KB of what the app wrote.
+const LONGEST_REASON: usize = 500;
+
+/// The longest document that we read, and the time that it may take.
+const LONGEST: usize = 64 * 1024;
+const TIMEOUT: u64 = 5000;
+const SHAPE: Limits = Limits { depth: 16, items: 1 << 14 };
+
+pub struct Clients(Mutex<Table>);
+
+/// Strangers choose the names, so both tables have keys that nobody knows.
+struct Table {
+    /// By `Place::name`.
+    all: HashMap<String, Entry, RandomState>,
+    /// Of all entries together.
+    size: usize,
+    /// The apps that had a right request, by a digest of their names, and when the last one was. Strangers can push an app's metadata out of
+    /// `all` with a hundred large ones of their own; but we go on fetching what we know (`Limits::may_fetch_app`), so that locks nobody out.
+    known: HashMap<[u8; 16], u64, RandomState>,
+}
+
+/// Something that we read elsewhere because of an app.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    app: &'a str,
+    /// Where its keys are. `None`: this is about its metadata, which are where its name says, or about a set.
+    keys: Option<&'a str>,
+    /// The name of a permission set.
+    set: Option<&'a str>,
+}
+
+impl<'a> Place<'a> {
+    fn url(&self) -> &'a str {
+        self.keys.unwrap_or(self.app)
+    }
+
+    /// The same URL may be asked for both. An app's name has no space in it.
+    fn name(&self) -> String {
+        match (self.keys, self.set) {
+            (Some(url), _) => format!("keys {url}"),
+            // The same for all apps.
+            (_, Some(set)) => format!("set {set}"),
+            _ => self.app.to_string(),
+        }
+    }
+}
+
+/// What was there.
+#[derive(Clone)]
+enum Said {
+    Client(Arc<Client>),
+    Keys(Arc<Keys>),
+    Set(Arc<Set>),
+}
+
+impl Said {
+    fn size(&self) -> usize {
+        match self {
+            Said::Client(client) => client.size(),
+            Said::Keys(keys) => keys.size(),
+            Said::Set(set) => set.size(),
+        }
+    }
+}
+
+struct Entry {
+    /// Or why it can't be used.
+    found: Result<Said, String>,
+    /// Until when we go by this, and until when we would if there were nothing newer to be had. Those differ while somebody asks, and for a set.
+    until: u64,
+    good: u64,
+    /// When somebody asked last, or the answer came.
+    asked: u64,
+    wanted: u64,
+    size: usize,
+    worth: Worth,
+    /// Who made us fetch it.
+    by: IpAddr,
+}
+
+/// What goes before what when there's no room for all.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Worth {
+    Unknown,
+    /// Of an app that had a right request, which anybody can have.
+    Known,
+    /// Asked for because of an app that somebody here may be using, so no stranger makes us ask for it again and again: that would use up the app's own bound (`may_ask`).
+    Used,
+}
+
+impl Entry {
+    /// What is used here is nobody's share: or whoever asked for it first could push it out with what they ask for next.
+    fn is_share_of(&self, by: IpAddr) -> bool {
+        self.by == by && self.worth != Worth::Used
+    }
+}
+
+impl Clients {
+    pub fn new() -> Clients {
+        let (all, known) = (HashMap::with_hasher(RandomState::new()), HashMap::with_hasher(RandomState::new()));
+        Clients(Mutex::new(Table { all, size: 0, known }))
+    }
+
+    /// What we know now. `None`: whoever looked is to ask.
+    fn look(&self, place: Place, now: u64) -> Option<Result<Said, String>> {
+        let mut table = self.0.lock().unwrap();
+        let entry = table.all.get_mut(&place.name())?;
+        entry.wanted = now;
+        if now < entry.until { Some(entry.found.clone()) } else { None }
+    }
+
+    /// Whether the app had a request before that was right.
+    fn is_known(&self, app: &str) -> bool {
+        self.0.lock().unwrap().known.contains_key(&mark(app))
+    }
+
+    /// It had a request that was right, so somebody uses it. Not for programs at `http://localhost`: nobody has to fetch those, so an address
+    /// could name as many as it likes.
+    pub fn served(&self, client: &Client, now: u64) {
+        if client.id.starts_with("https://") {
+            self.remember(keys_of(client), now);
+        }
+    }
+
+    /// `keys`: where the app has its keys.
+    fn remember(&self, keys: Place, now: u64) {
+        let app = keys.app;
+        let mut table = self.0.lock().unwrap();
+        let mark = mark(app);
+        if table.known.len() >= MOST_KNOWN && !table.known.contains_key(&mark) {
+            if let Some(oldest) = table.known.iter().min_by_key(|(_, used)| **used).map(|(mark, _)| *mark) {
+                table.known.remove(&oldest);
+            }
+        }
+        table.known.insert(mark, now);
+        for place in [Place { app, keys: None, set: None }, keys] {
+            table.is_worth(place, Worth::Known);
+        }
+    }
+
+    /// The set as we go by it now, or why there is none. `None`: whoever looked is to ask.
+    pub fn set(&self, app: &str, id: &str, now: u64) -> Option<Result<Arc<Set>, String>> {
+        self.look(set(app, id), now).map(|found| found.and_then(as_set))
+    }
+
+    /// The set as we knew it last, if that isn't too long ago.
+    pub fn old_set(&self, app: &str, id: &str, now: u64) -> Option<Arc<Set>> {
+        let table = self.0.lock().unwrap();
+        let entry = table.all.get(&set(app, id).name()).filter(|entry| now < entry.good)?;
+        entry.found.clone().and_then(as_set).ok()
+    }
+
+    pub fn asks_set(&self, app: &str, id: &str, now: u64) {
+        self.asks(set(app, id), now);
+    }
+
+    /// Remembers what came of it, and gives what we go by now.
+    pub fn put_set(&self, app: &str, id: &str, found: Result<Set, String>, by: IpAddr, now: u64) -> Result<Arc<Set>, String> {
+        self.put(set(app, id), found.map(|found| Said::Set(Arc::new(found))), by, now).and_then(as_set)
+    }
+
+    /// An app had a request with this set that was right.
+    pub fn served_set(&self, app: &str, id: &str) {
+        self.0.lock().unwrap().is_worth(set(app, id), Worth::Known);
+    }
+
+    fn used(&self, place: Place) {
+        self.0.lock().unwrap().is_worth(place, Worth::Used);
+    }
+
+    /// Whether there may be something new by now, though what we have is still good.
+    fn may_have_changed(&self, place: Place, now: u64) -> bool {
+        self.0.lock().unwrap().all.get(&place.name()).is_some_and(|entry| now >= entry.asked + OFTEN)
+    }
+
+    /// Somebody asks it again. Only once that is sure: whoever may not ask any more could keep the old answer alive otherwise.
+    fn asks(&self, place: Place, now: u64) {
+        if let Some(entry) = self.0.lock().unwrap().all.get_mut(&place.name()) {
+            entry.until = now + PATIENCE;
+            entry.asked = now;
+        }
+    }
+
+    /// Remembers what came of it, and gives what we go by now.
+    fn put(&self, place: Place, found: Result<Said, String>, by: IpAddr, now: u64) -> Result<Said, String> {
+        let name = place.name();
+        let mut table = self.0.lock().unwrap();
+        let before = table.all.remove(&name);
+        table.size -= before.as_ref().map_or(0, |entry| entry.size);
+        let is_set = place.set.is_some();
+        let (found, until, good) = match (found, before) {
+            (Ok(said), _) if is_set => (Ok(said), now + SET_LASTS, now + SET_KEEPS),
+            (Ok(said), _) => (Ok(said), now + LASTS, now + LASTS),
+            // Somebody asked before the time was up. That there is no answer now takes nothing away.
+            (Err(_), Some(Entry { found: Ok(said), good, .. })) if now < good => (Ok(said), if is_set { good.min(now + SET_FAILS) } else { good }, good),
+            (Err(why), _) => (Err(why), now + FAILS, now + FAILS),
+        };
+        let size = name.len() + found.as_ref().map_or_else(|why| why.len(), |said| said.size()) + 256;
+        while table.size_of(by) > 0 && table.size_of(by) + size > MOST_OF_ONE {
+            table.remove_one(Some(by));
+        }
+        while table.all.len() >= MOST || !table.all.is_empty() && table.size + size > MOST_BYTES {
+            table.remove_one(None);
+        }
+        table.size += size;
+        let worth = if table.known.contains_key(&mark(place.app)) { Worth::Known } else { Worth::Unknown };
+        table.all.insert(name, Entry { found: found.clone(), until, good, asked: now, wanted: now, size, worth, by });
+        found
+    }
+}
+
+impl Table {
+    /// This goes after what is worth less.
+    fn is_worth(&mut self, place: Place, worth: Worth) {
+        if let Some(entry) = self.all.get_mut(&place.name())
+            && entry.worth < worth
+        {
+            entry.worth = worth;
+        }
+    }
+
+    fn size_of(&self, by: IpAddr) -> usize {
+        self.all.values().filter(|entry| entry.is_share_of(by)).map(|entry| entry.size).sum()
+    }
+
+    /// `by`: one of those only that count as this address's.
+    fn remove_one(&mut self, by: Option<IpAddr>) {
+        let all = self.all.iter().filter(|(_, entry)| by.is_none_or(|by| entry.is_share_of(by)));
+        let Some(name) = all.min_by_key(|(_, entry)| (entry.worth, entry.wanted)).map(|(name, _)| name.clone()) else { return };
+        if let Some(entry) = self.all.remove(&name) {
+            self.size -= entry.size;
+        }
+    }
+}
+
+fn mark(id: &str) -> [u8; 16] {
+    let digest = sha256(id.as_bytes());
+    let mut mark = [0; 16];
+    mark.copy_from_slice(&digest[..16]);
+    mark
+}
+
+/// How whoever wants a set calls that, for `Turn::lead`. It is the same for all apps.
+pub fn name_of_set(id: &str) -> String {
+    set("", id).name()
+}
+
+fn set<'a>(app: &'a str, id: &'a str) -> Place<'a> {
+    Place { app, keys: None, set: Some(id) }
+}
+
+fn as_set(said: Said) -> Result<Arc<Set>, String> {
+    if let Said::Set(set) = said { Ok(set) } else { Err("a set's name led to something else".to_string()) }
+}
+
+/// Where the keys of an app are said to be: its metadata, unless those name another place.
+fn keys_of(client: &Client) -> Place<'_> {
+    let keys = match &client.signs {
+        Signs::At(url) => Some(url.as_str()),
+        Signs::Never | Signs::With(_) => None,
+    };
+    Place { app: &client.id, keys, set: None }
+}
+
+/// The app with this name. The first run of a job that needs its metadata ends here, and the next one finds them among the facts.
+pub fn load(turn: &mut Turn, id: &str) -> Result<Arc<Client>, Stop> {
+    match Known::read(id) {
+        Ok(Known::Local(client)) => return Ok(Arc::new(client)),
+        Ok(Known::At(_)) => {}
+        Err(why) => return Err(refuse("invalid_client_metadata", &format!("Invalid client ID \"{}\": {}", id, why))),
+    }
+    match find(turn, Place { app: id, keys: None, set: None })? {
+        Said::Client(client) => Ok(client),
+        _ => Err(Fault::internal("an app's name led to something else").into()),
+    }
+}
+
+/// The keys with which an app signs. None for one that doesn't.
+pub fn keys(turn: &mut Turn, client: &Client) -> Result<Arc<Keys>, Stop> {
+    match &client.signs {
+        Signs::Never => Ok(Arc::new(Keys::default())),
+        Signs::With(keys) => Ok(keys.clone()),
+        Signs::At(_) => match find(turn, keys_of(client))? {
+            Said::Keys(keys) => Ok(keys),
+            _ => Err(Fault::internal("a URL of keys led to something else").into()),
+        },
+    }
+}
+
+/// For an app that signed with a key that we don't know. It may have a new one, so we look again, but only once in a while: anybody can send
+/// such a thing in its name. Comes back if there is nothing newer to be had.
+pub fn look_again(turn: &mut Turn, client: &Client) -> Result<(), Stop> {
+    let place = keys_of(client);
+    // One who came before this one may be looking right now.
+    turn.lead(&place.name())?;
+    if !turn.server.apps.clients.may_have_changed(place, turn.now) {
+        turn.is_found(&place.name());
+        return Ok(());
+    }
+    let answer = ask(turn, place)?;
+    // If that is none, the keys that we have stay for as long as they would have.
+    let _ = take(turn, place, answer);
+    Ok(())
+}
+
+/// What there is at a place: by what we know, or by what this job was sent to ask.
+fn find(turn: &mut Turn, place: Place) -> Result<Said, Stop> {
+    let (clients, now) = (&turn.server.apps.clients, turn.now);
+    let found = match turn.known(&question(place)) {
+        Some(answer) => take(turn, place, answer),
+        None => match turn.seek(&place.name(), || clients.look(place, now))? {
+            Some(found) => found,
+            None => {
+                let answer = ask(turn, place)?;
+                take(turn, place, answer)
+            }
+        },
+    };
+    found.map_err(|why| refuse("invalid_client_metadata", &why))
+}
+
+/// Remembers an answer, and gives what we go by now. Whoever waits for it goes on.
+fn take(turn: &mut Turn, place: Place, answer: Result<Fetched, Failure>) -> Result<Said, String> {
+    // It counts from when it came, in whichever run of the job this is.
+    let came = answer.as_ref().map_or(turn.now, |fetched| fetched.at);
+    let found = turn.server.apps.clients.put(place, read(place, answer), turn.client, came);
+    keep(turn, place);
+    turn.is_found(&place.name());
+    found
+}
+
+/// What was asked for because of an app that somebody here may be using stays when strangers have us ask for much. Whoever comes here has read the app's row before asking, so it's at hand.
+fn keep(turn: &Turn, place: Place) {
+    if is_in_use(turn, place.app).unwrap_or(false) {
+        turn.server.apps.clients.used(place);
+    }
+}
+
+/// The same for a set, once somebody has put it there.
+pub fn keep_set(turn: &Turn, app: &str, id: &str) {
+    keep(turn, set(app, id));
+}
+
+fn question(place: Place) -> Question {
+    let mut question = Question::get(place.url().to_string());
+    question.headers.push(("Accept".to_string(), "application/json".to_string()));
+    question.most = LONGEST;
+    question.timeout_ms = TIMEOUT;
+    question
+}
+
+/// Whether an app can have this name. `Err` says why not.
+pub fn check_name(id: &str) -> Result<(), &'static str> {
+    Known::read(id).map(|_| ())
+}
+
+/// Refuses an app that this server doesn't let in (`Config::lets_in`), before anything is asked for because of it.
+pub fn may_come(config: &Config, id: &str) -> Result<(), Stop> {
+    if config.lets_in(id) { Ok(()) } else { Err(refuse("unauthorized_client", "The operator of this server doesn't let this app in")) }
+}
+
+/// Whether no app may have us ask this host. With one setting that is the directory's or a relay's. We ask those for reasons of our own, and they could turn us away if strangers had us come by the hundred. The setting is the one
+/// that keeps strangers from the AppView (`proxy::is_for_accounts`). A DID that some app's permission set leads to is looked up in the directory all the same.
+///
+/// And no app is at `googleusercontent.com`, whatever the settings say: the reference asks nobody there either.
+pub fn is_spared(config: &Config, host: &str) -> bool {
+    let is_theirs = |url: &String| name_in(url).eq_ignore_ascii_case(host);
+    config.lookups_accounts_only && (is_theirs(&config.plc_url) || config.crawlers.iter().any(is_theirs))
+        || host.strip_suffix("googleusercontent.com").is_some_and(|before| before.is_empty() || before.ends_with('.'))
+}
+
+/// The host in a URL of the settings, whatever its scheme and its port are.
+fn name_in(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    &rest[..rest.find([':', '/', '?']).unwrap_or(rest.len())]
+}
+
+/// Ends the run, so that somebody goes and asks, if this address may make us, and the host may be asked. There is an answer at once if that would be the
+/// AppView, the directory or a relay, and strangers may not have it asked. This is only for the one who leads: when we start again all who use an app come at once, an app that signs asks for
+/// all of them from one address, and it counts once.
+fn ask(turn: &mut Turn, place: Place) -> Result<Result<Fetched, Failure>, Stop> {
+    let server = turn.server;
+    let clients = &server.apps.clients;
+    let host_of = |url| read_https(url).map(|url| url.host);
+    // An app that we know can't make us ask somebody else's host as often as it likes, only its own.
+    let host = host_of(place.url()).filter(|host| !clients.is_known(place.app) || host_of(place.app) != Some(*host));
+    if !may_ask(turn, place.app, host, &place.name(), 1)? {
+        return Err(limits::exceeded().into());
+    }
+    clients.asks(place, turn.now);
+    if host_of(place.url()).is_some_and(|host| is_spared(&turn.server.config, host)) {
+        return Ok(Err(Failure::Unreachable));
+    }
+    turn.fetch(question(place))
+}
+
+/// Counts what we are about to ask because of an app, and says whether we may: for this address, for the host if there is one to be counted, and for all of them together. An app that somebody here
+/// may be using has a bound of its own before that, and within it neither a full host nor what all have asked holds it back: or whoever has addresses enough would keep everybody out. Once that
+/// is used up, the app goes on like one that nobody uses. Its owner can't have us ask one host as often as they have addresses then, though its document may name hundreds of permission sets, and
+/// DNS says where each one is. And it isn't kept out for it, since it may be somebody else who used that up: by pushing what it needs out of our memory. The app's row is read before anything is
+/// counted, since the job may have to start again for that. `name`: what the job is to find out, as `Turn::is_found` hears it. If it finds no place to ask before that, the app's count goes back: or
+/// strangers who take their places with slow documents of their own could use that up, and nobody would have been asked.
+pub fn may_ask(turn: &mut Turn, app: &str, host: Option<&str>, name: &str, questions: u32) -> Result<bool, Stop> {
+    let (server, now) = (turn.server, turn.now);
+    let limits = &server.limits;
+    let is_used = is_in_use(turn, app)?;
+    let own = if is_used { limits.take_own(app, questions > 1, now) } else { None };
+    let has_own = own.is_some();
+    if is_used && !has_own {
+        name_app(turn, app);
+    }
+    let has_questions = limits.has_questions(questions, now);
+    if !has_questions && !has_own {
+        server.refusals.add(Why::Apps);
+        return Ok(false);
+    }
+    turn.facts.has_own = has_own;
+    if !limits.may_fetch_app(turn.client, to_count(turn, host), if has_questions { questions } else { 0 }, now) {
+        if let Some(taken) = own {
+            limits.give_own_back(taken);
+        }
+        return Ok(false);
+    }
+    turn.facts.own = own.map(|taken| (name.to_string(), taken));
+    Ok(true)
+}
+
+/// Tells whoever runs this server which app has used up its own bound: once an hour, and without the query.
+fn name_app(turn: &Turn, app: &str) {
+    let name = app.split('?').next().unwrap_or(app);
+    turn.server.refusals.name_app(name, || turn.server.limits.is_news(name, turn.now));
+}
+
+/// The host, unless its count is full and what this job asks for is within the app's own bound. Others may have asked for a hundred names there.
+pub fn to_count<'a>(turn: &Turn, host: Option<&'a str>) -> Option<&'a str> {
+    host.filter(|host| !turn.facts.has_own || !turn.server.limits.is_host_full(host, turn.now))
+}
+
+fn is_in_use(turn: &Turn, id: &str) -> Result<bool, Stop> {
+    let row = turn.root.meta(&rows::app_key(id))?;
+    Ok(row.and_then(|row| InUse::read(&row)).is_some_and(|app| turn.now < app.until))
+}
+
+/// `Err` is for whoever asked. It says what is wrong with metadata that are the app's own words, so that somebody can mend them. But for all else
+/// there is one text: whether nobody has that name, nobody answers there, or something else is there isn't for a stranger to learn from us.
+fn read(place: Place, answer: Result<Fetched, Failure>) -> Result<Said, String> {
+    let id = place.app;
+    let unclear = || match place.keys {
+        None => format!("Unable to obtain client metadata for \"{id}\". It has to be answered with 200, application/json, and a client_id that is this URL"),
+        // Another app may name the same place, and hears this too. So it names nobody.
+        Some(url) => format!("Unable to obtain jwks from \"{url}\". It has to be answered with 200, application/json, and a list of keys"),
+    };
+    let fetched = answer.map_err(|_| unclear())?;
+    // Some leave the type of their keys out, which the reference allows, or say more than that they are JSON (RFC 7517, section 8.5).
+    let is_right = fetched.mime == "application/json" || place.keys.is_some() && ["", "application/jwk-set+json"].contains(&fetched.mime.as_str());
+    if fetched.status != 200 || !is_right {
+        return Err(unclear());
+    }
+    let said = json::parse(&fetched.body, &SHAPE).map_err(|_| unclear())?;
+    if place.keys.is_some() {
+        return Keys::read(&said).map(|keys| Said::Keys(Arc::new(keys))).map_err(|_| unclear());
+    }
+    if !is_about(&said, id) {
+        return Err(unclear());
+    }
+    let client = Client::read(id, &said).map_err(|why| format!("Invalid client metadata for \"{}\": {}", id, start(&why)))?;
+    Ok(Said::Client(Arc::new(client)))
+}
+
+/// As much of a reason as we give.
+fn start(why: &str) -> String {
+    match (0..=LONGEST_REASON).rev().find(|end| why.is_char_boundary(*end)) {
+        Some(end) if why.len() > LONGEST_REASON => format!("{}...", &why[..end]),
+        _ => why.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+    /// One address for each number.
+    fn address(number: u64) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from((10 << 24) + number as u32))
+    }
+
+    fn local(name: &str) -> Client {
+        match Known::read(&format!("http://localhost?scope=atproto%20{}", name.replace(' ', "-"))) {
+            Ok(Known::Local(client)) => client,
+            _ => panic!("no client"),
+        }
+    }
+
+    fn client(name: &str) -> Result<Said, String> {
+        Ok(Said::Client(Arc::new(local(name))))
+    }
+
+    /// The metadata of this app, or its keys if there are two names.
+    fn place(name: &str) -> Place<'_> {
+        match name.split_once(" keys ") {
+            Some((app, keys)) => Place { app, keys: Some(keys), set: None },
+            None => Place { app: name, keys: None, set: None },
+        }
+    }
+
+    fn put(clients: &Clients, name: &str, found: Result<Said, String>, by: IpAddr, now: u64) {
+        let _ = clients.put(place(name), found, by, now);
+    }
+
+    /// What `look` says, in short.
+    fn says(clients: &Clients, name: &str, now: u64) -> String {
+        match clients.look(place(name), now) {
+            Some(Ok(Said::Client(client))) => client.id.rsplit("%20").next().unwrap().to_string(),
+            Some(Ok(Said::Keys(_))) => "keys".to_string(),
+            Some(Ok(Said::Set(_))) => "a set".to_string(),
+            Some(Err(why)) => format!("no: {why}"),
+            None => format!("ask, {}", clients.is_known(place(name).app)),
+        }
+    }
+
+    #[test]
+    fn how_long_an_app_lasts() {
+        let clients = Clients::new();
+        assert_eq!(says(&clients, "https://a", 0), "ask, false");
+        clients.asks(place("https://a"), 0);
+        assert_eq!(says(&clients, "https://a", 0), "ask, false");
+        put(&clients, "https://a", client("a"), ONE, 1000);
+        assert_eq!(says(&clients, "https://a", 1000), "a");
+        assert_eq!(says(&clients, "b", 1000), "ask, false");
+        let end = 1000 + 10 * MINUTE;
+        assert_eq!(says(&clients, "https://a", end - 1), "a");
+        // To look isn't to ask: until somebody really does, everybody is told to.
+        for _ in 0..3 {
+            assert_eq!(says(&clients, "https://a", end), "ask, false");
+        }
+        clients.remember(place("https://a"), end);
+        assert_eq!(says(&clients, "https://a", end), "ask, true");
+        clients.asks(place("https://a"), end);
+        assert_eq!(says(&clients, "https://a", end + 9_999), "a");
+        assert_eq!(says(&clients, "https://a", end + 10_000), "ask, true");
+        // It has changed its mind, and then it can't be reached.
+        put(&clients, "https://a", client("another"), ONE, end + 10_000);
+        assert_eq!(says(&clients, "https://a", end + 10_000), "another");
+        let end = end + 10_000 + 10 * MINUTE;
+        put(&clients, "https://a", Err("gone".to_string()), ONE, end);
+        assert_eq!(says(&clients, "https://a", end + MINUTE - 1), "no: gone");
+        assert_eq!(says(&clients, "https://a", end + MINUTE), "ask, true");
+        // Nobody gets the old one while somebody asks after that.
+        clients.asks(place("https://a"), end + MINUTE);
+        assert_eq!(says(&clients, "https://a", end + MINUTE), "no: gone");
+        put(&clients, "b", Err("never there".to_string()), ONE, 0);
+        assert_eq!(says(&clients, "b", MINUTE), "ask, false");
+    }
+
+    /// A set is looked for again after a day, and is good for ninety if there is nothing to be had.
+    #[test]
+    fn how_long_a_set_lasts() {
+        let clients = Clients::new();
+        let set = |name: &str| {
+            let text = format!(r#"{{"lexicon":1,"id":"a.b.c","defs":{{"main":{{"type":"permission-set","permissions":[{{"type":"permission","resource":"repo","collection":["a.b.{name}"]}}]}}}}}}"#);
+            Set::read("a.b.c", &json::to_value(&json::parse(text.as_bytes(), &SHAPE).ok().unwrap()).ok().unwrap()).unwrap()
+        };
+        let put = |name: Option<&str>, now: u64| clients.put_set("https://a", "a.b.c", name.map(set).ok_or("gone".to_string()), ONE, now);
+        // Which one it is, or whether somebody has to ask. For any app: it's the same set.
+        let says = |now: u64| match clients.set("https://b", "a.b.c", now) {
+            Some(Ok(found)) => ["one", "two"].into_iter().find(|name| *found == set(name)).unwrap().to_string(),
+            Some(Err(why)) => why,
+            None => "ask".to_string(),
+        };
+        let old = |now: u64| clients.old_set("https://b", "a.b.c", now).is_some();
+        assert_eq!((says(0).as_str(), old(0)), ("ask", false));
+        // None at first. That may have been a mistake of theirs, which they mend soon.
+        assert_eq!(put(None, 0), Err("gone".to_string()));
+        assert_eq!([0, MINUTE - 1, MINUTE].map(says), ["gone", "gone", "ask"]);
+        assert!(!old(0));
+        assert!(put(Some("one"), MINUTE).is_ok());
+        let end = MINUTE + DAY;
+        assert_eq!([MINUTE, end - 1, end].map(says), ["one", "one", "ask"]);
+        // Others go on with the old one while somebody asks. Then there is none, and it goes on for ten minutes at a time.
+        clients.asks_set("https://a", "a.b.c", end);
+        assert_eq!([end, end + 9_999, end + 10_000].map(says), ["one", "one", "ask"]);
+        assert_eq!(put(None, end), Ok(Arc::new(set("one"))));
+        assert_eq!([end, end + 10 * MINUTE - 1, end + 10 * MINUTE].map(says), ["one", "one", "ask"]);
+        // Until ninety days after it was there.
+        let gone = MINUTE + 90 * DAY;
+        assert!(put(None, gone - MINUTE).is_ok());
+        assert_eq!(([gone - 1, gone].map(says), [gone - 1, gone].map(old)), (["one".to_string(), "ask".to_string()], [true, false]));
+        assert_eq!(put(None, gone), Err("gone".to_string()));
+        // Another one is there from the moment that it comes.
+        assert!(put(Some("two"), gone).is_ok());
+        assert_eq!(([gone, gone + DAY].map(says), old(gone + 90 * DAY - 1)), (["two".to_string(), "ask".to_string()], true));
+    }
+
+    /// An app's keys are looked for again when it signs with one that we don't know, and until something comes of that the old ones stay.
+    #[test]
+    fn keys_before_their_time() {
+        let clients = Clients::new();
+        let (keys, now) = ("https://a keys https://a", 1000);
+        let list = || Ok(Said::Keys(Arc::new(Keys::default())));
+        let changed = |now| clients.may_have_changed(place(keys), now);
+        assert!(!changed(now));
+        // The same URL may be asked for both, and that they are the app's own is known by its name.
+        put(&clients, "https://a", client("a"), ONE, now);
+        assert_eq!((says(&clients, "https://a", now).as_str(), says(&clients, keys, now).as_str()), ("a", "ask, false"));
+        put(&clients, keys, list(), ONE, now);
+        assert_eq!((says(&clients, "https://a", now).as_str(), says(&clients, keys, now).as_str()), ("a", "keys"));
+        // Not at once: anybody can sign with a key that nobody knows.
+        assert_eq!([MINUTE - 1, MINUTE].map(|after| changed(now + after)), [false, true]);
+        let again = now + 2 * MINUTE;
+        clients.asks(place(keys), again);
+        assert_eq!([0, MINUTE - 1, MINUTE].map(|after| changed(again + after)), [false, false, true]);
+        assert_eq!((says(&clients, keys, again + 9_999).as_str(), says(&clients, keys, again + 10_000).as_str()), ("keys", "ask, false"));
+        // Nobody answers there now. That takes nothing away that would have been good otherwise, and adds nothing to its time.
+        assert!(clients.put(place(keys), Err("gone".to_string()), ONE, again).is_ok());
+        let end = now + 10 * MINUTE;
+        assert_eq!((says(&clients, keys, end - 1).as_str(), says(&clients, keys, end).as_str()), ("keys", "ask, false"));
+        assert!(clients.put(place(keys), Err("gone".to_string()), ONE, end).is_err());
+        assert_eq!(says(&clients, keys, end), "no: gone");
+        // And what comes takes the place of the old ones.
+        clients.remember(place(keys), end);
+        assert!(clients.put(place(keys), list(), ONE, end).is_ok());
+        assert_eq!((says(&clients, keys, end + 10 * MINUTE - 1).as_str(), says(&clients, keys, end + 10 * MINUTE).as_str()), ("keys", "ask, true"));
+        check(&clients);
+        assert!(clients.0.lock().unwrap().all.values().all(|entry| entry.worth == Worth::Known));
+    }
+
+    /// Of a set that lists nothing.
+    fn lexicon() -> cbor::Value {
+        let text = |text: &str| cbor::Value::Text(text.into());
+        let map = |members: Vec<(&str, cbor::Value)>| cbor::map(members.into_iter().map(|(name, value)| (name.to_string(), value)).collect()).unwrap();
+        let main = map(vec![("type", text("permission-set")), ("permissions", cbor::Value::Array(Vec::new()))]);
+        map(vec![("lexicon", cbor::Value::Int(1)), ("id", text("used")), ("defs", map(vec![("main", main)]))])
+    }
+
+    /// The table says how many bytes it has, and that is the sum of its entries.
+    fn check(clients: &Clients) -> (usize, usize) {
+        let table = clients.0.lock().unwrap();
+        assert_eq!(table.size, table.all.values().map(|entry| entry.size).sum::<usize>());
+        (table.all.len(), table.size)
+    }
+
+    #[test]
+    fn strangers_cannot_fill_it() {
+        const KEYS: &str = "https://used keys https://used/keys";
+        let clients = Clients::new();
+        for name in ["https://used", "wanted", "left alone"] {
+            put(&clients, name, client(name.trim_start_matches("https://")), ONE, 0);
+        }
+        put(&clients, KEYS, Ok(Said::Keys(Arc::new(Keys::default()))), ONE, 0);
+        clients.remember(place(KEYS), 0);
+        for id in ["used", "left alone"] {
+            assert!(clients.put_set("a", id, Ok(Set::read("used", &lexicon()).unwrap()), ONE, 0).is_ok());
+        }
+        clients.served_set("a", "used");
+        for number in 0..5000 {
+            assert_eq!(says(&clients, "wanted", number), "wanted");
+            put(&clients, &format!("stranger {number}"), client("stranger"), address(number), number);
+        }
+        assert_eq!(check(&clients).0, 1000);
+        assert_eq!(says(&clients, "wanted", 5000), "wanted");
+        assert_eq!(says(&clients, "left alone", 5000), "ask, false");
+        // Nobody wanted this one either, but it had a request. That is for its keys too, which are at a place of their own.
+        assert_eq!((says(&clients, "https://used", 5000).as_str(), says(&clients, KEYS, 5000).as_str()), ("used", "keys"));
+        assert_eq!(["used", "left alone"].map(|id| clients.set("a", id, 5000).is_some()), [true, false]);
+        // The same one again takes no more room.
+        for _ in 0..5000 {
+            put(&clients, "wanted", client("wanted"), ONE, 5001);
+        }
+        assert_eq!(check(&clients).0, 1000);
+
+        // By size: one that says as much as it may, of which most are one long text.
+        for number in 0..1000 {
+            put(&clients, &format!("big {number}"), Err("x".repeat(65_000)), address(number), 6000 + number);
+        }
+        let (count, size) = check(&clients);
+        assert!(count < 200 && size <= 8 << 20 && size > (8 << 20) - 100_000, "{count} with {size}");
+        assert_eq!(says(&clients, "https://used", 7000), "used");
+    }
+
+    /// What was asked for because of an app that somebody here uses goes last, however many right requests strangers have, and whoever had us ask for it. New things still find a place among those.
+    #[test]
+    fn strangers_push_out_nothing_that_is_used() {
+        const KEYS: &str = "https://used keys https://used/keys";
+        let clients = Clients::new();
+        let big = |name: String, by: IpAddr, now: u64| {
+            put(&clients, &name, Err("x".repeat(65_000)), by, now);
+            clients.remember(place(&name), now);
+        };
+        put(&clients, "https://used", client("used"), ONE, 0);
+        put(&clients, KEYS, Ok(Said::Keys(Arc::new(Keys::default()))), ONE, 0);
+        put(&clients, "https://known", client("known"), address(1), 0);
+        assert!(clients.put_set("https://used", "used", Ok(Set::read("used", &lexicon()).unwrap()), ONE, 0).is_ok());
+        clients.remember(place("https://known"), 0);
+        for one in [place("https://used"), place(KEYS), set("https://used", "used")] {
+            clients.used(one);
+        }
+        // To have had a right request makes it no less.
+        clients.remember(place(KEYS), 0);
+        // First the one address that had us ask for all of it, then many.
+        (0..100).for_each(|number| big(format!("https://a{number}"), ONE, 1 + number));
+        // One that takes the whole share of an address leaves no room beside it, if the others counted.
+        put(&clients, "https://large", Err("x".repeat(MOST_OF_ONE - 300)), ONE, 101);
+        assert_eq!(says(&clients, "https://used", 101), "used");
+        assert_eq!(says(&clients, "https://known", 101), "known");
+        (0..1000).for_each(|number| big(format!("https://b{number}"), address(number), 200 + number));
+        assert_eq!((says(&clients, "https://used", 1200).as_str(), says(&clients, KEYS, 1200).as_str()), ("used", "keys"));
+        assert_eq!((clients.set("a", "used", 1200).is_some(), says(&clients, "https://known", 1200).as_str()), (true, "ask, true"));
+        // Among nothing but such the one goes that nobody has wanted for the longest time.
+        for number in 0..200 {
+            let name = format!("https://c{number}");
+            big(name.clone(), ONE, 2000 + number);
+            clients.used(place(&name));
+        }
+        let (count, size) = check(&clients);
+        assert!(count < 200 && size <= 8 << 20 && size > (8 << 20) - 100_000, "{count} with {size}");
+        assert_eq!([says(&clients, "https://used", 2200), says(&clients, "https://c199", 2200)[..2].to_string()], ["ask, true", "no"]);
+        put(&clients, "new", client("new"), ONE, 2200);
+        assert_eq!(says(&clients, "new", 2200), "new");
+    }
+
+    /// By default 1 MB of the 8, of which the last ones stay.
+    #[test]
+    fn one_address_has_a_share() {
+        let clients = Clients::new();
+        put(&clients, "of another", Err("x".repeat(65_000)), address(1), 0);
+        put(&clients, "https://used", Err("x".repeat(65_000)), ONE, 0);
+        clients.remember(place("https://used"), 0);
+        for number in 0..100 {
+            put(&clients, &format!("big {number}"), Err("x".repeat(65_000)), ONE, number);
+        }
+        let (count, size) = check(&clients);
+        assert!((count, size > 1 << 20, size < (1 << 20) + 66_000) == (17, true, true), "{count} with {size}");
+        for (name, is_there) in [("of another", true), ("https://used", true), ("big 99", true), ("big 85", true), ("big 84", false)] {
+            assert_eq!(clients.0.lock().unwrap().all.contains_key(name), is_there, "{name}");
+        }
+    }
+
+    /// What we know of an app that we know stays when its metadata went, and has a bound of its own.
+    #[test]
+    fn apps_that_we_know() {
+        let clients = Clients::new();
+        for number in 0..MOST_KNOWN as u64 {
+            clients.remember(place(&format!("https://{number}")), number);
+        }
+        let first = || (says(&clients, "https://0", 0), says(&clients, "https://1", 0));
+        clients.remember(place("https://0"), 1 << 20);
+        clients.served(&local("x"), 1 << 20);
+        assert_eq!(first(), ("ask, true".to_string(), "ask, true".to_string()));
+        clients.remember(place("https://more"), 1 << 20);
+        assert_eq!(first(), ("ask, true".to_string(), "ask, false".to_string()));
+        for number in 0..3000 {
+            clients.remember(place(&format!("https://more/{number}")), 2 << 20);
+        }
+        assert_eq!(first().0, "ask, true");
+        let table = clients.0.lock().unwrap();
+        assert_eq!((table.known.len(), table.all.len()), (MOST_KNOWN, 0));
+        assert!(table.known.capacity() <= 1 << 16);
+    }
+
+    #[test]
+    fn one_that_is_too_big_for_the_table() {
+        let clients = Clients::new();
+        put(&clients, "a", client("a"), ONE, 0);
+        put(&clients, "b", Err("x".repeat(9 << 20)), ONE, 0);
+        assert_eq!(check(&clients).0, 1);
+    }
+
+    #[test]
+    fn long_reasons() {
+        assert_eq!(start("short"), "short");
+        assert_eq!(start(&"x".repeat(500)), "x".repeat(500));
+        assert_eq!(start(&"\u{e9}".repeat(300)), "\u{e9}".repeat(250) + "...");
+        assert_eq!(start(&("x".to_string() + &"\u{e9}".repeat(300))), "x".to_string() + &"\u{e9}".repeat(249) + "...");
+    }
+}

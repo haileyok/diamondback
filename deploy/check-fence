@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# The egress proxy as it runs, in its container and behind its real fence, with an internet of its own at the other end of a cable: what it lets out, where that really arrives, and
+# whether a stranger who may name any host (OAuth with any app) can take the way out from everybody else. In the checks that have stand-ins the world is on the proxy's own loopback,
+# which the fence lets through, so they say nothing about the fence.
+#
+#   deploy/check-fence     the last build. Takes two minutes. Nothing can leave this machine: neither of the two networks has another way out than that cable
+#
+# Exit status 0 only if all of it passed.
+. "$(dirname "$0")/common.sh"
+load_settings
+TAG=${TAG:-$(cat "$STATE/tag")}
+NAME=diamondback-fence-$$
+others=$NAME-internet
+work=$(mktemp -d)
+export EDGE_STANDIN=$work
+bad=0
+# shellcheck disable=SC2329
+finish() {
+	[[ ! -s $work/pid ]] || kill "$(cat "$work/pid")" 2>/dev/null || true
+	docker logs "$NAME-egress" >"$work/egress.log" 2>&1 || true
+	docker rm -f "$NAME-egress" "$others" >/dev/null 2>&1 || true
+	docker volume rm "$NAME-out" >/dev/null 2>&1 || true
+}
+trap finish EXIT
+
+is() { # what, found, wanted, more
+	if [[ $2 == "$3" ]]; then echo "  pass  $1${4:+: $4}"; else printf '  FAIL  %s:\n%s\n   and not\n%s\n' "$1" "$2" "$3" && bad=1; fi
+}
+in_net() { nsenter --preserve-credentials -U -n -t "$(docker inspect -f '{{.State.Pid}}' "$1")" "${@:2}"; }
+# visit: the lines `COUNT METHOD URL` through the proxy's socket, as the server's relay would (world/internet.go).
+visit() {
+	# shellcheck disable=SC2086
+	nsenter --preserve-credentials -U -t "$(docker inspect -f '{{.State.Pid}}' "$others")" \
+		$GENTLY "$work/internet" visitors "$(docker volume inspect -f '{{.Mountpoint}}' "$NAME-out")/egress.sock"
+}
+# What came back, without the question and the time. each: how many lines say the same.
+hears() { cut -d' ' -f3- | sed -E 's/, [0-9]+ ms$//'; }
+each() { hears | sort | uniq -c | sed 's/^ *//'; }
+# came: each address and port that somebody has knocked at since `forget`, but the name server's. For that nobody has to listen there.
+came() { for one in four six; do in_net "$others" nft -j list set inet count "$one" | jq -r '.nftables[].set? // empty | .elem[]? | (.elem.val? // .).concat | "\(.[0]) \(.[1])"'; done | sort -u | grep -vxF "1.1.1.1 53" || true; }
+knocks() { in_net "$others" nft -j list counter inet count knocks | jq '.nftables[].counter? // empty | .packets'; }
+forget() { for one in four six; do in_net "$others" nft flush set inet count "$one"; done; }
+# proxy RULE..: another one, with these rules.
+proxy() {
+	egress_switches=()
+	for one; do egress_switches+=(-only "$one"); done
+	docker rm -f "$NAME-egress" >/dev/null 2>&1 || true
+	egress_run
+}
+knows_home() { for _ in $(seq 60); do ! docker logs "$NAME-egress" 2>&1 | grep -qx "egress: this home's own address is known" || return 0; sleep 0.5; done; }
+
+say "an internet of our own"
+(cd "$here" && CGO_ENABLED=0 GOFLAGS=-mod=mod gently go build -trimpath -o "$work/internet" ./world)
+[[ -x $STATE/edge/edge ]] || die "deploy/edge/build first"
+"$STATE/edge/edge" ca "$work"
+S=.rehearsal.trycloudflare.com ok=104.16.0.1
+# Where nobody may be sent, by names that anybody could have.
+declare -A never=(
+	[home]=198.17.0.7 [home-too]="$ok 198.17.0.7" [mapped-home]=::ffff:198.17.0.7 [lan]=192.168.1.1 [lan-too]="$ok 192.168.1.1" [ten]=10.0.0.1 [cable]=10.9.9.1 [bridge]=172.17.0.1 [tailnet]=100.64.0.1
+	[metadata]=169.254.169.254 [loop]=127.0.0.1 [zero]=0.0.0.0 [loop6]=::1 [mapped]=::ffff:192.168.1.1 [nat64]=64:ff9b::c0a8:101 [six-to-four]=2002:c0a8:101::1 [compatible]=::192.168.1.1 [ula]=fd00::1 [link]=fe80::1
+)
+{
+	for one in ok view relay; do echo "$one$S $ok"; done
+	echo "plc.directory $ok"
+	echo "both$S 2606:4700::1111 $ok"
+	echo "six$S 2606:4700::1111"
+	for one in "${!never[@]}"; do echo "$one$S ${never[$one]}"; done
+	# Whoever comes to one of these hears nothing.
+	echo "many$S $(for one in $(seq 0 3999); do echo "46.0.$((one / 256)).$((one % 256))"; done | paste -sd' ')"
+} >"$work/names"
+docker run --detach --name "$others" "${walls[@]}" --network none --user 10001:10001 --memory 128m --entrypoint /tools "$IMAGES-tools:$TAG" listen 127.0.0.1:1 x >/dev/null
+# egress_run runs this when the fence stands, and before the proxy does anything: the cable, with all of the world behind it.
+cat >"$work/world" <<END
+#!/bin/bash
+set -euo pipefail
+here=\$(docker inspect -f '{{.State.Pid}}' "\$1") there=\$(docker inspect -f '{{.State.Pid}}' "$others")
+a=(nsenter --preserve-credentials -U -n -t "\$here") b=(nsenter --preserve-credentials -U -n -t "\$there")
+"\${b[@]}" ip link add out type veth peer name way
+"\${b[@]}" ip link set way netns "\$here"
+"\${b[@]}" ip addr add 10.9.9.1/24 dev out
+"\${b[@]}" ip -6 addr add fd99::1/64 dev out nodad
+for one in out lo; do "\${b[@]}" ip link set \$one up; done
+"\${b[@]}" ip route replace local 0.0.0.0/0 dev lo table main
+"\${b[@]}" ip -6 route replace local ::/0 dev lo table main
+"\${a[@]}" ip addr add 10.9.9.2/24 dev way
+"\${a[@]}" ip -6 addr add fd99::2/64 dev way nodad
+for one in way lo; do "\${a[@]}" ip link set \$one up; done
+"\${a[@]}" ip route add default via 10.9.9.1
+"\${a[@]}" ip -6 route add default via fd99::1
+[[ ! -s $work/pid ]] || exit 0
+"\${b[@]}" nft -f $work/count.nft
+"\${b[@]}" $GENTLY $work/internet internet $work </dev/null >$work/internet.log 2>&1 &
+echo \$! >$work/pid
+for _ in \$(seq 100); do ! grep -q ready $work/internet.log || exit 0; sleep 0.1; done
+cat $work/internet.log >&2
+exit 1
+END
+chmod 700 "$work/world"
+cat >"$work/count.nft" <<'END'
+table inet count {
+	counter knocks {}
+	set four { type ipv4_addr . inet_service; size 65536; flags dynamic; }
+	set six { type ipv6_addr . inet_service; size 65536; flags dynamic; }
+	chain in {
+		type filter hook prerouting priority -200;
+		iifname "out" tcp flags & (syn | ack) == syn counter name knocks
+		iifname "out" tcp flags & (syn | ack) == syn add @four { ip daddr . tcp dport }
+		iifname "out" tcp flags & (syn | ack) == syn add @six { ip6 daddr . tcp dport }
+		ip daddr 46.0.0.0/8 drop
+	}
+}
+END
+reached="1 times 200 reached $ok:443"
+
+say "with rules, as with OAuth for any app"
+touch "$work/nobody-says-where"
+proxy "GET,POST https://view$S/xrpc/" "POST https://relay$S/xrpc/com.atproto.sync.requestCrawl" "GET https://*/" "TXT _lexicon.*"
+is "until somebody says which address is this home's, only a host with a rule is asked" "$(visit <<<"1 GET https://ok$S/a
+1 GET https://view$S/xrpc/a" | hears)" "1 times 502 forbidden-address
+$reached"
+rm "$work/nobody-says-where"
+knows_home
+forget
+is "then any other host is, and one with an IPv6 address by its other one" "$(visit <<<"1 GET https://ok$S/a?b=c
+1 GET https://both$S/a
+1 GET https://ok$S/to/both$S/b
+1 POST https://relay$S/xrpc/com.atproto.sync.requestCrawl" | each)" "4 $reached"
+is "  and there it came" "$(came)" "$ok 443"
+forget
+is "${#never[@]} names whose address is this home's or a private one are refused" "$(for one in "${!never[@]}"; do echo "1 GET https://$one$S/a"; done | visit | each)" "${#never[@]} 1 times 502 forbidden-address"
+is "  by a redirect too" "$(for one in home lan mapped; do echo "1 GET https://ok$S/to/$one$S/a"; done | visit | each)" "3 1 times 502 forbidden-address"
+is "what no rule lets out is refused: a relay asked by GET, the directory, another port, addresses, another kind of request to a host with a rule" "$(visit <<<"1 GET https://ok$S/xrpc/com.atproto.sync.requestCrawl
+1 GET https://view$S/xrpc/com.atproto.sync.requestCrawl
+1 GET https://plc.directory/did:plc:a
+1 GET https://ok$S:8443/a
+1 GET https://$ok/a
+1 GET https://198.17.0.7/a
+1 GET https://view$S/a
+1 POST https://ok$S/a" | each)" "8 1 times 502 bad-target"
+# The host with the redirect may have been asked over a connection from before.
+is "  and nobody else came by any of that" "$(came | grep -vxF "$ok 443")" ""
+forget
+is "over IPv6 nothing goes out" "$(visit <<<"1 GET https://six$S/a" | hears | sed -E 's/50[24] (timeout|connect-failure)/not reached/') $(came)" "1 times not reached "
+
+say "a stranger who takes all he can"
+forget
+was=$(docker inspect -f '{{.State.StartedAt}}' "$NAME-egress")
+# 400 places are for what anybody may have us ask. A name with 4,000 addresses, none of which answers, holds each of them for as long as may be.
+said=$({ echo "&600 GET https://many$S/#" && sleep 1 && for _ in $(seq 40); do echo "1 GET https://view$S/xrpc/a" && sleep 0.1; done; } | visit)
+is "600 at once for a name with 4,000 silent addresses: 400 wait for nothing, and 200 hear at once that it is busy" "$(grep -F "https://many" <<<"$said" | hears | sort)" "200 times 503 busy
+400 times 504 timeout"
+is "  meanwhile the AppView is asked as ever" "$(grep -F "https://view" <<<"$said" | each)" "40 $reached" "$(grep -F "https://view" <<<"$said" | grep -oE '[0-9]+ ms' | sort -n | tail -1) at most"
+is "  only four of the addresses were tried" "$(came | grep -c '^46\.')" 4
+sleep 1
+now=$(knocks)
+sleep 5
+is "  and nothing goes on when the requests have ended" "$(knocks)" "$now"
+for _ in 1 2 3 4 5; do visit <<<"400 GET https://many$S/#" >/dev/null; done
+is "after five more waves it is the same proxy, and does its work" "$(docker inspect -f '{{.State.StartedAt}} {{.State.OOMKilled}}' "$NAME-egress") $(visit <<<"1 GET https://ok$S/a" | hears)" "$was false $reached" \
+	"$(docker stats --no-stream --format '{{.MemUsage}}' "$NAME-egress")"
+
+say "without rules, as without OAuth"
+proxy
+knows_home
+forget
+is "any host is asked, but none of those ${#never[@]}, nor a relay" "$({ echo "1 POST https://ok$S/a" && echo "1 POST https://relay$S/xrpc/com.atproto.sync.requestCrawl" && for one in "${!never[@]}"; do echo "1 GET https://$one$S/a"; done; } | visit | each)" "1 $reached
+1 1 times 502 bad-target
+${#never[@]} 1 times 502 forbidden-address"
+is "  and there it came" "$(came)" "$ok 443"
+
+say "if the proxy itself were taken over, only the fence is left"
+places=(192.168.1.1:443 10.0.0.1:443 172.17.0.1:443 100.64.0.1:443 169.254.169.254:80 198.17.0.7:80 "$ok:80" "$ok:8443" 8.8.8.8:53 "[2606:4700::1111]:443" "[fd00::1]:443")
+forget
+in_net "$NAME-egress" "$work/internet" knock "${places[@]}" "$ok:443"
+is "from its network only port 443 of a public address is reached" "$(came)" "$ok 443"
+forget
+in_net "$NAME-egress" nft delete table inet fence
+in_net "$NAME-egress" "$work/internet" knock "${places[@]}"
+is "  and without the fence all ${#places[@]} others are, so this would have seen it" "$(came | wc -l)" "${#places[@]}"
+
+[[ $bad == 0 ]] || die "not all of it passed. The logs: $work"
+echo "all passed"

@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""The way back that keeps the data: what an older program makes of all that a newer one has written, for `deploy/quick back --keep`.
+
+    deploy/check-back                                both builds are this checkout's: how --keep goes, without a real older program
+    deploy/check-back --from OLD_CHECKOUT OLD_BUILD  an instance of the older build, opened by its own scripts, an update to this one, and back
+
+"An older program" in crates/server/DESIGN.md lists every kind of row that a newer program writes in another way. For each this has an account that has it, and asks
+the older program for what that table says:
+
+- in the sandbox, through cloudflared, while visitors write and read: b/ f/ q/ w/ s/ j/ and a/, the last one by an account that is made on the newer build
+- c/, an import that was cut off, by tools/rig/halves.py with the programs from the two images
+- m/, codes in mails, by deploy/check-upgrade, which has to have passed for the two before: an instance of deploy/quick sends no mail, so it has none
+
+It also tries what lets `back --keep` through: no line, one with the tags only and one about two other programs have to be refused before anything is touched.
+If all passed with --from it writes OLD_BUILD/keep-from-TAG, with the sha256 of both programs, and that is what `back --keep` asks for. Nothing leaves this
+machine, and no real tunnel is opened. Exit status 0 only if everything passed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tarfile
+import time
+
+sys.dont_write_bytecode = True
+HERE = pathlib.Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("cu", str(HERE / "check-update"))
+cu = importlib.util.module_from_spec(importlib.util.spec_from_loader("cu", loader))
+loader.exec_module(cu)
+quick, report = cu.quick, cu.report
+
+OLDER_BUILD = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) == 4 and sys.argv[1] == "--from" else None
+KEEPS = "the older build keeps and reads the newer one's data"
+POST = "app.bsky.feed.post"
+
+
+def call(method, what, body=None, token=None, more=None):
+    status, answer = cu.ask(method, f"/xrpc/{what}", body, token=token, more=more)
+    try:
+        return status, json.loads(answer)
+    except ValueError:
+        return status, {}
+
+
+class Client:
+    """An account, and how many of its requests got a 500."""
+
+    broken = []
+
+    def __init__(self, account):
+        self.did, self.handle, self.password = account["did"], account["handle"], account["password"]
+
+    def call(self, method, what, body=None, token=None, more=None):
+        status, answer = call(method, what, body, token, more)
+        if status >= 500:
+            Client.broken.append(f"{what.split('?')[0]}: {status} {answer.get('message', '')}")
+        return status, answer
+
+    def sign_in(self, password=None):
+        return self.call("POST", "com.atproto.server.createSession", {"identifier": self.handle, "password": password or self.password})
+
+    def refresh(self, session):
+        return self.call("POST", "com.atproto.server.refreshSession", token=session["refreshJwt"])
+
+    def is_in(self, session):
+        return self.call("GET", "com.atproto.server.getSession", token=session["accessJwt"])[0]
+
+    def app(self, token, name):
+        """An app password, and a session that began with it."""
+        status, made = self.call("POST", "com.atproto.server.createAppPassword", {"name": name}, token)
+        status, session = self.sign_in(made["password"]) if status == 200 else (status, {})
+        return made.get("password"), status, session
+
+    def revoke(self, token, name):
+        return self.call("POST", "com.atproto.server.revokeAppPassword", {"name": name}, token)[0]
+
+    def apps(self, token):
+        status, answer = self.call("GET", "com.atproto.server.listAppPasswords", token=token)
+        return {one["name"] for one in answer["passwords"]} if status == 200 else status
+
+    def upload(self, token, data):
+        status, answer = self.call("POST", "com.atproto.repo.uploadBlob", data, token, {"Content-Type": "image/png"})
+        return status, answer.get("blob")
+
+    def post(self, token, blob):
+        """A post with this picture. Gives the status and its key."""
+        picture = {"$type": "app.bsky.embed.images", "images": [{"alt": "", "image": blob}]}
+        record = {"$type": POST, "text": "a picture", "createdAt": "2026-01-01T00:00:00.000Z", "embed": picture}
+        status, answer = self.call("POST", "com.atproto.repo.createRecord", {"repo": self.did, "collection": POST, "record": record}, token)
+        return status, answer.get("uri", "").rsplit("/", 1)[-1]
+
+    def delete(self, token, key):
+        return self.call("POST", "com.atproto.repo.deleteRecord", {"repo": self.did, "collection": POST, "rkey": key}, token)[0]
+
+    def picture(self, blob):
+        """The status, and the bytes."""
+        status, data = cu.ask("GET", f"/xrpc/com.atproto.sync.getBlob?did={self.did}&cid={blob['ref']['$link']}")
+        return status, data
+
+
+def takes_down(subject, is_down):
+    body = {"subject": subject, "takedown": {"applied": is_down} | ({"ref": "check-back"} if is_down else {})}
+    return quick.script("ask", "--admin", "POST", "/xrpc/com.atproto.admin.updateSubjectStatus", json.dumps(body), env=quick.instance())[0] == 0
+
+
+def blob_of(account, blob):
+    return {"$type": "com.atproto.admin.defs#repoBlobRef", "did": account.did, "cid": blob["ref"]["$link"]}
+
+
+def another_account(it):
+    """A second one, made on the build that runs now. deploy/first-account makes one for each name on the web, so what the first name has goes aside. Whoever is made without
+    the PLC directory has brought the DID, and then the account's `epoch` begins with a time."""
+    names = [f"{cu.NAME}-identity{part}" for part in ("", "-cloudflared", "-cloudflared-door")]
+    # As deploy/first-account does it: the watcher must not see one that has ended.
+    subprocess.run(["flock", "-w", "60", quick.STATE / "lock", "docker", "rm", "-f", *names], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    for one in ("account", "identity", "identity.url", "identity-credentials.json", "invite"):
+        (quick.STATE / one).rename(quick.STATE / f"{one}.first")
+    # The first one has the address that it takes without this setting.
+    settings = quick.STATE / "settings"
+    was = settings.read_text()
+    settings.write_text(f"{was}\nCONTACT_EMAIL=second@example.com\n")
+    code, text = quick.script("first-account")
+    settings.write_text(was)
+    if code:
+        report("  an account that is made on the newer build", False, text[-400:])
+        return None
+    it.same = cu.identity()
+    return Client(dict(line.split(None, 1) for line in (quick.STATE / "account").read_text().splitlines()))
+
+
+def written_by_the_newer(first, it):
+    """All rows that the older one has to do with later."""
+    has = {"token": first.sign_in()[1]["accessJwt"]}
+    token = has["token"]
+    # s/ and j/: a session that has been refreshed here, of somebody who has signed in with the password
+    has["session"] = first.refresh(first.sign_in()[1])[1]
+    # w/ and q/: one whose session goes on, one that is revoked there, and one that is revoked here
+    has["app"], _, has["app session"] = first.app(token, "made on the newer")
+    _, _, has["ends there"] = first.app(token, "revoked on the older")
+    first.app(token, "revoked on the newer")
+    first.revoke(token, "revoked on the newer")
+    # b/ and f/: uploads that wait, of the owner and of an app
+    has["waits"] = os.urandom(40000), os.urandom(41000)
+    first.upload(token, has["waits"][0])
+    first.upload(has["app session"]["accessJwt"], has["waits"][1])
+    # f/: taken down with its record, taken down and then its record went, and taken down before it ever came
+    has["down"], has["gone"], has["never came"] = os.urandom(42000), os.urandom(43000), os.urandom(44000)
+    blobs = has["blobs"] = {}
+    for one in ("down", "gone"):
+        blobs[one] = first.upload(token, has[one])[1]
+        _, key = first.post(token, blobs[one])
+        takes_down(blob_of(first, blobs[one]), True)
+        if one == "gone":
+            first.delete(token, key)
+    # Its CID is told by an upload to the other account.
+    has["second"] = second = another_account(it)
+    if second:
+        its = second.sign_in()[1]["accessJwt"]
+        blobs["never came"] = second.upload(its, has["never came"])[1]
+        has["knew it before"] = takes_down(blob_of(first, blobs["never came"]), True)
+        second.post(its, second.upload(its, os.urandom(45000))[1])
+    good = not Client.broken and all(blobs.values()) and len(blobs) == 3 and has["knew it before"] and has["app session"].get("accessJwt") and has["session"].get("refreshJwt")
+    report("  the newer one has written each kind of row", bool(good), "; ".join(Client.broken) or f"three app passwords, two waiting uploads, blobs {', '.join(blobs)}, a second account {second and second.did}")
+    return has if good else None
+
+
+def read_by_the_older(first, has):
+    said = lambda **found: ", ".join(f"{what.replace('_', ' ')} {status}" for what, status in found.items())  # noqa: E731
+
+    signed_in, session = first.sign_in()
+    token = session.get("accessJwt", has["token"])
+    old, again = first.is_in({"accessJwt": has["token"]}), first.refresh(has["session"])[0]
+    report("  j/, s/: the owner signs in with the password, a token of the newer one is good, and a session that was refreshed there goes on", (signed_in, old, again) == (200, 200, 200), said(sign_in=signed_in, token=old, refresh=again))
+
+    app, ends = has["app session"], has["ends there"]
+    signs_in, goes_on, listed = first.sign_in(has["app"])[0], first.is_in(app), first.apps(token)
+    names = isinstance(listed, set) and {"made on the newer", "revoked on the older"} <= listed and "revoked on the newer" not in listed
+    # An older program may keep app passwords in the way that the newer one does, or in another. If it is the same it takes them, and then the end of one is the end of its tokens at once.
+    knows = signs_in == 200
+    what = "signs in, as this older one keeps them in the same way" if knows else "can't sign in, its session goes on"
+    report(f"  w/: an app password of the newer one {what}, and it is listed", signs_in in (200, 401) and goes_on == 200 and names, said(sign_in=signs_in, token=goes_on, listed=names))
+    revoked, still, refresh = first.revoke(token, "revoked on the older"), first.is_in(ends), first.refresh(ends)[0]
+    what = "is over at once" if knows else "can't be refreshed, though its token goes on for up to two hours"
+    report(f"  q/: one that is revoked here {what}", revoked == 200 and still in ((400, 401) if knows else (200,)) and refresh in (400, 401), said(revoked=revoked, token=still, refresh=refresh))
+    status, made, _ = first.app(token, "made on the older")[1], *first.app(token, "another of the older")[1:]
+    report("  w/: new ones are made here, and sign in", (status, made) == (200, 200), said(first=status, second=made))
+
+    results = []
+    for data, whose in zip(has["waits"], (token, app["accessJwt"])):
+        status, blob = first.upload(whose, data)
+        results += [status, first.post(whose, blob)[0] if blob else "no blob", first.picture(blob)[1] == data if blob else False]
+    status, blob = first.upload(token, os.urandom(46000))
+    results += [status, first.post(token, blob)[0] if blob else "no blob"]
+    report("  b/, f/: what waits is sent again and named, by the owner and by the app, and so is a new one", results == [200, 200, True] * 2 + [200, 200], str(results))
+
+    results = {}
+    for one in ("down", "gone"):
+        blob = has["blobs"][one]
+        shown, refused = first.picture(blob)[0], first.upload(token, has[one])[0]
+        ended = takes_down(blob_of(first, blob), False)
+        again = first.upload(token, has[one])[0], first.post(token, blob)[0]
+        results[one] = shown == 400 or shown == 404, 400 <= refused < 500, ended, again == (200, 200), first.picture(blob) == (200, has[one])
+    report("  f/: a blob that is taken down isn't shown and can't be uploaded, and when that ends it can, and is shown", all(all(one) for one in results.values()), str(results))
+    status, account = first.call("GET", "com.atproto.server.checkAccountStatus", token=token)
+    report("  checkAccountStatus counts", status == 200, str({key: value for key, value in account.items() if "lob" in key or "ecord" in key}))
+
+    second = has["second"]
+    results = [second.sign_in()[0]]
+    subject = {"$type": "com.atproto.admin.defs#repoRef", "did": second.did}
+    results += [takes_down(subject, True), second.sign_in()[0], takes_down(subject, False)]
+    status, session = second.sign_in()
+    blob = second.upload(session.get("accessJwt"), os.urandom(47000))[1]
+    results += [status, second.post(session.get("accessJwt"), blob)[0] if blob else "no blob", first.is_in({"accessJwt": token})]
+    report("  a/: an account of the newer one signs in, is taken down and comes back, and writes", results[0] == 200 and results[1] and results[2] in (400, 401) and results[3:] == [True, 200, 200, 200], str(results))
+
+    logs = subprocess.run(["docker", "logs", f"{cu.NAME}-server"], capture_output=True, text=True)
+    inside = [line for line in (logs.stdout + logs.stderr).splitlines() if "internal error" in line]
+    report("  no request of all these got a 500, and the older one's log has no internal error", not Client.broken and not inside, "; ".join([*Client.broken, *inside])[:500])
+
+    # DESIGN.md says that this one is a 500 there until the blob is uploaded once more to the newer one. So it is no fault here if it is, but it is said.
+    blob = has["blobs"]["never came"]
+    ended = takes_down(blob_of(first, blob), False)
+    status, named, shown = first.upload(token, has["never came"])[0], first.post(token, blob)[0], first.picture(blob)[0]
+    report("  f/: one that was taken down before it came: as DESIGN.md says, or better", ended and (status, named) == (200, 200) and shown in (200, 500), said(upload=status, post=named, getBlob=shown))
+
+
+def the_gate(it, older, tags, programs):
+    """What `back --keep` is refused with, before it touches anything. The lines go into the test's own copy of the older build's folder."""
+    server = lambda: cu.docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{cu.NAME}-server")  # noqa: E731
+    was, watcher, line = server(), cu.read(quick.STATE / "watcher"), quick.STATE.parent / "keep-from-a-test"
+    a, b = programs
+    wrong = {
+        "no line": None, "the tags alone": f"{tags[0]} -> {tags[1]}: {KEEPS}", "another newer program": f"{a} -> {'0' * 64}: {KEEPS}",
+        "another older program": f"{'0' * 64} -> {b}: {KEEPS}", "the right two, and that it failed": f"{a} -> {b}: it does not keep them",
+    }  # fmt: skip
+    if a != b:
+        wrong["the other way round"] = f"{b} -> {a}: {KEEPS}"
+    let_in = []
+    for what, text in wrong.items():
+        if text:
+            line.write_text(f"{text}\n")
+        code, said = quick.script("quick", "back", "--keep")
+        if code == 0 or "nobody has checked" not in said or a not in said or b not in said:
+            let_in.append(f"{what}: {code} {said[-300:]}")
+    untouched = server() == was and cu.read(quick.STATE / "watcher") == watcher and not (quick.STATE / "update").exists()
+    report("`back --keep` is refused without a line about these two programs, and nothing is touched", not let_in and untouched, "; ".join(let_in) or ", ".join(wrong))
+    line.write_text(f"{a} -> {b}: {KEEPS}\n")
+
+
+def halves(older, newer):
+    """c/: accounts whose import was cut off."""
+    work = quick.BUILD / "check-back"
+    (work / "tmp").mkdir(parents=True, exist_ok=True)
+    paths = []
+    for tag in (older, newer):
+        container = cu.docker("create", f"{cu.IMAGES}server:{tag}")
+        with subprocess.Popen(["docker", "cp", f"{container}:/diamondback", "-"], stdout=subprocess.PIPE) as copy, tarfile.open(fileobj=copy.stdout, mode="r|") as files:
+            path = work / f"program-{tag}"
+            path.unlink(missing_ok=True)
+            path.write_bytes(files.extractfile(files.next()).read())
+            path.chmod(0o755)
+        cu.docker("rm", container)
+        paths.append(path)
+    limited = [*quick.paths.GENTLY, HERE.parent / "tools/limited", "-t", "3000"]
+    with open(work / "halves.txt", "w") as out:
+        code = subprocess.run([*limited, "python3", "-B", HERE.parent / "tools/rig/halves.py", *paths], env=os.environ | {"RIG": str(work), "TMPDIR": str(work / "tmp")}, stdout=out, stderr=subprocess.STDOUT).returncode
+    lines = (work / "halves.txt").read_text().splitlines()
+    wrong = [line.strip() for line in lines if "WRONG" in line]
+    report("c/: eight accounts with half an import, on the older program and then on the newer one (tools/rig/halves.py)", code == 0 and lines[-1:] == ["nothing was wrong"], "; ".join(wrong or lines[-1:])[:500])
+
+
+def parts(it, older, newer, other, bad, tags, session, account):
+    programs = cu.program(tags[older]), cu.program(tags[newer])
+    print(f"      the older program {programs[0]}, the newer {programs[1]}", flush=True)
+    first = Client(account)
+    token = session["accessJwt"]
+    # What a user of an app password notices, who has had it since before the update.
+    app, _, app_session = first.app(token, "from before the update")
+
+    def notices(when):
+        old = first.is_in(app_session)
+        status, fresh = first.refresh(app_session)
+        if status == 200:
+            app_session.update(fresh)
+        print(f"      an app password from before the update, {when}: sign-in {first.sign_in(app)[0]}, its token {old}, refreshSession {status}, the new token {first.is_in(app_session)}", flush=True)
+
+    notices("before it")
+    told = cu.environment()
+    cu.may_follow(older, newer)
+    when, code, text = cu.update(newer, *cu.expected(older, newer))
+    it.well("update to the newer build", tags[newer], when, ("it says so", code == 0))
+    print("     ", "\n      ".join(line[20:] for line in cu.log().splitlines() if " ms" in line), flush=True)
+    # An exchange brings the egress proxy back, and then the server would look for the made-up names in the real internet.
+    quick.the_internet()
+    notices("after it")
+    has = written_by_the_newer(first, it)
+    if not has:
+        return
+    the_gate(it, older, (tags[older], tags[newer]), programs)
+    when = time.monotonic()
+    code, text = quick.script("quick", "back", "--keep")
+    it.well("`back --keep` with a line about them: the older build has all that was written", tags[older], when, ("it says so", code == 0 and f"it has {tags[older]} now" in text))
+    print("     ", "\n      ".join(line[20:] if line[:2] == "20" else line for line in text.splitlines()), flush=True)
+    # Whatever a limit was before is said, if the older one doesn't get it again.
+    now = cu.environment()
+    changed = sorted({one.split("=")[0] for one in set(told) ^ set(now)})
+    report("  it is told what it was told before the update, or it is said what isn't so", all(one in text for one in changed), f"{len(now)} settings, {', '.join(changed) or 'all the same'}")
+    if code == 0:
+        quick.the_internet()
+        notices("after the way back")
+        read_by_the_older(first, has)
+    wrong, how = it.visitors.since(when)
+    report("  and its visitors went on all the time", not wrong and not it.visitors.missing(), "; ".join(wrong) or how)
+    it.visitors.end()
+    quick.script("quick", "end")
+    halves(tags[older], tags[newer])
+    if OLDER_BUILD is None:
+        return
+    took_over = cu.read(quick.BUILD / f"upgrade-from-{tags[older]}")
+    report("m/: deploy/check-upgrade has passed with these two programs, there and back", all(one in took_over for one in programs), took_over.splitlines()[-1] if took_over else "it hasn't run: deploy/check-upgrade")
+    if quick.failed:
+        return
+    scripts = subprocess.run(["git", "-C", HERE.parent, "describe", "--always", "--dirty", "--abbrev=10"], capture_output=True, text=True).stdout.strip()
+    line = OLDER_BUILD / f"keep-from-{tags[newer]}"
+    line.write_text(f"{programs[0]} -> {programs[1]}: {KEEPS}\nthat is {tags[older]} and {tags[newer]}, by deploy/check-back of {scripts}, {time.strftime('%F %R UTC', time.gmtime())}\n")
+    print("wrote", line, flush=True)
+
+
+if len(sys.argv) not in (1, 4):
+    sys.exit(__doc__)
+if OLDER_BUILD is not None:
+    # What an earlier run said counts no more from here on.
+    (OLDER_BUILD / f"keep-from-{cu.read(quick.BUILD / 'tag')}").unlink(missing_ok=True)
+cu.parts = parts
+cu.refusals = lambda *arguments: None
+cu.main()
+quick.tell()

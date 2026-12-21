@@ -1,0 +1,81 @@
+//! From where somebody has signed in to an account with its password. Where many wait for a thread that hashes, whoever comes from there goes before strangers (lanes.rt). It opens
+//! nothing, and nobody hears of it.
+
+use crate::account::Found;
+use crate::clock::DAY;
+use crate::rows::{self, Networks};
+use crate::turn::{Stop, Turn};
+use std::net::IpAddr;
+use store::Batch;
+
+/// So many of an account's are kept: those from where somebody came last.
+const MOST: usize = 8;
+/// For so many days since then.
+const LASTS: u64 = 30;
+
+/// Whose addresses change mostly gets another one of the same 256. Of an IPv6 address, 64 bits are all that a client is told by here.
+fn network(client: IpAddr) -> String {
+    match client {
+        IpAddr::V4(ip) => {
+            let parts = ip.octets();
+            format!("{}.{}.{}", parts[0], parts[1], parts[2])
+        }
+        IpAddr::V6(ip) => ip.to_string(),
+    }
+}
+
+/// What the row has of the network of this request. The server's secret is in it, or whoever has the rows could try all networks that there are, and know where people live.
+fn digest(turn: &Turn, did: &str) -> u64 {
+    let mac = turn.server.session_key.mac(format!("a network\0{}\0{}", did, network(turn.client)).as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&mac[..8]);
+    u64::from_be_bytes(first)
+}
+
+/// Those that count, the last one last. `stored`: the row of the account's password. With another one it all begins anew.
+fn read(turn: &Turn, found: &Found, stored: &[u8]) -> Result<Vec<(u64, u64)>, Stop> {
+    let row = found.view.meta(rows::NETWORKS)?.and_then(|row| Networks::read(&row));
+    Ok(match row {
+        Some(row) if row.is_for(stored) => row.seen.into_iter().filter(|seen| seen.1.saturating_add(LASTS) > turn.now / DAY).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Whether somebody has signed in from there with the password that the account has. Not while it is taken down: that is what an operator can do about accounts that keep others out.
+pub fn is_known(turn: &Turn, found: &Found, stored: &[u8]) -> Result<bool, Stop> {
+    if found.account.takedown.is_some() {
+        return Ok(false);
+    }
+    let network = digest(turn, &found.did);
+    Ok(read(turn, found, stored)?.iter().any(|seen| seen.0 == network))
+}
+
+/// For somebody who has just given the right password. Of two who do so at once, one may be forgotten until the next time.
+pub fn keep(turn: &Turn, found: &Found, stored: &[u8], batch: &mut Batch) -> Result<(), Stop> {
+    let (network, today) = (digest(turn, &found.did), turn.now / DAY);
+    let mut seen = read(turn, found, stored)?;
+    if seen.contains(&(network, today)) {
+        return Ok(());
+    }
+    seen.retain(|one| one.0 != network);
+    if seen.len() >= MOST {
+        seen.remove(0);
+    }
+    seen.push((network, today));
+    batch.meta.push((found.number, rows::NETWORKS.to_vec(), Some(Networks::new(stored, seen).write())));
+    Ok(())
+}
+
+/// For somebody who goes on with a session from there. A stolen one brings in no other network, and puts none out.
+pub fn stay(turn: &Turn, found: &Found, batch: &mut Batch) -> Result<(), Stop> {
+    match found.view.meta(rows::PASSWORD)? {
+        Some(stored) if is_known(turn, found, &stored)? => keep(turn, found, &stored, batch),
+        _ => Ok(()),
+    }
+}
+
+/// For somebody who has just chosen this password. No other network counts any more.
+pub fn begin(turn: &Turn, account: u32, did: &str, stored: &[u8], batch: &mut Batch) {
+    let row = Networks::new(stored, vec![(digest(turn, did), turn.now / DAY)]);
+    batch.meta.push((account, rows::NETWORKS.to_vec(), Some(row.write())));
+}

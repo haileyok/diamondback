@@ -1,0 +1,326 @@
+//! The firehose, com.atproto.sync.subscribeRepos.
+//!
+//! A consumer is a place in the log. It reads from there while its socket has room, and at the end it waits on a list
+//! that the store's sync thread wakes. So one that waits costs nothing until there is something for it, and one that is
+//! behind costs only its own reads.
+
+use crate::clock;
+use crate::frames;
+use crate::lanes::{Slot, Slots};
+use crate::obj::number_param;
+use crate::turn::Server;
+use http::{Next, Source, Waker, wake_all};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
+use store::{Events, Gap, Position, ReadError, Reads};
+
+pub const NSID: &str = "com.atproto.sync.subscribeRepos";
+
+/// The least to read at once, however little room the socket has.
+const LEAST: usize = 16 * 1024;
+
+/// The code of a close frame after an error, as the reference has it. Its reason is the error's name.
+const POLICY: u16 = 1008;
+
+/// How many consumers may be connected, and how many of them from one client.
+const CONSUMERS: usize = 1024;
+const CONSUMERS_EACH: usize = 16;
+
+/// Makes consumers. There is one for each server.
+#[derive(Clone)]
+pub struct Hose {
+    server: Arc<Server>,
+    waiting: Arc<Waiting>,
+    slots: Slots,
+}
+
+/// The consumers that have seen everything.
+struct Waiting(Mutex<Wakers>);
+
+struct Wakers {
+    /// By the consumer's number, so that one that leaves takes its own along.
+    all: HashMap<u64, Waker, RandomState>,
+    next: u64,
+}
+
+impl Waiting {
+    fn number(&self) -> u64 {
+        let mut wakers = self.0.lock().unwrap();
+        wakers.next += 1;
+        wakers.next
+    }
+
+    fn add(&self, number: u64, waker: &Waker) {
+        self.0.lock().unwrap().all.insert(number, waker.clone());
+    }
+
+    fn remove(&self, number: u64) {
+        self.0.lock().unwrap().all.remove(&number);
+    }
+
+    fn wake(&self) {
+        let mut wakers = Vec::new();
+        for (_, waker) in self.0.lock().unwrap().all.drain() {
+            wakers.push(waker);
+        }
+        wake_all(&wakers);
+    }
+}
+
+impl Hose {
+    /// From here on every group of events wakes those who wait for one.
+    pub fn start(server: Arc<Server>) -> Hose {
+        let wakers = Wakers { all: HashMap::with_hasher(RandomState::new()), next: 0 };
+        let waiting = Arc::new(Waiting(Mutex::new(wakers)));
+        let woken = waiting.clone();
+        server.store.on_events(Box::new(move || woken.wake()));
+        Hose { server, waiting, slots: Slots::new(CONSUMERS, CONSUMERS_EACH) }
+    }
+
+    /// For this client. `None` if there are too many already, from it or altogether.
+    pub fn connect(&self, client: IpAddr, query: &[(String, String)]) -> Option<Consumer> {
+        let slot = self.slots.take(client)?;
+        let mut consumer = self.consumer(query);
+        consumer.slot = Some(slot);
+        Some(consumer)
+    }
+
+    /// One that isn't counted. Without a cursor it starts with the next event.
+    pub fn consumer(&self, query: &[(String, String)]) -> Consumer {
+        let last = last_event(&self.server);
+        let mut consumer = Consumer {
+            server: self.server.clone(),
+            waiting: self.waiting.clone(),
+            number: self.waiting.number(),
+            waker: None,
+            is_new: false,
+            at: last,
+            messages: VecDeque::new(),
+            own: 0,
+            reading: None,
+            error: None,
+            slot: None,
+        };
+        match self.server.lexicons.check_params(NSID, query) {
+            Err(message) => consumer.fail("InvalidRequest", &message),
+            Ok(params) => {
+                if let Some(cursor) = number_param(&params, "cursor") {
+                    let cursor = Position(cursor.max(0) as u64);
+                    // The host may have lost its data and begun anew. Then its log begins behind the one that the cursor is from, and that isn't the future.
+                    if cursor > last && cursor >= self.server.store.log_start() {
+                        consumer.fail("FutureCursor", "Cursor in the future.");
+                    } else {
+                        consumer.is_new = true;
+                        consumer.at = cursor;
+                    }
+                }
+            }
+        }
+        consumer
+    }
+}
+
+/// One connection.
+pub struct Consumer {
+    server: Arc<Server>,
+    waiting: Arc<Waiting>,
+    /// Among those who wait.
+    number: u64,
+    waker: Option<Waker>,
+    /// Whether `at` is still the client's cursor, and the first read is to show if that is from too long ago.
+    is_new: bool,
+    /// It has all events up to here, once `messages` are gone.
+    at: Position,
+    messages: VecDeque<Arc<Vec<u8>>>,
+    /// How many bytes of `messages` nobody else has, or are being read for us. The store and all consumers share its latest events.
+    own: usize,
+    /// Where a disk thread puts what it reads for us.
+    reading: Option<Arc<Mutex<Option<Result<Events, ReadError>>>>>,
+    /// The name of the error that ends the stream after `messages`.
+    error: Option<&'static str>,
+    slot: Option<Slot>,
+}
+
+/// How many bytes of events a read gave.
+fn size_of(found: &Result<Events, ReadError>) -> usize {
+    match found {
+        Ok(found) => found.events.iter().map(|event| event.1.len()).sum(),
+        Err(_) => 0,
+    }
+}
+
+fn last_event(server: &Server) -> Position {
+    server.store.last_event().unwrap_or(Position(0))
+}
+
+impl Consumer {
+    /// The last message, and then the end.
+    fn fail(&mut self, name: &'static str, message: &str) {
+        self.messages.push_back(Arc::new(frames::error(name, message)));
+        self.error = Some(name);
+    }
+
+    /// Some events are missing for it, and the stream goes on.
+    fn say_missing(&mut self, why: &str) {
+        self.messages.push_back(Arc::new(frames::info("OutdatedCursor", &format!("{}. Possibly missing events", why))));
+    }
+
+    fn say_outdated(&mut self) {
+        self.say_missing("Requested cursor exceeded limit");
+    }
+
+    fn fail_slow(&mut self) {
+        self.fail("ConsumerTooSlow", "Stream consumer too slow");
+    }
+
+    /// Reads on a thread that may wait for the disk, and has us asked again.
+    fn read_later(&mut self, room: usize) {
+        let Some(waker) = self.waker.clone() else { return };
+        let place = Arc::new(Mutex::new(None));
+        self.reading = Some(place.clone());
+        self.own = room;
+        let (server, at) = (self.server.clone(), self.at);
+        let work = move || {
+            let found = server.store.events_after(at, room, Reads::Wait);
+            *place.lock().unwrap() = Some(found);
+            waker.wake();
+        };
+        let client = self.slot.as_ref().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |slot: &Slot| slot.client());
+        self.server.disk.go_on(client, None, Box::new(work));
+    }
+
+    /// Whether some of what came after the client's cursor is gone, or is too old for it. These are the first events that
+    /// there are after it.
+    fn is_outdated(&self, found: &Events) -> bool {
+        let Some(first) = found.events.first() else { return found.gap == Gap::Forgotten };
+        match self.server.store.first_event_since(self.limit()) {
+            Some(recent) => found.gap == Gap::Forgotten || first.0 < recent,
+            None => true,
+        }
+    }
+
+    /// Nobody gets older events than those from this time on, in milliseconds.
+    fn limit(&self) -> u64 {
+        clock::now_ms().saturating_sub(self.server.config.backfill_ms)
+    }
+
+    /// Takes over what a read gave. `false`: there is nothing more.
+    fn take(&mut self, found: Result<Events, ReadError>) -> bool {
+        let Ok(found) = found else {
+            self.fail("InternalServerError", "Internal Server Error");
+            return true;
+        };
+        let is_first = std::mem::replace(&mut self.is_new, false);
+        if is_first && self.is_outdated(&found) {
+            self.say_outdated();
+            // Asked for first, so that one that comes in between isn't skipped
+            let last = last_event(&self.server);
+            self.at = match self.server.store.first_event_since(self.limit()) {
+                Some(recent) => Position(recent.0 - 1),
+                None => last,
+            };
+            return true;
+        }
+        // Events went before it could read them. It comes back with its cursor, and then hears that it is outdated.
+        let Events { events, gap, next } = found;
+        if gap == Gap::Forgotten {
+            self.fail_slow();
+            return true;
+        }
+        if is_first && self.at > Position(0) && self.at < self.server.store.log_start() {
+            // What the earlier log had behind this cursor is gone. It gets all of this one.
+            self.say_outdated();
+        }
+        if gap == Gap::Lost {
+            // If the stream ended here, the client would come back to the same place until those events are forgotten, and have none of the later ones for a day.
+            self.say_missing("Some events can't be read any more");
+        }
+        for (_, message) in events {
+            self.messages.push_back(message);
+        }
+        self.at = next;
+        !self.messages.is_empty()
+    }
+}
+
+impl Source for Consumer {
+    fn start(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        let room = room.max(LEAST);
+        let mut is_listed = false;
+        loop {
+            if let Some(message) = self.messages.pop_front() {
+                self.own = self.own.saturating_sub(message.len());
+                return Next::Data(message);
+            }
+            if self.error.is_some() {
+                return Next::End;
+            }
+            let found = match self.reading.take() {
+                Some(place) => {
+                    let found = place.lock().unwrap().take();
+                    match found {
+                        Some(found) => {
+                            self.own = size_of(&found);
+                            found
+                        }
+                        // Something else woke us.
+                        None => {
+                            self.reading = Some(place);
+                            return Next::Wait;
+                        }
+                    }
+                }
+                None => self.server.store.events_after(self.at, room, Reads::Cached),
+            };
+            if let Err(ReadError::Cold) = &found {
+                self.read_later(room);
+                return Next::Wait;
+            }
+            if self.take(found) {
+                continue;
+            }
+            if is_listed {
+                return Next::Wait;
+            }
+            // An event may have come after we looked and before we were on the list, so look again.
+            if let Some(waker) = &self.waker {
+                self.waiting.add(self.number, waker);
+            }
+            is_listed = true;
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.own
+    }
+
+    /// What waited in the socket is gone, so this can't go on from `at`. The client comes back with its cursor.
+    fn too_slow(&mut self) -> bool {
+        if self.error.is_none() {
+            self.messages.clear();
+            self.own = 0;
+            self.reading = None;
+            self.fail_slow();
+        }
+        true
+    }
+
+    fn close(&mut self) -> (u16, String) {
+        match self.error {
+            Some(name) => (POLICY, name.to_string()),
+            None => (1000, String::new()),
+        }
+    }
+}
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        self.waiting.remove(self.number);
+    }
+}

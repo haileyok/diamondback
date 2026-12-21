@@ -1,0 +1,411 @@
+//! What an account has just written, in the answers of an AppView that hasn't heard of it. `DESIGN.md`, "What an account has just written",
+//! has what the reference does, and where.
+//!
+//! An answer says how far its server knows the account's repository, in `atproto-repo-rev`. Most know it all, and go on as they come. If
+//! one doesn't, it is read, the handler runs again, and puts in what is missing. Whatever goes wrong with that, the client gets the answer
+//! as it is (`Job::fail`).
+
+use crate::account::Found;
+use crate::answer;
+use crate::appview::escaped;
+use crate::clock;
+use crate::lanes::Slot;
+use crate::news::{self, News, Written};
+use crate::obj::{Obj, json_response, number_param, set, text_of, text_param, within};
+use crate::proxy;
+use crate::service;
+use crate::turn::{Done, Question, Server, Stop, Turn};
+use crate::views::{Viewer, is_a, quote_of, quoted};
+use cbor::Limits;
+use http::{Body, Headers, Response};
+use json::Json;
+use std::net::IpAddr;
+use std::sync::Arc;
+use store::Reads;
+use syntax::Tid;
+
+pub const PROFILE: &str = "app.bsky.actor.getProfile";
+pub const PROFILES: &str = "app.bsky.actor.getProfiles";
+pub const LIKES: &str = "app.bsky.feed.getActorLikes";
+pub const AUTHOR: &str = "app.bsky.feed.getAuthorFeed";
+pub const TIMELINE: &str = "app.bsky.feed.getTimeline";
+pub const THREAD: &str = "app.bsky.feed.getPostThread";
+
+const THREAD_VIEW: &str = "app.bsky.feed.defs#threadViewPost";
+
+/// How long an answer may be when it is unpacked, and how deep. A longer one goes on as it is.
+const LONGEST: usize = 4 << 20;
+const ANSWER: Limits = Limits { depth: 512, items: 1 << 18 };
+/// Quoted feeds and lists are asked for one by one. If there are more, the answer stays as it is.
+const MOST_SINGLE: usize = 3;
+/// How long the answers to our own questions may be.
+const LONGEST_ASIDE: usize = 1 << 20;
+
+/// For whose repository to look at an answer.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pub account: u32,
+    /// Also at an error.
+    pub has_missing: bool,
+}
+
+/// Another server's answer that may lack something.
+pub struct Theirs {
+    status: u16,
+    headers: Headers,
+    /// Its body, once that has been read.
+    bytes: Arc<Vec<u8>>,
+    /// How far they know the repository.
+    rev: Tid,
+    /// When it came.
+    at: u64,
+    _slot: Slot,
+}
+
+/// The answer and its body, if the account has written something that isn't in it. If not, or if there is no room for more of them, it comes
+/// back as it was.
+pub fn hold(server: &Server, watch: &Watch, client: IpAddr, response: Response) -> Result<(Theirs, Body), Response> {
+    let is_wanted = response.status == 200 || watch.has_missing && response.status >= 400;
+    let rev = response.headers.get("atproto-repo-rev").and_then(Tid::parse);
+    let head = server.store.view(watch.account, Reads::Cached).and_then(|view| view.head());
+    match (rev, head) {
+        (Some(rev), Some(head)) if head.rev > rev && is_wanted && proxy::is_json(&response.headers) => {
+            let Some(slot) = server.readings.take(client) else { return Err(response) };
+            let Response { status, headers, body } = response;
+            Ok((Theirs { status, headers, bytes: Arc::new(Vec::new()), rev, at: clock::now_ms(), _slot: slot }, body))
+        }
+        _ => Err(response),
+    }
+}
+
+impl Theirs {
+    pub fn with(self, bytes: Vec<u8>) -> Theirs {
+        Theirs { bytes: Arc::new(bytes), ..self }
+    }
+
+    /// What the client gets if nothing is added. It has no `ETag`, like any answer that goes on (`Asker::finish`).
+    pub fn as_it_is(&self) -> Response {
+        let response = Response { status: self.status, headers: self.headers.clone(), body: Body::Shared(self.bytes.clone()) };
+        proxy::answer_of(Ok(response), false)
+    }
+
+    fn json(&self) -> Option<Json> {
+        proxy::read_json(&proxy::coding_of(&self.headers), &self.bytes, LONGEST, &ANSWER)
+    }
+}
+
+/// app.bsky.actor.getProfile
+pub fn get_profile(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, PROFILE, add_to_profile)
+}
+
+/// app.bsky.actor.getProfiles
+pub fn get_profiles(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, PROFILES, add_to_profiles)
+}
+
+/// app.bsky.feed.getActorLikes
+pub fn get_actor_likes(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, LIKES, add_to_likes)
+}
+
+/// app.bsky.feed.getAuthorFeed
+pub fn get_author_feed(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, AUTHOR, add_to_author_feed)
+}
+
+/// app.bsky.feed.getTimeline
+pub fn get_timeline(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, TIMELINE, add_to_timeline)
+}
+
+/// app.bsky.feed.getPostThread
+pub fn get_post_thread(turn: &mut Turn) -> Result<Done, Stop> {
+    complete(turn, THREAD, add_to_thread)
+}
+
+/// What there is to add, and to what.
+struct Late {
+    theirs: Arc<Theirs>,
+    found: Found,
+    news: News,
+}
+
+/// Puts the news into an answer. `false` if the answer isn't what its lexicon says, as far as we look at it.
+type Add = fn(&mut Turn, &Late, &mut Json) -> Result<bool, Stop>;
+
+fn complete(turn: &mut Turn, method: &str, add: Add) -> Result<Done, Stop> {
+    // In each run, also in the one that has the answer.
+    proxy::may_ask(turn, method, None)?;
+    let Some(theirs) = turn.facts.theirs.clone() else { return proxy::pass_watched(turn, method, method == THREAD) };
+    if turn.reads == Reads::Cached {
+        // Reading and writing a long answer takes more time than an event loop has.
+        return Err(Stop::Cold);
+    }
+    let (found, _) = service::asker(turn, false)?;
+    let Some(news) = news::after(turn, &found, theirs.rev)? else { return Ok(Done::read(theirs.as_it_is())) };
+    let Some(mut answer) = theirs.json() else { return Ok(Done::read(theirs.as_it_is())) };
+    let late = Late { theirs, found, news };
+    if !add(turn, &late, &mut answer)? {
+        return Ok(Done::read(late.theirs.as_it_is()));
+    }
+    let mut response = json_response(&answer);
+    answer::wall_off(&mut response);
+    response.headers.set("Atproto-Upstream-Lag", &turn.now.saturating_sub(late.news.since()).to_string());
+    Ok(Done::read(response))
+}
+
+// ---- Profiles
+
+fn add_to_profile(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    let Some(profile) = &late.news.profile else { return Ok(true) };
+    let viewer = viewer(turn, late, &[])?;
+    if is_of(answer, &viewer.did) {
+        viewer.update_all(answer, &profile.json);
+    }
+    Ok(true)
+}
+
+fn add_to_profiles(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    let Some(Json::Array(profiles)) = within(answer, "profiles") else { return Ok(false) };
+    for profile in profiles {
+        add_to_profile(turn, late, profile)?;
+    }
+    Ok(true)
+}
+
+/// Whether a view of an account is of this one.
+fn is_of(account: &Json, did: &str) -> bool {
+    match account.get("did") {
+        Some(Json::Text(theirs)) => theirs == did,
+        _ => false,
+    }
+}
+
+// ---- Lists of posts
+
+fn add_to_likes(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    let Some(Json::Array(feed)) = within(answer, "feed") else { return Ok(false) };
+    update_authors(turn, late, feed)?;
+    Ok(true)
+}
+
+fn add_to_author_feed(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    let Some(Json::Array(feed)) = within(answer, "feed") else { return Ok(false) };
+    if !feed.first().is_some_and(|first| is_from(first, &late.found.did)) {
+        return Ok(true);
+    }
+    update_authors(turn, late, feed)?;
+    add_posts(turn, late, feed)
+}
+
+fn add_to_timeline(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    let Some(Json::Array(feed)) = within(answer, "feed") else { return Ok(false) };
+    add_posts(turn, late, feed)
+}
+
+/// Whether this is a post of the account, or one that it has reposted.
+fn is_from(item: &Json, did: &str) -> bool {
+    match item.get("reason") {
+        None => item.get("post").and_then(|post| post.get("author")).is_some_and(|author| is_of(author, did)),
+        Some(reason) => is_a(reason, "app.bsky.feed.defs#reasonRepost") && reason.get("by").is_some_and(|by| is_of(by, did)),
+    }
+}
+
+/// Puts the account's new name and picture on its posts.
+fn update_authors(turn: &mut Turn, late: &Late, feed: &mut Vec<Json>) -> Result<(), Stop> {
+    let Some(profile) = &late.news.profile else { return Ok(()) };
+    let viewer = viewer(turn, late, &[])?;
+    for item in feed {
+        if let Some(author) = within(item, "post").and_then(|post| within(post, "author"))
+            && is_of(author, &viewer.did)
+        {
+            viewer.update(author, &profile.json);
+        }
+    }
+    Ok(())
+}
+
+/// Puts each new post in front of the first one that is older. One that is older than all of them would be further down in the list than
+/// this answer goes.
+fn add_posts(turn: &mut Turn, late: &Late, feed: &mut Vec<Json>) -> Result<bool, Stop> {
+    let when = |item: &Json| item.get("post").and_then(|post| text_of(post, "indexedAt"));
+    let last = match feed.last() {
+        Some(item) => match when(item) {
+            Some(at) => at,
+            None => return Ok(false),
+        },
+        None => String::new(),
+    };
+    let posts: Vec<&Written> = late.news.posts.iter().filter(|post| clock::iso(post.at) > last).collect();
+    let viewer = viewer(turn, late, &posts)?;
+    for post in posts.iter().rev() {
+        let at = clock::iso(post.at);
+        let place = feed.iter().position(|item| when(item).is_some_and(|theirs| theirs < at)).unwrap_or(feed.len());
+        feed.insert(place, Obj::new().put("post", viewer.post(post)).done());
+    }
+    Ok(true)
+}
+
+// ---- Threads
+
+fn add_to_thread(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    if late.theirs.status >= 400 {
+        return make_thread(turn, late, answer);
+    }
+    let Some(thread) = within(answer, "thread") else { return Ok(false) };
+    if !is_a(thread, THREAD_VIEW) {
+        return Ok(true);
+    }
+    let Some(top) = thread.get("post") else { return Ok(false) };
+    let (uri, root) = (text_of(top, "uri"), top.get("record").and_then(|record| reply_of(record, "root")));
+    let posts: Vec<&Written> = late.news.posts.iter().filter(|post| is_below(post, &uri, &root)).collect();
+    let viewer = viewer(turn, late, &posts)?;
+    for post in posts {
+        add_reply(thread, &viewer, post);
+    }
+    Ok(true)
+}
+
+/// A thread for a post that the AppView doesn't have, if the account has just written it.
+fn make_thread(turn: &mut Turn, late: &Late, answer: &mut Json) -> Result<bool, Stop> {
+    if text_of(answer, "error").as_deref() != Some("NotFound") {
+        return Ok(false);
+    }
+    let asked = text_param(turn.params, "uri").unwrap_or("");
+    let Some((repo, key)) = asked.strip_prefix("at://").and_then(|path| path.split_once('/')) else { return Ok(false) };
+    if repo != late.found.did && !repo.eq_ignore_ascii_case(&late.found.account.handle) {
+        return Ok(false);
+    }
+    let uri = format!("at://{}/{}", late.found.did, key);
+    let Some(top) = late.news.posts.iter().find(|post| post.uri == uri) else { return Ok(false) };
+    let (uri, root) = (Some(uri), reply_of(&top.json, "root"));
+    let mut posts = vec![top];
+    posts.extend(late.news.posts.iter().filter(|post| Some(&post.uri) != uri.as_ref() && is_below(post, &uri, &root)));
+    let viewer = viewer(turn, late, &posts)?;
+    let mut thread = view_in_thread(&viewer, top);
+    for post in &posts[1..] {
+        add_reply(&mut thread, &viewer, post);
+    }
+    if let Some(parent) = reply_of(&top.json, "parent") {
+        let height = number_param(turn.params, "parentHeight").unwrap_or(0);
+        let query = format!("uri={}&parentHeight={}&depth=0", escaped(&parent), height);
+        // Without it there is still the post.
+        if let Some(above) = ask(turn, late, THREAD, &query)? {
+            set(&mut thread, "parent", above.get("thread").cloned());
+        }
+    }
+    *answer = Obj::new().put("thread", thread).done();
+    Ok(true)
+}
+
+/// The URI of what a post replies to: its `parent`, or the `root` of its thread.
+fn reply_of(post: &Json, which: &str) -> Option<String> {
+    text_of(post.get("reply")?.get(which)?, "uri")
+}
+
+/// Whether a post is in the thread of the one with this URI, whose own thread has this root.
+fn is_below(post: &Written, uri: &Option<String>, root: &Option<String>) -> bool {
+    let its = reply_of(&post.json, "root");
+    its.is_some() && (its == *uri || its == *root)
+}
+
+fn view_in_thread(viewer: &Viewer, post: &Written) -> Json {
+    Obj::new().text("$type", THREAD_VIEW).put("post", viewer.post(post)).done()
+}
+
+/// Puts a post first among the replies to what it replies to, if that is in this part of the thread.
+fn add_reply(view: &mut Json, viewer: &Viewer, post: &Written) {
+    let parent = reply_of(&post.json, "parent");
+    if parent.is_some() && view.get("post").and_then(|post| text_of(post, "uri")) == parent {
+        let mut replies = vec![view_in_thread(viewer, post)];
+        if let Some(Json::Array(others)) = within(view, "replies") {
+            replies.append(others);
+        }
+        set(view, "replies", Some(Json::Array(replies)));
+    } else if let Some(Json::Array(replies)) = within(view, "replies") {
+        for reply in replies {
+            if is_a(reply, THREAD_VIEW) {
+                add_reply(reply, viewer, post);
+            }
+        }
+    }
+}
+
+// ---- What the AppView is asked for
+
+/// For these posts of the account. Fails if the AppView doesn't say what they quote.
+fn viewer<'a>(turn: &mut Turn<'a>, late: &Late, posts: &[&Written]) -> Result<Viewer<'a>, Stop> {
+    Ok(Viewer {
+        config: &turn.server.config,
+        did: late.found.did.clone(),
+        handle: late.found.account.handle.clone(),
+        profile: news::profile(turn, &late.found)?,
+        quotes: quotes(turn, late, posts)?,
+    })
+}
+
+/// What the posts quote, by URI. What the AppView doesn't have isn't there.
+fn quotes(turn: &mut Turn, late: &Late, posts: &[&Written]) -> Result<Vec<(String, Json)>, Stop> {
+    let mut uris: Vec<String> = posts.iter().filter_map(|post| quoted(&post.json)).collect();
+    uris.sort();
+    uris.dedup();
+    let mut known = Vec::new();
+    let mut quoted_posts = Vec::new();
+    for uri in uris {
+        let (method, name, member, kind) = match uri.split('/').nth(3) {
+            Some("app.bsky.feed.generator") => {
+                ("app.bsky.feed.getFeedGenerator", "feed", "view", "app.bsky.feed.defs#generatorView")
+            }
+            Some("app.bsky.graph.list") => ("app.bsky.graph.getList", "list", "list", "app.bsky.graph.defs#listView"),
+            Some("app.bsky.feed.post") => {
+                quoted_posts.push(uri);
+                continue;
+            }
+            _ => continue,
+        };
+        if known.len() == MOST_SINGLE {
+            return Err(proxy::unreachable().into());
+        }
+        let answer = ask(turn, late, method, &format!("{}={}", name, escaped(&uri)))?;
+        let Some(mut view) = answer.and_then(|answer| answer.get(member).cloned()) else {
+            return Err(proxy::unreachable().into());
+        };
+        set(&mut view, "$type", Some(Json::Text(kind.to_string())));
+        known.push((uri, view));
+    }
+    if quoted_posts.is_empty() {
+        return Ok(known);
+    }
+    let query: Vec<String> = quoted_posts.iter().map(|uri| format!("uris={}", escaped(uri))).collect();
+    let answer = ask(turn, late, "app.bsky.feed.getPosts", &query.join("&"))?.unwrap_or(Json::Null);
+    let Some(Json::Array(posts)) = answer.get("posts") else { return Err(proxy::unreachable().into()) };
+    for uri in quoted_posts {
+        if let Some(post) = posts.iter().find(|post| is_same(&uri, &text_of(post, "uri").unwrap_or_default())) {
+            known.push((uri, quote_of(post)));
+        }
+    }
+    Ok(known)
+}
+
+/// Whether the AppView's URI is the one that a post has, which may have a handle in it.
+fn is_same(ours: &str, theirs: &str) -> bool {
+    let key = |uri: &str| uri.splitn(4, '/').nth(3).map(|key| key.to_string());
+    ours == theirs || !ours.starts_with("at://did:") && key(ours) == key(theirs)
+}
+
+/// Asks the AppView something for the account. `None` if it has no answer.
+fn ask(turn: &mut Turn, late: &Late, method: &str, query: &str) -> Result<Option<Json>, Stop> {
+    let Some(appview) = &turn.server.config.appview else { return Ok(None) };
+    let url = format!("{}/xrpc/{}?{}", appview.url, method, query);
+    let key = late.found.signing_key()?;
+    let token = service::sign_question(turn, &key, &late.found.did, &appview.did, method, late.theirs.at, &url);
+    let mut question = Question::get(url);
+    question.headers.push(("Accept".to_string(), "application/json".to_string()));
+    question.headers.push(("Authorization".to_string(), format!("Bearer {}", token)));
+    question.most = LONGEST_ASIDE;
+    match turn.fetch(question)? {
+        Ok(answer) if answer.status == 200 => Ok(json::parse(&answer.body, &ANSWER).ok()),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}

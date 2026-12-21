@@ -1,0 +1,118 @@
+//! gzip for answers.
+
+use gzip::Compressor;
+use http::{Body, Head, Method, Next, Response, Source, Waker};
+use std::sync::{Arc, Mutex};
+
+/// What is shorter isn't worth it. The reference has the same limit.
+const LEAST: usize = 1024;
+
+/// The compressors that nobody uses at the moment. Each takes 200 KB, and there are never more than threads that want one.
+pub struct Packer(Mutex<Vec<Compressor>>);
+
+impl Packer {
+    pub fn new() -> Packer {
+        Packer(Mutex::new(Vec::new()))
+    }
+
+    fn part(&self, stream: &mut gzip::Stream, bytes: &[u8], is_last: bool) -> Vec<u8> {
+        let idle = self.0.lock().unwrap().pop();
+        let mut compressor = match idle {
+            Some(compressor) => compressor,
+            None => Compressor::new(),
+        };
+        let mut out = Vec::new();
+        compressor.part(stream, bytes, is_last, &mut out);
+        self.0.lock().unwrap().push(compressor);
+        out
+    }
+}
+
+/// Whether the client takes gzip, and doesn't like it less than plain bytes (RFC 9110, section 12.5.3).
+pub fn is_wanted(head: &Head) -> bool {
+    // The reference sends a HEAD's answer without it, too.
+    if head.method == Method::Head {
+        return false;
+    }
+    let Some(list) = head.headers.get("accept-encoding") else { return false };
+    let mut gzip = None;
+    let mut plain = None;
+    let mut others = None;
+    for one in list.split(',') {
+        let mut parts = one.split(';');
+        let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut weight = 1.0;
+        for part in parts {
+            if let Some((key, value)) = part.split_once('=')
+                && key.trim().eq_ignore_ascii_case("q")
+            {
+                weight = value.trim().parse::<f64>().unwrap_or(0.0);
+            }
+        }
+        match name.as_str() {
+            "gzip" | "x-gzip" => gzip = Some(weight),
+            "identity" => plain = Some(weight),
+            "*" => others = Some(weight),
+            _ => {}
+        }
+    }
+    let gzip = gzip.or(others).unwrap_or(0.0);
+    gzip > 0.0 && gzip >= plain.or(others).unwrap_or(0.0)
+}
+
+/// Compresses the answer, if it is long enough and isn't compressed yet. A stream is, unless its headers say how short it is.
+pub fn pack(packer: &Arc<Packer>, response: Response) -> Response {
+    if response.headers.bytes("content-encoding").is_some() {
+        return response;
+    }
+    let Response { status, mut headers, body } = response;
+    let length = headers.get("content-length").and_then(|text| text.parse::<usize>().ok());
+    let body = match body {
+        Body::Bytes(bytes) if bytes.len() >= LEAST => {
+            Body::Bytes(packer.part(&mut gzip::Stream::new(), &bytes, true))
+        }
+        Body::Shared(bytes) if bytes.len() >= LEAST => {
+            Body::Bytes(packer.part(&mut gzip::Stream::new(), &bytes, true))
+        }
+        Body::Stream(source) if length.is_none_or(|length| length >= LEAST) => {
+            let packed = Packed { source, stream: Some(gzip::Stream::new()), packer: packer.clone() };
+            Body::Stream(Box::new(packed))
+        }
+        other => return Response { status, headers, body: other },
+    };
+    headers.set("Content-Encoding", "gzip");
+    headers.remove("content-length");
+    Response { status, headers, body }
+}
+
+/// A stream that is compressed piece by piece, so that the client can use each when it comes.
+struct Packed {
+    source: Box<dyn Source + Send>,
+    /// `None` once the end has been sent.
+    stream: Option<gzip::Stream>,
+    packer: Arc<Packer>,
+}
+
+impl Source for Packed {
+    fn start(&mut self, waker: Waker) {
+        self.source.start(waker);
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        let Some(stream) = &mut self.stream else { return Next::End };
+        match self.source.next(room) {
+            Next::Data(bytes) => Next::Data(Arc::new(self.packer.part(stream, &bytes, false))),
+            Next::End => {
+                let last = self.packer.part(stream, &[], true);
+                self.stream = None;
+                Next::Data(Arc::new(last))
+            }
+            Next::Wait => Next::Wait,
+            Next::Fail => Next::Fail,
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.source.held()
+    }
+}

@@ -1,0 +1,635 @@
+-- What the proof of `src/group.rt` needs. The code looks at the fields one by one, and the spec compares with an encoding. These say that it comes to
+-- the same.
+
+from Prim.Native.Nat use suc, zero, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.store.specs.Crash use Fits
+from Rattle.store.specs.Lemmas.Groups use
+    AllShort, all-short, length-encode, length-join, not-more, read-encode, read-only, read-wanted
+from Rattle.store.specs.Lemmas.Lists use value-little
+from Rattle.store.specs.Lemmas.Texts use below-drop, below-take
+from Rattle.store.specs.Log use
+    Group, after_sum, before_sum, encode, is_some, join, largest, little, magic, page, pages, read,
+    value
+from Rattle.store.specs.Sum use Below
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, length, ltb, not, take,
+    true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_and-eq-zero, bit_and_comm, bit_or-eq-add
+from native.List use
+    drop-drop, drop-take, drop_left, get_or, length-append, length-drop, length-eq-zero_iff,
+    length-take, replicate, take-add, take-append-drop, take-take, take_left
+from native.Nat use pow-suc, pow-zero
+from std.List use append_assoc
+from std.Option use map as option_map
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+
+-- ---- numbers and their bytes
+
+-- What `to_le_bytes` promises is `little`.
+pub little-endian-is : (width n : ℕ) → little_endian width n ≡ little width n
+little-endian-is zero n = refl
+little-endian-is (suc width) n = ap (λ r. n % 256 ∷ r) (little-endian-is width (n / 256))
+
+-- Bytes are what `little` makes of their number.
+pub little-value : (bytes : List ℕ) → Below 256 bytes → little (length bytes) (value bytes) ≡ bytes
+little-value [] below = refl
+little-value (byte ∷ rest) below =
+    let first : (byte + 256 * value rest) % 256 ≡ byte = omega below.0 in
+    let others : (byte + 256 * value rest) / 256 ≡ value rest = omega below.0 in
+    ap₂ {B = List ℕ} (λ b r. b ∷ r) first
+      (ap (little (length rest)) others ∙ little-value rest below.1)
+
+pub below-of-bytes : (bytes : List ℕ) → ((i : ℕ) → get_or bytes i 0 < 256) → Below 256 bytes
+below-of-bytes [] each = tt
+below-of-bytes (byte ∷ rest) each = (each 0, below-of-bytes rest λ i. each (suc i))
+
+value-append : (a b : List ℕ) → value (a ++ b) ≡ value a + 256 ^ length a * value b
+value-append [] b = grind (pow-zero 256)
+value-append (byte ∷ a) b = grind (value-append a b, pow-suc 256 (length a))
+
+-- A `u64` is read as two halves.
+pub two-halves : (bytes : List ℕ)
+    → 8 ≤ length bytes
+    → value (take 8 bytes) ≡ value (take 4 bytes) + 2 ^ 32 * value (take 4 (drop 4 bytes))
+two-halves bytes long =
+    let four : length (take 4 bytes) ≡ 4 = omega (length-take 4 bytes) in
+    ap value (take-add 4 4 bytes)
+    ∙ value-append (take 4 bytes) (take 4 (drop 4 bytes))
+    ∙ ap (λ n. value (take 4 bytes) + 256 ^ n * value (take 4 (drop 4 bytes))) four
+
+pub halves-joined : (low high : ℕ)
+    → low < 2 ^ 32
+    → high < 2 ^ 32
+    → bit_or low (high * 2 ^ 32 % 2 ^ 64) ≡ low + 2 ^ 32 * high
+halves-joined low high low_small high_small =
+    let whole : high * 2 ^ 32 % 2 ^ 64 ≡ high * 2 ^ 32 = omega in
+    ap (bit_or low) whole
+    ∙ bit_or-eq-add low (high * 2 ^ 32)
+        (bit_and_comm low (high * 2 ^ 32) ∙ bit_and-eq-zero 32 (high * 2 ^ 32) low omega low_small)
+    ∙ omega
+
+-- ---- zeros
+
+-- What `is_zero` computes.
+abbrev pub zeros : List ℕ → Bool
+zeros [] = true
+zeros (byte ∷ rest) = eqb byte 0 && zeros rest
+
+pub zeros-are : (bytes : List ℕ) → zeros bytes ≡ true → bytes ≡ replicate (length bytes) 0
+unfolding replicate
+zeros-are [] e = refl
+zeros-are (byte ∷ rest) e =
+    let both : (byte ≡ 0) × (zeros rest ≡ true) = grind_qf in
+    ap₂ {B = List ℕ} (λ b r. b ∷ r) both.0 (zeros-are rest both.1)
+
+pub are-zeros : (n : ℕ) → zeros (replicate n 0) ≡ true
+unfolding replicate
+are-zeros zero = refl
+are-zeros (suc n) = are-zeros n
+
+-- ---- the batches
+
+-- `count` batches, each behind its length, if that is just what the bytes are. This is what the code computes.
+abbrev pub in_front : List ℕ → Option Group → Option Group
+in_front batch None = None
+in_front batch (Some rest) = Some (batch ∷ rest)
+
+abbrev pub exact : (count : ℕ) → List ℕ → Option Group
+exact zero bytes = cond (eqb (length bytes) 0) (Some []) None
+exact (suc count) bytes =
+    let size = value (take 4 bytes) in
+    cond (ltb (length bytes) 4 || ltb (length (drop 4 bytes)) size) None
+      (in_front (take size (drop 4 bytes)) (exact count (drop (4 + size) bytes)))
+
+-- One turn of the loop in it, when `done` batches have been taken.
+abbrev pub behind : Group → Option Group → Option Group
+behind done None = None
+behind done (Some more) = Some (done ++ more)
+
+pub behind-in_front : (done : Group) (batch : List ℕ) (rest : Option Group)
+    → behind done (in_front batch rest) ≡ behind (done ++ [ batch ]) rest
+behind-in_front done batch None = refl
+behind-in_front done batch (Some rest) = ap Some (sym (append_assoc done [ batch ] rest))
+
+-- If `exact` finds a group, the bytes are its batches.
+pub exact-is : (count : ℕ) (bytes : List ℕ) (group : Group)
+    → Below 256 bytes
+    → exact count bytes ≡ Some group
+    → (bytes ≡ join group) × (length group ≡ count)
+exact-is zero bytes group below e = go (eqb (length bytes) 0) refl e
+  where
+    go : (b : Bool)
+        → eqb (length bytes) 0 ≡ b
+        → cond {A = Option Group} b (Some []) None ≡ Some group
+        → (bytes ≡ join group) × (length group ≡ zero)
+    go false _ e = absurd (cc e)
+    go true empty e =
+        let none : [] ≡ group = cc e in
+        let nothing : bytes ≡ [] = (length-eq-zero_iff bytes).0 (grind empty) in
+        (nothing ∙ ap join none, ap length (sym none))
+exact-is (suc count) bytes group below e =
+    go (ltb (length bytes) 4 || ltb (length (drop 4 bytes)) (value (take 4 bytes)))
+      (exact count (drop (4 + value (take 4 bytes)) bytes)) refl refl e
+      λ rest.
+        exact-is count (drop (4 + value (take 4 bytes)) bytes) rest
+          (below-drop (4 + value (take 4 bytes)) bytes below)
+  where
+    size : ℕ
+    size = value (take 4 bytes)
+
+    go : (b : Bool) (rest : Option Group)
+        → (ltb (length bytes) 4 || ltb (length (drop 4 bytes)) size) ≡ b
+        → exact count (drop (4 + size) bytes) ≡ rest
+        → cond b None (in_front (take size (drop 4 bytes)) rest) ≡ Some group
+        → ((rest : Group)
+            → exact count (drop (4 + size) bytes) ≡ Some rest
+            → (drop (4 + size) bytes ≡ join rest) × (length rest ≡ count))
+        → (bytes ≡ join group) × (length group ≡ suc count)
+    go true _ _ _ e _ = absurd (cc e)
+    go false None _ _ e _ = absurd (cc e)
+    go false (Some rest) room there e later =
+        let batch : List ℕ = take size (drop 4 bytes) in
+        let same : batch ∷ rest ≡ group = cc e in
+        let four : length (take 4 bytes) ≡ 4 = grind (length-take 4 bytes, room) in
+        let long : length batch ≡ size = grind (length-take size (drop 4 bytes), room) in
+        let field : take 4 bytes ≡ little 4 (length batch) =
+          sym (little-value (take 4 bytes) (below-take 4 bytes below))
+          ∙ ap₂ little four (sym long) in
+        let (is, count) = later rest there in
+        let others : drop size (drop 4 bytes) ≡ join rest = drop-drop size 4 bytes ∙ is in
+        (sym (take-append-drop 4 bytes)
+            ∙ ap₂ {C = List ℕ} (λ a b. a ++ b) field
+                (sym (take-append-drop size (drop 4 bytes)) ∙ ap (λ r. batch ++ r) others)
+            ∙ sym (append_assoc (little 4 (length batch)) batch (join rest))
+            ∙ ap join same,
+          ap length (sym same) ∙ ap suc count)
+
+-- And the other way around.
+pub exact-join : (group : Group) → AllShort group → exact (length group) (join group) ≡ Some group
+exact-join [] short = refl
+exact-join (batch ∷ rest) short =
+    let bytes : List ℕ = join (batch ∷ rest) in
+    let taken : ℕ → Option Group = λ size.
+      cond (ltb (length bytes) 4 || ltb (length (batch ++ join rest)) size) None
+        (in_front (take size (batch ++ join rest)) (exact (length rest) (drop (4 + size) bytes))) in
+    let room : (ltb (length bytes) 4 || ltb (length (batch ++ join rest)) (length batch)) ≡ false =
+      grind (length-join batch rest, length-append batch (join rest)) in
+    let behind_it : drop (4 + length batch) bytes ≡ join rest =
+      sym (drop-drop (length batch) 4 bytes) ∙ drop_left batch (join rest) in
+    ap taken (value-little 4 (length batch) short.0)
+    ∙ ap
+        (λ b. cond b None (
+          in_front (take (length batch) (batch ++ join rest))
+            (exact (length rest) (drop (4 + length batch) bytes))))
+        room
+    ∙ ap₂ in_front (take_left batch (join rest))
+        (ap (exact (length rest)) behind_it ∙ exact-join rest short.1)
+
+-- ---- a group, field by field
+
+-- The length that a header gives, and the size on disk that follows from it.
+abbrev pub length_in : List ℕ → ℕ
+length_in bytes = value (take 8 (drop 16 bytes))
+
+abbrev pub size_in : List ℕ → ℕ
+size_in bytes = page * pages (32 + length_in bytes)
+
+-- What `read` in the code asks, in terms of the slices that it takes.
+pub record Checked (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (group : Group) : Type 0 where
+  pub starts : value (take 4 bytes) ≡ magic
+  pub here : value (take 8 (drop 8 bytes)) ≡ position
+  pub small : length_in bytes ≤ largest
+  pub whole : size_in bytes ≤ length bytes
+  pub sums :
+      let all = take (size_in bytes) bytes in
+      sum (take 24 all ++ drop 32 all) ≡ value (take 8 (drop 24 bytes))
+  pub batches :
+      exact
+        (value (take 4 (drop 4 bytes)))
+        (take (length_in bytes) (drop 32 (take (size_in bytes) bytes)))
+      ≡ Some group
+  pub padded : zeros (drop (32 + length_in bytes) (take (size_in bytes) bytes)) ≡ true
+
+-- Bytes inside a prefix are bytes of the whole.
+pub inside : (from count n : ℕ) (bytes : List ℕ)
+    → from + count ≤ n
+    → take count (drop from (take n bytes)) ≡ take count (drop from bytes)
+inside from count n bytes within =
+    ap (take count) (drop-take from n bytes)
+    ∙ take-take count (n - from) (drop from bytes)
+    ∙ ap (λ k. take k (drop from bytes)) omega
+
+four-fields : (bytes : List ℕ)
+    → take 24 bytes
+      ≡ take 4 bytes ++ take 4 (drop 4 bytes) ++ take 8 (drop 8 bytes) ++ take 8 (drop 16 bytes)
+four-fields bytes =
+    take-add 16 8 bytes
+    ∙ ap (λ r. r ++ take 8 (drop 16 bytes))
+        (take-add 8 8 bytes ∙ ap (λ r. r ++ take 8 (drop 8 bytes)) (take-add 4 4 bytes))
+
+-- A field that has a value is that value's bytes.
+field : (width from n number : ℕ) (bytes : List ℕ)
+    → Below 256 bytes
+    → from + width ≤ n
+    → n ≤ length bytes
+    → value (take width (drop from bytes)) ≡ number
+    → take width (drop from (take n bytes)) ≡ little width number
+field width from n number bytes below within long is =
+    let part : List ℕ = take width (drop from bytes) in
+    let size : length part ≡ width =
+      omega (length-take width (drop from bytes), length-drop from bytes) in
+    inside from width n bytes within
+    ∙ sym (little-value part (below-take width (drop from bytes) (below-drop from bytes below)))
+    ∙ ap₂ little size is
+
+pub checked-is : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (group : Group)
+    → Below 256 bytes
+    → Checked sum position bytes group
+    → (bytes ≡ encode sum position group ++ drop (size_in bytes) bytes) × Fits group
+checked-is sum position bytes group below it =
+    let long : ℕ = length_in bytes in
+    let size : ℕ = size_in bytes in
+    let all : List ℕ = take size bytes in
+    let room : 32 + long ≤ size = omega in
+    let size_is : length all ≡ size = omega (length-take size bytes, it.whole) in
+    let part : List ℕ = take long (drop 32 all) in
+    let all_below : Below 256 all = below-take size bytes below in
+    let (is, count) =
+      exact-is (value (take 4 (drop 4 bytes))) part group
+        (below-take long (drop 32 all) (below-drop 32 all all_below)) it.batches in
+    let long_is : long ≡ length (join group) =
+      omega (ap length is, length-take long (drop 32 all), length-drop 32 all, size_is, room) in
+    let before : take 24 all ≡ before_sum position group =
+      four-fields all
+      ∙ ap₂ {C = List ℕ} (λ a b. a ++ b)
+          (ap₂ {C = List ℕ} (λ a b. a ++ b)
+            (ap₂ {C = List ℕ} (λ a b. a ++ b)
+              (field 4 0 size magic bytes below omega it.whole it.starts)
+              (field 4 4 size (length group) bytes below omega it.whole (sym count)))
+            (field 8 8 size position bytes below omega it.whole it.here))
+          (field 8 16 size (length (join group)) bytes below omega it.whole long_is) in
+    let left : drop (32 + long) all ≡ replicate (size - (32 + long)) 0 =
+      zeros-are (drop (32 + long) all) it.padded
+      ∙ ap (λ n. replicate n 0) (omega (length-drop (32 + long) all, size_is)) in
+    let after : drop 32 all ≡ after_sum group =
+      sym (take-append-drop long (drop 32 all))
+      ∙ ap₂ {C = List ℕ} (λ a b. a ++ b) is (drop-drop long 32 all ∙ left)
+      ∙ ap (λ n. join group ++ replicate (page * pages (32 + n) - (32 + n)) 0) long_is in
+    let there : take 8 (drop 24 all)
+        ≡ little 8 (sum (before_sum position group ++ after_sum group)) =
+      field 8 24 size (sum (before_sum position group ++ after_sum group)) bytes below omega
+        it.whole (sym it.sums ∙ ap₂ (λ a b. sum (a ++ b)) before after) in
+    let whole : all ≡ encode sum position group =
+      sym (take-append-drop 24 all)
+      ∙ ap (λ r. take 24 all ++ r)
+          (sym (take-append-drop 8 (drop 24 all))
+            ∙ ap (λ r. take 8 (drop 24 all) ++ r) (drop-drop 8 24 all))
+      ∙ sym (append_assoc (take 24 all) (take 8 (drop 24 all)) (drop 32 all))
+      ∙ ap₂ {C = List ℕ} (λ a b. a ++ b) (ap₂ {C = List ℕ} (λ a b. a ++ b) before there) after in
+    (sym (take-append-drop size bytes) ∙ ap (λ r. r ++ drop size bytes) whole,
+      record { small = omega (long_is, it.small) })
+
+-- So `read` in the spec finds it.
+pub read-checked : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (group : Group)
+    → Below 256 bytes
+    → Checked sum position bytes group
+    → read sum position bytes ≡ Some (group, drop (size_in bytes) bytes)
+read-checked sum position bytes group below it =
+    let (is, fits) = checked-is sum position bytes group below it in
+    ap (read sum position) is ∙ read-encode sum position group (drop (size_in bytes) bytes) fits
+
+-- And whatever that finds, passes all that the code asks.
+pub checked-read :
+    (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (group : Group) (rest : List ℕ)
+    → position < 2 ^ 64
+    → ((text : List ℕ) → sum text < 2 ^ 64)
+    → read sum position bytes ≡ Some (group, rest)
+    → Checked sum position bytes group
+      × (rest ≡ drop (size_in bytes) bytes)
+      × (size_in bytes ≡ length (encode sum position group))
+checked-read sum position bytes group rest position_small sum_small e =
+    let text : List ℕ = encode sum position group in
+    let is : bytes ≡ text ++ rest = read-only sum position bytes group rest e in
+    let fits : Fits group = (read-wanted sum position bytes group rest e).1 in
+    let long : length_in bytes ≡ length (join group) =
+      ap length_in is ∙ value-little 8 (length (join group)) (omega fits.small) in
+    let size : size_in bytes ≡ length text =
+      ap (λ n. page * pages (32 + n)) long ∙ sym (length-encode sum position group) in
+    let all : take (size_in bytes) bytes ≡ text = ap₂ take size is ∙ take_left text rest in
+    let count : value (take 4 (drop 4 bytes)) ≡ length group =
+      ap (λ b. value (take 4 (drop 4 b))) is
+      ∙ value-little 4 (length group) (omega (not-more group, fits.small)) in
+    let padding : ℕ = page * pages (32 + length (join group)) - (32 + length (join group)) in
+    (record {
+      starts = ap (λ b. value (take 4 b)) is ∙ value-little 4 magic omega;
+      here =
+          ap (λ b. value (take 8 (drop 8 b))) is ∙ value-little 8 position (omega position_small);
+      small = omega (long, fits.small);
+      whole = omega (size, ap length is, length-append text rest);
+      sums =
+          ap (λ b. sum (take 24 b ++ drop 32 b)) all
+          ∙ sym (
+              ap (λ b. value (take 8 (drop 24 b))) is
+              ∙ value-little 8 (sum (before_sum position group ++ after_sum group))
+                  (omega (sum_small (before_sum position group ++ after_sum group))));
+      batches =
+          ap₂ exact count (
+            ap₂ (λ n b. take n (drop 32 b)) long all ∙ take_left (join group) (replicate padding 0))
+          ∙ exact-join group (all-short group (omega fits.small));
+      padded =
+          ap₂ (λ n b. zeros (drop (32 + n) b)) long all
+          ∙ ap zeros (
+              sym (drop-drop (length (join group)) 32 text)
+              ∙ drop_left (join group) (replicate padding 0))
+          ∙ are-zeros padding;
+    },
+      sym (drop_left text rest) ∙ sym (ap₂ drop size is), size)
+
+-- If it can't pass, there is none.
+pub read-nothing : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ)
+    → position < 2 ^ 64
+    → ((text : List ℕ) → sum text < 2 ^ 64)
+    → ((group : Group) → ¬ Checked sum position bytes group)
+    → read sum position bytes ≡ None
+read-nothing sum position bytes position_small sum_small never = go (read sum position bytes) refl
+  where
+    go : (found : Option (Group × List ℕ))
+        → read sum position bytes ≡ found
+        → read sum position bytes ≡ None
+    go None e = e
+    go (Some (group, rest)) e =
+        absurd
+          (never group (checked-read sum position bytes group rest position_small sum_small e).0)
+
+-- ---- the same in the order in which the code asks
+
+-- What the header says: the batches' length and the group's size, if a group may start here.
+abbrev pub sizes_at : (position : ℕ) → List ℕ → Option (ℕ × ℕ)
+sizes_at position bytes =
+    cond
+      (ltb (length bytes) page
+        || not (eqb (value (take 4 bytes)) magic)
+        || not (eqb (value (take 8 (drop 8 bytes))) position))
+      None
+      (cond (ltb largest (length_in bytes)) None
+        (cond (ltb (length bytes) (size_in bytes)) None (Some (length_in bytes, size_in bytes))))
+
+-- The sum of all but its own place in the group that takes `size` bytes.
+abbrev pub sum_in : (sum : List ℕ → ℕ) (size : ℕ) → List ℕ → ℕ
+sum_in sum size bytes = let group = take size bytes in sum (take 24 group ++ drop 32 group)
+
+abbrev pub if_so : {A : Type 0} → Bool → Option A → Option A
+if_so false _ = None
+if_so true found = found
+
+-- The batches of a group in which they take `taken` bytes, if there are only zeros behind them.
+abbrev pub batches_in : (taken : ℕ) (group : List ℕ) → Option Group
+batches_in taken group =
+    if_so (zeros (drop (32 + taken) group))
+      (exact (value (take 4 (drop 4 group))) (take taken (drop 32 group)))
+
+abbrev pub sized : (size : ℕ) → Option Group → Option (Group × ℕ)
+sized _ None = None
+sized size (Some group) = Some (group, size)
+
+abbrev pub asked : (sum : List ℕ → ℕ) (bytes : List ℕ) → Option (ℕ × ℕ) → Option (Group × ℕ)
+asked _ _ None = None
+asked sum bytes (Some (taken, size)) =
+    if_so (eqb (sum_in sum size bytes) (value (take 8 (drop 24 bytes))))
+      (sized size (batches_in taken (take size bytes)))
+
+abbrev pub found_at : (sum : List ℕ → ℕ) (position : ℕ) → List ℕ → Option (Group × ℕ)
+found_at sum position bytes = asked sum bytes (sizes_at position bytes)
+
+-- What the contract of `read` says of a result.
+abbrev pub IsRead : (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) → Option (Group × ℕ) → Type 0
+IsRead sum position bytes result =
+    (option_map {A = Group × ℕ} (λ it. (it.0, drop it.1 bytes)) result ≡ read sum position bytes)
+    × ((group : Group) (size : ℕ)
+        → result ≡ Some (group, size)
+        → (size ≡ length (encode sum position group)) × (0 < size) × (size ≤ length bytes))
+
+eqb-yes : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb-yes a b e = grind
+
+eqb-no : (a b : ℕ) → eqb a b ≡ false → ¬ (a ≡ b)
+eqb-no a b e = grind
+
+ltb-yes : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb-yes a b e = grind
+
+ltb-no : (a b : ℕ) → ltb a b ≡ false → b ≤ a
+ltb-no a b e = grind
+
+false-true : ¬ (false ≡ true)
+false-true e = absurd (cc e)
+
+none-some : {A : Type 0} (a : A) → ¬ ◌≡◌ {A = Option A} None (Some a)
+none-some a e = absurd (cc e)
+
+-- What it means that a header has sizes.
+pub sizes-fit : (position : ℕ) (bytes : List ℕ) (taken size : ℕ)
+    → sizes_at position bytes ≡ Some (taken, size)
+    → (taken ≡ length_in bytes) × (size ≡ size_in bytes) × (size ≤ length bytes)
+sizes-fit position bytes taken size e =
+    go
+      (ltb (length bytes) page
+        || not (eqb (value (take 4 bytes)) magic)
+        || not (eqb (value (take 8 (drop 8 bytes))) position))
+      (ltb largest (length_in bytes)) (ltb (length bytes) (size_in bytes)) refl e
+  where
+    go : (a b c : Bool)
+        → ltb (length bytes) (size_in bytes) ≡ c
+        → cond {A = Option (ℕ × ℕ)} a None
+            (cond b None (cond c None (Some (length_in bytes, size_in bytes))))
+          ≡ Some (taken, size)
+        → (taken ≡ length_in bytes) × (size ≡ size_in bytes) × (size ≤ length bytes)
+    go true b c _ e = absurd (cc e)
+    go false true c _ e = absurd (cc e)
+    go false false true _ e = absurd (cc e)
+    go false false false f e =
+        let is : ◌≡◌ {A = ℕ × ℕ} (length_in bytes, size_in bytes) (taken, size) = cc e in
+        let size_is : size_in bytes ≡ size = ap (λ it. it.1) is in
+        (sym (ap (λ it. it.0) is), sym size_is,
+          omega (size_is, ltb-no (length bytes) (size_in bytes) f))
+
+mod _ (sum : List ℕ → ℕ) (position : ℕ) (bytes : List ℕ) (below : Below 256 bytes)
+    (here_small : position < 2 ^ 64) (sum_small : (text : List ℕ) → sum text < 2 ^ 64) where
+  refuse : ((group : Group) → ¬ Checked sum position bytes group) → IsRead sum position bytes None
+  refuse never = (sym (read-nothing sum position bytes here_small sum_small never),
+      λ group size e. absurd (cc e))
+
+  accept : (group : Group)
+      → Checked sum position bytes group
+      → IsRead sum position bytes (Some (group, size_in bytes))
+  accept batches it =
+      let read_is : read sum position bytes ≡ Some (batches, drop (size_in bytes) bytes) =
+        read-checked sum position bytes batches below it in
+      let page_or_more : page ≤ size_in bytes = omega in
+      (sym read_is,
+        λ group size e.
+          let is : ◌≡◌ {A = Group × ℕ} (batches, size_in bytes) (group, size) = cc e in
+          let size_is : size_in bytes ≡ size = ap (λ it. it.1) is in
+          let group_is : batches ≡ group = ap (λ it. it.0) is in
+          let long_is : size_in bytes ≡ length (encode sum position batches) =
+            (checked-read sum position bytes batches (drop (size_in bytes) bytes) here_small
+              sum_small read_is).2 in
+          (sym size_is ∙ long_is ∙ ap (λ g. length (encode sum position g)) group_is,
+            omega (size_is, page_or_more), omega (size_is, it.whole)))
+
+  batches-asked :
+      value (take 4 bytes) ≡ magic
+      → value (take 8 (drop 8 bytes)) ≡ position
+      → length_in bytes ≤ largest
+      → size_in bytes ≤ length bytes
+      → sum_in sum (size_in bytes) bytes ≡ value (take 8 (drop 24 bytes))
+      → IsRead sum position bytes
+          (sized (size_in bytes) (batches_in (length_in bytes) (take (size_in bytes) bytes)))
+  batches-asked starts here small whole sums =
+      go (zeros (drop (32 + length_in bytes) group)) refl
+        (exact (value (take 4 (drop 4 group))) (take (length_in bytes) (drop 32 group))) refl
+    where
+      group : List ℕ
+      group = take (size_in bytes) bytes
+
+      count :
+          exact (value (take 4 (drop 4 group))) (take (length_in bytes) (drop 32 group))
+          ≡ exact (value (take 4 (drop 4 bytes))) (take (length_in bytes) (drop 32 group))
+      count =
+          ap (λ b. exact (value b) (take (length_in bytes) (drop 32 group)))
+            (inside 4 4 (size_in bytes) bytes omega)
+
+      go : (b : Bool)
+          → zeros (drop (32 + length_in bytes) group) ≡ b
+          → (found : Option Group)
+          → exact (value (take 4 (drop 4 group))) (take (length_in bytes) (drop 32 group)) ≡ found
+          → IsRead sum position bytes (sized (size_in bytes) (if_so b found))
+      go false e found _ = refuse λ group it. false-true (sym e ∙ it.padded)
+      go true e None none = refuse λ group it. none-some group (sym none ∙ count ∙ it.batches)
+      go true e (Some batches) found = accept batches (record {
+        starts = starts;
+        here = here;
+        small = small;
+        whole = whole;
+        sums = sums;
+        batches = sym count ∙ found;
+        padded = e;
+      })
+
+  sum-asked :
+      value (take 4 bytes) ≡ magic
+      → value (take 8 (drop 8 bytes)) ≡ position
+      → length_in bytes ≤ largest
+      → size_in bytes ≤ length bytes
+      → (b : Bool) → eqb (sum_in sum (size_in bytes) bytes) (value (take 8 (drop 24 bytes))) ≡ b
+      → IsRead sum position bytes (
+          if_so b
+            (sized (size_in bytes) (batches_in (length_in bytes) (take (size_in bytes) bytes))))
+  sum-asked starts here small whole false e = refuse λ group it.
+      eqb-no (sum_in sum (size_in bytes) bytes) (value (take 8 (drop 24 bytes))) e it.sums
+  sum-asked starts here small whole true e =
+      batches-asked starts here small whole
+        (eqb-yes (sum_in sum (size_in bytes) bytes) (value (take 8 (drop 24 bytes))) e)
+
+  size-asked :
+      value (take 4 bytes) ≡ magic
+      → value (take 8 (drop 8 bytes)) ≡ position
+      → length_in bytes ≤ largest
+      → (b : Bool) → ltb (length bytes) (size_in bytes) ≡ b
+      → IsRead sum position bytes
+          (asked sum bytes (cond b None (Some (length_in bytes, size_in bytes))))
+  size-asked starts here small true e =
+      refuse λ group it. absurd (omega (ltb-yes (length bytes) (size_in bytes) e, it.whole))
+  size-asked starts here small false e =
+      sum-asked starts here small (ltb-no (length bytes) (size_in bytes) e)
+        (eqb (sum_in sum (size_in bytes) bytes) (value (take 8 (drop 24 bytes)))) refl
+
+  length-asked :
+      value (take 4 bytes) ≡ magic
+      → value (take 8 (drop 8 bytes)) ≡ position
+      → (b : Bool) → ltb largest (length_in bytes) ≡ b
+      → IsRead sum position bytes (
+          asked sum bytes (
+            cond b None (
+              cond
+                (ltb (length bytes) (size_in bytes))
+                None
+                (Some (length_in bytes, size_in bytes)))))
+  length-asked starts here true e =
+      refuse λ group it. absurd (omega (ltb-yes largest (length_in bytes) e, it.small))
+  length-asked starts here false e =
+      size-asked starts here (ltb-no largest (length_in bytes) e)
+        (ltb (length bytes) (size_in bytes)) refl
+
+  header-asked : (short : Bool)
+      → ltb (length bytes) page ≡ short
+      → (a : Bool) → eqb (value (take 4 bytes)) magic ≡ a
+      → (b : Bool) → eqb (value (take 8 (drop 8 bytes))) position ≡ b
+      → IsRead sum position bytes (
+          asked sum bytes (
+            cond (short || not a || not b) None (
+              cond (ltb largest (length_in bytes)) None (
+                cond
+                  (ltb (length bytes) (size_in bytes))
+                  None
+                  (Some (length_in bytes, size_in bytes))))))
+  header-asked true e a _ b _ = refuse λ group it.
+      let page_or_more : page ≤ size_in bytes = omega in
+      absurd (omega (ltb-yes (length bytes) page e, page_or_more, it.whole))
+  header-asked false _ false e b _ =
+      refuse λ group it. eqb-no (value (take 4 bytes)) magic e it.starts
+  header-asked false _ true _ false e =
+      refuse λ group it. eqb-no (value (take 8 (drop 8 bytes))) position e it.here
+  header-asked false _ true a true b =
+      length-asked (eqb-yes (value (take 4 bytes)) magic a)
+        (eqb-yes (value (take 8 (drop 8 bytes))) position b) (ltb largest (length_in bytes)) refl
+
+  -- So the code's answers are the spec's.
+  pub found-is : IsRead sum position bytes (found_at sum position bytes)
+  found-is =
+      header-asked (ltb (length bytes) page) refl (eqb (value (take 4 bytes)) magic) refl
+        (eqb (value (take 8 (drop 8 bytes))) position) refl
+
+  pub found-some : is_some (found_at sum position bytes) ≡ is_some (read sum position bytes)
+  found-some = kept (found_at sum position bytes) ∙ ap (is_some {A = Group × List ℕ}) found-is.0
+    where
+      kept : (found : Option (Group × ℕ))
+          → is_some found
+            ≡ is_some {A = Group × List ℕ}
+                (option_map {A = Group × ℕ} (λ it. (it.0, drop it.1 bytes)) found)
+      kept None = refl
+      kept (Some it) = refl
+
+-- ---- a group as it is written
+
+-- What stands in the buffer once all batches are in it, with zeros in the sum's place.
+abbrev pub unsummed : (position : ℕ) → Group → List ℕ
+unsummed position group = before_sum position group ++ little 8 0 ++ join group
+
+-- One turn of the loop that puts them there.
+pub batch-written : (out batch : List ℕ) (rest : Group)
+    → out ++ little 4 (length batch) ++ batch ++ join rest ≡ out ++ join (batch ∷ rest)
+batch-written out batch rest =
+    append_assoc (out ++ little 4 (length batch)) batch (join rest)
+    ∙ append_assoc out (little 4 (length batch)) (batch ++ join rest)
+    ∙ ap (λ r. out ++ r) (sym (append_assoc (little 4 (length batch)) batch (join rest)))
+
+pub length-unsummed :
+    (position : ℕ) (group : Group) → length (unsummed position group) ≡ 32 + length (join group)
+length-unsummed position group = omega
+
+-- Then zeros up to the page's end, and the sum of all but its own place, in its place.
+pub encoded : (sum : List ℕ → ℕ) (position : ℕ) (group : Group)
+    → let size = page * pages (32 + length (join group)) in
+      let all = unsummed position group ++ replicate (size - length (unsummed position group)) 0 in
+      take 24 all ++ little 8 (sum (take 24 all ++ drop 32 all)) ++ drop 32 all
+      ≡ encode sum position group
+encoded sum position group =
+    let whole : ℕ → List ℕ = λ n. unsummed position group ++ replicate n 0 in
+    ap
+      (λ n.
+        take 24 (whole n)
+        ++ little 8 (sum (take 24 (whole n) ++ drop 32 (whole n)))
+        ++ drop 32 (whole n))
+      (ap (λ n. page * pages (32 + length (join group)) - n) (length-unsummed position group))

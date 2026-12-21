@@ -1,0 +1,209 @@
+//! Whether an account is in use. Its owner turns it off and on, or a moderator (subject.rt).
+
+use crate::account::{self, Found};
+use crate::clock;
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::frames;
+use crate::obj::text_of;
+use crate::rows::{self, Account, Coming};
+use crate::turn::{Done, Question, Stop, Turn, batch};
+use cbor::Limits;
+use http::{Body, Response};
+use json::Json;
+use store::{Batch, Commit, Event, Head};
+use syntax::Did;
+
+/// What the PLC directory says of a DID
+const DATA: Limits = Limits { depth: 32, items: 10_000 };
+
+/// com.atproto.server.deactivateAccount
+pub fn deactivate_account(turn: &mut Turn) -> Result<Done, Stop> {
+    let delete_after = text_of(turn.input, "deleteAfter").map(|text| clock::read_iso(&text));
+    let found = account::find(turn, turn.who.did().unwrap_or(""))?;
+    let Some(found) = found else { return Err(not_found().into()) };
+    let mut account = found.account.clone();
+    let mut batch = batch();
+    if account.deactivated.is_none() {
+        deactivate(turn, &found, &mut account, delete_after, &mut batch);
+    } else {
+        // For everybody else that is nothing new.
+        account.delete_after = delete_after;
+    }
+    put(&found, &account, &mut batch);
+    found.write(turn, Response::new(200, Body::Empty), batch)
+}
+
+/// com.atproto.server.activateAccount
+pub fn activate_account(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::find(turn, turn.who.did().unwrap_or(""))?;
+    // In the reference the directory is asked first, and what it says decides which error this is.
+    let Some(found) = found else { return Err(no_user().into()) };
+    let mut account = found.account.clone();
+    let mut batch = batch();
+    activate(turn, &found, &mut account, &mut batch)?;
+    if found.account.status().is_none() {
+        return Ok(Done::read(Response::new(200, Body::Empty)));
+    }
+    put(&found, &account, &mut batch);
+    Ok(Done::write(Response::new(200, Body::Empty), batch))
+}
+
+pub fn not_found() -> Fault {
+    Fault::invalid("Account not found")
+}
+
+pub fn no_user() -> Fault {
+    Fault::named("AccountNotFound", "user not found")
+}
+
+/// Puts the account's row into the batch, which was made from the one that `found` has.
+pub fn put(found: &Found, account: &Account, batch: &mut Batch) {
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::ACCOUNT.to_vec(), Some(account.write())));
+}
+
+/// The event that says what state the account is in. `None`: it is active.
+pub fn event(turn: &Turn, number: u32, did: &str, status: Option<&str>) -> Event {
+    frames::account(number, did, status, &clock::iso(turn.now), turn.now)
+}
+
+/// Also for an operator who wants others to hear it again.
+pub fn deactivate(turn: &Turn, found: &Found, account: &mut Account, delete_after: Option<u64>, batch: &mut Batch) {
+    account.deactivated = Some(turn.now);
+    account.delete_after = delete_after;
+    batch.events.push(event(turn, found.number, &found.did, account.status()));
+}
+
+/// Takes the account into use if its DID document says that it lives here. The events tell others all that they need of an account
+/// which they may know from its old home. An operator can have them sent again.
+pub fn activate(turn: &Turn, found: &Found, account: &mut Account, batch: &mut Batch) -> Result<(), Stop> {
+    check_document(turn, found)?;
+    if account.takedown.is_some() {
+        return Err(no_user().into());
+    }
+    // An import that writes in parts says so before the first of them. If one began since we looked, this batch isn't written.
+    batch.expect.push((found.number, rows::COMING.to_vec(), found.version()));
+    if let Some(row) = found.view.meta(rows::COMING)? {
+        let head = found.view.head().map(|head: Head| head.commit);
+        if Coming::read(&row).is_some_and(|coming: Coming| head.is_some_and(|head| coming.is_under_way(account.epoch, &head))) {
+            let message = "The repository isn't whole: an import of it has begun and hasn't come to its end. Send the file with com.atproto.repo.importRepo again, \
+                and activate the account when that has answered";
+            return Err(Fault::invalid(message).into());
+        }
+        // A new password has ended that one, or a takedown. What it left is a whole repository, though not the one of its file, and whoever has the account may want that
+        // rather than none.
+        batch.meta.push((found.number, rows::COMING.to_vec(), None));
+    }
+    account.deactivated = None;
+    account.delete_after = None;
+    // The one that we have may still name the old home.
+    did::forget(turn.server, &found.did);
+
+    let (Some(did), Some(head)) = (Did::parse(&found.did), found.view.head()) else {
+        return Err(Fault::internal(&format!("account {} has no repository", found.number)).into());
+    };
+    let Some(commit_block) = found.view.block(&head.commit)? else {
+        return Err(Fault::internal(&format!("account {} lacks its commit", found.number)).into());
+    };
+    let commit = Commit {
+        account: found.number,
+        cid: head.commit,
+        prev: None,
+        rev: head.rev,
+        data: head.data,
+        commit_block,
+        changes: Vec::new(),
+        new_nodes: Vec::new(),
+    };
+    let time = clock::datetime(turn.now);
+    batch.events.push(event(turn, found.number, &found.did, None));
+    batch.events.push(frames::identity(found.number, &found.did, Some(&account.handle), time.as_str(), turn.now));
+    batch.events.push(repo::sync_event(&did, &commit, &time, turn.now));
+    Ok(())
+}
+
+/// What a DID says about where its account is.
+struct Claims {
+    /// Whether this server may sign its next PLC operation. Nobody asks that of other DIDs.
+    is_ours: bool,
+    home: Option<String>,
+    /// As a `did:key`.
+    key: Option<String>,
+}
+
+/// Whether its DID document says that it lives here. What a request to the directory lacks passes on.
+pub fn is_at_home(turn: &Turn, found: &Found) -> Result<bool, Stop> {
+    match check_document(turn, found) {
+        Ok(()) => Ok(true),
+        Err(Stop::Fault(_)) => Ok(false),
+        Err(stop) => Err(stop),
+    }
+}
+
+fn check_document(turn: &Turn, found: &Found) -> Result<(), Stop> {
+    let claims = if found.did.starts_with("did:plc:") { of_directory(turn, &found.did)? } else { of_document(turn, &found.did)? };
+    if !claims.is_ours {
+        return Err(Fault::invalid("Server rotation key not included in PLC DID data").into());
+    }
+    if claims.home.as_deref() != Some(turn.server.config.url.as_str()) {
+        let message = "DID document atproto_pds service endpoint does not match PDS public url";
+        return Err(Fault::invalid(message).into());
+    }
+    if claims.key != Some(found.signing_key()?.public().to_did_key()) {
+        let message = "DID document verification method does not match expected signing key";
+        return Err(Fault::invalid(message).into());
+    }
+    Ok(())
+}
+
+fn unresolved() -> Fault {
+    Fault::invalid("Could not resolve DID")
+}
+
+/// What the PLC directory says of a DID, whose document doesn't say who may change it.
+fn data_of(turn: &Turn, did: &str) -> Result<Json, Stop> {
+    let question = Question::get(format!("{}/data", did::place(&turn.server.config.plc_url, did)));
+    let data = match turn.fetch(question)? {
+        Ok(answer) if answer.status >= 200 && answer.status < 300 => json::parse(&answer.body, &DATA).ok(),
+        Ok(answer) if answer.status == 404 => return Err(Fault::invalid(&format!("DID not registered: {}", did)).into()),
+        // The DID has ended. The reference answers 500 to that.
+        Ok(answer) if answer.status == 410 => return Err(unresolved().into()),
+        Ok(_) | Err(_) => None,
+    };
+    data.ok_or_else(|| Fault::internal(&format!("the PLC directory can't say where {} is", did)).into())
+}
+
+fn text_in(object: Option<&Json>, key: &str) -> Option<String> {
+    object.and_then(|object: &Json| text_of(object, key))
+}
+
+/// The key of a did:plc that has this name in the directory.
+pub fn published_key(turn: &Turn, did: &str, name: &str) -> Result<Option<String>, Stop> {
+    let data = data_of(turn, did)?;
+    Ok(text_in(data.get("verificationMethods"), name))
+}
+
+fn of_directory(turn: &Turn, did: &str) -> Result<Claims, Stop> {
+    let data = data_of(turn, did)?;
+    let ours = turn.server.config.rotation_key.public().to_did_key();
+    let is_ours = match data.get("rotationKeys") {
+        Some(Json::Array(keys)) => keys.iter().any(|key| matches!(key, Json::Text(key) if *key == ours)),
+        _ => false,
+    };
+    let service = data.get("services").and_then(|services: &Json| services.get("atproto_pds"));
+    Ok(Claims { is_ours, home: text_in(service, "endpoint"), key: text_in(data.get("verificationMethods"), "atproto") })
+}
+
+/// From the document of any other DID, which its owner changes.
+fn of_document(turn: &Turn, did: &str) -> Result<Claims, Stop> {
+    let document = match did::resolve(turn, did, true)? {
+        Resolved::Found(document) => document,
+        Resolved::Failed(reason) if did::may_pass(reason) => {
+            return Err(Fault::internal(&format!("could not resolve {}: {}", did, reason)).into());
+        }
+        Resolved::Missing | Resolved::Failed(_) => return Err(unresolved().into()),
+    };
+    let key = document.key(did, "atproto").map(|key| key.to_did_key());
+    Ok(Claims { is_ours: true, home: document.home(did).map(|home: &str| home.to_string()), key })
+}

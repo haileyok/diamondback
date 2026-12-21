@@ -1,0 +1,107 @@
+//! A code for short answers, made once. Making one costs about 2.5 us, as much as the rest of the work for 2 KB.
+
+use crate::block::write_tokens;
+use crate::header::{BOTH, Header};
+use crate::sink::{BUFFER, Sink};
+use crate::spelling::{Spelling, Tables};
+
+/// The lengths of a literal/length code and then of a distance code, for JSON from a PDS. tools/gzip/train.py found them.
+/// Any lengths would do that make whole codes, with a code for each symbol.
+static LENGTHS: [u8; BOTH] = [
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 7, 13, 5, 10, 11, 13, 13, 11, 11, 11, 12, 13, 6, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 8, 7, 6, 13, 13, 12,
+    12, 13, 10, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 10, 8, 13, 8, 13, 5, 6,
+    5, 5, 5, 6, 6, 6, 5, 6, 6, 5, 6, 5, 5, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 8, 13, 7, 13, 13, 11, 9, 9, 9, 12, 12, 12,
+    13, 11, 12, 11, 11, 11, 12, 13, 11, 12, 12, 11, 12, 12, 11, 12, 11, 12, 11, 12, 12, 12, 12, 13, 11, 12, 12, 12, 12,
+    12, 12, 11, 12, 12, 12, 11, 11, 12, 12, 11, 11, 12, 12, 13, 12, 12, 13, 12, 13, 12, 12, 12, 12, 11, 12, 12, 12, 13,
+    13, 13, 11, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 12, 8, 12, 11, 11, 11, 11, 12, 13, 13, 13, 13, 13, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 13, 10, 13, 13, 8, 8, 9, 9, 10, 9, 9, 12, 9, 9, 8, 10, 11, 10, 9, 10, 12, 12, 9, 12, 13, 13, 13, 13,
+    13, 13, 13, 9, 9, 9, 9, 8, 8, 6, 7, 5, 4, 4, 6, 5, 5, 3, 3, 3, 3, 4, 4, 4, 6, 7, 8, 9, 9, 9, 9, 9, 9,
+];
+
+/// How many of them are the first code's.
+const SPLIT: usize = 286;
+
+/// How a block with these codes begins: whole bytes, and then `count` bits of `word`.
+#[derive(Drop)]
+struct Head {
+    bytes: Vec<u8>,
+    word: u64,
+    count: u64,
+    ghost fits: { (count < 8) × (word < 2 ^ count) },
+}
+
+impl Head {
+    fn new(header: &Header, last: bool, buffer: &mut [u8]) -> Head
+        requires header { (header.now.lengths.now ≡ types.ready-LENGTHS) × (length buffer.old ≡ types.sink-BUFFER) }
+        ensures { specs.Begins types.ready-LENGTHS types.ready-SPLIT last result.bytes result.word result.count }
+    {
+        let mut bytes = Vec::new();
+        let mut sink = Sink::new(&mut bytes, buffer);
+        sink.put(last as u64 + 4, 3);
+        header.write(SPLIT, &mut sink);
+        let place = sink.drain();
+        Head {
+            bytes,
+            word: place.word,
+            count: place.count,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Ready {
+    tables: Box<Tables>,
+    end: u16,
+    last: Head,
+    other: Head,
+    ghost codes: { specs.WillDo (take types.ready-SPLIT types.ready-LENGTHS) (drop types.ready-SPLIT types.ready-LENGTHS) },
+    ghost ends: { specs.Says end (specs.at types.ready-LENGTHS 256) (specs.word types.ready-LENGTHS 256) },
+    ghost firsts: { specs.SpellsFirsts (take types.ready-SPLIT types.ready-LENGTHS) tables.firsts tables.counts },
+    ghost seconds: {
+        specs.SpellsSeconds
+          (take types.ready-SPLIT types.ready-LENGTHS) (drop types.ready-SPLIT types.ready-LENGTHS) tables.times tables.less tables.totals
+    },
+    ghost last_begins: { specs.Begins types.ready-LENGTHS types.ready-SPLIT true last.bytes last.word last.count },
+    ghost other_begins: { specs.Begins types.ready-LENGTHS types.ready-SPLIT false other.bytes other.word other.count },
+}
+
+impl Ready {
+    /// It is `None` if the lengths aren't those of codes, and then every block gets codes of its own.
+    pub(crate) fn new() -> Option<Ready> {
+        let mut buffer = vec![0; BUFFER];
+        let mut tables = Box::new(Tables::new());
+        let (near, far) = LENGTHS.split_at(SPLIT);
+        let end = Spelling::new(near, far, &mut tables)?.end;
+        let header = Header::new(&LENGTHS)?;
+        Some(Ready {
+            tables,
+            end,
+            last: Head::new(&header, true, &mut buffer),
+            other: Head::new(&header, false, &mut buffer),
+        })
+    }
+
+    /// Writes the tokens as one block. The stream has to be at the start of a byte, and then all tokens have codes.
+    pub(crate) fn write(&self, tokens: &[u32], last: bool, sink: &mut Sink) -> bool
+        requires { specs.All specs.IsToken tokens.now }
+        ensures grows { specs.Grows sink.old sink.new }
+        ensures block { result ≡ true → specs.AddsBlock tokens.now last sink.old.bits sink.new.bits }
+    {
+        if sink.len() % 8 != 0 {
+            return false;
+        }
+        let head = if last { &self.last } else { &self.other };
+        sink.put_bytes(&head.bytes);
+        sink.put(head.word, head.count);
+        let (near, far) = LENGTHS.split_at(SPLIT);
+        let spelling = Spelling {
+            near,
+            far,
+            end: self.end,
+            tables: &self.tables,
+        };
+        write_tokens(tokens, &spelling, sink)
+    }
+}

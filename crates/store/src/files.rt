@@ -1,0 +1,824 @@
+//! An account's files: writing one from front to back, and reading in one. `table` has their bytes.
+
+#![dialect(Rust)]
+
+pub use crate::table::{Copy, Found, Kind, NO_KEY, RECORD, ROW, Stamp};
+
+use crate::disk::DiskFile;
+use crate::sum::{Secret, checksum};
+use crate::table::{
+    self, Broken, COPIES, Fences, HEADER, PAGE, PIECE, PIECES, Pages, Regions, SUM, Seal, first_copy, prefix_of, read_copies, write_copy,
+};
+use crate::types::{ReadError, Reads};
+use cbor::Cid;
+use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::mem;
+
+ghost { from Rattle.store.specs.Read use sealed };
+ghost { use Rattle.store.specs.Sum as sums };
+ghost { from Rattle.store.specs.Table use Fits, sheets };
+ghost { use Rattle.store.specs.Keys as keys };
+ghost { from Rattle.store.specs.Types use copy_said, digest_data, fences_data, is_holed, key_entry, regions_data, said, stamp_data, sum_at, unsealed };
+ghost { use Rattle.store.specs.Header as header };
+ghost { use Rattle.store.specs.Copies as listed };
+ghost { from Rattle.cbor.specs use cid_bytes, cid_data };
+ghost { from Rattle.core.specs.Traits.Cmp use text_cmp };
+ghost { from Rattle.std.specs.Collections.BTree use lookup };
+ghost { from Rattle.std.specs.Collections.KeyRanges use below, not_below };
+ghost { use std.List as list };
+ghost { from std.List use map };
+ghost { from std.Option use map as option_map };
+
+/// A write to the file has at least this many bytes, but for the last ones.
+const BUFFER: usize = PIECE;
+
+/// After this many guesses at where a digest is, the search halves what is left.
+const GUESSES: usize = 3;
+
+impl From<Broken> for ReadError {
+    fn from(_: Broken) -> ReadError {
+        ReadError::Failed
+    }
+}
+
+// ---- Writing
+
+/// Writes a base or a top. Blocks come first, then records, then rows. What a caller does wrong is an `InvalidInput`, and
+/// after any error there is no file to finish: remove it.
+pub struct Writer<'a, F: DiskFile> {
+    out: Out<'a, F>,
+    secret: Secret,
+    stamp: Stamp,
+    seal: Seal,
+    rows: Pages,
+    records: Pages,
+    copies: Vec<(u64, Copy)>,
+    /// By the checksum of its CID, which nobody outside can aim at: a record's number in `copies`.
+    seen: HashMap<u64, u32>,
+    /// Something went wrong.
+    failed: bool,
+}
+
+/// The end of the file, as far as it is written, and what isn't yet.
+struct Out<'a, F: DiskFile> {
+    file: &'a F,
+    written: u64,
+    buffer: Vec<u8>,
+    seal: Seal,
+    /// The CAR isn't at its end yet. What has no sum so far stays in the buffer.
+    is_car: bool,
+    /// The place up to which the CAR's pieces have their sums, and these.
+    summed: u64,
+    sums: Vec<u64>,
+}
+
+impl<F: DiskFile> Out<'_, F> {
+    fn end(&self) -> u64 {
+        self.written + self.buffer.len() as u64
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.buffer.extend_from_slice(bytes);
+        self.flush(BUFFER)
+    }
+
+    /// Writes what may go of the buffer, if that is this many bytes.
+    fn flush(&mut self, least: usize) -> io::Result<()> {
+        while self.is_car && self.end() - self.summed >= PIECE as u64 {
+            self.sum(PIECE);
+        }
+        let ready = (if self.is_car { self.summed } else { self.end() }).saturating_sub(self.written) as usize;
+        if ready >= least {
+            self.file.write(self.written, &self.buffer[..ready])?;
+            self.written += ready as u64;
+            self.buffer.drain(..ready);
+        }
+        Ok(())
+    }
+
+    /// Notes the sum of the CAR's next piece.
+    fn sum(&mut self, length: usize) {
+        let from = (self.summed - self.written) as usize;
+        self.sums.push(self.seal.sum(self.summed, &self.buffer[from..from + length]));
+        self.summed += length as u64;
+    }
+
+    /// The CAR ends here, unless it has already. Gives where that is.
+    fn end_car(&mut self) -> u64 {
+        if self.is_car {
+            let rest = (self.end() - self.summed) as usize;
+            if rest > 0 {
+                self.sum(rest);
+            }
+            self.is_car = false;
+        }
+        self.summed
+    }
+
+    /// Whether this CID stands at `at`. A part of it may be in the file already.
+    fn has(&self, at: u64, cid: &Cid) -> io::Result<bool> {
+        let mut there = [0; 36];
+        let in_file = self.written.saturating_sub(at).min(36) as usize;
+        if in_file > 0 && self.file.read(at, &mut there[..in_file], Reads::Wait).is_err() {
+            return Err(io::Error::other("can't read what was just written"));
+        }
+        if in_file < 36 {
+            let from = (at + in_file as u64 - self.written) as usize;
+            there[in_file..].copy_from_slice(&self.buffer[from..from + 36 - in_file]);
+        }
+        Ok(table::is_cid(&there, cid))
+    }
+}
+
+fn misused() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "keys out of order, or a writer used after an error")
+}
+
+fn length_of(bytes: &[u8]) -> io::Result<u32> {
+    if bytes.len() > u32::MAX as usize { Err(misused()) } else { Ok(bytes.len() as u32) }
+}
+
+impl<'a, F: DiskFile> Writer<'a, F> {
+    /// Begins the CAR, if there is a head.
+    pub fn new(file: &'a F, secret: u64, stamp: Stamp) -> io::Result<Self> {
+        let secret = Secret::new(secret);
+        // The header's place. It is written last.
+        let mut buffer = vec![0; HEADER];
+        if let Some(head) = &stamp.head {
+            car::write_header(&head.commit, &mut buffer);
+        }
+        let seal = Seal::new(&secret, &stamp);
+        Ok(Writer {
+            out: Out { file, written: 0, buffer, seal, is_car: true, summed: HEADER as u64, sums: Vec::new() },
+            secret,
+            stamp,
+            seal,
+            rows: Pages::new(),
+            records: Pages::new(),
+            copies: Vec::new(),
+            seen: HashMap::new(),
+            failed: false,
+        })
+    }
+
+    /// Where the next byte will stand. Behind the header and before the first row, it is the CAR that grows.
+    pub fn end(&self) -> u64 {
+        self.out.end()
+    }
+
+    /// The commit, then nodes in preorder.
+    pub fn block(&mut self, cid: &Cid, rev: u64, bytes: &[u8]) -> io::Result<()> {
+        self.tried(|writer| {
+            let length = length_of(bytes)?;
+            let (at, sum) = writer.append(cid, bytes)?;
+            writer.copies.push((prefix_of(cid), Copy { at, length, rev, sum, page: NO_KEY }));
+            Ok(())
+        })
+    }
+
+    /// Keys in order, with `RECORD` in front, after all blocks. A record that another key has already isn't written again.
+    pub fn record(&mut self, key: &[u8], cid: &Cid, rev: u64, bytes: &[u8]) -> io::Result<()> {
+        self.tried(|writer| {
+            let length = length_of(bytes)?;
+            let short = checksum(&writer.secret, &cid.to_bytes());
+            let (at, sum) = match writer.seen.get(&short) {
+                Some(&number) => {
+                    let before = writer.copies[number as usize].1;
+                    if before.length == length && writer.out.has(before.at, cid)? {
+                        (before.at, before.sum)
+                    } else {
+                        writer.append(cid, bytes)?
+                    }
+                }
+                None => {
+                    writer.seen.insert(short, writer.copies.len() as u32);
+                    writer.append(cid, bytes)?
+                }
+            };
+            let page = writer.records.record(key, &Found::At { at, length, rev, sum })?;
+            writer.copies.push((prefix_of(cid), Copy { at, length, rev, sum, page }));
+            Ok(())
+        })
+    }
+
+    /// In a top: the base's record is deleted. In order with the records. If the key is wrong, `finish` says so.
+    pub fn gone(&mut self, key: &[u8]) {
+        let _ = self.tried(|writer| writer.records.record(key, &Found::Gone).map(|_| ()));
+    }
+
+    /// In order, with `ROW` in front, after all records.
+    pub fn row(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        self.tried(|writer| {
+            let length = length_of(value)?;
+            writer.out.end_car();
+            let at = writer.out.end();
+            let sum = writer.seal.sum(at, value);
+            writer.out.put(value)?;
+            if key.first() != Some(&ROW) || writer.rows.add(key, &Found::At { at, length, rev: 0, sum }).is_none() {
+                return Err(misused());
+            }
+            Ok(())
+        })
+    }
+
+    /// A record or a row that can't be read any more, in order with the others: its key is there, and asking for its value
+    /// gives `Failed`. If it were left out, an older record in the base would come back, or the row would be gone.
+    pub fn lost(&mut self, key: &[u8], rev: u64) -> io::Result<()> {
+        self.tried(|writer| {
+            if key.first() == Some(&ROW) {
+                writer.out.end_car();
+                let at = writer.out.end();
+                let sum = writer.seal.sum(at, &[]) ^ 1;
+                return match writer.rows.add(key, &Found::At { at, length: 0, rev: 0, sum }) {
+                    Some(_) => Ok(()),
+                    None => Err(misused()),
+                };
+            }
+            if !writer.out.is_car {
+                return Err(misused());
+            }
+            // A section of the CAR with 36 zeros, which are no CID.
+            let at = writer.out.end() + 1;
+            let sum = writer.seal.sum(at, &[0; 36]) ^ 1;
+            let mut section = [0; 37];
+            section[0] = 36;
+            writer.out.put(&section)?;
+            writer.records.record(key, &Found::At { at, length: 0, rev, sum })?;
+            Ok(())
+        })
+    }
+
+    /// Writes the tables and the header, and gives the file's length. It doesn't sync.
+    pub fn finish(self) -> io::Result<u64> {
+        if self.failed {
+            return Err(misused());
+        }
+        let Writer { mut out, secret, stamp, seal, rows, records, mut copies, .. } = self;
+        let car = out.end_car();
+        let end = out.end();
+
+        // The rows' pages come first, as their keys do.
+        let pages = rows.len() + records.len();
+        if pages > table::MAX_PAGES || copies.len() > u32::MAX as usize {
+            return Err(misused());
+        }
+        let mut fences = Vec::new();
+        for pages in [&rows, &records] {
+            let mut number = 0;
+            while let Some(page) = pages.get(number) {
+                table::write_fence(page, &mut fences).ok_or_else(misused)?;
+                put_sealed(&mut out, &seal, page)?;
+                number += 1;
+            }
+        }
+        let keys_end = out.end();
+        put_sealed(&mut out, &seal, &fences)?;
+        let fences_end = out.end();
+
+        for (_, copy) in &mut copies {
+            if copy.page != NO_KEY {
+                copy.page += rows.len() as u32 * 256;
+            }
+        }
+        copies.sort_unstable_by_key(|(prefix, copy)| (*prefix, copy.at, copy.page));
+        let mut page = Vec::with_capacity(PAGE);
+        for some in copies.chunks(COPIES) {
+            page.clear();
+            for (prefix, copy) in some {
+                write_copy(*prefix, copy, &mut page);
+            }
+            put_sealed(&mut out, &seal, &page)?;
+        }
+
+        let digests_end = out.end();
+        for some in mem::take(&mut out.sums).chunks(PIECES) {
+            page.clear();
+            for sum in some {
+                page.extend_from_slice(&sum.to_le_bytes());
+            }
+            put_sealed(&mut out, &seal, &page)?;
+        }
+
+        let length = out.end();
+        let regions = Regions {
+            car,
+            rows: end,
+            keys: keys_end,
+            fences: fences_end,
+            digests: digests_end,
+            pieces: length,
+            pages: pages as u32,
+            copies: copies.len() as u64,
+        };
+        let header = table::write_header(&secret, &stamp, &regions);
+        if out.written == 0 {
+            // All of it is in the buffer, so it takes one write.
+            out.buffer[..HEADER].copy_from_slice(&header);
+            out.flush(0)?;
+        } else {
+            out.flush(1)?;
+            out.file.write(0, &header)?;
+        }
+        Ok(length)
+    }
+
+    /// Appends a block to the CAR, and gives the place of its CID, and the sum of both.
+    fn append(&mut self, cid: &Cid, bytes: &[u8]) -> io::Result<(u64, u64)> {
+        if !self.out.is_car {
+            return Err(misused());
+        }
+        car::write_block(cid, bytes, &mut self.out.buffer);
+        let length = 36 + bytes.len();
+        let at = self.out.end() - length as u64;
+        let sum = self.seal.sum(at, &self.out.buffer[self.out.buffer.len() - length..]);
+        self.out.flush(BUFFER)?;
+        Ok((at, sum))
+    }
+
+    /// Does nothing after an error, and remembers one.
+    fn tried(&mut self, act: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
+        if mem::replace(&mut self.failed, true) {
+            return Err(misused());
+        }
+        act(self)?;
+        self.failed = false;
+        Ok(())
+    }
+}
+
+impl Pages {
+    fn record(&mut self, key: &[u8], found: &Found) -> io::Result<u32> {
+        if key.first() != Some(&RECORD) {
+            return Err(misused());
+        }
+        self.add(key, found).ok_or_else(misused)
+    }
+}
+
+/// Puts bytes and their sum.
+fn put_sealed<F: DiskFile>(out: &mut Out<'_, F>, seal: &Seal, bytes: &[u8]) -> io::Result<()> {
+    let sum = seal.sum(out.end(), bytes);
+    out.put(bytes)?;
+    out.put(&sum.to_le_bytes())
+}
+
+// ---- Reading
+
+/// A finished file. What it says is what the writer was given, or an error: `Cold` if that isn't in memory, and then the
+/// same call works with `Wait`, or `Failed` if the disk failed or the file isn't as it was written. Only `starts_with` looks at
+/// bytes without checking them. Whether it is the file that was wanted, the caller sees in `stamp`.
+pub struct Table<F: DiskFile> {
+    file: F,
+    stamp: Stamp,
+    regions: Regions,
+    seal: Seal,
+    fences: Fences,
+    ghost fits: { Fits regions.car regions.digests regions.pieces },
+}
+
+/// A place between two keys, or before or after them all, to go on from.
+pub struct Cursor {
+    from: Vec<u8>,
+    reverse: bool,
+    /// The pages before this one are still to be read, in reverse. Otherwise this one and those after it.
+    page: usize,
+    /// What is left of the last one that was read. The next one is the last.
+    entries: Vec<(Vec<u8>, Found)>,
+}
+
+impl<F: DiskFile> Table<F> {
+    /// Reads and checks the header and the fences.
+    pub fn open(file: F, secret: u64, reads: Reads) -> Result<Table<F>, ReadError>
+        ensures header {
+            elim result [
+              | Ok it ↦
+                  (bytes : List ℕ)
+                  × F-DiskFile.gave file 0 bytes
+                  × ((stamp : header.Stamp) (regions : header.Regions)
+                    → header.Whole stamp regions
+                    → bytes ≡ header.header (secret % (sums.prime - 2) + 2) stamp regions
+                    → (stamp_data it.stamp ≡ stamp) × (regions_data it.regions ≡ regions))
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures fences {
+            elim result [
+              | Ok it ↦
+                  (it.file ≡ file)
+                  × keys.Opened (F-DiskFile.gave it.file) (unsealed it.seal) it.regions.rows it.regions.keys (fences_data it.fences.bytes it.fences.pages)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let length = file.length().map_err(|_| ReadError::Failed)?;
+        if length < HEADER as u64 {
+            return Err(ReadError::Failed);
+        }
+        let secret = Secret::new(secret);
+        let mut header = [0; HEADER];
+        file.read(0, &mut header, reads)?;
+        let (stamp, regions) = table::read_header(&secret, &header).ok_or(ReadError::Failed)?;
+        if regions.pieces != length {
+            return Err(ReadError::Failed);
+        }
+        let seal = Seal::new(&secret, &stamp);
+        let fences = read_sealed(&file, &seal, regions.keys, (regions.fences - regions.keys) as usize - SUM, reads)?;
+        let fences = Fences::read(&regions, fences).ok_or(ReadError::Failed)?;
+        Ok(Table { file, stamp, regions, seal, fences })
+    }
+
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+
+    /// What the file says of a key, which has `ROW` or `RECORD` in front, here and below. `None`: nothing. A `Holed` file doesn't know that, and
+    /// then it is `Failed`.
+    pub fn find(&self, key: &[u8], reads: Reads) -> Result<Option<Found>, ReadError>
+        ensures finds {
+            let it = self.now in
+            (pages : List (List keys.Entry))
+            → keys.IsFile it.regions.rows pages (fences_data it.fences.bytes it.fences.pages)
+            → elim result [
+                | Ok found ↦
+                    keys.Rests (F-DiskFile.gave it.file) (unsealed it.seal) it.regions.rows pages
+                      (option_map said found ≡ lookup (text_cmp key.now) (keys.together pages))
+                | Err _ ↦ ⊤
+              ]
+        }
+        ensures holed { result ≡ Ok None → is_holed self.now.stamp.kind ≡ false }
+    {
+        let found = match self.fences.starting_before(key, true) {
+            0 => None,
+            pages => table::find(&self.regions, &self.keys(pages - 1, reads)?, key)?,
+        };
+        if found.is_none() && matches!(self.stamp.kind, Kind::Holed) { Err(ReadError::Failed) } else { Ok(found) }
+    }
+
+    /// Forward, `next` gives the first key that isn't before `from`, and those after it. In reverse, the last key before
+    /// `from`, and those before it.
+    pub fn cursor(&self, from: &[u8], reverse: bool) -> Cursor
+        ensures {
+            let it = self.now in
+            (pages : List (List keys.Entry))
+            → keys.IsFile it.regions.rows pages (fences_data it.fences.bytes it.fences.pages)
+            → keys.left result.from result.reverse result.page (map key_entry result.entries) pages
+              ≡ cond reverse (list.reverse (below (text_cmp from.now) (keys.together pages))) (not_below (text_cmp from.now) (keys.together pages))
+        }
+    {
+        let page = if reverse {
+            self.fences.starting_before(from, false)
+        } else {
+            self.fences.starting_before(from, true).saturating_sub(1)
+        };
+        Cursor { from: from.to_vec(), reverse, page, entries: Vec::new() }
+    }
+
+    /// The next key, or `None` at the end. After an error the cursor is where it was.
+    pub fn next(&self, cursor: &mut Cursor, reads: Reads) -> Result<Option<(Vec<u8>, Found)>, ReadError>
+        ensures {
+            let it = self.now in
+            let old = cursor.old in
+            let new = cursor.new in
+            (pages : List (List keys.Entry))
+            → keys.IsFile it.regions.rows pages (fences_data it.fences.bytes it.fences.pages)
+            → let left = keys.left old.from old.reverse old.page (map key_entry old.entries) pages in
+              let still = keys.left new.from new.reverse new.page (map key_entry new.entries) pages in
+              keys.Rests (F-DiskFile.gave it.file) (unsealed it.seal) it.regions.rows pages
+                (elim result [
+                  | Ok found ↦ elim found [ | Some one ↦ left ≡ key_entry one ∷ still | None ↦ (left ≡ []) × (still ≡ []) ]
+                  | Err _ ↦ still ≡ left
+                ])
+        }
+    {
+        loop {
+            if let Some(entry) = cursor.entries.pop() {
+                return Ok(Some(entry));
+            }
+            let is_end = if cursor.reverse { cursor.page == 0 } else { cursor.page == self.fences.len() };
+            if is_end {
+                return Ok(None);
+            }
+            let page = if cursor.reverse { cursor.page - 1 } else { cursor.page };
+            cursor.entries = table::list(&self.regions, &self.keys(page, reads)?, &cursor.from, cursor.reverse)?;
+            cursor.page = if cursor.reverse { page } else { page + 1 };
+        }
+    }
+
+    /// Goes past a page that `next` couldn't read. The keys in it are lost to the cursor.
+    pub fn skip(&self, cursor: &mut Cursor)
+        ensures {
+            let it = self.now in
+            let old = cursor.old in
+            let new = cursor.new in
+            (pages : List (List keys.Entry))
+            → keys.IsFile it.regions.rows pages (fences_data it.fences.bytes it.fences.pages)
+            → old.entries ≡ []
+            → let left = keys.left old.from old.reverse old.page (map key_entry old.entries) pages in
+              let still = keys.left new.from new.reverse new.page (map key_entry new.entries) pages in
+              elim (keys.next_page old.reverse old.page pages) [
+                | None ↦ still ≡ left
+                | Some them ↦ left ≡ list.reverse (keys.listed old.from old.reverse them) ++ still
+              ]
+        }
+    {
+        if cursor.reverse {
+            cursor.page = cursor.page.saturating_sub(1);
+        } else if cursor.page < self.fences.len() {
+            cursor.page += 1;
+        }
+    }
+
+    /// The entries whose digest starts with these 8 bytes (big-endian): at most `room` of them, but at least one if there
+    /// are any. `from` is 0, or what the last call gave to go on with, which is `None` when these were the last.
+    pub fn digests(
+        &self,
+        prefix: u64,
+        from: usize,
+        room: usize,
+        reads: Reads,
+    ) -> Result<(Vec<Copy>, Option<usize>), ReadError>
+        ensures {
+            let it = self.now in
+            let its = it.regions in
+            (them : List listed.Copy)
+            → listed.AreAll its.car its.pages its.copies them
+            → elim result [
+                | Ok found ↦
+                    listed.RestsOn (F-DiskFile.gave it.file) (unsealed it.seal) its.fences them
+                      (listed.GivesSome prefix (listed.starting prefix from them) (map (λ copy. digest_data (prefix, copy)) found.0) found.1 them)
+                | Err _ ↦ ⊤
+              ]
+        }
+    {
+        let mut found = Vec::new();
+        let (mut page, mut copies, mut next) = if from == 0 {
+            match self.first(prefix, reads)? {
+                Some(first) => first,
+                None => return Ok((found, None)),
+            }
+        } else if from as u64 >= self.regions.copies {
+            return Ok((found, None));
+        } else {
+            (from / COPIES, self.copies(from / COPIES, reads)?, from % COPIES)
+        };
+        loop {
+            while next < copies.len() {
+                let (its, copy) = copies[next];
+                if its != prefix {
+                    return Ok((found, None));
+                }
+                if !found.is_empty() && found.len() >= room {
+                    return Ok((found, Some(page * COPIES + next)));
+                }
+                found.push(copy);
+                next += 1;
+            }
+            page += 1;
+            if page as u64 == self.regions.copy_pages() {
+                return Ok((found, None));
+            }
+            copies = self.copies(page, reads)?;
+            next = 0;
+        }
+    }
+
+    /// The first entry whose prefix isn't below this one, if there is one: its page's number, that page, and its number
+    /// there.
+    fn first(&self, prefix: u64, reads: Reads) -> Result<Option<(usize, Vec<(u64, Copy)>, usize)>, ReadError>
+        ensures {
+            let it = self.now in
+            let its = it.regions in
+            (them : List listed.Copy)
+            → listed.AreAll its.car its.pages its.copies them
+            → elim result [
+                | Ok found ↦
+                    listed.RestsOn (F-DiskFile.gave it.file) (unsealed it.seal) its.fences them
+                      (elim found [
+                        | None ↦ listed.below_prefix prefix them ≡ length them
+                        | Some that ↦ listed.Starts them (listed.below_prefix prefix them) that.0 (map digest_data that.1) that.2
+                      ])
+                | Err _ ↦ ⊤
+              ]
+        }
+    {
+        // It is in a page from `low` on and before `high`, or it is the first one of page `high`, which is then in `after`.
+        let mut low = 0;
+        let mut high = self.regions.copy_pages() as usize;
+        let mut after = None;
+        // The prefixes in the pages between the two lie between these.
+        let mut least = 0;
+        let mut most = u64::MAX;
+        let mut guesses = 0;
+        while low < high {
+            let page = if guesses < GUESSES {
+                // Digests are spread evenly, unless somebody chose them.
+                let first = low * COPIES;
+                let count = (self.regions.copies as usize).min(high * COPIES) - first;
+                let part = (prefix - least) as u128 * count as u128 / ((most - least) as u128 + 1);
+                (first + part as usize) / COPIES
+            } else {
+                low + (high - low) / 2
+            };
+            guesses += 1;
+            let copies = self.copies(page, reads)?;
+            let (Some(&(first, _)), Some(&(last, _))) = (copies.first(), copies.last()) else {
+                return Err(ReadError::Failed);
+            };
+            if last < prefix {
+                low = page + 1;
+                least = last;
+            } else if first < prefix {
+                let number = first_copy(&copies, prefix);
+                return Ok(Some((page, copies, number)));
+            } else {
+                high = page;
+                most = first;
+                after = Some(copies);
+            }
+        }
+        Ok(after.map(|copies| (high, copies, 0)))
+    }
+
+    /// The key that an entry by digest is for, or `None` for a node or the commit.
+    pub fn key_of(&self, copy: &Copy, reads: Reads) -> Result<Option<Vec<u8>>, ReadError>
+        ensures {
+            let it = self.now in
+            elim result [
+              | Ok found ↦ elim found [
+                  | None ↦ copy.now.page ≡ 0xffff_ffff
+                  | Some key ↦
+                      (pages : List (List keys.Entry))
+                      → keys.IsFile it.regions.rows pages (fences_data it.fences.bytes it.fences.pages)
+                      → keys.Rests (F-DiskFile.gave it.file) (unsealed it.seal) it.regions.rows pages
+                          ((keys.named copy.now.page pages ≡ Some key) × (lookup (text_cmp key) (keys.together pages) ≡ Some (copy_said copy.now)))
+                ]
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if copy.page == NO_KEY {
+            return Ok(None);
+        }
+        let page = self.keys((copy.page / 256) as usize, reads)?;
+        let (key, found) = table::entry(&self.regions, &page, copy.page % 256)?;
+        match found {
+            Found::At { at, length, rev, sum } if at == copy.at && length == copy.length && rev == copy.rev && sum == copy.sum => Ok(Some(key)),
+            _ => Err(ReadError::Failed),
+        }
+    }
+
+    /// The CID that stands there, and the block behind it, if they have this sum. That the block's digest is this CID's isn't checked.
+    pub fn block(&self, at: u64, length: u32, sum: u64, reads: Reads) -> Result<(Cid, Vec<u8>), ReadError>
+        ensures {
+            let it = self.now in
+            elim result [
+              | Ok both ↦ keys.StoodWhole (F-DiskFile.gave it.file) (sum_at it.seal) at (36 + length) sum (cid_bytes (cid_data both.0) ++ both.1)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !self.regions.holds_block(at, length) {
+            return Err(ReadError::Failed);
+        }
+        let mut bytes = self.stretch(at, 36 + length as usize, reads)?;
+        if !self.is_whole(at, &bytes, sum) {
+            return Err(ReadError::Failed);
+        }
+        let cid = Cid::from_bytes(&bytes[..36]).ok_or(ReadError::Failed)?;
+        bytes.copy_within(36.., 0);
+        bytes.truncate(length as usize);
+        Ok((cid, bytes))
+    }
+
+    /// Whether the block that is there has this CID, by a look at the CID alone. A yes is right. A no may also come from damage, and `block` knows.
+    pub fn starts_with(&self, at: u64, cid: &Cid, reads: Reads) -> Result<bool, ReadError>
+        ensures {
+            elim result [
+              | Ok same ↦
+                  let its = cid_bytes (cid_data cid.now) in
+                  (there : List ℕ) × keys.Stood (F-DiskFile.gave self.now.file) at 36 there × elim same [ | true ↦ there ≡ its | false ↦ there ≡ its → ⊥ ]
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !self.regions.holds_block(at, 0) {
+            return Err(ReadError::Failed);
+        }
+        let mut there = [0; 36];
+        self.file.read(at, &mut there, reads)?;
+        Ok(table::is_cid(&there, cid))
+    }
+
+    /// A row's value, if it has this sum.
+    pub fn row(&self, at: u64, length: u32, sum: u64, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures {
+            let it = self.now in
+            elim result [ | Ok bytes ↦ keys.StoodWhole (F-DiskFile.gave it.file) (sum_at it.seal) at length sum bytes | Err _ ↦ ⊤ ]
+        }
+    {
+        if !self.regions.holds_row(at, length) {
+            return Err(ReadError::Failed);
+        }
+        let bytes = self.stretch(at, length as usize, reads)?;
+        if self.is_whole(at, &bytes, sum) { Ok(bytes) } else { Err(ReadError::Failed) }
+    }
+
+    /// The end of the blocks if `at` is among them, or that of the rows.
+    pub fn reach(&self, at: u64) -> u64
+        ensures { let its = self.now.regions in result ≡ cond (ltb at its.car) its.car its.rows }
+    {
+        if at < self.regions.car { self.regions.car } else { self.regions.rows }
+    }
+
+    /// Bytes as they stand in the file. Nobody has checked them.
+    pub fn stretch(&self, at: u64, length: usize, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures { elim result [ | Ok bytes ↦ keys.Stood (F-DiskFile.gave self.now.file) at length bytes | Err _ ↦ ⊤ ] }
+    {
+        let mut bytes = vec![0; length];
+        self.file.read(at, &mut bytes, reads)?;
+        Ok(bytes)
+    }
+
+    /// Whether these bytes from `at` on, a CID and its block or a row's value, are what was written.
+    pub fn is_whole(&self, at: u64, bytes: &[u8], sum: u64) -> bool
+        ensures {
+            let seal = self.now.seal in
+            result
+            ≡ eqb (sums.checksum seal.secret (sealed (record { kind = seal.kind; account = seal.account; position = seal.position; at = at }) bytes.now)) sum
+        }
+    {
+        self.seal.sum(at, bytes) == sum
+    }
+
+    /// How many bytes the CAR has.
+    pub fn car_length(&self) -> u64
+        ensures { result ≡ self.now.regions.car - 256 }
+    {
+        self.regions.car - HEADER as u64
+    }
+
+    /// Bytes of the CAR as they are in the file: its pieces of `PIECE` bytes from number `first` on, as many as there is room for, and at least one.
+    /// Nothing behind the last one. The CAR is a whole one in a base, and in a top without one. Without a head it is empty.
+    pub fn pieces(&self, first: u64, room: usize, reads: Reads) -> Result<Vec<u8>, ReadError> {
+        let Some((at, length)) = self.regions.piece_page(first) else { return Ok(Vec::new()) };
+        let sums = read_sealed(&self.file, &self.seal, at, length, reads)?;
+        // Those whose sums are in the same page.
+        let number = (first % PIECES as u64) as usize;
+        let count = (room / PIECE).max(1).min(length / SUM - number);
+        let from = HEADER as u64 + first * PIECE as u64;
+        let mut bytes = vec![0; (self.regions.car - from).min((count * PIECE) as u64) as usize];
+        self.file.read(from, &mut bytes, reads)?;
+        for (index, piece) in bytes.chunks(PIECE).enumerate() {
+            let place = from + (index * PIECE) as u64;
+            if table::piece_sum(&sums, number + index) != Some(self.seal.sum(place, piece)) {
+                return Err(ReadError::Failed);
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn keys(&self, page: usize, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures {
+            let it = self.now in
+            elim result [
+              | Ok bytes ↦ keys.IsRead (F-DiskFile.gave it.file) (unsealed it.seal) (fences_data it.fences.bytes it.fences.pages) (page, bytes)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let (at, length) = self.fences.page(page).ok_or(ReadError::Failed)?;
+        read_sealed(&self.file, &self.seal, at, length, reads)
+    }
+
+    fn copies(&self, page: usize, reads: Reads) -> Result<Vec<(u64, Copy)>, ReadError>
+        ensures {
+            let it = self.now in
+            let its = it.regions in
+            elim result [
+              | Ok found ↦
+                  (bytes : List ℕ)
+                  × (page < sheets its.copies 102)
+                  × keys.Came (F-DiskFile.gave it.file) (unsealed it.seal) (its.fences + page * 4088) bytes
+                  × listed.Says its.car its.pages bytes (map digest_data found)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let (at, length) = self.regions.copy_page(page as u64).ok_or(ReadError::Failed)?;
+        Ok(read_copies(&self.regions, &read_sealed(&self.file, &self.seal, at, length, reads)?)?)
+    }
+}
+
+/// `length` bytes that have their sum behind them.
+fn read_sealed<F: DiskFile>(file: &F, seal: &Seal, at: u64, length: usize, reads: Reads) -> Result<Vec<u8>, ReadError>
+    ensures { elim result [ | Ok it ↦ keys.Came (F-DiskFile.gave file.now) (unsealed seal.now) at it | Err _ ↦ ⊤ ] }
+{
+    let mut bytes = vec![0; length + SUM];
+    file.read(at, &mut bytes, reads)?;
+    if seal.open(at, &bytes).is_none() {
+        return Err(ReadError::Failed);
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}

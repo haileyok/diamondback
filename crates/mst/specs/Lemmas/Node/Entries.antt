@@ -1,0 +1,259 @@
+-- `read_start`, `read_entry` and `read_end`: the parts of a block that `decode` and `locate` go through.
+--
+-- Each is written as the code has it, and is a `Piece`, so that its proof is about the bytes alone.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cbor.specs.Data use Cid, IsCid, head
+from Rattle.encoding.specs use AreBytes
+from Rattle.mst.specs.Keys use Key, shared
+from Rattle.mst.specs.Lemmas.Node.Blocks use child_piece, entry_around, entry_front, entry_is, key_piece, least_entry, prefix_piece
+from Rattle.mst.specs.Lemmas.Node.Follows use Follows, follows, follows_is, is_short, key_follows, key_is_whole, rest_is_written
+from Rattle.mst.specs.Lemmas.Node.Readers use
+    Ends, Finds, Piece, Reader, Takes, exactly, finds_all, here, how_many, if_so, piece_as, piece_if, read_all, read_as, skip, so_many,
+    then_piece, then_read, these
+from Rattle.mst.specs.Lemmas.Node.Reading use
+    IsChild, IsShort, IsWhole, ends_child, ends_head, ends_link, finds_child, finds_head, finds_link, read_child, read_head, read_link
+from Rattle.mst.specs.Node use IsEntry, IsLink, Reads, ReadsAll, block_end, block_start, cid_link, entry_bytes, link_bytes, value_bytes
+from Rattle.mst.specs.Tree use Tree
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop_left, length, length-append, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, tail-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub head_of : (kind : ℕ) → kind < 8 → Piece ℕ
+head_of kind small = record {
+  Is = IsShort; write = head kind; read = read_head kind; finds = finds_head kind small; ends = ends_head kind small
+}
+
+abbrev pub a_link : Piece Cid
+a_link = record { Is = IsWhole; write = cid_link; read = read_link; finds = finds_link; ends = ends_link }
+
+abbrev pub a_child : Piece Tree
+a_child = record { Is = IsChild; write = link_bytes; read = read_child; finds = finds_child; ends = ends_child }
+
+-- ---- `read_start`
+
+-- There is room for that many entries.
+abbrev pub IsCount : (count : ℕ) (rest : List ℕ) → Type 0
+IsCount count rest = count < 2 ^ 64 × count * least_entry ≤ length rest
+
+-- Whether that is so. It takes nothing.
+abbrev pub room_for : (count : ℕ) → Reader (Unit {0})
+room_for count input = cond (ltb (length input / least_entry) count) none (some (tt, input))
+
+abbrev IsRoom : (count : ℕ) → Unit {0} → List ℕ → Type 0
+IsRoom count _ rest = count * least_entry ≤ length rest
+
+room_finds : (count : ℕ) → Finds (IsRoom count) (λ _. []) (room_for count)
+room_finds count input are = by (ltb (length input / least_entry) count) refl
+  where
+    by : (test : Bool)
+        → ltb (length input / least_entry) count ≡ test
+        → Takes (IsRoom count) (λ _. []) input (cond test none (some (tt, input)))
+    by true e = λ _ rest is same. absurd (omega ((ltb-eq-true_iff _ _).0 e, is, ap length same))
+    by false e = (omega ((ltb-eq-false_iff _ _).0 e), refl)
+
+a_room : (count : ℕ) → Piece (Unit {0})
+a_room count = record {
+  Is = IsRoom count; write = λ _. []; read = room_for count; finds = room_finds count; ends = λ x y rest more _ _ same. (refl, same)
+}
+
+abbrev pub read_start : Reader ℕ
+read_start = read_as (λ it. it.1.0) (then_read (skip [ 0xa2, 0x61, 101 ]) λ _. then_read (read_head 4) room_for)
+
+start : Piece ℕ
+unfolding a_room
+start =
+    piece_as (then_piece (these [ 0xa2, 0x61, 101 ]) λ _. then_piece (head_of 4 omega) a_room) IsCount block_start (λ it. it.1.0)
+      (λ it rest is. ((is.1.0, is.1.1), ap (λ it. 0xa2 ∷ 0x61 ∷ 101 ∷ it) (append-nil (head 4 it.1.0))))
+      (λ count rest is.
+        ((tt, (count, tt)), (tt, (is.0, is.1)), ap (λ it. 0xa2 ∷ 0x61 ∷ 101 ∷ it) (sym (append-nil (head 4 count))), refl))
+
+pub ends_start : Ends IsCount block_start
+unfolding start a_room
+ends_start = start.ends
+
+-- ---- `read_entry`
+
+-- What the code has of an entry. `left` is how many bytes there are from the child's link on.
+pub record Entry : Type 0 where
+  pub prefix : ℕ
+  pub rest : List ℕ
+  pub value : Cid
+  pub child : Tree
+  pub left : ℕ
+
+-- And what that says: its key, its value and the tree after it.
+abbrev pub data_of : (before : Key) → Entry → Key × Cid × Tree
+data_of before it = (take it.prefix before ++ it.rest, it.value, it.child)
+
+abbrev IsOne : (before : Key) → Entry → (after : List ℕ) → Type 0
+IsOne before it after =
+    Follows before it.prefix it.rest
+    × IsCid it.value
+    × IsLink it.child
+    × (it.left ≡ length (link_bytes it.child ++ (value_bytes it.value ++ after)))
+
+abbrev written : (before : Key) → Entry → List ℕ
+written before it = entry_bytes before (data_of before it)
+
+-- What is read: three bytes, a size, that many bytes, two bytes, the prefix, two bytes, how many are left, a child, two bytes, and a link
+abbrev pub Fields : Type 0
+Fields = Unit {0} × (ℕ × (List ℕ × (Unit {0} × (ℕ × (Unit {0} × (ℕ × (Tree × (Unit {0} × Cid))))))))
+
+abbrev pub entry_of : Fields → Entry
+entry_of it = record {
+  prefix = it.1.1.1.1.0; rest = it.1.1.0; value = it.1.1.1.1.1.1.1.1.1; child = it.1.1.1.1.1.1.1.0; left = it.1.1.1.1.1.1.0
+}
+
+abbrev pub read_entry : (before : Key) → Reader Entry
+read_entry before = read_as entry_of (
+    then_read (skip [ 0xa4, 0x61, 107 ]) λ _.
+    then_read (read_head 2) λ size.
+    then_read (exactly size) λ rest.
+    then_read (skip [ 0x61, 112 ]) λ _.
+    then_read (read_head 0) λ prefix.
+    if_so (follows before prefix rest) (
+      then_read (skip [ 0x61, 116 ]) λ _.
+      then_read here λ _.
+      then_read read_child λ _.
+      then_read (skip [ 0x61, 118 ]) λ _.
+      read_link))
+
+abbrev fields : (before : Key) → Piece Fields
+fields before =
+    then_piece (these [ 0xa4, 0x61, 107 ]) λ _.
+    then_piece (head_of 2 omega) λ size.
+    then_piece (so_many size) λ rest.
+    then_piece (these [ 0x61, 112 ]) λ _.
+    then_piece (head_of 0 omega) λ prefix.
+    piece_if (follows before prefix rest) (
+      then_piece (these [ 0x61, 116 ]) λ _.
+      then_piece how_many λ _.
+      then_piece a_child λ _.
+      then_piece (these [ 0x61, 118 ]) λ _.
+      a_link)
+
+-- The bytes of an entry, one field after the other
+abbrev flat : (size prefix : ℕ) (rest child value : List ℕ) → List ℕ
+flat size prefix rest child value =
+    0xa4 ∷ 0x61 ∷ 107 ∷ (head 2 size ++ (rest ++ (0x61 ∷ 112 ∷ (head 0 prefix ++ (0x61 ∷ 116 ∷ (child ++ (0x61 ∷ 118 ∷ value)))))))
+
+written_flat : (before : Key) (it : Entry)
+    → Follows before it.prefix it.rest
+    → written before it ≡ flat (length it.rest) it.prefix it.rest (link_bytes it.child) (cid_link it.value)
+written_flat before it is =
+    entry_is before (take it.prefix before ++ it.rest) it.value it.child
+    ∙ (λ i. head 5 4
+        ++ (key_piece (rest_is_written before it.prefix it.rest is i)
+          ++ (prefix_piece (is.1 i) ++ (child_piece it.child ++ value_bytes it.value))))
+    ∙ ap (λ it. 0xa4 ∷ 0x61 ∷ 107 ∷ it)
+        (append_assoc (head 2 (length it.rest)) it.rest
+          (prefix_piece it.prefix ++ (child_piece it.child ++ value_bytes it.value)))
+
+one_entry : (before : Key) → Piece Entry
+one_entry before =
+    piece_as (fields before) (IsOne before) (written before) entry_of
+      (λ it rest is.
+        let entry : Entry = entry_of it in
+        let follow : Follows before entry.prefix entry.rest = (follows_is before entry.prefix entry.rest).0 is.1.1.1.1.1.0 in
+        ((follow, is.1.1.1.1.1.1.1.1.1.1, is.1.1.1.1.1.1.1.1.0,
+          is.1.1.1.1.1.1.1.0 ∙ ap length (append_assoc (link_bytes entry.child) (0x61 ∷ 118 ∷ cid_link entry.value) rest)),
+          (λ i. flat (sym is.1.1.0 i) entry.prefix entry.rest (link_bytes entry.child) (cid_link entry.value))
+          ∙ sym (written_flat before entry follow)))
+      (λ entry rest is.
+        let short = is_short before entry.prefix entry.rest is.0 in
+        ((tt, (length entry.rest, (entry.rest, (tt, (entry.prefix, (tt, (entry.left, (entry.child, (tt, entry.value))))))))),
+          (tt, (omega short, (refl, (tt, (omega short, ((follows_is before entry.prefix entry.rest).1 is.0, (tt,
+            (is.3 ∙ ap length (sym (append_assoc (link_bytes entry.child) (0x61 ∷ 118 ∷ cid_link entry.value) rest)),
+              (is.2, (tt, is.1)))))))))),
+          written_flat before entry is.0, refl))
+
+one_of : (before : Key) (input : List ℕ) → AreBytes input → Takes (IsOne before) (written before) input (read_entry before input)
+unfolding one_entry
+one_of before input are = (one_entry before).finds input are
+
+-- The entry that is written for a key
+abbrev entry_for : (before : Key) → Key × Cid × Tree → (after : List ℕ) → Entry
+entry_for before it after = record {
+  prefix = shared before it.0; rest = drop (shared before it.0) it.0; value = it.1; child = it.2;
+  left = length (link_bytes it.2 ++ (value_bytes it.1 ++ after))
+}
+
+-- THE CLAUSE of `read_entry`
+pub read_entry_is : (before : Key) (input : List ℕ)
+    → AreBytes input
+    → Reads (IsEntry before) (entry_bytes before) input (map (λ it. (data_of before it.0, it.1)) (read_entry before input))
+read_entry_is before input are = by (read_entry before input) (one_of before input are)
+  where
+    by : (found : Option (Entry × List ℕ))
+        → Takes (IsOne before) (written before) input found
+        → Reads (IsEntry before) (entry_bytes before) input (map (λ it. (data_of before it.0, it.1)) found)
+    by (some it) takes = ((takes.0.0.2, takes.0.1, takes.0.2), takes.1)
+    by none refused = λ it rest is same.
+        refused (entry_for before it rest) rest (key_follows before it.0 is.0, is.1, is.2, refl)
+          (same ∙ λ i. entry_bytes before (sym (key_is_whole before it.0) i, it.1, it.2) ++ rest)
+
+-- THE CLAUSE `left` of `read_entry`, but for what `read_child` says of the child
+pub read_entry_left : (before : Key) (input : List ℕ)
+    → AreBytes input
+    → (entry : Entry) (after : List ℕ) → read_entry before input ≡ some (entry, after)
+    → entry.prefix ≤ length before
+      × (drop (length input - entry.left) input ≡ link_bytes entry.child ++ value_bytes entry.value ++ after)
+read_entry_left before input are entry after is =
+    (takes.0.0.0,
+      (λ i. drop (size i) (split i)) ∙ drop_left front rest
+      ∙ sym (append_assoc (link_bytes entry.child) (value_bytes entry.value) after))
+  where
+    takes : IsOne before entry after × (input ≡ written before entry ++ after)
+    takes = subst (Takes (IsOne before) (written before) input) is (one_of before input are)
+
+    front : List ℕ
+    front = entry_front before (take entry.prefix before ++ entry.rest)
+
+    rest : List ℕ
+    rest = link_bytes entry.child ++ (value_bytes entry.value ++ after)
+
+    split : input ≡ front ++ rest
+    split =
+        takes.1
+        ∙ ap (λ it. it ++ after) (entry_around before (take entry.prefix before ++ entry.rest) entry.value entry.child)
+        ∙ append_assoc front (link_bytes entry.child ++ value_bytes entry.value) after
+        ∙ ap (λ it. front ++ it) (append_assoc (link_bytes entry.child) (value_bytes entry.value) after)
+
+    size : length input - entry.left ≡ length front
+    size = omega (takes.0.3, ap length split, length-append front rest)
+
+-- Where an entry ends shows, whatever follows it.
+pub ends_entry : (before : Key) → Ends (λ it _. IsEntry before it) (entry_bytes before)
+unfolding one_entry
+ends_entry before x y rest more is is' same =
+    let once = (one_entry before).ends (entry_for before x rest) (entry_for before y more) rest more
+      (key_follows before x.0 is.0, is.1, is.2, refl) (key_follows before y.0 is'.0, is'.1, is'.2, refl)
+      ((λ i. entry_bytes before (key_is_whole before x.0 i, x.1, x.2) ++ rest) ∙ same
+        ∙ λ i. entry_bytes before (sym (key_is_whole before y.0) i, y.1, y.2) ++ more) in
+    ((λ i. (sym (key_is_whole before x.0) i, x.1, x.2)) ∙ ap (data_of before) once.0 ∙ (λ i. (key_is_whole before y.0 i, y.1, y.2)), once.1)
+
+-- ---- `read_end`
+
+abbrev pub read_last : Reader Tree
+read_last = read_as (λ it. it.1) (then_read (skip [ 0x61, 108 ]) λ _. read_child)
+
+abbrev pub read_end : (input : List ℕ) → Option Tree
+read_end = read_all read_last
+
+abbrev the_last : Piece Tree
+the_last =
+    piece_as (then_piece (these [ 0x61, 108 ]) λ _. a_child) IsChild block_end (λ it. it.1) (λ it rest is. (is.1, refl))
+      (λ it rest is. ((tt, it), (tt, is), refl, refl))
+
+-- THE CLAUSE of `read_end`
+pub read_end_is : (input : List ℕ) → AreBytes input → ReadsAll IsLink block_end input (read_end input)
+read_end_is = finds_all IsLink the_last (λ it is. is) λ it is. is
+
+pub end_once : (first other : Tree) → IsLink first → IsLink other → block_end first ≡ block_end other → first ≡ other
+end_once first other is is' same =
+    (ends_child first other [] [] is is'
+      (append-nil (link_bytes first) ∙ tail-eq_of_cons-eq (tail-eq_of_cons-eq same) ∙ sym (append-nil (link_bytes other)))).0

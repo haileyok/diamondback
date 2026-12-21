@@ -1,0 +1,772 @@
+//! One owner in one state. A view has its own references to the maps, the files and the log's segments of its time, so nothing that
+//! comes later changes or removes what it reads.
+//!
+//! A key is looked for in the log's maps from the newest to the oldest, then in the top, then in the base.
+
+#![dialect(Rust)]
+
+ghost { from Rattle.store.specs.Accounts use code };
+ghost { from Rattle.store.specs.Types use HasSum, IsBlockAt, StandsInLog, entry_data, in_log, log_says, maps_then };
+ghost { use native.List as list };
+
+use crate::apply::{in_records, in_rows};
+use crate::batch::{self, CID, KEY_HEAD};
+use crate::disk::{Disk, DiskFile};
+use crate::engine::Shared;
+use crate::export::Export;
+use crate::fields::prefix_of;
+use crate::files::{self, Cursor, Found, Kind, Table};
+use crate::kept::Kept;
+use crate::log::Segments;
+use crate::many::Near;
+use crate::node;
+use crate::rows::Origin;
+use crate::tail::Entry;
+use crate::tails::TailAt;
+use crate::types::{Head, Listed, ReadError, Reads, Record, Version};
+use cbor::Cid;
+use mst::{BlockError, Blocks};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use syntax::Tid;
+
+/// How many blocks with the same first 8 bytes of a digest a cached view looks at. Only somebody who looked for them has more, and a
+/// thread that may wait goes through them all.
+const PATIENCE: usize = 64;
+
+/// How many deleted keys a cached view passes over in one list. There are as many as somebody has deleted since the account's files were written.
+const GONE: usize = 1000;
+
+/// How many entries of a map are taken under its lock at once.
+const CHUNK: usize = 64;
+
+/// More levels than a tree has whose keys somebody searched for years.
+const DEPTH: usize = 256;
+
+pub struct View<D: Disk> {
+    pub(crate) shared: Arc<Shared<D>>,
+    pub(crate) owner: u32,
+    pub(crate) version: u64,
+    pub(crate) reads: Reads,
+    pub(crate) head: Option<Head>,
+    pub(crate) top: Option<Arc<Kept<D::File>>>,
+    pub(crate) base: Option<Arc<Kept<D::File>>>,
+    /// What the log has that isn't in the files.
+    pub(crate) tail: TailAt,
+    pub(crate) segments: Segments<D::File>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Log,
+    Top,
+    Base,
+}
+
+/// Where a value or a block stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub source: Source,
+    pub at: u64,
+    pub length: u32,
+    /// 0 for a row.
+    pub rev: u64,
+    /// Which bytes stand there: their sum, from memory or from a page that was checked itself.
+    pub sum: u64,
+}
+
+/// A walk over all keys in their order.
+pub struct Merged<D: Disk> {
+    reverse: bool,
+    /// Newest first.
+    maps: Vec<InMap>,
+    /// The top, then the base.
+    files: Vec<InFile<D>>,
+}
+
+struct InMap {
+    /// Its place among the view's.
+    which: usize,
+    from: Vec<u8>,
+    entries: VecDeque<(Vec<u8>, Entry)>,
+    is_done: bool,
+}
+
+struct InFile<D: Disk> {
+    kept: Arc<Kept<D::File>>,
+    source: Source,
+    from: Vec<u8>,
+    cursor: Option<Cursor>,
+    entry: Option<(Vec<u8>, Found)>,
+    is_done: bool,
+}
+
+/// The answer of the public functions.
+impl<D: Disk> View<D> {
+    pub fn version(&self) -> Version {
+        Version(self.version)
+    }
+
+    pub fn head(&self) -> Option<Head> {
+        self.head
+    }
+
+    pub fn record(&self, key: &[u8]) -> Result<Option<Record>, ReadError>
+        // What the log says of the record counts, and what is in the files doesn't then.
+        ensures {
+            (says : _)
+            → log_says self.now.tail (code (1 ∷ key.now)) ≡ Some says
+            → elim says [
+                | None ↦ result ≡ Ok None
+                | Some placed ↦
+                    elim result [
+                      | Ok it ↦ (one : _) × (it ≡ Some one) × (one.rev.field-0 ≡ placed.rev) × IsBlockAt self.now.shared.log.secret placed (one.cid, one.bytes)
+                      | Err _ ↦ ⊤
+                    ]
+              ]
+        }
+    {
+        match self.find(&in_records(key), self.reads)? {
+            Some(placed) => {
+                let (cid, bytes) = self.fetch_by(&placed, self.reads)?;
+                Ok(Some(Record { cid, rev: Tid::from_u64(placed.rev), bytes }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// `after` is a whole key, and not in the answer. With `reverse` they come from there down, or from the prefix's end. The answer ends with the
+    /// record with which there are `limit` of them, or with which they have `bytes` bytes together. So one of any size is there if there is any.
+    pub fn list(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+        reverse: bool,
+    ) -> Result<Listed, ReadError> {
+        let (keys, places, is_full) = self.scan(&in_records(prefix), after.map(in_records), limit, bytes, reverse)?;
+        let mut records = Vec::with_capacity(keys.len());
+        for ((key, placed), block) in keys.into_iter().zip(&places).zip(self.fetch_all(&places, self.reads)?) {
+            let (cid, bytes) = block?;
+            records.push((key, Record { cid, rev: Tid::from_u64(placed.rev), bytes }));
+        }
+        Ok(Listed { records, is_full })
+    }
+
+    pub fn meta(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ReadError>
+        // A row that is gone. For one that is there, see `find_in_log` and `fetch_row_by`: this promises nothing of what `rows` keeps.
+        ensures { log_says self.now.tail (code (0 ∷ key.now)) ≡ Some None → result ≡ Ok None }
+    {
+        let row = (self.owner, in_rows(key));
+        let found = self.find_in_log(&row.1);
+        let from = match (&found, &self.top) {
+            (Some(None), _) | (None, None) => return Ok(None),
+            (Some(Some(placed)), _) => Origin::Log(placed.at),
+            (None, Some(top)) => Origin::Top(top.position),
+        };
+        if let Some(value) = self.shared.rows.get(&row, from) {
+            return Ok(value);
+        }
+        let placed = if let Some(found) = found { found } else { self.find_in_files(&row.1, self.reads)? };
+        let value = match placed {
+            Some(placed) => Some(self.fetch_row_by(&placed, self.reads)?),
+            None => None,
+        };
+        self.shared.rows.put(row, from, value.clone());
+        Ok(value)
+    }
+
+    pub fn scan_meta(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ReadError> {
+        let (keys, places, _) = self.scan(&in_rows(prefix), after.map(in_rows), limit, usize::MAX, false)?;
+        let values = self.fetch_rows(&places, self.reads)?;
+        keys.into_iter().zip(values).map(|(key, value)| Ok((key, value?))).collect()
+    }
+
+    /// A block of the repo as it is in this state, and never one that a commit has removed.
+    pub fn block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, ReadError> {
+        match self.find_alive(cid)? {
+            Some(placed) => Ok(Some(self.fetch_by(&placed, self.reads)?.1)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `block` would find one. It reads no record for that, however large, but for a node those on the way to it. So a record that can't be
+    /// read any more may be said to be there.
+    pub fn has_block(&self, cid: &Cid) -> Result<bool, ReadError> {
+        Ok(self.find_alive(cid)?.is_some())
+    }
+
+    fn find_alive(&self, cid: &Cid) -> Result<Option<Placed>, ReadError> {
+        let mut search = Search { cid, reads: self.reads, looked: 0, is_dead_node: false };
+        for which in (0..self.tail.len()).rev() {
+            let mut last = None;
+            while let Some(copy) = self.copy_before(which, last, &mut search)? {
+                last = Some((copy.at, copy.key_at));
+                // Asked once, for all copies of a node.
+                if copy.key_at == 0 && search.is_dead_node {
+                    continue;
+                }
+                let placed = Placed { source: Source::Log, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum };
+                if !self.has_cid(&placed, cid, self.reads)? {
+                    continue;
+                }
+                let key = if copy.key_at == 0 { None } else { Some(self.key_in_log(&copy)?) };
+                if self.is_alive(&placed, key, &mut search)? {
+                    return Ok(Some(placed));
+                }
+            }
+        }
+        for (kept, source) in self.files() {
+            let table = self.table(kept, self.reads)?;
+            let mut from = Some(0);
+            while let Some(start) = from {
+                let (copies, next) = self.noted(table.digests(prefix_of(&cid.digest), start, PATIENCE, self.reads), || digests_of(kept))?;
+                search.looks_at(copies.len())?;
+                for copy in copies {
+                    let placed = Placed { source, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum };
+                    if !self.has_cid(&placed, cid, self.reads)? {
+                        continue;
+                    }
+                    let key = self.noted(table.key_of(&copy, self.reads), || keys_of(kept))?;
+                    if self.is_alive(&placed, key, &mut search)? {
+                        return Ok(Some(placed));
+                    }
+                }
+                from = next;
+            }
+        }
+        self.has_all(self.reads)?;
+        Ok(None)
+    }
+
+    /// For walks from the root. What isn't in the repo any more may still be found.
+    pub fn blocks(&self) -> ViewBlocks<'_, D> {
+        ViewBlocks { view: self }
+    }
+
+    /// The repo as a CAR file, or what came after `since`.
+    pub fn export(&self, since: Option<Tid>) -> Export<D> {
+        Export::new(self.again(), since.map(Tid::as_u64))
+    }
+
+    fn again(&self) -> View<D>
+        ensures {
+            (result.owner ≡ self.now.owner) × (result.version ≡ self.now.version) × (result.head ≡ self.now.head)
+            × ((key : ℕ) → log_says result.tail key ≡ log_says self.now.tail key)
+        }
+    {
+        View {
+            shared: self.shared.clone(),
+            owner: self.owner,
+            version: self.version,
+            reads: self.reads,
+            head: self.head,
+            top: self.top.clone(),
+            base: self.base.clone(),
+            tail: self.tail.again(),
+            segments: self.segments.clone(),
+        }
+    }
+
+    /// Keys in their order, without what they have in front, and where their values are. It ends with the one that makes them `limit`, or their values
+    /// `bytes` long, and the last answer is whether it did.
+    fn scan(
+        &self,
+        prefix: &[u8],
+        after: Option<Vec<u8>>,
+        limit: usize,
+        bytes: usize,
+        reverse: bool,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Placed>, bool), ReadError> {
+        let from = match (after, reverse) {
+            (Some(after), true) => after.min(end_of(prefix)),
+            (None, true) => end_of(prefix),
+            (Some(mut after), false) => {
+                after.push(0);
+                after.max(prefix.to_vec())
+            }
+            (None, false) => prefix.to_vec(),
+        };
+        // It has keys that nobody knows. To leave them out would be a wrong answer.
+        if let Some(top) = &self.top
+            && self.table(top, self.reads)?.stamp().kind == Kind::Holed
+        {
+            return self.noted(Err(ReadError::Failed), || keys_of(top));
+        }
+        let mut merged = self.merged(from, reverse, true);
+        let (mut keys, mut places) = (Vec::new(), Vec::new());
+        let (mut left, mut gone) = (bytes, 0);
+        while keys.len() < limit {
+            let next = self.step_by(&mut merged, self.reads)?.filter(|(key, _)| key.starts_with(prefix));
+            let Some((mut key, placed)) = next else { return Ok((keys, places, false)) };
+            if let Some(placed) = placed {
+                key.remove(0);
+                keys.push(key);
+                places.push(placed);
+                left = left.saturating_sub(placed.length as usize);
+                if left == 0 {
+                    break;
+                }
+            } else {
+                gone += 1;
+                if gone > GONE && self.reads == Reads::Cached {
+                    return Err(ReadError::Cold);
+                }
+            }
+        }
+        Ok((keys, places, true))
+    }
+}
+
+/// The first key that is behind all with this prefix, which starts with `ROW` or `RECORD`.
+fn end_of(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xff {
+            end.push(last + 1);
+            break;
+        }
+    }
+    end
+}
+
+/// A question about one block, on its way through all places where it could be.
+struct Search<'a> {
+    cid: &'a Cid,
+    reads: Reads,
+    looked: usize,
+    /// It isn't a node of the tree. That takes a walk, so it is asked once.
+    is_dead_node: bool,
+}
+
+impl Search<'_> {
+    fn looks_at(&mut self, count: usize) -> Result<(), ReadError> {
+        self.looked += count;
+        if self.looked > PATIENCE && self.reads == Reads::Cached { Err(ReadError::Cold) } else { Ok(()) }
+    }
+}
+
+fn keys_of<F: DiskFile>(kept: &Kept<F>) -> String {
+    format!("the keys of {}", kept.path())
+}
+
+fn digests_of<F: DiskFile>(kept: &Kept<F>) -> String {
+    format!("the digests of {}", kept.path())
+}
+
+/// What the public functions and the housekeeper are made of. `key` has `ROW` or `RECORD` in front, everywhere from here on.
+impl<D: Disk> View<D> {
+    fn files(&self) -> impl Iterator<Item = (&Arc<Kept<D::File>>, Source)> {
+        let top = self.top.iter().map(|kept| (kept, Source::Top));
+        top.chain(self.base.iter().map(|kept| (kept, Source::Base)))
+    }
+
+    pub(crate) fn table(&self, kept: &Arc<Kept<D::File>>, reads: Reads) -> Result<Arc<Table<D::File>>, ReadError> {
+        self.noted(self.shared.open.table(&self.shared.disk, self.shared.secret(), kept, reads), || kept.path())
+    }
+
+    pub(crate) fn kept_of(&self, source: Source) -> Result<&Arc<Kept<D::File>>, ReadError> {
+        let kept = if source == Source::Top { &self.top } else { &self.base };
+        kept.as_ref().ok_or(ReadError::Failed)
+    }
+
+    /// Hands on what a read gave. If that is damage, or the disk failed, the owner hears of it.
+    pub(crate) fn noted<T>(&self, given: Result<T, ReadError>, what: impl FnOnce() -> String) -> Result<T, ReadError>
+        ensures { result ≡ given }
+    {
+        if let Err(ReadError::Failed) = given {
+            self.shared.damaged(what());
+        }
+        given
+    }
+
+    /// An error if the account has lost something that nobody can name any more. Then no digest can be said to be unknown.
+    /// Whoever looked before had the files open, but others may have had them closed since.
+    fn has_all(&self, reads: Reads) -> Result<(), ReadError> {
+        for (kept, _) in self.files() {
+            if matches!(self.table(kept, reads)?.stamp().kind, Kind::AsIs | Kind::Holed) {
+                return Err(ReadError::Failed);
+            }
+        }
+        Ok(())
+    }
+
+    /// The top and the base.
+    pub(crate) fn pair(&self) -> Result<(Option<Arc<Table<D::File>>>, Option<Arc<Table<D::File>>>), ReadError> {
+        let open = |kept: &Option<Arc<Kept<D::File>>>| kept.as_ref().map(|kept| self.table(kept, self.reads)).transpose();
+        Ok((open(&self.top)?, open(&self.base)?))
+    }
+
+    /// Where the value of a key is, unless the key isn't there.
+    pub(crate) fn find(&self, key: &[u8], reads: Reads) -> Result<Option<Placed>, ReadError>
+        ensures { (placed : _) → log_says self.now.tail (code key.now) ≡ Some placed → result ≡ Ok placed }
+    {
+        if let Some(found) = self.find_in_log(key) { Ok(found) } else { self.find_in_files(key, reads) }
+    }
+
+    /// `None`: the log doesn't say. Inside: whether the key is there.
+    fn find_in_log(&self, key: &[u8]) -> Option<Option<Placed>>
+        ensures { result ≡ log_says self.now.tail (code key.now) }
+    {
+        self.tail.get(key).map(|entry| in_log(&entry))
+    }
+
+    fn find_in_files(&self, key: &[u8], reads: Reads) -> Result<Option<Placed>, ReadError> {
+        for (kept, source) in self.files() {
+            // Rows are never in a base.
+            if source == Source::Base && key.first() == Some(&files::ROW) {
+                continue;
+            }
+            if let Some(found) = self.noted(self.table(kept, reads)?.find(key, reads), || keys_of(kept))? {
+                return Ok(in_file(source, &found));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn fetch_by(&self, placed: &Placed, reads: Reads) -> Result<(Cid, Vec<u8>), ReadError>
+        ensures { StandsInLog placed.now → elim result [ Ok it ↦ IsBlockAt self.now.shared.log.secret placed.now it | Err _ ↦ ⊤ ] }
+    {
+        if !matches!(placed.source, Source::Log) {
+            let kept = self.kept_of(placed.source)?;
+            let block = self.table(kept, reads)?.block(placed.at, placed.length, placed.sum, reads);
+            return self.noted(block, || format!("the block at {} of {}", placed.at, kept.path()));
+        }
+        let mut bytes = self.from_log(placed, CID + placed.length as usize, reads)?;
+        let cid = Cid::from_bytes(&bytes[..CID]).ok_or(ReadError::Failed)?;
+        bytes.copy_within(CID.., 0);
+        bytes.truncate(placed.length as usize);
+        Ok((cid, bytes))
+    }
+
+    pub(crate) fn fetch_row_by(&self, placed: &Placed, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures {
+            StandsInLog placed.now
+            → elim result [ Ok bytes ↦ (list.length bytes ≡ placed.now.length) × HasSum self.now.shared.log.secret placed.now.sum bytes | Err _ ↦ ⊤ ]
+        }
+    {
+        if !matches!(placed.source, Source::Log) {
+            let kept = self.kept_of(placed.source)?;
+            let row = self.table(kept, reads)?.row(placed.at, placed.length, placed.sum, reads);
+            return self.noted(row, || format!("the row at {} of {}", placed.at, kept.path()));
+        }
+        self.from_log(placed, placed.length as usize, reads)
+    }
+
+    /// The `length` bytes at `placed`, if they have its sum.
+    fn from_log(&self, placed: &Placed, length: usize, reads: Reads) -> Result<Vec<u8>, ReadError>
+        ensures { elim result [ Ok bytes ↦ (list.length bytes ≡ length) × HasSum self.now.shared.log.secret placed.now.sum bytes | Err _ ↦ ⊤ ] }
+    {
+        let log = &self.shared.log;
+        let bytes = log.read(&self.segments, placed.at, length, reads);
+        let bytes = bytes.and_then(|bytes| if batch::is_whole(&log.secret, &bytes, placed.sum) { Ok(bytes) } else { Err(ReadError::Failed) });
+        self.noted(bytes, || format!("the log at {}", placed.at))
+    }
+
+    /// The key of a record's copy, with `RECORD` in front.
+    fn key_in_log(&self, copy: &crate::tail::Copy) -> Result<Vec<u8>, ReadError> {
+        let log = &self.shared.log;
+        let stored = log.read(&self.segments, copy.key_at - KEY_HEAD as u64, KEY_HEAD + copy.key_length as usize, self.reads);
+        let key = stored.and_then(|stored| batch::key(&log.secret, copy.sum, &stored).ok_or(ReadError::Failed));
+        Ok(in_records(&self.noted(key, || format!("the log at {}", copy.key_at))?))
+    }
+
+    /// Whether the block at `placed` has this CID. If another one stands there, that may be damage, so all of the block is read. That happens only if two
+    /// digests have the first 8 bytes in common.
+    fn has_cid(&self, placed: &Placed, cid: &Cid, reads: Reads) -> Result<bool, ReadError> {
+        let is_there = if placed.source == Source::Log {
+            let there = self.shared.log.read(&self.segments, placed.at, CID, reads);
+            self.noted(there, || format!("the log at {}", placed.at))? == cid.to_bytes()
+        } else {
+            let kept = self.kept_of(placed.source)?;
+            let there = self.table(kept, reads)?.starts_with(placed.at, cid, reads);
+            self.noted(there, || format!("the block at {} of {}", placed.at, kept.path()))?
+        };
+        Ok(is_there || self.fetch_by(placed, reads)?.0 == *cid)
+    }
+
+    /// The blocks of one map that this one could be, the newest first and then the one before `last`.
+    fn copy_before(&self, which: usize, last: Option<(u64, u64)>, search: &mut Search<'_>) -> Result<Option<crate::tail::Copy>, ReadError> {
+        let copy = self.tail.last_copy(which, prefix_of(&search.cid.digest), last);
+        search.looks_at(copy.is_some() as usize)?;
+        Ok(copy)
+    }
+
+    /// A block by its CID, the copy that came last. It may be one that isn't in the repo any more.
+    pub(crate) fn find_block_by(&self, cid: &Cid, reads: Reads) -> Result<Option<(Placed, Vec<u8>)>, ReadError> {
+        let found = self.search(cid, &mut Near::default(), reads)?;
+        if found.is_none() {
+            self.has_all(reads)?;
+        }
+        Ok(found)
+    }
+
+    /// The same for a block that the repo's tree needs, on a walk that has read what is `near`. If it isn't there, that is damage, and the owner hears
+    /// which one it is. With `Reads::Cached` too: a search that would have to wait anywhere ends there with `Cold`, so one that comes to its end has
+    /// seen everything.
+    pub(crate) fn needed(&self, cid: &Cid, near: &mut Near, reads: Reads) -> Result<(Placed, Vec<u8>), ReadError> {
+        self.search(cid, near, reads)?.ok_or_else(|| self.lacks(cid))
+    }
+
+    /// What to answer if a block isn't there that the repo's tree needs.
+    pub(crate) fn lacks(&self, cid: &Cid) -> ReadError {
+        self.shared.tell_once(format!("account {} is damaged: its tree needs the block {}, and that isn't there", self.owner, cid.to_text()));
+        ReadError::Failed
+    }
+
+    /// What to answer if the repo's tree and the tables by key don't say the same of a record. `key` has `RECORD` in front.
+    pub(crate) fn differs(&self, key: &[u8]) -> ReadError {
+        let key = String::from_utf8_lossy(&key[1..]);
+        self.shared.tell_once(format!("account {} is damaged: its tree and its list of records differ at {key}", self.owner));
+        ReadError::Failed
+    }
+
+    /// `None`: it is in none of the places where it could be. That doesn't say yet that it never was, see `has_all`.
+    fn search(&self, cid: &Cid, near: &mut Near, reads: Reads) -> Result<Option<(Placed, Vec<u8>)>, ReadError> {
+        let mut search = Search { cid, reads, looked: 0, is_dead_node: false };
+        for which in (0..self.tail.len()).rev() {
+            let mut last = None;
+            while let Some(copy) = self.copy_before(which, last, &mut search)? {
+                last = Some((copy.at, copy.key_at));
+                let placed = Placed { source: Source::Log, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum };
+                let (found, bytes) = near.fetch(self, &placed, reads)?;
+                if found == *cid {
+                    return Ok(Some((placed, bytes)));
+                }
+            }
+        }
+        for (kept, source) in self.files() {
+            let table = self.table(kept, reads)?;
+            let mut from = Some(0);
+            while let Some(start) = from {
+                let (copies, next) = self.noted(table.digests(prefix_of(&cid.digest), start, PATIENCE, reads), || digests_of(kept))?;
+                search.looks_at(copies.len())?;
+                for copy in copies {
+                    let placed = Placed { source, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum };
+                    let (found, bytes) = self.fetch_by(&placed, reads)?;
+                    if found == *cid {
+                        return Ok(Some((placed, bytes)));
+                    }
+                }
+                from = next;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the block at `placed` is still in the repo: as the record of `key`, or as a node or the commit.
+    fn is_alive(&self, placed: &Placed, key: Option<Vec<u8>>, search: &mut Search<'_>) -> Result<bool, ReadError> {
+        if let Some(key) = key {
+            // If the key has another copy of the same block by now, that one is asked about too.
+            return Ok(self.find(&key, search.reads)? == Some(*placed));
+        }
+        if search.is_dead_node {
+            return Ok(false);
+        }
+        let is_alive = self.head.is_some_and(|head| head.commit == *search.cid || head.data == *search.cid)
+            || self.is_in_tree(placed, search)?;
+        search.is_dead_node = !is_alive;
+        Ok(is_alive)
+    }
+
+    /// Whether the way from the root to the first key beneath a node leads through that node.
+    fn is_in_tree(&self, placed: &Placed, search: &Search<'_>) -> Result<bool, ReadError> {
+        let Some(head) = self.head else { return Ok(false) };
+        let get = |cid: &Cid| {
+            let (_, bytes) = self.needed(cid, &mut Near::default(), search.reads)?;
+            node::read(&bytes).ok_or(ReadError::Failed)
+        };
+        // An old commit isn't a node.
+        let Some(mut below) = node::read(&self.fetch_by(placed, search.reads)?.1) else { return Ok(false) };
+        let mut depth = 0;
+        let key = loop {
+            if let Some(entry) = below.entries.first() {
+                // What a node has before its first key is beneath that key too, but that key is on the way as well.
+                break entry.key.clone();
+            }
+            // Only the root of an empty repo has nothing beneath it.
+            let Some(left) = below.left else { return Ok(false) };
+            // A node that isn't in the tree may be the last one that had this child.
+            let Some((_, bytes)) = self.find_block_by(&left, search.reads)? else { return Ok(false) };
+            let Some(next) = node::read(&bytes) else { return Ok(false) };
+            below = next;
+            depth += 1;
+            if depth > DEPTH {
+                return Err(ReadError::Failed);
+            }
+        };
+        let mut at = head.data;
+        for _ in 0..DEPTH {
+            if at == *search.cid {
+                return Ok(true);
+            }
+            let node = get(&at)?;
+            let index = node.entries.partition_point(|entry| entry.key < key);
+            if node.entries.get(index).is_some_and(|entry| entry.key == key) {
+                return Ok(false);
+            }
+            let next = if index == 0 { node.left } else { node.entries[index - 1].right };
+            let Some(next) = next else { return Ok(false) };
+            at = next;
+        }
+        Err(ReadError::Failed)
+    }
+
+    /// All keys from `from` on, or with `reverse` those below it from the last one down. Without the base only what the log and the top say.
+    pub(crate) fn merged(&self, from: Vec<u8>, reverse: bool, with_base: bool) -> Merged<D> {
+        let maps = (0..self.tail.len()).rev().map(|which| InMap {
+            which,
+            from: from.clone(),
+            entries: VecDeque::new(),
+            is_done: false,
+        });
+        let files = self.files().filter(|(_, source)| with_base || *source == Source::Top).map(|(kept, source)| InFile {
+            kept: kept.clone(),
+            source,
+            from: from.clone(),
+            cursor: None,
+            entry: None,
+            is_done: false,
+        });
+        Merged { reverse, maps: maps.collect(), files: files.collect() }
+    }
+
+    /// The next key, and where its value is, or `None` if it is deleted. After an error `merged` is where it was.
+    pub(crate) fn step_by(&self, merged: &mut Merged<D>, reads: Reads) -> Result<Option<(Vec<u8>, Option<Placed>)>, ReadError> {
+        for part in &mut merged.maps {
+            part.fill(&self.tail, merged.reverse);
+        }
+        for part in &mut merged.files {
+            if part.entry.is_some() || part.is_done {
+                continue;
+            }
+            let table = self.table(&part.kept, reads)?;
+            let cursor = part.cursor.get_or_insert_with(|| table.cursor(&part.from, merged.reverse));
+            part.entry = self.noted(table.next(cursor, reads), || keys_of(&part.kept))?;
+            part.is_done = part.entry.is_none();
+        }
+        // The newest one that has the next key wins.
+        let mut best: Option<(&Vec<u8>, Option<Placed>)> = None;
+        let in_maps = merged.maps.iter().filter_map(|part| part.entries.front()).map(|(key, entry)| (key, in_log(entry)));
+        let in_files = merged.files.iter().filter_map(|part| {
+            let (key, found) = part.entry.as_ref()?;
+            Some((key, in_file(part.source, found)))
+        });
+        for (key, placed) in in_maps.chain(in_files) {
+            let is_better = best.as_ref().is_none_or(|(other, _)| if merged.reverse { key > *other } else { key < *other });
+            if is_better {
+                best = Some((key, placed));
+            }
+        }
+        let Some((key, placed)) = best else { return Ok(None) };
+        let key = key.clone();
+        for part in &mut merged.maps {
+            if part.entries.front().is_some_and(|(other, _)| *other == key) {
+                part.entries.pop_front();
+            }
+        }
+        for part in &mut merged.files {
+            if part.entry.as_ref().is_some_and(|(other, _)| *other == key) {
+                part.entry = None;
+            }
+        }
+        Ok(Some((key, placed)))
+    }
+
+    // ---- For the housekeeper, whose views may wait
+
+    pub(crate) fn step(&self, merged: &mut Merged<D>) -> Result<Option<(Vec<u8>, Option<Placed>)>, ReadError> {
+        self.step_by(merged, self.reads)
+    }
+
+    /// After an error, goes past what can't be read: a page of keys, or a whole file if it can't be opened.
+    pub(crate) fn skip(&self, merged: &mut Merged<D>) {
+        // `step_by` fills them in this order, so the first one without an entry is the one that failed.
+        if let Some(part) = merged.files.iter_mut().find(|part| part.entry.is_none() && !part.is_done) {
+            match (self.table(&part.kept, self.reads), &mut part.cursor) {
+                (Ok(table), Some(cursor)) => table.skip(cursor),
+                _ => part.is_done = true,
+            }
+        }
+    }
+
+    pub(crate) fn find_block(&self, cid: &Cid) -> Result<Option<(Placed, Vec<u8>)>, ReadError> {
+        self.find_block_by(cid, self.reads)
+    }
+
+    pub(crate) fn fetch(&self, placed: &Placed) -> Result<(Cid, Vec<u8>), ReadError> {
+        self.fetch_by(placed, self.reads)
+    }
+
+    pub(crate) fn fetch_row(&self, placed: &Placed) -> Result<Vec<u8>, ReadError> {
+        self.fetch_row_by(placed, self.reads)
+    }
+
+    /// Each node and commit in the log's maps, also those that no tree has any more, in the order of their places.
+    pub(crate) fn loose(&self) -> Vec<Placed> {
+        let mut found = Vec::new();
+        for (_, copy) in self.tail.copies() {
+            if copy.key_at == 0 && copy.at < self.version {
+                found.push(Placed { source: Source::Log, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum });
+            }
+        }
+        found.sort_by_key(|placed| placed.at);
+        found
+    }
+}
+
+impl InMap {
+    fn fill(&mut self, tail: &TailAt, reverse: bool) {
+        if self.is_done || !self.entries.is_empty() {
+            return;
+        }
+        let mut entries = Vec::new();
+        tail.take_from(self.which, &self.from, reverse, CHUNK, &mut entries);
+        self.is_done = entries.len() < CHUNK;
+        if let Some((last, _)) = entries.last() {
+            self.from = last.clone();
+            if !reverse {
+                self.from.push(0);
+            }
+        }
+        self.entries = VecDeque::from(entries);
+    }
+}
+
+fn in_log(entry: &Entry) -> Option<Placed>
+    ensures { result ≡ in_log (entry_data entry.now) }
+{
+    if entry.at == 0 {
+        return None;
+    }
+    Some(Placed { source: Source::Log, at: entry.at, length: entry.length, rev: entry.rev, sum: entry.sum })
+}
+
+fn in_file(source: Source, found: &Found) -> Option<Placed> {
+    match *found {
+        Found::Gone => None,
+        Found::At { at, length, rev, sum } => Some(Placed { source, at, length, rev, sum }),
+    }
+}
+
+/// The blocks of a view, for `mst`.
+pub struct ViewBlocks<'a, D: Disk> {
+    view: &'a View<D>,
+}
+
+/// It promises nothing that is proved. What comes is what was stored under this CID, unless damage has the same sum: `specs/Read.antt` says how unlikely
+/// that is. That the CID belongs to the block is what the writer said.
+impl<D: Disk> Blocks for ViewBlocks<'_, D> {
+    ghost holds = { λ _ _ _. ⊤ };
+    ghost fails = { λ _ _ _. ⊤ };
+
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        match self.view.find_block_by(cid, self.view.reads) {
+            Ok(Some((_, bytes))) => Ok(bytes),
+            Ok(None) => Err(BlockError::Missing),
+            Err(ReadError::Cold) => Err(BlockError::Cold),
+            Err(ReadError::Failed) => Err(BlockError::Failed),
+        }
+    }
+}

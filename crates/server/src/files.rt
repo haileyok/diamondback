@@ -1,0 +1,345 @@
+//! The files that hold blobs: `<directory>/<account>/<cid>`. An `f/` row always has its file, whatever the moment of a crash:
+//! the file is on disk before the row is submitted, and goes away after the batch that removed the row is durable. Only a row that is left for
+//! a takedown says that it has none.
+
+use crate::clock;
+use crate::rows::{self, Blob};
+use crate::turn::Server;
+use cbor::Cid;
+use encoding::base32_encode;
+use say::say;
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use store::{Reads, Store, View};
+
+pub struct Files {
+    directory: PathBuf,
+    /// So much of the disk isn't for uploads.
+    keep_free: u64,
+    /// The log has it that the disk doesn't say how much is free.
+    is_blind: AtomicBool,
+    busy: Arc<Busy>,
+}
+
+/// Which files somebody is at. Event loops take the lock too, so nobody reads or writes a file while they have it.
+struct Busy {
+    state: Mutex<State>,
+    /// Told when a removal is over
+    is_removed: Condvar,
+}
+
+struct State {
+    /// How many uploads of each file are under way.
+    uploads: HashMap<PathBuf, usize, RandomState>,
+    /// Those that are being removed. An upload may begin meanwhile, but writes its file only afterwards.
+    removals: HashSet<PathBuf, RandomState>,
+    /// All that were uploaded since the sweep began, until it is over: it doesn't know their rows.
+    uploaded: Option<HashSet<PathBuf, RandomState>>,
+}
+
+impl Busy {
+    /// Does this while nobody writes the blob's file, unless somebody is at that already. The sweep also leaves alone what was
+    /// uploaded since it began.
+    fn while_unused<F: FnOnce()>(&self, path: &PathBuf, is_sweep: bool, work: F) {
+        let mut state = self.state.lock().unwrap();
+        while state.removals.contains(path) {
+            state = self.is_removed.wait(state).unwrap();
+        }
+        let is_new = match &state.uploaded {
+            Some(uploaded) => is_sweep && uploaded.contains(path),
+            None => false,
+        };
+        if is_new || state.uploads.contains_key(path) {
+            return;
+        }
+        state.removals.insert(path.clone());
+        drop(state);
+        work();
+        self.state.lock().unwrap().removals.remove(path);
+        self.is_removed.notify_all();
+    }
+}
+
+/// While one of these is there, nobody begins to remove the file.
+pub struct Pin {
+    path: PathBuf,
+    busy: Arc<Busy>,
+}
+
+impl Files {
+    pub fn new(directory: PathBuf, keep_free: u64) -> Files {
+        let uploads = HashMap::with_hasher(RandomState::new());
+        let removals = HashSet::with_hasher(RandomState::new());
+        let busy = Busy { state: Mutex::new(State { uploads, removals, uploaded: None }), is_removed: Condvar::new() };
+        Files { directory, keep_free, is_blind: AtomicBool::new(false), busy: Arc::new(busy) }
+    }
+
+    fn folder(&self, account: u32) -> PathBuf {
+        self.directory.join(account.to_string())
+    }
+
+    pub fn path(&self, account: u32, cid: &Cid) -> PathBuf {
+        self.folder(account).join(cid.to_text())
+    }
+
+    /// From before the file is written until its row is submitted.
+    pub fn pin(&self, account: u32, cid: &Cid) -> Pin {
+        let path = self.path(account, cid);
+        let mut state = self.busy.state.lock().unwrap();
+        let count = state.uploads.get(&path).copied().unwrap_or(0);
+        state.uploads.insert(path.clone(), count + 1);
+        if let Some(uploaded) = &mut state.uploaded {
+            uploaded.insert(path.clone());
+        }
+        Pin { path, busy: self.busy.clone() }
+    }
+
+    /// For who has pinned the file. It and its name are on disk when this returns. May take long. Two at once for one file
+    /// do no harm: each writes its own and then takes the name. `StorageFull` if the disk has no room for it.
+    pub fn keep(&self, account: u32, cid: &Cid, unique: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.path(account, cid);
+        // One that began before the pin would take the new file along.
+        let mut state = self.busy.state.lock().unwrap();
+        while state.removals.contains(&path) {
+            state = self.busy.is_removed.wait(state).unwrap();
+        }
+        drop(state);
+        let folder = self.folder(account);
+        if !folder.is_dir() {
+            fs::create_dir_all(&folder)?;
+            sync_folder(&self.directory)?;
+        }
+        if !self.has_room_in(&folder, bytes.len() as u64) {
+            return Err(io::Error::from(ErrorKind::StorageFull));
+        }
+        let unfinished = folder.join(format!("{}.{}", cid.to_text(), unique));
+        let written = write_file(&unfinished, bytes).and_then(|_| fs::rename(&unfinished, &path));
+        if written.is_err() {
+            let _ = fs::remove_file(&unfinished);
+        }
+        written?;
+        sync_folder(&folder)
+    }
+
+    fn has_room_in(&self, folder: &Path, length: u64) -> bool {
+        match free_on(folder) {
+            Ok(free) => free >= self.keep_free.saturating_add(length),
+            // The folder went with its account. Whoever writes there finds that out.
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            // As in a sandbox that doesn't allow the question. A disk that is really full still fails the write.
+            Err(error) => {
+                if !self.is_blind.swap(true, Ordering::Relaxed) {
+                    say!("can't ask how much of the disk is free, so uploads go on until it is full: {}", error);
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether so much more fits beside what has to stay free. The store is on the same disk (settings.rt).
+    pub fn has_room(&self, length: u64) -> bool {
+        // Before the first upload there may be no folder that could be asked about.
+        if !self.directory.is_dir() {
+            let _ = fs::create_dir_all(&self.directory);
+        }
+        self.has_room_in(&self.directory, length)
+    }
+
+    /// Where a body has a file for as long as its request goes on.
+    fn passing(&self) -> PathBuf {
+        self.directory.join("passing")
+    }
+
+    /// A file that is gone as soon as nobody has it open any more.
+    pub fn nameless(&self) -> io::Result<File> {
+        let folder = self.passing();
+        fs::create_dir_all(&folder)?;
+        let path = folder.join(base32_encode(&clock::random(10)));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        fs::remove_file(&path)?;
+        Ok(file)
+    }
+
+    pub fn open(&self, account: u32, cid: &Cid) -> io::Result<File> {
+        File::open(self.path(account, cid))
+    }
+
+    /// Removes a file that no row needs any more, unless somebody is putting it back. May take long. What an upload that fails leaves
+    /// behind goes at the next start.
+    pub fn remove(&self, server: &Server, account: u32, cid: &Cid) {
+        let is_needed = || server.store.view(account, Reads::Wait).is_some_and(|view: View| needs_file(&view, cid));
+        self.remove_unless(account, cid, is_needed);
+    }
+
+    /// `remove` with another way to look for the row, for tests.
+    pub fn remove_unless<F: FnOnce() -> bool>(&self, account: u32, cid: &Cid, is_needed: F) {
+        let path = self.path(account, cid);
+        self.busy.while_unused(&path, false, || {
+            // An upload that is over has its row by now, and one that isn't waits for us.
+            if !is_needed() {
+                remove_file(&path);
+            }
+        });
+    }
+
+    /// Removes all files of an account that is gone. The store never gives its number to another one. An upload may be under way
+    /// and a removal too, and neither minds: no file of this account gets a row any more. The upload removes its own, and what is left of the folder goes at the next start.
+    pub fn forget(&self, account: u32) {
+        if let Err(error) = fs::remove_dir_all(self.folder(account))
+            && error.kind() != ErrorKind::NotFound
+            && error.kind() != ErrorKind::DirectoryNotEmpty
+        {
+            say!("can't remove the files of a deleted account: {}", error);
+        }
+    }
+
+    /// Before anybody uploads: removes what an earlier process left behind when it stopped. Accounts that are gone are forgotten
+    /// right away. What it gives looks for single files.
+    pub fn sweep(&self, store: &Store) -> Sweep {
+        // It is empty, unless the last process ended between a file's first moment and its name's last.
+        if let Err(error) = fs::remove_dir_all(self.passing())
+            && error.kind() != ErrorKind::NotFound
+        {
+            say!("can't remove what is left of bodies: {}", error);
+        }
+        self.busy.state.lock().unwrap().uploaded = Some(HashSet::with_hasher(RandomState::new()));
+        let mut sweep = Sweep { folders: Vec::new(), busy: self.busy.clone() };
+        let folders = match fs::read_dir(&self.directory) {
+            Ok(folders) => folders,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    say!("can't look for files of deleted accounts: {}", error);
+                }
+                return sweep;
+            }
+        };
+        for folder in folders {
+            let Ok(folder) = folder else { continue };
+            // What has another name isn't ours.
+            let Some(account) = folder.file_name().to_str().and_then(|name: &str| name.parse::<u32>().ok()) else { continue };
+            if account == 0 {
+                continue;
+            }
+            match store.view(account, Reads::Wait) {
+                Some(view) => sweep.folders.push((folder.path(), view)),
+                None => self.forget(account),
+            }
+        }
+        sweep
+    }
+}
+
+/// The rest of a sweep: files without a row, of accounts that there are. With many blobs that takes long, so uploads may begin
+/// meanwhile.
+///
+/// It goes by the rows of the start, since those are on disk. If a row is only gone since then, the batch that removed it may
+/// be lost in a crash, and then the row is back and needs its file.
+pub struct Sweep {
+    folders: Vec<(PathBuf, View)>,
+    busy: Arc<Busy>,
+}
+
+impl Sweep {
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    pub fn run(self) {
+        for (folder, view) in &self.folders {
+            match fs::read_dir(folder) {
+                Ok(files) => {
+                    for file in files {
+                        let Ok(file) = file else { continue };
+                        if let Some(name) = file.file_name().to_str() {
+                            self.look_at(folder, view, name);
+                        }
+                    }
+                }
+                // Its account was deleted meanwhile.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => say!("can't look for files of blobs that are gone: {}", error),
+            }
+        }
+    }
+
+    fn look_at(&self, folder: &Path, view: &View, name: &str) {
+        // `<cid>`, or `<cid>.<unique>` if it was never finished. What has another name isn't ours.
+        let (blob, is_whole) = match name.split_once('.') {
+            Some((blob, _)) => (blob, false),
+            None => (name, true),
+        };
+        let Some(cid) = Cid::from_text(blob) else { return };
+        if is_whole && needs_file(view, &cid) {
+            return;
+        }
+        self.busy.while_unused(&folder.join(blob), true, || remove_file(&folder.join(name)));
+    }
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        self.busy.state.lock().unwrap().uploaded = None;
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut state = self.busy.state.lock().unwrap();
+        let count = state.uploads.get(&self.path).copied().unwrap_or(0);
+        if count > 1 {
+            state.uploads.insert(self.path.clone(), count - 1);
+        } else {
+            state.uploads.remove(&self.path);
+        }
+    }
+}
+
+/// Whether the account has a row for this blob that has a file. One that can't be read may be one.
+fn needs_file(view: &View, cid: &Cid) -> bool {
+    match view.meta(&rows::blob_key(cid)) {
+        Ok(None) => false,
+        Ok(Some(row)) => Blob::read(&row).is_none_or(|blob: Blob| !blob.is_gone),
+        Err(_) => true,
+    }
+}
+
+fn remove_file(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        say!("can't remove a blob's file: {}", error);
+    }
+}
+
+/// How many bytes are free on the disk that has this folder.
+fn free_on(folder: &Path) -> io::Result<u64> {
+    let folder = File::open(folder)?;
+    let mut answer = [0u8; 120];
+    let result = linux::fstatfs(folder.as_raw_fd() as u32, &mut answer);
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(-result as i32));
+    }
+    // Of a `struct statfs`: how long a block is, and how many are free for whoever isn't root.
+    let word = |at: usize| u64::from_le_bytes([
+        answer[at], answer[at + 1], answer[at + 2], answer[at + 3], answer[at + 4], answer[at + 5], answer[at + 6], answer[at + 7],
+    ]);
+    Ok(word(32).saturating_mul(word(8)))
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Until then a new name in it may be lost in a crash.
+fn sync_folder(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}

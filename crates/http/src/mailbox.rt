@@ -1,0 +1,395 @@
+//! How other threads, and handlers, reach an event loop.
+//!
+//! A loop that waits in `epoll_wait` says so under the mailbox's lock. Whoever posts first then writes to the loop's
+//! eventfd, once, and later posts find it awake. So a group of answers or wakes costs one such write, and what a handler
+//! answers on the loop's own thread costs none.
+
+use std::cell::Cell;
+use std::io;
+use std::mem;
+use std::net::IpAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::linux;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use crate::client::Fetch;
+use crate::gather::Gathering;
+use crate::message::{Body, Response, Source};
+use crate::output::share;
+use crate::places::Kind;
+use crate::sys;
+
+/// A connection of one loop. A slot is used again, with another generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Id {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+/// The memory of a request that a handler has, and whose account it counts for. It does until the answer, also if the client has
+/// left by then.
+#[derive(Clone, Copy)]
+pub(crate) struct Lent {
+    pub client: Option<IpAddr>,
+    pub size: usize,
+}
+
+pub(crate) enum Message {
+    Answer(Id, Response, Lent),
+    Upgrade(Id, Box<dyn Source + Send>, Lent),
+    Fetch(Box<Fetch>),
+    /// Clients need places: say who may go in the round with this number.
+    Look(u64),
+    /// These have been picked, for this reason. Whoever has got on since stays.
+    End(Vec<(Id, Kind)>),
+    Stop,
+}
+
+impl Message {
+    /// The memory that an answer brings. Whoever fills a pipe counts what is in it.
+    fn held(&self) -> usize {
+        match self {
+            Message::Answer(_, response, _) => match &response.body {
+                Body::Bytes(bytes) => bytes.capacity(),
+                Body::Shared(bytes) => share(bytes),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+}
+
+/// While its answers hold more than this, a loop takes them before it looks at the next connection.
+const HEAVY: usize = 256 * 1024;
+
+struct Post {
+    messages: Vec<Message>,
+    /// The connections to look at again.
+    wakes: Vec<Id>,
+    is_asleep: bool,
+    is_closed: bool,
+}
+
+pub(crate) struct Mailbox {
+    /// Another for each, from 1 on.
+    number: u64,
+    post: Mutex<Post>,
+    /// The memory of the answers that wait here, which no connection counts yet. It changes only under the lock.
+    held: AtomicUsize,
+    event: OwnedFd,
+}
+
+impl Mailbox {
+    pub fn new() -> io::Result<Mailbox> {
+        let event = sys::event()?;
+        let post = Post { messages: Vec::new(), wakes: Vec::new(), is_asleep: false, is_closed: false };
+        let number = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Mailbox { number, post: Mutex::new(post), held: AtomicUsize::new(0), event })
+    }
+
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    pub fn is_heavy(&self) -> bool {
+        self.held() > HEAVY
+    }
+
+    pub fn descriptor(&self) -> u32 {
+        self.event.as_raw_fd() as u32
+    }
+
+    fn ring(&self) {
+        // The count can't overflow, since the loop reads it whenever it wakes.
+        linux::write(self.descriptor(), &1u64.to_ne_bytes());
+    }
+
+    /// Gives the message back if the loop has ended.
+    pub fn post(&self, message: Message) -> Option<Message> {
+        let was_asleep = {
+            let mut post = self.post.lock().unwrap();
+            if post.is_closed {
+                return Some(message);
+            }
+            self.held.fetch_add(message.held(), Ordering::Relaxed);
+            post.messages.push(message);
+            mem::replace(&mut post.is_asleep, false)
+        };
+        if was_asleep {
+            self.ring();
+        }
+        None
+    }
+
+    pub fn post_all(&self, messages: &mut Vec<Message>) {
+        let was_asleep = {
+            let mut post = self.post.lock().unwrap();
+            if post.is_closed {
+                // A body among them wakes its loop as it goes, and that needs the lock.
+                drop(post);
+                messages.clear();
+                return;
+            }
+            self.held.fetch_add(messages.iter().map(|it| it.held()).sum(), Ordering::Relaxed);
+            post.messages.append(messages);
+            mem::replace(&mut post.is_asleep, false)
+        };
+        if was_asleep {
+            self.ring();
+        }
+    }
+
+    pub fn wake(&self, ids: &[Id]) {
+        let was_asleep = {
+            let mut post = self.post.lock().unwrap();
+            if post.is_closed {
+                return;
+            }
+            post.wakes.extend_from_slice(ids);
+            mem::replace(&mut post.is_asleep, false)
+        };
+        if was_asleep {
+            self.ring();
+        }
+    }
+
+    /// Swaps what has come with two empty lists. If nothing has, it gives `false`, and `sleeps` says that the loop will
+    /// now wait.
+    pub fn take(&self, messages: &mut Vec<Message>, wakes: &mut Vec<Id>, sleeps: bool) -> bool {
+        let mut post = self.post.lock().unwrap();
+        if post.messages.is_empty() && post.wakes.is_empty() {
+            post.is_asleep = sleeps;
+            return false;
+        }
+        mem::swap(&mut post.messages, messages);
+        mem::swap(&mut post.wakes, wakes);
+        self.held.store(0, Ordering::Relaxed);
+        true
+    }
+
+    /// After a wait. It also empties the eventfd if `rang`.
+    pub fn awake(&self, rang: bool) {
+        if rang {
+            linux::read(self.descriptor(), &mut [0; 8]);
+        }
+        self.post.lock().unwrap().is_asleep = false;
+    }
+
+    pub fn close(&self, messages: &mut Vec<Message>) {
+        let mut post = self.post.lock().unwrap();
+        post.is_closed = true;
+        messages.append(&mut post.messages);
+    }
+}
+
+/// How many mailboxes there have been.
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The number of the mailbox whose loop this thread runs, or 0. It isn't the mailbox itself: a thread drops what it holds as it ends, and there that would
+    /// be whatever a handler has left in it.
+    static HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Every loop that runs, for a client that is used from another thread.
+static RUNNING: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
+
+pub(crate) fn enter(mailbox: &Arc<Mailbox>) {
+    HERE.set(mailbox.number);
+    RUNNING.lock().unwrap().push(mailbox.clone());
+}
+
+pub(crate) fn leave(mailbox: &Arc<Mailbox>) {
+    HERE.set(0);
+    RUNNING.lock().unwrap().retain(|other| !Arc::ptr_eq(other, mailbox));
+}
+
+/// This thread's loop, or else any.
+pub(crate) fn nearest() -> Option<Arc<Mailbox>> {
+    let (here, running) = (HERE.get(), RUNNING.lock().unwrap());
+    running.iter().find(|it| it.number == here).or(running.first()).cloned()
+}
+
+// ---- Replies
+
+/// The one answer that a request gets, from any thread, now or later. If it is dropped instead, the client gets a 500.
+pub struct Reply {
+    mailbox: Arc<Mailbox>,
+    id: Id,
+    lent: Lent,
+    is_used: bool,
+}
+
+impl Reply {
+    pub(crate) fn new(mailbox: Arc<Mailbox>, id: Id, lent: Lent) -> Reply {
+        Reply { mailbox, id, lent, is_used: false }
+    }
+
+    pub fn answer(mut self, response: Response) {
+        self.is_used = true;
+        self.mailbox.post(Message::Answer(self.id, response, self.lent));
+    }
+
+    /// Accepts the WebSocket that the request asks for, and sends what the source gives. If the request asks for none,
+    /// the client gets a 426 or a 400.
+    pub fn upgrade(mut self, source: Box<dyn Source + Send>) {
+        self.is_used = true;
+        self.mailbox.post(Message::Upgrade(self.id, source, self.lent));
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.is_used {
+            let response = Response::new(500, Body::Empty);
+            self.mailbox.post(Message::Answer(self.id, response, self.lent));
+        }
+    }
+}
+
+/// Answers many requests at once, for a thread that has just made a group of writes durable. A loop that waited wakes
+/// up to all of them, and not to the first alone.
+pub fn answer_all(answers: Vec<(Reply, Response)>) {
+    let mut pending: Vec<Message> = Vec::new();
+    let mut to: Option<Arc<Mailbox>> = None;
+    for (mut reply, response) in answers {
+        reply.is_used = true;
+        let is_same = match &to {
+            Some(mailbox) => Arc::ptr_eq(mailbox, &reply.mailbox),
+            None => false,
+        };
+        if !is_same {
+            if let Some(mailbox) = &to {
+                mailbox.post_all(&mut pending);
+            }
+            to = Some(reply.mailbox.clone());
+        }
+        pending.push(Message::Answer(reply.id, response, reply.lent));
+    }
+    if let Some(mailbox) = &to {
+        mailbox.post_all(&mut pending);
+    }
+}
+
+// ---- Wakers
+
+/// Says that a `Source` which answered `Wait` may have something now. A wake for nothing does no harm. It may ask the source at
+/// once, so no lock that `next` takes may be held.
+#[derive(Clone)]
+pub struct Waker(Wakes);
+
+#[derive(Clone)]
+enum Wakes {
+    Connection(Arc<Mailbox>, Id),
+    Thread(Arc<Parked>),
+    Gathering(Arc<Gathering>),
+}
+
+impl Waker {
+    pub(crate) fn connection(mailbox: Arc<Mailbox>, id: Id) -> Waker {
+        Waker(Wakes::Connection(mailbox, id))
+    }
+
+    pub(crate) fn thread(parked: Arc<Parked>) -> Waker {
+        Waker(Wakes::Thread(parked))
+    }
+
+    pub(crate) fn gathering(gathering: Arc<Gathering>) -> Waker {
+        Waker(Wakes::Gathering(gathering))
+    }
+
+    pub(crate) fn is_of_connection(&self) -> bool {
+        match &self.0 {
+            Wakes::Connection(_, _) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_of_gathering(&self) -> bool {
+        match &self.0 {
+            Wakes::Gathering(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn wake(&self) {
+        match &self.0 {
+            Wakes::Connection(mailbox, id) => mailbox.wake(&[*id]),
+            Wakes::Thread(parked) => parked.wake(),
+            Wakes::Gathering(gathering) => gathering.go_on(),
+        }
+    }
+}
+
+/// Wakes many at once. A loop's lock is taken once for all of its connections, so for thousands of consumers this is
+/// far cheaper than a `wake` each.
+pub fn wake_all(wakers: &[Waker]) {
+    let mut ids: Vec<Id> = Vec::new();
+    let mut to: Option<&Arc<Mailbox>> = None;
+    for waker in wakers {
+        match &waker.0 {
+            Wakes::Thread(parked) => parked.wake(),
+            Wakes::Gathering(gathering) => gathering.go_on(),
+            Wakes::Connection(mailbox, id) => {
+                let is_same = match to {
+                    Some(last) => Arc::ptr_eq(last, mailbox),
+                    None => false,
+                };
+                if !is_same {
+                    if let Some(last) = to {
+                        last.wake(&ids);
+                    }
+                    ids.clear();
+                    to = Some(mailbox);
+                }
+                ids.push(*id);
+            }
+        }
+    }
+    if let Some(last) = to {
+        last.wake(&ids);
+    }
+}
+
+/// A thread that waits for a source.
+pub(crate) struct Parked {
+    is_woken: Mutex<bool>,
+    condition: Condvar,
+}
+
+impl Parked {
+    pub fn new() -> Parked {
+        Parked { is_woken: Mutex::new(false), condition: Condvar::new() }
+    }
+
+    fn wake(&self) {
+        *self.is_woken.lock().unwrap() = true;
+        self.condition.notify_all();
+    }
+
+    /// While a test has this, whoever is about to wait stands still right before that.
+    #[cfg(test)]
+    pub fn hold(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.is_woken.lock().unwrap()
+    }
+
+    /// Until it is woken, or until then.
+    pub fn wait(&self, until: Option<Instant>) {
+        let mut is_woken = self.is_woken.lock().unwrap();
+        while !*is_woken {
+            is_woken = match until {
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    self.condition.wait_timeout(is_woken, left).unwrap().0
+                }
+                None => self.condition.wait(is_woken).unwrap(),
+            };
+        }
+        *is_woken = false;
+    }
+}

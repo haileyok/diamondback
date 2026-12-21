@@ -1,0 +1,404 @@
+-- A text with escapes, as the parser reads it: what it has so far, and what the rest of the document still gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use test_ascii, test_in, test_out
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Utf8 use AreScalars, IsScalar, IsUtf8, encode, encode_all
+from Rattle.json.specs.Grammar use hex_value, read_escape, unescaped, unit
+from Rattle.json.specs.Lemmas.Lift use lifted
+from Rattle.json.specs.Lemmas.Places use first-here, is-here, left-byte, left-end, left-here, unit-from, unit-more, unit-other, unit_from
+from Rattle.json.specs.Lemmas.Runs use
+    IsFound, ahead, chars, chars-escape, chars-low, chars-no_escape, decoded-utf8, found-run, joined_of, reads_text-is, scalars-of
+from Rattle.json.specs.Lemmas.Wtf8 use flat-append, same-encoding
+from Rattle.json.specs.Parts use between, is_marked_or
+from Rattle.json.specs.Steps use left, reads_text, text_bytes
+from Rattle.json.specs.Text use decoded, encoded, is_high, is_low, joined, text_of
+from Rattle.syntax.specs.Characters use first, is_hex
+from native.Bool use ltb
+from native.List use drop, drop-take, get_or, length, length-append, length-drop, length-take_of_le, take
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a text in UTF-8 starts with
+
+abbrev pub Start : List ℕ → Type 0
+Start bytes =
+    (bytes ≡ [])
+    ⊎ ((c : ℕ) × (rest : List ℕ) × (bytes ≡ c ∷ rest) × (c < 128) × (is_utf8 rest ≡ true) × (decoded bytes ≡ c ∷ decoded rest))
+    ⊎ ((c : ℕ) × (code : ℕ) × (rest : List ℕ) × (more : List ℕ) × (bytes ≡ c ∷ rest) × (128 ≤ c) × (decoded bytes ≡ code ∷ more) × (128 ≤ code))
+
+first-byte : (code : ℕ) → 128 ≤ code → (c : ℕ) × (rest : List ℕ) × (encoded code ≡ c ∷ rest) × (128 ≤ c)
+first-byte code large = by (ltb code 0x800) refl (ltb code 0x10000) refl
+  where
+    by : (two : Bool) → ltb code 0x800 ≡ two → (three : Bool) → ltb code 0x10000 ≡ three
+        → (c : ℕ) × (rest : List ℕ) × (encoded code ≡ c ∷ rest) × (128 ≤ c)
+    by true two _ _ = (0xc0 + code / 64, [ 0x80 + code % 64 ], grind only (large, two), omega)
+    by false two true three = (0xe0 + code / 4096, [ 0x80 + code / 64 % 64, 0x80 + code % 64 ], grind only (large, two, three), omega)
+    by false two false three =
+        (0xf0 + code / 0x40000, [ 0x80 + code / 4096 % 64, 0x80 + code / 64 % 64, 0x80 + code % 64 ], grind only (large, two, three), omega)
+
+pub start-of : (bytes : List ℕ) → is_utf8 bytes ≡ true → Start bytes
+start-of bytes valid = by (test_out bytes valid)
+  where
+    by : IsUtf8 bytes → Start bytes
+    by ([], _, is) = inl is
+    by (code ∷ them, are, is) = small_or_large (ltb code 128) refl
+      where
+        whole : decoded bytes ≡ code ∷ them
+        whole = decoded-utf8 bytes (code ∷ them) are is
+
+        small_or_large : (b : Bool) → ltb code 128 ≡ b → Start bytes
+        small_or_large true small =
+            let rest : is_utf8 (encode_all them) ≡ true = test_in (them, are.1, refl) in
+            let split : bytes ≡ code ∷ encode_all them =
+              is ∙ ap (λ it. it ++ encode_all them) {y = [ code ]} (sym (append-nil (encode code)) ∙ same-encoding [ code ] ∙ grind only small) in
+            inr (inl (code, encode_all them, split, grind only small, rest,
+              whole ∙ ap (λ it. code ∷ it) (sym (decoded-utf8 (encode_all them) them are.1 refl))))
+        small_or_large false large =
+            let one = first-byte code (grind only large) in
+            inr (inr (one.0, code, one.1 ++ encode_all them, them,
+              is ∙ ap (λ it. it ++ encode_all them) (sym (append-nil (encode code)) ∙ same-encoding [ code ] ∙ append-nil (encoded code) ∙ one.2),
+              one.3, whole, grind only large))
+
+-- ---- Four hexadecimal digits, in bytes and in characters
+
+abbrev pub StaysValid : {A : Type 0} → (before : List ℕ) → Option (A × List ℕ) → Type 0
+StaysValid _ none = Unit {0}
+StaysValid before (some it) = (is_utf8 it.1 ≡ true) × (length it.1 ≤ length before)
+
+not-hex : (c : ℕ) → 128 ≤ c → is_hex c ≡ false
+not-hex c large = grind only large
+
+abbrev pub UnitLifts : (count value : ℕ) (bytes codes : List ℕ) → Type 0
+UnitLifts count value bytes codes =
+    (unit_from count value codes ≡ lifted (unit_from count value bytes)) × StaysValid bytes (unit_from count value bytes)
+
+pub unit-lifted : (count value : ℕ) (bytes : List ℕ) → is_utf8 bytes ≡ true → UnitLifts count value bytes (decoded bytes)
+unit-lifted zero value bytes valid = (refl, (valid, omega))
+unit-lifted (suc count) value bytes valid = by (λ value rest valid. unit-lifted count value rest valid) (start-of bytes valid)
+  where
+    Goal : List ℕ → List ℕ → Type 0
+    Goal = UnitLifts (suc count) value
+
+    moved : (bytes' codes : List ℕ) → bytes ≡ bytes' → decoded bytes ≡ codes → Goal bytes' codes → Goal bytes (decoded bytes)
+    moved bytes' codes same same' it = subst (λ bytes. Goal bytes (decoded bytes)) (sym same) (subst (Goal bytes') (sym same' ∙ ap decoded same) it)
+
+    Later : Type 0
+    Later = (value : ℕ) (rest : List ℕ) → is_utf8 rest ≡ true → UnitLifts count value rest (decoded rest)
+
+    by : Later → Start bytes → Goal bytes (decoded bytes)
+    by _ (inl is) = moved [] [] is (ap decoded is) (refl, tt)
+    by later (inr (inl (c, rest, is, small, valid', codes))) = moved (c ∷ rest) (c ∷ decoded rest) is codes (hex_or_not (is_hex c) refl)
+      where
+        hex_or_not : (b : Bool) → is_hex c ≡ b → Goal (c ∷ rest) (c ∷ decoded rest)
+        hex_or_not true hex =
+            let more = later (value * 16 + hex_value c) rest valid' in
+            (unit-more count value c (decoded rest) hex ∙ more.0 ∙ ap lifted (sym (unit-more count value c rest hex)),
+              subst (StaysValid (c ∷ rest)) (sym (unit-more count value c rest hex))
+                (longer (unit_from count (value * 16 + hex_value c) rest) more.1))
+          where
+            longer : (it : Option (ℕ × List ℕ)) → StaysValid rest it → StaysValid (c ∷ rest) it
+            longer none _ = tt
+            longer (some it) (valid, short) = (valid, omega short)
+        hex_or_not false other =
+            (unit-other count value (c ∷ decoded rest) other ∙ ap lifted (sym (unit-other count value (c ∷ rest) other)),
+              subst (StaysValid (c ∷ rest)) (sym (unit-other count value (c ∷ rest) other)) tt)
+    by _ (inr (inr (c, code, rest, more, is, large, codes, large'))) = moved (c ∷ rest) (code ∷ more) is codes
+        (unit-other count value (code ∷ more) (not-hex code large') ∙ ap lifted (sym (unit-other count value (c ∷ rest) (not-hex c large))),
+          subst (StaysValid (c ∷ rest)) (sym (unit-other count value (c ∷ rest) (not-hex c large))) tt)
+
+-- ---- What two halves make of what comes before and after them
+
+joined-alone : (c : ℕ) (rest : List ℕ) → is_high c ≡ false → joined (c ∷ rest) ≡ c ∷ joined rest
+joined-alone c [] _ = refl
+joined-alone c (d ∷ rest) is = rw is refl
+
+joined-apart : (c d : ℕ) (rest : List ℕ) → is_low d ≡ false → joined (c ∷ d ∷ rest) ≡ c ∷ joined (d ∷ rest)
+joined-apart c d rest is = by (is_high c) refl
+  where
+    by : (b : Bool) → is_high c ≡ b → joined (c ∷ d ∷ rest) ≡ c ∷ joined (d ∷ rest)
+    by true high = rw (high, is) refl
+    by false high = rw high refl
+
+joined-scalars : (run rest : List ℕ) → AreScalars run → joined (run ++ rest) ≡ run ++ joined rest
+joined-scalars [] rest _ = refl
+joined-scalars (c ∷ run) rest are =
+    joined-alone c (run ++ rest) (scalar-not-high c are.0) ∙ ap (λ it. c ∷ it) (joined-scalars run rest are.1)
+  where
+    scalar-not-high : (c : ℕ) → IsScalar c → is_high c ≡ false
+    scalar-not-high c it = grind only it
+
+-- The character that two halves make
+abbrev pub pair_of : (high low : ℕ) → ℕ
+pair_of high low = 0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00)
+
+-- ---- What the parser has so far: `base` for good, and the high half that it ends with, if it does, whose other one may follow
+
+abbrev pub Pending : (high : ℕ) (pending : List ℕ) → Type 0
+Pending high pending = ((high ≡ 0) × (pending ≡ [])) ⊎ ((is_high high ≡ true) × (pending ≡ [ high ]))
+
+abbrev pub onto : (base pending : List ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+onto _ _ none = none
+onto base pending (some it) = some (base ++ joined (pending ++ it.0), it.1)
+
+joined-after : (high : ℕ) (pending : List ℕ) (c : ℕ) (rest : List ℕ) → Pending high pending → (high ≡ 0) ⊎ (is_low c ≡ false)
+    → joined (pending ++ c ∷ rest) ≡ pending ++ joined (c ∷ rest)
+joined-after high pending c rest (inl (_, is)) _ = subst (λ pending. joined (pending ++ c ∷ rest) ≡ pending ++ joined (c ∷ rest)) (sym is) refl
+joined-after high pending c rest (inr (half, _)) (inl empty) = absurd (grind only (half, empty))
+joined-after high pending c rest (inr (_, is)) (inr other) =
+    subst (λ pending. joined (pending ++ c ∷ rest) ≡ pending ++ joined (c ∷ rest)) (sym is) (joined-apart high c rest other)
+
+-- A character that no half before it takes
+onto-one : (base : List ℕ) (high : ℕ) (pending : List ℕ) (c : ℕ) (it : Option (List ℕ × List ℕ)) → Pending high pending
+    → (high ≡ 0) ⊎ (is_low c ≡ false) → is_high c ≡ false
+    → onto base pending (ahead [ c ] it) ≡ onto ((base ++ pending) ++ [ c ]) [] it
+onto-one base high pending c none _ _ _ = refl
+onto-one base high pending c (some it) has alone other =
+    ap (λ codes. some (codes, it.1))
+      (ap (λ codes. base ++ codes) (joined-after high pending c it.0 has alone ∙ ap (λ codes. pending ++ codes) (joined-alone c it.0 other))
+        ∙ sym (append_assoc base pending (c ∷ joined it.0)) ∙ sym (append_assoc (base ++ pending) [ c ] (joined it.0)))
+
+-- One whose other half may follow
+onto-half : (base : List ℕ) (high : ℕ) (pending : List ℕ) (c : ℕ) (it : Option (List ℕ × List ℕ)) → Pending high pending
+    → is_high c ≡ true
+    → onto base pending (ahead [ c ] it) ≡ onto (base ++ pending) [ c ] it
+onto-half base high pending c none _ _ = refl
+onto-half base high pending c (some it) has half =
+    ap (λ codes. some (codes, it.1))
+      (ap (λ codes. base ++ codes) (joined-after high pending c it.0 has (inr (grind only half))) ∙ sym (append_assoc base pending (joined (c ∷ it.0))))
+
+onto-pair : (base : List ℕ) (high low : ℕ) (it : Option (List ℕ × List ℕ)) → is_high high ≡ true → is_low low ≡ true
+    → onto base [ high ] (ahead [ low ] it) ≡ onto (base ++ [ pair_of high low ]) [] it
+onto-pair base high low none _ _ = refl
+onto-pair base high low (some it) half other =
+    ap (λ codes. some (codes, it.1)) (ap (λ codes. base ++ codes) (rw (half, other) refl) ∙ sym (append_assoc base [ pair_of high low ] (joined it.0)))
+
+onto-run : (base : List ℕ) (high : ℕ) (pending run : List ℕ) (it : Option (List ℕ × List ℕ)) → Pending high pending → run ≢ [] → AreScalars run
+    → onto base pending (ahead run it) ≡ onto ((base ++ pending) ++ run) [] it
+onto-run base high pending run none _ _ _ = refl
+onto-run base high pending run (some it) has there are =
+    ap (λ codes. some (codes, it.1))
+      (ap (λ codes. base ++ codes) (by run there are) ∙ sym (append_assoc base pending (run ++ joined it.0))
+        ∙ sym (append_assoc (base ++ pending) run (joined it.0)))
+  where
+    not-low : (c : ℕ) → IsScalar c → is_low c ≡ false
+    not-low c it = grind only it
+
+    by : (run : List ℕ) → run ≢ [] → AreScalars run → joined (pending ++ (run ++ it.0)) ≡ pending ++ (run ++ joined it.0)
+    by [] there _ = absurd (there refl)
+    by (c ∷ run) _ are =
+        joined-after high pending c (run ++ it.0) has (inr (not-low c are.0)) ∙ ap (λ codes. pending ++ codes) (joined-scalars (c ∷ run) it.0 are)
+
+-- ---- One escape, or one character
+
+abbrev pub Step : (bytes : List ℕ) (at code next : ℕ) → Type 0
+Step bytes at code next =
+    (next ≤ length bytes) × (is_utf8 (drop next bytes) ≡ true) × (at < next) × (chars (left bytes at) ≡ ahead [ code ] (chars (left bytes next)))
+
+pub valid-next : (bytes : List ℕ) (at c : ℕ) → is_utf8 (drop at bytes) ≡ true → get_or bytes at 0 ≡ c → 0 < c → c < 128
+    → is_utf8 (drop (at + 1) bytes) ≡ true
+valid-next bytes at c valid is large small =
+    sym (test_ascii c (drop (at + 1) bytes) small) ∙ ap is_utf8 (sym (is-here bytes at c is large).1) ∙ valid
+
+pub short-step : (bytes : List ℕ) (at letter code : ℕ) → is_utf8 (drop at bytes) ≡ true → get_or bytes at 0 ≡ 92
+    → get_or bytes (at + 1) 0 ≡ letter → letter ≢ 117 → 0 < letter → letter < 128 → unescaped letter ≡ code → 0 < code
+    → Step bytes at code (at + 1 + 1)
+short-step bytes at letter code valid slash is other large small same there =
+    (omega (is-here bytes (at + 1) letter is large).0,
+      valid-next bytes (at + 1) letter (valid-next bytes at 92 valid slash omega omega) is large small,
+      omega,
+      ap chars (left-byte bytes at 92 slash omega omega ∙ ap (λ rest. 92 ∷ rest) (left-byte bytes (at + 1) letter is large small))
+      ∙ chars-escape (letter ∷ left bytes (at + 1 + 1)) code (left bytes (at + 1 + 1)) (read letter other same there (left bytes (at + 1 + 1))))
+  where
+    read : (letter : ℕ) → letter ≢ 117 → unescaped letter ≡ code → 0 < code → (rest : List ℕ) → read_escape (letter ∷ rest) ≡ some (code, rest)
+    read letter other same there rest = let apart : code ≢ 0 = (λ is. omega (is, there)) in grind only (other, same, apart)
+
+-- A letter that no escape has, or the end
+pub no-step : (bytes : List ℕ) (at : ℕ) → is_utf8 (drop at bytes) ≡ true → get_or bytes at 0 ≡ 92
+    → get_or bytes (at + 1) 0 ≢ 117 → unescaped (get_or bytes (at + 1) 0) ≡ 0
+    → chars (left bytes at) ≡ none
+no-step bytes at valid slash other is =
+    ap chars (left-byte bytes at 92 slash omega omega) ∙ chars-no_escape (left bytes (at + 1)) (by (start-of (drop (at + 1) bytes) valid'))
+  where
+    valid' : is_utf8 (drop (at + 1) bytes) ≡ true
+    valid' = valid-next bytes at 92 valid slash omega omega
+
+    refused : (letter : ℕ) (rest : List ℕ) → letter ≢ 117 → unescaped letter ≡ 0 → read_escape (letter ∷ rest) ≡ none
+    refused letter rest other is = grind only (other, is)
+
+    no-letter : (code : ℕ) → 128 ≤ code → unescaped code ≡ 0
+    no-letter code large = grind only large
+
+    by : Start (drop (at + 1) bytes) → read_escape (left bytes (at + 1)) ≡ none
+    by (inl is) = ap (λ bytes. read_escape (decoded bytes)) is
+    by (inr (inl (c, rest, starts, _, _, codes))) =
+        let same : get_or bytes (at + 1) 0 ≡ c = sym (first-here bytes (at + 1)) ∙ ap first starts in
+        ap read_escape codes ∙ refused c (decoded rest) (λ it. other (same ∙ it)) (ap unescaped (sym same) ∙ is)
+    by (inr (inr (_, code, _, more, _, _, codes, large))) =
+        ap read_escape codes ∙ refused code more (λ it. omega (it, large)) (no-letter code large)
+
+-- After `\u`, from what the four digits give in bytes
+read-unit : (bytes : List ℕ) (at : ℕ) → is_utf8 (drop at bytes) ≡ true → unit (left bytes at) ≡ lifted (unit (drop at bytes))
+read-unit bytes at valid =
+    sym (unit-from (left bytes at)) ∙ (unit-lifted 4 0 (drop at bytes) valid).0 ∙ ap lifted (unit-from (drop at bytes))
+
+pub unit-step : (bytes : List ℕ) (at unit' next : ℕ) → is_utf8 (drop at bytes) ≡ true → get_or bytes at 0 ≡ 92 → get_or bytes (at + 1) 0 ≡ 117
+    → next ≤ length bytes → unit (drop (at + 1 + 1) bytes) ≡ some (unit', drop next bytes)
+    → Step bytes at unit' next
+unit-step bytes at unit' next valid slash letter within is =
+    (within, stays.0, omega (stays.1, length-drop next bytes, length-drop (at + 1 + 1) bytes, within, (is-here bytes (at + 1) 117 letter omega).0),
+      ap chars (left-byte bytes at 92 slash omega omega ∙ ap (λ rest. 92 ∷ rest) (left-byte bytes (at + 1) 117 letter omega omega))
+      ∙ chars-escape (117 ∷ left bytes (at + 1 + 1)) unit' (left bytes next) (read-unit bytes (at + 1 + 1) valid' ∙ ap lifted is))
+  where
+    valid' : is_utf8 (drop (at + 1 + 1) bytes) ≡ true
+    valid' = valid-next bytes (at + 1) 117 (valid-next bytes at 92 valid slash omega omega) letter omega omega
+
+    stays : StaysValid (drop (at + 1 + 1) bytes) (some (unit', drop next bytes))
+    stays = subst (StaysValid (drop (at + 1 + 1) bytes)) (unit-from (drop (at + 1 + 1) bytes) ∙ is) (unit-lifted 4 0 (drop (at + 1 + 1) bytes) valid').1
+
+pub no-unit-step : (bytes : List ℕ) (at : ℕ) → is_utf8 (drop at bytes) ≡ true → get_or bytes at 0 ≡ 92 → get_or bytes (at + 1) 0 ≡ 117
+    → unit (drop (at + 1 + 1) bytes) ≡ none
+    → chars (left bytes at) ≡ none
+no-unit-step bytes at valid slash letter is =
+    ap chars (left-byte bytes at 92 slash omega omega ∙ ap (λ rest. 92 ∷ rest) (left-byte bytes (at + 1) 117 letter omega omega))
+    ∙ chars-no_escape (117 ∷ left bytes (at + 1 + 1))
+        (read-unit bytes (at + 1 + 1) (valid-next bytes (at + 1) 117 (valid-next bytes at 92 valid slash omega omega) letter omega omega) ∙ ap lifted is)
+
+-- ---- The parser's state, and its steps
+
+abbrev pub Escaped : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high : ℕ) → Type 0
+Escaped bytes start at text high =
+    (at ≤ length bytes)
+    × (is_utf8 (drop at bytes) ≡ true)
+    × (base : List ℕ)
+    × (pending : List ℕ)
+    × Pending high pending
+    × (text ≡ text_of (base ++ pending))
+    × (joined_of (chars (left bytes start)) ≡ onto base pending (chars (left bytes at)))
+
+pub escaped-start : (bytes : List ℕ) (start : ℕ) → start ≤ length bytes → is_utf8 (drop start bytes) ≡ true → Escaped bytes start start [] 0
+escaped-start bytes start within valid = (within, valid, [], [], inl (refl, refl), refl, by (chars (left bytes start)))
+  where
+    by : (it : Option (List ℕ × List ℕ)) → joined_of it ≡ onto [] [] it
+    by none = refl
+    by (some it) = refl
+
+pub escaped-end : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high : ℕ) → get_or bytes at 0 ≡ 34 → Escaped bytes start at text high
+    → text_bytes (reads_text (left bytes start)) ≡ some (text, left bytes (at + 1))
+escaped-end bytes start at text high quote (_, _, base, pending, has, is, so_far) =
+    ap text_bytes (reads_text-is (left bytes start) ∙ so_far ∙ ap (λ text. onto base pending (chars text)) (left-byte bytes at 34 quote omega omega))
+    ∙ ap (λ codes. some (text_of codes, left bytes (at + 1))) (ap (λ codes. base ++ codes) (stays pending has))
+    ∙ ap (λ text. some (text, left bytes (at + 1))) (sym is)
+  where
+    stays : (pending : List ℕ) → Pending high pending → joined (pending ++ []) ≡ pending
+    stays pending (inl (_, is)) = subst (λ pending. joined (pending ++ []) ≡ pending) (sym is) refl
+    stays pending (inr (_, is)) = subst (λ pending. joined (pending ++ []) ≡ pending) (sym is) refl
+
+pub escaped-refused : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high : ℕ) → chars (left bytes at) ≡ none → Escaped bytes start at text high
+    → text_bytes (reads_text (left bytes start)) ≡ none
+escaped-refused bytes start at text high is (_, _, base, pending, _, _, so_far) =
+    ap text_bytes (reads_text-is (left bytes start) ∙ so_far ∙ ap (onto base pending) is)
+
+pub escaped-low : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high c : ℕ) → at < length bytes → get_or bytes at 0 ≡ c → c < 32
+    → Escaped bytes start at text high → text_bytes (reads_text (left bytes start)) ≡ none
+escaped-low bytes start at text high c within is low =
+    escaped-refused bytes start at text high (ap chars (left-here bytes at c within is (omega low)) ∙ chars-low c (left bytes (at + 1)) low)
+
+pub escaped-over : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high : ℕ) → length bytes ≤ at → Escaped bytes start at text high
+    → text_bytes (reads_text (left bytes start)) ≡ none
+escaped-over bytes start at text high over = escaped-refused bytes start at text high (ap chars (left-end bytes at over))
+
+text-more : (one other : List ℕ) (text : List ℕ) → text ≡ text_of one → text ++ text_of other ≡ text_of (one ++ other)
+text-more one other text is = ap (λ it. it ++ text_of other) is ∙ sym (flat-append encoded one other)
+
+text-one : (code : ℕ) → text_of [ code ] ≡ encoded code
+text-one code = append-nil (encoded code)
+
+-- One more character, which isn't the other half of the one before it
+pub escaped-one : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high code next high' : ℕ)
+    → Step bytes at code next → (high ≡ 0) ⊎ (is_low code ≡ false)
+    → ((is_high code ≡ true) × (high' ≡ code)) ⊎ ((is_high code ≡ false) × (high' ≡ 0))
+    → Escaped bytes start at text high → Escaped bytes start next (text ++ encoded code) high'
+escaped-one bytes start at text high code next high' (within, valid, _, read) alone (inl (half, is')) (_, _, base, pending, has, is, so_far) =
+    (within, valid, base ++ pending, [ code ], inr (ap is_high is' ∙ half, ap (λ it. [ it ]) (sym is')),
+      ap (λ it. text ++ it) (sym (text-one code)) ∙ text-more (base ++ pending) [ code ] text is,
+      so_far ∙ ap (onto base pending) read ∙ onto-half base high pending code (chars (left bytes next)) has half)
+escaped-one bytes start at text high code next high' (within, valid, _, read) alone (inr (other, is')) (_, _, base, pending, has, is, so_far) =
+    (within, valid, (base ++ pending) ++ [ code ], [], inl (is', refl),
+      ap (λ it. text ++ it) (sym (text-one code)) ∙ text-more (base ++ pending) [ code ] text is
+        ∙ ap text_of (sym (append-nil ((base ++ pending) ++ [ code ]))),
+      so_far ∙ ap (onto base pending) read ∙ onto-one base high pending code (chars (left bytes next)) has alone other)
+
+-- The other half. The text has three bytes for the first one, which go.
+pub escaped-pair : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high low next : ℕ)
+    → Step bytes at low next → high ≢ 0 → is_low low ≡ true
+    → Escaped bytes start at text high
+    → (3 ≤ length text) × (is_high high ≡ true) × Escaped bytes start next (take (length text - 3) text ++ encoded (pair_of high low)) 0
+escaped-pair bytes start at text high low next _ there _ (_, _, _, _, inl (empty, _), _, _) = absurd (there empty)
+escaped-pair bytes start at text high low next (within, valid, _, read) there other (_, _, base, pending, inr (half, one), is, so_far) =
+    (omega (ap length cut, length-append (text_of base) (encoded high), three), half, (within, valid,
+      base ++ [ pair_of high low ], [], inl (refl, refl),
+        ap (λ it. it ++ encoded (pair_of high low)) kept
+          ∙ ap (λ it. text_of base ++ it) (sym (text-one (pair_of high low)))
+          ∙ text-more base [ pair_of high low ] (text_of base) refl
+          ∙ ap text_of (sym (append-nil (base ++ [ pair_of high low ]))),
+        so_far ∙ ap (onto base pending) read ∙ ap (λ pending. onto base pending (ahead [ low ] (chars (left bytes next)))) one
+          ∙ onto-pair base high low (chars (left bytes next)) half other))
+  where
+    three : length (encoded high) ≡ 3
+    three = grind only half
+
+    cut : text ≡ text_of base ++ encoded high
+    cut = is ∙ ap (λ pending. text_of (base ++ pending)) one ∙ flat-append encoded base [ high ] ∙ ap (λ it. text_of base ++ it) (text-one high)
+
+    kept : take (length text - 3) text ≡ text_of base
+    kept =
+        let long : length text - 3 ≡ length (text_of base) = omega (ap length cut, length-append (text_of base) (encoded high), three) in
+        ap (take (length text - 3)) cut ∙ ap (λ count. take count (text_of base ++ encoded high)) long ∙ front-of (text_of base) (encoded high)
+      where
+        front-of : (front back : List ℕ) → take (length front) (front ++ back) ≡ front
+        front-of [] _ = refl
+        front-of (c ∷ front) back = ap (λ it. c ∷ it) (front-of front back)
+
+-- All up to the next character that is one of those
+pub escaped-run : (bytes : List ℕ) (start at : ℕ) (text : List ℕ) (high end : ℕ)
+    → IsFound bytes at end → at < length bytes → is_marked_or 34 (get_or bytes at 0) ≡ false
+    → Escaped bytes start at text high
+    → (at < end) × Escaped bytes start end (text ++ between at end bytes) 0
+escaped-run bytes start at text high end found within clear (_, valid, base, pending, has, is, so_far) =
+    (up, (found.1, run.1, (base ++ pending) ++ codes, [], inl (refl, refl),
+      ap (λ it. text ++ it) scalars.1 ∙ text-more (base ++ pending) codes text is ∙ ap text_of (sym (append-nil ((base ++ pending) ++ codes))),
+      so_far ∙ ap (onto base pending) run.2 ∙ onto-run base high pending codes (chars (left bytes end)) has there scalars.0))
+  where
+    run : IsUtf8 (between at end bytes)
+        × (is_utf8 (drop end bytes) ≡ true)
+        × (chars (left bytes at) ≡ ahead (decoded (between at end bytes)) (chars (left bytes end)))
+    run = found-run bytes at end valid found
+
+    codes : List ℕ
+    codes = decoded (between at end bytes)
+
+    scalars : AreScalars codes × (between at end bytes ≡ text_of codes)
+    scalars = scalars-of (between at end bytes) run.0
+
+    up : at < end
+    up = by (ltb at end) refl
+      where
+        by : (b : Bool) → ltb at end ≡ b → at < end
+        by true is = grind only is
+        by false is =
+            let same : end ≡ at = omega (found.0, over is) in
+            let marked : is_marked_or 34 (get_or bytes at 0) ≡ true = subst (λ end. is_marked_or 34 (get_or bytes end 0) ≡ true) same (found.2 (omega (same, within))) in
+            absurd (grind only (marked, clear))
+          where
+            over : ltb at end ≡ false → end ≤ at
+            over is = grind only is
+
+    there : codes ≢ []
+    there empties =
+        let empty : length (between at end bytes) ≡ 0 = ap length (scalars.1 ∙ ap text_of empties) in
+        let long : length (between at end bytes) ≡ end - at = ap length (drop-take at end bytes) ∙ length-take_of_le (end - at) (drop at bytes) (omega (length-drop at bytes, found.1, up)) in
+        omega (empty, long, up)

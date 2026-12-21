@@ -1,0 +1,717 @@
+//! Writing records. The order of the checks is the reference's (packages/pds/src/repo/prepare.ts and
+//! actor-store/repo/transactor.ts), since it decides which error comes first.
+
+use crate::account::{self, Found};
+use crate::blob::row_of;
+use crate::clock;
+use crate::fault::Fault;
+use crate::handle::has_slur;
+use crate::links::{self, BlobRef};
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows::{self, Blob};
+use crate::staged;
+use crate::turn::{self, Done, Stop, Turn};
+use crate::weight::weigh;
+use cbor::{Cid, Codec};
+use json::Json;
+use lexicon::Validity;
+use oauth::Need;
+use repo::{Action, RepoError, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use store::{Batch, Head, Reads, View};
+use syntax::{Did, Tid};
+
+/// The most writes in one commit, with the deletes that a createRecord adds.
+const MOST_WRITES: usize = 200;
+/// Of old records that a commit replaces, an event loop reads so many bytes. Over that, the work moves to another thread.
+const MOST_ON_LOOP: usize = 4 << 20;
+/// What a batch takes of the store for a row, beside its key and its value.
+pub const ROW: usize = 20;
+
+/// What the rows about what records point at may take of a batch. No 200 writes get near this.
+const MOST_ROWS: usize = 32_000_000;
+
+/// A write that was checked, all but for what the repository says to it.
+pub struct Ready {
+    action: Action,
+    /// `<collection>/<rkey>`
+    key: String,
+    /// Empty for a delete.
+    record: Vec<u8>,
+    /// What the answer says of the record's lexicon. Nothing if nobody was to look, or for a delete.
+    status: Option<&'static str>,
+    blobs: Vec<BlobRef>,
+    /// What it is about, if it is a like, repost, follow or block.
+    subject: Option<String>,
+}
+
+/// What a commit did, for the answer and the store.
+struct Committed {
+    batch: Batch,
+    unneeded: Vec<(u32, Cid)>,
+    /// `{cid, rev}`
+    commit: Json,
+    /// Of each write's record
+    cids: Vec<Option<Cid>>,
+}
+
+impl Ready {
+    pub fn delete(key: String) -> Ready {
+        Ready { action: Action::Delete, key, record: Vec::new(), status: None, blobs: Vec::new(), subject: None }
+    }
+
+    /// Of a record that is in an imported repository already. Its blobs may come later, and nobody looks whether they are as it says.
+    pub fn imported(action: Action, key: String, record: &[u8]) -> Ready {
+        let blobs = links::blobs_in(record).into_iter().map(|cid| BlobRef { cid, mime: String::new(), size: 0 }).collect();
+        let subject = links::subject_of(parts(&key).0, record);
+        Ready { action, key, record: Vec::new(), status: None, blobs, subject }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        self.key.as_bytes()
+    }
+
+    /// Of the blobs that it names
+    pub fn blob_keys(&self) -> Vec<Vec<u8>> {
+        self.blobs.iter().map(|blob: &BlobRef| rows::blob_key(&blob.cid)).collect()
+    }
+
+    /// The most that the rows take which say what it points at, and those that go when it does.
+    pub fn weigh_rows(&self) -> usize {
+        let (collection, rkey) = parts(&self.key);
+        let link = self.subject.as_ref().map_or(0, |subject: &String| ROW + rows::link_key(collection, subject, rkey).len());
+        link + self.blobs.iter().map(|blob: &BlobRef| ROW + rows::blob_use_key(&blob.cid, self.key.as_bytes()).len() + REV).sum::<usize>()
+    }
+}
+
+/// The bytes of a rev, which a row about a blob's use holds.
+const REV: usize = 13;
+
+impl Committed {
+    fn done(self, answer: Obj) -> Done {
+        Done { response: answer.response(), batch: Some(self.batch), unneeded: self.unneeded, gone: None, ended: None }
+    }
+}
+
+/// The collection and the rkey.
+fn parts(key: &str) -> (&str, &str) {
+    key.split_once('/').unwrap_or((key, ""))
+}
+
+/// The account that the body names, which has to be the one that asks, and its head.
+fn owner(turn: &Turn) -> Result<(Found, Head), Stop> {
+    let found = account::usable(turn, &text_of(turn.input, "repo").unwrap_or_default(), true)?;
+    if turn.who.did() != Some(found.did.as_str()) {
+        return Err(Fault::unauthorized("Authentication Required").into());
+    }
+    match found.view.head() {
+        Some(head) => Ok((found, head)),
+        None => Err(Fault::invalid(&format!("No repo root found for {}", found.did)).into()),
+    }
+}
+
+/// Refuses an app that wasn't allowed to do this to records of the collection that `item` names. `item` is the body, or one of its writes.
+fn ask(turn: &Turn, action: Action, item: &Json) -> Result<(), Fault> {
+    let action = match action {
+        Action::Create => oauth::Action::Create,
+        Action::Update => oauth::Action::Update,
+        Action::Delete => oauth::Action::Delete,
+    };
+    turn.who.ask(&Need::Write { action, collection: &text_of(item, "collection").unwrap_or_default() })
+}
+
+/// `<collection>/<rkey>`, as `item` names them. `item` is the body, or one of its writes.
+fn key_of(item: &Json, spare: Option<Tid>) -> String {
+    let rkey = match (text_of(item, "rkey"), spare) {
+        (Some(rkey), _) => rkey,
+        (None, Some(spare)) => spare.to_text(),
+        (None, None) => String::new(),
+    };
+    format!("{}/{}", text_of(item, "collection").unwrap_or_default(), rkey)
+}
+
+fn uri(found: &Found, key: &str) -> String {
+    format!("at://{}/{}", found.did, key)
+}
+
+/// A create or an update. `spare` is the key for a record that comes without one, and `at` is where the record is in the body,
+/// for messages.
+fn prepare(turn: &Turn, action: Action, item: &Json, record: &Json, spare: Option<Tid>, at: &str) -> Result<Ready, Stop> {
+    let collection = text_of(item, "collection").unwrap_or_default();
+    let typed;
+    let record = match text_of(record, "$type") {
+        Some(kind) if kind == collection => record,
+        Some(kind) => {
+            return Err(Fault::invalid(&format!("Invalid $type: expected {}, got {}", collection, kind)).into());
+        }
+        None => {
+            typed = with_type(record, &collection);
+            &typed
+        }
+    };
+    if let Some(rkey) = text_of(item, "rkey")
+        && has_slur(&rkey)
+    {
+        return Err(Fault::invalid("Unacceptable slur in record key").into());
+    }
+    let key = key_of(item, spare);
+    let status = validate(turn, &key, record, at)?;
+    let blobs = match links::blobs_of(record) {
+        Ok(blobs) => blobs,
+        Err(cid) => return Err(Fault::invalid(&format!("Legacy blobs are not allowed ({})", cid)).into()),
+    };
+    let mut bytes = Vec::with_capacity(1024);
+    if let Err(error) = json::to_cbor(record, &mut bytes) {
+        return Err(Fault::invalid(&error.message(&[])).into());
+    }
+    let subject = links::subject_of(&collection, &bytes);
+    Ok(Ready { action, key, record: bytes, status, blobs, subject })
+}
+
+/// How long the block will be that `prepare` makes of a create or an update. Only a profile's pictures in the old form get longer there.
+pub fn block_len(item: &Json, record: &Json) -> usize {
+    let mut bytes = Vec::with_capacity(1024);
+    let made = if text_of(record, "$type").is_some() {
+        json::to_cbor(record, &mut bytes)
+    } else {
+        json::to_cbor(&with_type(record, &text_of(item, "collection").unwrap_or_default()), &mut bytes)
+    };
+    match made {
+        Ok(()) => bytes.len(),
+        // Nobody writes that.
+        Err(_) => 0,
+    }
+}
+
+fn with_type(record: &Json, collection: &str) -> Json {
+    let mut members = match record {
+        Json::Object(members) => members.clone(),
+        // The lexicon of the method takes nothing else.
+        Json::Null
+        | Json::Bool(_)
+        | Json::Number(_)
+        | Json::Text(_)
+        | Json::Surrogates(_)
+        | Json::Array(_) => Vec::new(),
+    };
+    members.push(("$type".to_string(), Json::Text(collection.to_string())));
+    Json::Object(members)
+}
+
+/// Whether the record is as its lexicon says, if the client wants to know.
+fn validate(turn: &Turn, key: &str, record: &Json, at: &str) -> Result<Option<&'static str>, Stop> {
+    let wish = flag_of(turn.input, "validate");
+    if wish == Some(false) {
+        return Ok(None);
+    }
+    let (collection, rkey) = parts(key);
+    match turn.server.lexicons.validate_record(collection, rkey, record, at) {
+        Validity::Valid => Ok(Some("valid")),
+        Validity::Unknown if wish == Some(true) => {
+            Err(Fault::invalid(&format!("Unknown lexicon type: {}", collection)).into())
+        }
+        Validity::Unknown => Ok(Some("unknown")),
+        Validity::Invalid(message) => Err(Fault::invalid(&message).into()),
+    }
+}
+
+/// Refuses a `swapCommit` that isn't the repository's commit. It may be a CID of a kind that no commit has.
+fn check_commit(turn: &Turn, head: &Head) -> Result<(), Stop> {
+    let now = head.commit.to_text();
+    match text_of(turn.input, "swapCommit") {
+        Some(swap) if swap != now => Err(Fault::named("InvalidSwap", &format!("Commit was at {}", now)).into()),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a `swapRecord` that isn't the record's CID. Null means that there is no record.
+fn check_record(turn: &Turn, current: Option<&Cid>) -> Result<(), Stop> {
+    let now = current.map(|cid| cid.to_text());
+    let holds = match turn.input.get("swapRecord") {
+        None => true,
+        Some(Json::Null) => now.is_none(),
+        Some(swap) => now.is_some() && swap.text() == now.as_deref(),
+    };
+    if holds {
+        return Ok(());
+    }
+    let message = format!("Record was at {}", now.unwrap_or("null".to_string()));
+    Err(Fault::named("InvalidSwap", &message).into())
+}
+
+/// Does the writes, one after the other, in one commit. Their records are gone afterwards.
+fn commit(turn: &Turn, found: &Found, head: &Head, writes: &mut [Ready]) -> Result<Committed, Stop> {
+    let Some(did) = Did::parse(&found.did) else { return Err(Fault::internal("a DID that isn't one").into()) };
+    let signing = found.signing_key()?;
+    let mut given = Vec::with_capacity(writes.len());
+    for write in writes.iter_mut() {
+        let key = write.key.clone().into_bytes();
+        let record = std::mem::take(&mut write.record);
+        given.push(match write.action {
+            Action::Create => Write::Create { key, record },
+            Action::Update => Write::Update { key, record },
+            Action::Delete => Write::Delete { key },
+        });
+    }
+    let rev = turn.server.next_rev(head.rev)?;
+    let refused = |message: &str, i: usize| Stop::from(Fault::invalid(&format!("{} {}", message, writes[i].key)));
+    let applied = match repo::apply(found.number, &did, Some(head), &found.view.blocks(), given, &signing, rev) {
+        Ok(applied) => applied,
+        Err(RepoError::Exists(i)) => return Err(refused("invalid write: a record already exists at", i)),
+        Err(RepoError::Absent(i)) => return Err(refused("invalid write: no record to update at", i)),
+        Err(RepoError::BadKey(i)) => return Err(refused("Invalid record key:", i)),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut batch = turn::batch();
+    // The commit's `prev` guards what only commits change. A takedown or a new key comes without one.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.expect.push((found.number, rows::SIGNING_KEY.to_vec(), found.version()));
+    batch.events.push(repo::commit_event(&did, &applied, &clock::datetime(turn.now), turn.now));
+    let commit = Obj::new().text("cid", &applied.commit.cid.to_text()).text("rev", &rev.to_text()).done();
+    batch.commits.push(applied.commit);
+    // Nobody asks for the blobs before the writes are done. So whoever names one that isn't there has had the tree made, and pays for it.
+    let none = BTreeSet::new();
+    let pointed = find_blobs(found, writes, &mut batch).and_then(|blobs| point(turn, found, writes, &blobs, &none, rev, MOST_ROWS, &mut batch));
+    let unneeded = match pointed {
+        Ok(Some(unneeded)) => unneeded,
+        Ok(None) => return Err(Stop::Late(Fault::new(413, "PayloadTooLarge", "Too much changes at once"), weigh(&batch))),
+        Err(Stop::Fault(fault)) => return Err(Stop::Late(fault, weigh(&batch))),
+        Err(stop) => return Err(stop),
+    };
+    Ok(Committed { batch, unneeded, commit, cids: applied.cids })
+}
+
+/// The rows of all blobs that the writes name, by key. Each blob has to be there, and a new one has to be as every record that
+/// names it says.
+fn find_blobs(found: &Found, writes: &[Ready], batch: &mut Batch) -> Result<BTreeMap<Vec<u8>, Blob>, Stop> {
+    let mut known: BTreeMap<Vec<u8>, Blob> = BTreeMap::new();
+    for write in writes {
+        for blob in &write.blobs {
+            let key = rows::blob_key(&blob.cid);
+            if !known.contains_key(&key) {
+                let row = match found.view.meta(&key)? {
+                    Some(row) => Blob::read(&row),
+                    None => None,
+                };
+                // Uploads and takedowns write these rows without a commit.
+                batch.expect.push((found.number, key.clone(), found.version()));
+                match row {
+                    Some(row) if row.takedown.is_none() => known.insert(key.clone(), row),
+                    _ => {
+                        let message = format!("Could not find blob: {}", blob.cid.to_text());
+                        return Err(Fault::named("BlobNotFound", &message).into());
+                    }
+                };
+            }
+            if let Some(row) = known.get(&key)
+                && row.is_temporary
+            {
+                check_blob(blob, row)?;
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// The rows of those blobs that the writes name and that are here, by key.
+pub fn find_present(found: &Found, writes: &[Ready], batch: &mut Batch) -> Result<BTreeMap<Vec<u8>, Blob>, Stop> {
+    let mut known: BTreeMap<Vec<u8>, Blob> = BTreeMap::new();
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for write in writes {
+        for blob in &write.blobs {
+            let key = rows::blob_key(&blob.cid);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            // One may be uploaded right now.
+            batch.expect.push((found.number, key.clone(), found.version()));
+            if let Some(row) = row_of(&found.view, &blob.cid)? {
+                known.insert(key, row);
+            }
+        }
+    }
+    Ok(known)
+}
+
+fn check_blob(blob: &BlobRef, row: &Blob) -> Result<(), Stop> {
+    if blob.mime != row.mime {
+        let what = "Referenced Mimetype does not match stored blob.";
+        let message = format!("{} Expected: {}, Got: {}", what, row.mime, blob.mime);
+        return Err(Fault::named("InvalidMimeType", &message).into());
+    }
+    if blob.size != row.size {
+        let what = "Referenced Size does not match stored blob.";
+        let message = format!("{} Expected: {}, Got: {}", what, row.size, blob.size);
+        return Err(Fault::named("InvalidSize", &message).into());
+    }
+    Ok(())
+}
+
+/// What the writes do to one record, taken together.
+struct Net {
+    /// It wasn't there before.
+    is_new: bool,
+    /// One of the writes deletes it, perhaps for the next to create it again.
+    is_deleted: bool,
+    /// Which write says what is left.
+    last: usize,
+}
+
+/// The writes by the record that they are about.
+fn nets(writes: &[Ready]) -> BTreeMap<String, Net> {
+    let mut nets: BTreeMap<String, Net> = BTreeMap::new();
+    for (i, write) in writes.iter().enumerate() {
+        let is_delete = write.action == Action::Delete;
+        if let Some(net) = nets.get_mut(&write.key) {
+            net.is_deleted = net.is_deleted || is_delete;
+            net.last = i;
+        } else {
+            // The repository took the create, so there was no record.
+            let is_new = write.action == Action::Create;
+            nets.insert(write.key.clone(), Net { is_new, is_deleted: is_delete, last: i });
+        }
+    }
+    nets
+}
+
+/// Puts the rows into `batch` that say what the account's records point at once all writes are done. `blobs` are the rows of those that
+/// the writes name, by key. `later` has the keys of those that records will name which are written next. Gives the blobs that no record
+/// names any more, whose files go. `None`: the rows take more than `room`, by what the store counts.
+pub fn point(
+    turn: &Turn,
+    found: &Found,
+    writes: &[Ready],
+    blobs: &BTreeMap<Vec<u8>, Blob>,
+    later: &BTreeSet<Vec<u8>>,
+    rev: Tid,
+    room: usize,
+    batch: &mut Batch,
+) -> Result<Option<Vec<(u32, Cid)>>, Stop> {
+    let (view, number) = (&found.view, found.number);
+    // By the keys of `f/` rows
+    let mut named: BTreeMap<Vec<u8>, Cid> = BTreeMap::new();
+    // Keys of `x/` rows that go, and how many go for each blob
+    let mut lost: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut losers: BTreeMap<Vec<u8>, (Cid, usize)> = BTreeMap::new();
+    let mut size = 0;
+    let mut weight = 0;
+    for (key, net) in &nets(writes) {
+        let begin = batch.meta.len();
+        let (collection, rkey) = parts(key);
+        let record = key.as_bytes();
+        let old = if net.is_new { None } else { view.record(record)? };
+        let write = &writes[net.last];
+
+        let mut uses: BTreeMap<Vec<u8>, Cid> = BTreeMap::new();
+        for blob in &write.blobs {
+            uses.insert(rows::blob_use_key(&blob.cid, record), blob.cid);
+        }
+        let mut subject = None;
+        if let Some(old) = &old {
+            size += old.bytes.len();
+            if size > MOST_ON_LOOP && turn.reads == Reads::Cached {
+                return Err(Stop::Cold);
+            }
+            subject = links::subject_of(collection, &old.bytes);
+            for cid in links::blobs_in(&old.bytes) {
+                let key = rows::blob_use_key(&cid, record);
+                if uses.contains_key(&key) || !lost.insert(key.clone()) {
+                    continue;
+                }
+                batch.meta.push((number, key, None));
+                let key = rows::blob_key(&cid);
+                if let Some(loser) = losers.get_mut(&key) {
+                    loser.1 += 1;
+                } else {
+                    losers.insert(key, (cid, 1));
+                }
+            }
+            if net.is_deleted {
+                // A new record in its place isn't taken down. This is written without a look at the row, so that a takedown at the same
+                // time sees that something happened to the record.
+                batch.meta.push((number, rows::taken_key(record), None));
+            }
+        }
+        for (key, cid) in uses {
+            batch.meta.push((number, key, Some(rev.to_text().into_bytes())));
+            named.insert(rows::blob_key(&cid), cid);
+        }
+        if subject != write.subject {
+            if let Some(subject) = &subject {
+                batch.meta.push((number, rows::link_key(collection, subject, rkey), None));
+            }
+            if let Some(subject) = &write.subject {
+                batch.meta.push((number, rows::link_key(collection, subject, rkey), Some(Vec::new())));
+            }
+        }
+        weight += weigh_meta(&batch.meta[begin..]);
+        if weight > room {
+            return Ok(None);
+        }
+    }
+    let begin = batch.meta.len();
+
+    let mut taken: Vec<(Cid, Blob)> = Vec::new();
+    for (key, cid) in &named {
+        if let Some(blob) = blobs.get(key)
+            && blob.is_temporary
+        {
+            batch.meta.push((number, key.clone(), Some(blob.named().write())));
+            taken.push((*cid, blob.clone()));
+        }
+    }
+    let mut unneeded = Vec::new();
+    let mut waiting: Vec<(Cid, Blob)> = Vec::new();
+    let mut freed = 0u64;
+    for (key, (cid, count)) in &losers {
+        if named.contains_key(key) {
+            continue;
+        }
+        let row = view.meta(key)?;
+        // An upload may write this row at the same time, with what it counts for.
+        batch.expect.push((number, key.clone(), view.version()));
+        let Some(row) = row else { continue };
+        let blob = Blob::read(&row);
+        // An imported record named it, though it is taken down and has no file. The takedown stays when that record goes too.
+        if blob.as_ref().is_some_and(|blob: &Blob| blob.is_gone) {
+            continue;
+        }
+        // With one more than go, there is one that stays among them if there is any.
+        let uses = view.scan_meta(&rows::blob_uses(cid), None, count + 1)?;
+        if uses.iter().all(|row| lost.contains(&row.0)) {
+            // A record that an import brought may name one that was uploaded at the same time and still counts as waiting for its record.
+            if let Some(blob) = &blob
+                && blob.is_temporary
+            {
+                taken.push((*cid, blob.clone()));
+            }
+            if let Some(blob) = &blob
+                && later.contains(key)
+                && blob.is_counted()
+            {
+                // As if it had just been uploaded, so that it goes if those never come. But not with the password: the import may end halfway because there is a new one, and
+                // the next one that brings these records should find their files.
+                let blob = Blob { is_temporary: true, by: None, created: turn.now, ..blob.clone() };
+                batch.meta.push((number, key.clone(), Some(blob.write())));
+                waiting.push((*cid, blob));
+                continue;
+            }
+            if let Some(blob) = &blob
+                && blob.is_counted()
+            {
+                freed = freed.saturating_add(blob.size);
+            }
+            let left = blob.and_then(Blob::without_file);
+            batch.meta.push((number, key.clone(), left.map(|blob: Blob| blob.write())));
+            unneeded.push((number, *cid));
+        }
+    }
+    staged::take(turn, found, &taken, &waiting, freed, batch)?;
+    if weight + weigh_meta(&batch.meta[begin..]) > room { Ok(None) } else { Ok(Some(unneeded)) }
+}
+
+/// What rows take of a batch.
+pub fn weigh_meta(rows: &[(u32, Vec<u8>, Option<Vec<u8>>)]) -> usize {
+    rows.iter().map(|row: &(u32, Vec<u8>, Option<Vec<u8>>)| ROW + row.1.len() + row.2.as_ref().map_or(0, Vec::len)).sum()
+}
+
+/// How much longer a blob's row gets when it says something new.
+const WORD: usize = 20;
+
+/// What `point` puts into a batch at the most when this record of the account goes, by its key, and how much it reads for that.
+pub fn weigh_delete(view: &View, record: &[u8]) -> Result<(usize, usize), Stop> {
+    let Some(old) = view.record(record)? else { return Ok((0, 0)) };
+    Ok((weigh_old(view, record, &old.bytes)?, old.bytes.len()))
+}
+
+/// The same for a record that somebody has read.
+pub fn weigh_old(view: &View, record: &[u8], old: &[u8]) -> Result<usize, Stop> {
+    let key = String::from_utf8_lossy(record);
+    let (collection, rkey) = parts(&key);
+    let link = links::subject_of(collection, old).map_or(0, |subject: String| ROW + rows::link_key(collection, &subject, rkey).len());
+    // A blob's CID has the same length in all of these keys. There is a note about it if it waits for a record, before or after this.
+    let cid = Cid::of(Codec::Raw, b"");
+    let (blob, note) = (rows::blob_key(&cid).len(), rows::staged_key(0, u32::MAX, &cid).len());
+    let mut blobs = 0;
+    for cid in links::blobs_in(old) {
+        // That of one that is taken down stays, and so does that of one that another record will name.
+        let row = view.meta(&rows::blob_key(&cid))?.map_or(0, |row: Vec<u8>| row.len() + WORD);
+        blobs += 3 * ROW + 2 * blob + 1 + record.len() + note + row;
+    }
+    Ok(link + blobs + ROW + rows::taken_key(record).len())
+}
+
+/// Deletes of the records that are about the same thing as this like, repost, follow or block.
+fn older(found: &Found, write: &Ready) -> Result<Vec<Ready>, Stop> {
+    let Some(subject) = &write.subject else { return Ok(Vec::new()) };
+    let (collection, _) = parts(&write.key);
+    let start = rows::links_to(collection, subject);
+    let links = found.view.scan_meta(&start, None, MOST_WRITES)?;
+    if links.len() >= MOST_WRITES {
+        return Err(too_many().into());
+    }
+    let key_of = |link: &[u8]| format!("{}/{}", collection, String::from_utf8_lossy(&link[start.len()..]));
+    Ok(links.iter().map(|row| Ready::delete(key_of(&row.0))).collect())
+}
+
+fn too_many() -> Fault {
+    Fault::invalid(&format!("Too many writes. Max: {}", MOST_WRITES))
+}
+
+/// com.atproto.repo.applyWrites
+pub fn apply_writes(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, head) = owner(turn)?;
+    let Some(Json::Array(items)) = turn.input.get("writes") else {
+        return Err(Fault::internal("applyWrites without writes").into());
+    };
+    if items.len() > MOST_WRITES {
+        return Err(too_many().into());
+    }
+    if items.is_empty() {
+        // It makes a commit, but writes to no collection. So that is only for an app that may write to all.
+        turn.who.ask(&Need::Write { action: oauth::Action::Update, collection: "*" })?;
+    }
+    for item in items {
+        if let Some(action) = action_of(item) {
+            ask(turn, action, item)?;
+        }
+    }
+    let spares = turn.draw_tids("the records' keys", items.len());
+    let mut writes = Vec::with_capacity(items.len());
+    for (i, (item, spare)) in items.iter().zip(spares).enumerate() {
+        let Some(action) = action_of(item) else {
+            let kind = text_of(item, "$type").unwrap_or_default();
+            return Err(Fault::invalid(&format!("Action not supported: {}", kind)).into());
+        };
+        if action == Action::Delete {
+            writes.push(Ready::delete(key_of(item, None)));
+            continue;
+        }
+        let record = item.get("value").unwrap_or(&Json::Null);
+        // The reference calls it `record` there, though it is at `value`.
+        writes.push(prepare(turn, action, item, record, Some(spare), &format!("$.writes[{}].record", i))?);
+    }
+    check_commit(turn, &head)?;
+    let done = commit(turn, &found, &head, &mut writes)?;
+    let mut results = Vec::with_capacity(writes.len());
+    for (write, cid) in writes.iter().zip(&done.cids) {
+        let kind = match write.action {
+            Action::Create => "com.atproto.repo.applyWrites#createResult",
+            Action::Update => "com.atproto.repo.applyWrites#updateResult",
+            Action::Delete => "com.atproto.repo.applyWrites#deleteResult",
+        };
+        let mut result = Obj::new();
+        if let Some(cid) = cid {
+            result = result.text("cid", &cid.to_text()).text("uri", &uri(&found, &write.key));
+        }
+        results.push(result.maybe("validationStatus", write.status).text("$type", kind).done());
+    }
+    let answer = Obj::new().put("commit", done.commit.clone()).put("results", Json::Array(results));
+    Ok(done.done(answer))
+}
+
+/// What one of applyWrites' writes does.
+fn action_of(item: &Json) -> Option<Action> {
+    match text_of(item, "$type")?.as_str() {
+        "com.atproto.repo.applyWrites#create" => Some(Action::Create),
+        "com.atproto.repo.applyWrites#update" => Some(Action::Update),
+        "com.atproto.repo.applyWrites#delete" => Some(Action::Delete),
+        _ => None,
+    }
+}
+
+/// com.atproto.repo.createRecord
+pub fn create_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, head) = owner(turn)?;
+    ask(turn, Action::Create, turn.input)?;
+    let spare = turn.draw_tid("the record's key");
+    let record = turn.input.get("record").unwrap_or(&Json::Null);
+    let write = prepare(turn, Action::Create, turn.input, record, Some(spare), "$.record")?;
+    let answer = Obj::new()
+        .text("uri", &uri(&found, &write.key))
+        .text("cid", &Cid::of(Codec::DagCbor, &write.record).to_text());
+    let status = write.status;
+    let mut writes = Vec::new();
+    if flag_of(turn.input, "validate") != Some(false) {
+        writes = older(&found, &write)?;
+    }
+    writes.push(write);
+    check_commit(turn, &head)?;
+    let done = commit(turn, &found, &head, &mut writes)?;
+    let answer = answer.put("commit", done.commit.clone()).maybe("validationStatus", status);
+    Ok(done.done(answer))
+}
+
+/// com.atproto.repo.deleteRecord
+pub fn delete_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, head) = owner(turn)?;
+    ask(turn, Action::Delete, turn.input)?;
+    let key = key_of(turn.input, None);
+    let Some(current) = found.view.record(key.as_bytes())? else {
+        // Whatever the client thinks that the record was, it is gone.
+        return Ok(Done::read(Obj::new().response()));
+    };
+    check_commit(turn, &head)?;
+    check_record(turn, Some(&current.cid))?;
+    let done = commit(turn, &found, &head, &mut [Ready::delete(key)])?;
+    let answer = Obj::new().put("commit", done.commit.clone());
+    Ok(done.done(answer))
+}
+
+/// com.atproto.repo.putRecord
+pub fn put_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, head) = owner(turn)?;
+    // Both, whatever it turns out to be, as in the reference.
+    ask(turn, Action::Create, turn.input)?;
+    ask(turn, Action::Update, turn.input)?;
+    let current = found.view.record(key_of(turn.input, None).as_bytes())?.map(|record| record.cid);
+    let action = if current.is_some() { Action::Update } else { Action::Create };
+    let mut record = turn.input.get("record").unwrap_or(&Json::Null);
+    let renewed;
+    if current.is_some() && text_of(turn.input, "collection").as_deref() == Some(PROFILE) {
+        renewed = with_new_blobs(&found, record)?;
+        record = &renewed;
+    }
+    let write = prepare(turn, action, turn.input, record, None, "$.record")?;
+    let cid = Cid::of(Codec::DagCbor, &write.record);
+    let answer = Obj::new().text("uri", &uri(&found, &write.key)).text("cid", &cid.to_text());
+    let status = write.status;
+    if current == Some(cid) {
+        // Nothing changes, so no swap can be wrong.
+        return Ok(Done::read(answer.maybe("validationStatus", status).response()));
+    }
+    check_commit(turn, &head)?;
+    check_record(turn, current.as_ref())?;
+    let done = commit(turn, &found, &head, &mut [write])?;
+    let answer = answer.put("commit", done.commit.clone()).maybe("validationStatus", status);
+    Ok(done.done(answer))
+}
+
+const PROFILE: &str = "app.bsky.actor.profile";
+
+/// A profile with its pictures in today's form. Some have had theirs since before blobs had a type, and clients send back what
+/// they read (putRecord.ts, `updateProfileLegacyBlobRef`).
+fn with_new_blobs(found: &Found, profile: &Json) -> Result<Json, Stop> {
+    let mut renewed = profile.clone();
+    let Json::Object(members) = &mut renewed else { return Ok(renewed) };
+    for (name, picture) in members {
+        if name != "avatar" && name != "banner" {
+            continue;
+        }
+        let Some(cid) = links::old_blob(picture).and_then(Cid::from_text) else { continue };
+        if cid.codec != Codec::Raw {
+            continue;
+        }
+        let row = match found.view.meta(&rows::blob_key(&cid))? {
+            Some(row) => Blob::read(&row),
+            None => None,
+        };
+        let size = match row {
+            Some(row) if row.takedown.is_none() => row.size,
+            _ => return Err(Fault::invalid("Blob not found").into()),
+        };
+        *picture = links::new_blob(picture, &cid.to_text(), size);
+    }
+    Ok(renewed)
+}

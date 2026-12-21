@@ -1,0 +1,434 @@
+-- A batch as it stands in the log: which bytes say which parts. batch.rt has at its top what the fields are.
+--
+-- `Stands part at bytes` says that this part is in the batch `bytes` from `at` on. It doesn't say how anybody finds that out. `decode` promises to: whatever parts a
+-- batch's bytes are, it gives those. `encode` promises that its bytes are parts, and that these say what the caller's batch says.
+--
+-- A part names places in the batch for whatever is large. They count from the batch's first byte.
+
+from Rattle.cbor.specs use Cid, IsCid, cid_bytes
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.store.specs.Fields use number, part
+from Rattle.store.specs.Replay use All
+from Rattle.store.specs.Read use blank, event, logged, sum_from
+from Rattle.store.specs.Sum use checksum
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, length, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use map
+
+-- ---- What is read
+
+-- A block with its CID in front of it, whose place is `at`. `length` leaves the CID out, and `sum` is of both. `prefix` is what the CID is looked for by.
+pub record Block : Type 0 where
+  pub prefix : ℕ
+  pub at : ℕ
+  pub length : ℕ
+  pub sum : ℕ
+
+-- What a commit makes of a key: that block, or nothing. The key's own place is `key_at`.
+pub record Change : Type 0 where
+  pub key : List ℕ
+  pub key_at : ℕ
+  pub block : Option Block
+
+pub record Commit : Type 0 where
+  pub account : ℕ
+  pub rev : ℕ
+  -- The digests of the commit's block and of the MST's root.
+  pub commit : List ℕ
+  pub root : List ℕ
+  pub changes : List Change
+  -- The commit's block, and the MST's new nodes.
+  pub blocks : List Block
+
+-- A value at `at`, or none, which `at` 0 says.
+pub record Row : Type 0 where
+  pub owner : ℕ
+  pub key : List ℕ
+  pub at : ℕ
+  pub length : ℕ
+  pub sum : ℕ
+
+pub record Event : Type 0 where
+  pub time_ms : ℕ
+  pub account : ℕ
+  pub at : ℕ
+  pub length : ℕ
+
+pub record Files : Type 0 where
+  pub account : ℕ
+  pub top : ℕ
+  pub base : ℕ
+  pub forget : ℕ
+
+pub data Part : Type 0 where
+  account_part : (number : ℕ) (did : List ℕ) → Part
+  commit_part : Commit → Part
+  row_part : Row → Part
+  deletion_part : (account : ℕ) → Part
+  event_part : Event → Part
+  -- So many bytes of blocks. Whoever needs one has its place from a commit, so no reader is given this part.
+  blocks_part : (length : ℕ) → Part
+  files_part : Files → Part
+
+abbrev pub given : List Part → List Part
+given [] = []
+given (blocks_part _ ∷ rest) = given rest
+given (account_part number did ∷ rest) = account_part number did ∷ given rest
+given (commit_part it ∷ rest) = commit_part it ∷ given rest
+given (row_part it ∷ rest) = row_part it ∷ given rest
+given (deletion_part account ∷ rest) = deletion_part account ∷ given rest
+given (event_part it ∷ rest) = event_part it ∷ given rest
+given (files_part it ∷ rest) = files_part it ∷ given rest
+
+-- ---- Where it stands
+
+abbrev pub prefix_of : (digest : List ℕ) → ℕ
+prefix_of digest = of_big_endian (take 8 digest)
+
+-- All of the block is in the batch, behind a CID.
+pub record IsBlock (it : Block) (bytes : List ℕ) : Type 0 where
+  pub cid : Cid
+  pub is_cid : IsCid cid
+  pub here : part 36 it.at bytes ≡ cid_bytes cid
+  pub prefix : it.prefix ≡ prefix_of cid.digest
+  pub inside : it.at + 36 + it.length ≤ length bytes
+
+-- 16 bytes that say where a block is.
+pub record Names (it : Block) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub place : number 4 at bytes ≡ it.at
+  pub long : number 4 (at + 4) bytes ≡ it.length
+  pub sum : number 8 (at + 8) bytes ≡ it.sum
+  pub is : IsBlock it bytes
+
+abbrev pub NamesAll : (blocks : List Block) (at : ℕ) → List ℕ → Type 0
+NamesAll [] at bytes = Unit {0}
+NamesAll (it ∷ rest) at bytes = Names it at bytes × NamesAll rest (at + 16) bytes
+
+abbrev pub change_size : Change → ℕ
+change_size it = 26 + length it.key
+
+abbrev pub changes_size : List Change → ℕ
+changes_size [] = 0
+changes_size (it ∷ rest) = change_size it + changes_size rest
+
+-- Place 0 says that the key goes away. The 8 bytes in front of the key are its sum. No reader of the batch looks at them; whoever reads the key later does.
+pub record IsChange (it : Change) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub block :
+      elim it.block [
+        | Some block ↦ Names block at bytes × (0 < block.at)
+        | None ↦ number 4 at bytes ≡ 0
+      ]
+  pub key_length : number 2 (at + 16) bytes ≡ length it.key
+  pub key_at : it.key_at ≡ at + 26
+  pub key : part (length it.key) (at + 26) bytes ≡ it.key
+  pub inside : at + change_size it ≤ length bytes
+
+abbrev pub AreChanges : (changes : List Change) (at : ℕ) → List ℕ → Type 0
+AreChanges [] at bytes = Unit {0}
+AreChanges (it ∷ rest) at bytes = IsChange it at bytes × AreChanges rest (at + change_size it) bytes
+
+abbrev pub commit_size : Commit → ℕ
+commit_size it = 84 + changes_size it.changes + 16 * length it.blocks
+
+pub record IsCommit (it : Commit) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub account : number 4 at bytes ≡ it.account
+  pub rev : number 8 (at + 4) bytes ≡ it.rev
+  pub commit : part 32 (at + 12) bytes ≡ it.commit
+  pub root : part 32 (at + 44) bytes ≡ it.root
+  pub change_count : number 4 (at + 76) bytes ≡ length it.changes
+  pub block_count : number 4 (at + 80) bytes ≡ length it.blocks
+  pub changes : AreChanges it.changes (at + 84) bytes
+  pub blocks : NamesAll it.blocks (at + 84 + changes_size it.changes) bytes
+  pub inside : at + commit_size it ≤ length bytes
+
+pub record IsAccount (its_number : ℕ) (did : List ℕ) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub numbered : number 4 at bytes ≡ its_number
+  pub long : number 2 (at + 4) bytes ≡ length did
+  pub here : part (length did) (at + 6) bytes ≡ did
+  pub is_utf8 : IsUtf8 did
+  pub inside : at + 6 + length did ≤ length bytes
+
+pub record IsRow (it : Row) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub owner : number 4 at bytes ≡ it.owner
+  pub long : number 4 (at + 5) bytes ≡ it.length
+  pub key_length : number 2 (at + 9) bytes ≡ length it.key
+  pub key : part (length it.key) (at + 11) bytes ≡ it.key
+  pub deleted : number 1 (at + 4) bytes ≡ 0 → (it.at ≡ 0) × (it.sum ≡ 0)
+  pub there :
+      number 1 (at + 4) bytes ≢ 0
+      → (it.at ≡ at + 19 + length it.key) × (it.sum ≡ number 8 (at + 11 + length it.key) bytes)
+  pub inside : at + 19 + length it.key + it.length ≤ length bytes
+
+-- Behind the account there are `seq_at`, and behind the length the sum. Whoever reads the event later looks at them.
+pub record IsEvent (it : Event) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub time_ms : number 8 at bytes ≡ it.time_ms
+  pub account : number 4 (at + 8) bytes ≡ it.account
+  pub long : number 4 (at + 16) bytes ≡ it.length
+  pub here : it.at ≡ at + 28
+  pub inside : at + 28 + it.length ≤ length bytes
+
+pub record AreFiles (it : Files) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub account : number 4 at bytes ≡ it.account
+  pub top : number 8 (at + 4) bytes ≡ it.top
+  pub base : number 8 (at + 12) bytes ≡ it.base
+  pub forget : number 8 (at + 20) bytes ≡ it.forget
+  pub inside : at + 28 ≤ length bytes
+
+-- The first byte says the kind.
+abbrev pub kind_of : Part → ℕ
+kind_of (account_part _ _) = 1
+kind_of (commit_part _) = 2
+kind_of (row_part _) = 3
+kind_of (deletion_part _) = 4
+kind_of (event_part _) = 5
+kind_of (blocks_part _) = 6
+kind_of (files_part _) = 7
+
+-- How many bytes come behind the kind.
+abbrev pub size_of : Part → ℕ
+size_of (account_part _ did) = 6 + length did
+size_of (commit_part it) = commit_size it
+size_of (row_part it) = 19 + length it.key + it.length
+size_of (deletion_part _) = 4
+size_of (event_part it) = 28 + it.length
+size_of (blocks_part long) = 4 + long
+size_of (files_part _) = 28
+
+-- What is there. `at` is behind the kind.
+abbrev pub Says : Part → (at : ℕ) → List ℕ → Type 0
+Says (account_part its_number did) at bytes = IsAccount its_number did at bytes
+Says (commit_part it) at bytes = IsCommit it at bytes
+Says (row_part it) at bytes = IsRow it at bytes
+Says (deletion_part account) at bytes = (number 4 at bytes ≡ account) × (at + 4 ≤ length bytes)
+Says (event_part it) at bytes = IsEvent it at bytes
+Says (blocks_part long) at bytes = (number 4 at bytes ≡ long) × (at + 4 + long ≤ length bytes)
+Says (files_part it) at bytes = AreFiles it at bytes
+
+pub record Stands (it : Part) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub kind : number 1 at bytes ≡ kind_of it
+  pub says : Says it (at + 1) bytes
+
+-- The parts are one behind the other, and the last one ends at `end`.
+abbrev pub StandUntil : List Part → (at end : ℕ) → List ℕ → Type 0
+StandUntil [] at end bytes = at ≡ end
+StandUntil (it ∷ rest) at end bytes = Stands it at bytes × StandUntil rest (at + 1 + size_of it) end bytes
+
+-- Behind them there is nothing.
+abbrev pub StandAll : List Part → (at : ℕ) → List ℕ → Type 0
+StandAll parts at bytes = StandUntil parts at (length bytes) bytes
+
+-- ---- What is written
+
+-- A batch as its caller gives it. `Version`s aren't written, so they aren't here.
+pub record NewCommit : Type 0 where
+  pub account : ℕ
+  pub rev : ℕ
+  pub cid : Cid
+  pub root : Cid
+  pub block : List ℕ
+  -- Each key, and its record with the CID, or `None` for a key that goes away.
+  pub changes : List (List ℕ × Option (Cid × List ℕ))
+  pub nodes : List (Cid × List ℕ)
+
+pub record NewEvent : Type 0 where
+  pub account : ℕ
+  pub bytes : List ℕ
+  -- Where in the bytes the event's position will be.
+  pub seq_at : ℕ
+  pub time_ms : ℕ
+
+-- One thing that has to be written.
+pub data Wish : Type 0 where
+  event_wish : NewEvent → Wish
+  account_wish : (number : ℕ) (did : List ℕ) → Wish
+  commit_wish : NewCommit → Wish
+  row_wish : (owner : ℕ) (key : List ℕ) (value : Option (List ℕ)) → Wish
+  deletion_wish : (account : ℕ) → Wish
+  files_wish : Files → Wish
+
+-- Two lists match if they are as long, and what is at the same place does.
+abbrev pub Match : {A B : Type 0} → (A → B → Type 0) → List A → List B → Type 0
+Match Fits [] [] = Unit {0}
+Match Fits [] (_ ∷ _) = ⊥
+Match Fits (_ ∷ _) [] = ⊥
+Match Fits (a ∷ rest) (b ∷ others) = Fits a b × Match Fits rest others
+
+-- The block and its CID are where the place says, and that has their sum. (Here and below, a sum has the premise that the bytes aren't longer than a sum
+-- can say. No group is nearly as long.)
+pub record IsBlockOf (secret : ℕ) (bytes : List ℕ) (wish : Cid × List ℕ) (it : Block) : Type 0 where
+  pub long : it.length ≡ length wish.1
+  pub there : part (36 + it.length) it.at bytes ≡ cid_bytes wish.0 ++ wish.1
+  pub inside : it.at + 36 + it.length ≤ length bytes
+  pub sum : 37 + it.length < 2 ^ 32 → it.sum ≡ checksum secret (logged (cid_bytes wish.0 ++ wish.1))
+
+abbrev pub IsRecordOf : (secret : ℕ) (bytes : List ℕ) → Option (Cid × List ℕ) → Option Block → Type 0
+IsRecordOf secret bytes None None = Unit {0}
+IsRecordOf secret bytes None (Some _) = ⊥
+IsRecordOf secret bytes (Some _) None = ⊥
+IsRecordOf secret bytes (Some wish) (Some it) = IsBlockOf secret bytes wish it
+
+abbrev pub sum_of : Option Block → ℕ
+sum_of None = 0
+sum_of (Some it) = it.sum
+
+-- In front of the key is its sum, which goes on from that of the record.
+pub record IsChangeOf (secret : ℕ) (bytes : List ℕ) (wish : List ℕ × Option (Cid × List ℕ)) (it : Change) : Type 0 where
+  pub key : it.key ≡ wish.0
+  pub block : IsRecordOf secret bytes wish.1 it.block
+  pub near : 8 ≤ it.key_at
+  pub inside : it.key_at ≤ length bytes
+  pub key_sum : number 8 (it.key_at - 8) bytes ≡ sum_from secret (sum_of it.block) (logged it.key)
+
+pub record IsCommitOf (secret : ℕ) (bytes : List ℕ) (wish : NewCommit) (it : Commit) : Type 0 where
+  pub account : it.account ≡ wish.account
+  pub rev : it.rev ≡ wish.rev
+  pub commit : it.commit ≡ wish.cid.digest
+  pub root : it.root ≡ wish.root.digest
+  pub changes : Match (IsChangeOf secret bytes) wish.changes it.changes
+  pub blocks : Match (IsBlockOf secret bytes) ((wish.cid, wish.block) ∷ wish.nodes) it.blocks
+
+-- The event has zeros for its position, and in front of it there are `seq_at`, its length and its sum, as `event` of Read.antt has it.
+pub record IsEventOf (secret : ℕ) (bytes : List ℕ) (wish : NewEvent) (it : Event) : Type 0 where
+  pub time_ms : it.time_ms ≡ wish.time_ms
+  pub account : it.account ≡ wish.account
+  pub long : it.length ≡ length wish.bytes
+  pub there : part it.length it.at bytes ≡ blank wish.seq_at wish.bytes
+  pub near : 16 ≤ it.at
+  pub inside : it.at + it.length ≤ length bytes
+  pub room : wish.seq_at + 8 ≤ length wish.bytes
+  pub seq_at : number 4 (it.at - 16) bytes ≡ wish.seq_at
+  pub long_there : number 4 (it.at - 12) bytes ≡ it.length
+  pub sum : it.length + 1 < 2 ^ 32 → number 8 (it.at - 8) bytes ≡ checksum secret (event wish.seq_at wish.bytes)
+
+pub record IsValueOf (secret : ℕ) (bytes value : List ℕ) (it : Row) : Type 0 where
+  pub real : 0 < it.at
+  pub long : it.length ≡ length value
+  pub there : part it.length it.at bytes ≡ value
+  pub inside : it.at + it.length ≤ length bytes
+  pub sum : it.length + 1 < 2 ^ 32 → it.sum ≡ checksum secret (logged value)
+
+abbrev pub IsRowOf : (secret : ℕ) (bytes : List ℕ) (value : Option (List ℕ)) → Row → Type 0
+IsRowOf secret bytes None it = (it.at ≡ 0) × (it.length ≡ 0)
+IsRowOf secret bytes (Some value) it = IsValueOf secret bytes value it
+
+-- What a part has to be so that it says what was wished. `secret` is that of the sums.
+abbrev pub Grants : (secret : ℕ) (bytes : List ℕ) → Wish → Part → Type 0
+Grants secret bytes (event_wish wish) (event_part it) = IsEventOf secret bytes wish it
+Grants secret bytes (account_wish its_number did) (account_part number_there did_there) =
+    (number_there ≡ its_number) × (did_there ≡ did)
+Grants secret bytes (commit_wish wish) (commit_part it) = IsCommitOf secret bytes wish it
+Grants secret bytes (row_wish owner key value) (row_part it) =
+    (it.owner ≡ owner) × (it.key ≡ key) × IsRowOf secret bytes value it
+Grants secret bytes (deletion_wish account) (deletion_part there) = there ≡ account
+Grants secret bytes (files_wish wish) (files_part it) = it ≡ wish
+Grants _ _ _ _ = ⊥
+
+-- Where an event begins, and where its position belongs, which has zeros so far.
+abbrev pub place_of : Wish → Part → List (ℕ × ℕ)
+place_of (event_wish wish) (event_part it) = (it.at, it.at + wish.seq_at) ∷ []
+place_of (event_wish _) _ = []
+place_of (account_wish _ _) _ = []
+place_of (commit_wish _) _ = []
+place_of (row_wish _ _ _) _ = []
+place_of (deletion_wish _) _ = []
+place_of (files_wish _) _ = []
+
+abbrev pub places_of : List Wish → List Part → List (ℕ × ℕ)
+places_of [] _ = []
+places_of (_ ∷ _) [] = []
+places_of (wish ∷ rest) (it ∷ others) = place_of wish it ++ places_of rest others
+
+-- None of the 8 bytes from each of these places on is among the `long` ones from `at` on.
+abbrev pub Apart : (places : List ℕ) → (at long : ℕ) → Type 0
+Apart places at long = All (λ place. (at + long ≤ place) ⊎ (place + 8 ≤ at)) places
+
+abbrev pub RecordApart : (places : List ℕ) → Option Block → Type 0
+RecordApart places None = Unit {0}
+RecordApart places (Some it) = Apart places it.at (36 + it.length)
+
+-- A block may stand in an event, but not where the event's position belongs. Those bytes change after the sum was made. All else that a part names stands in the
+-- part itself, so it can't be in an event.
+abbrev pub IsApart : (places : List ℕ) → Part → Type 0
+IsApart places (commit_part it) =
+    All (λ (change : Change). RecordApart places change.block) it.changes × All (λ (block : Block). Apart places block.at (36 + block.length)) it.blocks
+IsApart _ (account_part _ _) = Unit {0}
+IsApart _ (row_part _) = Unit {0}
+IsApart _ (deletion_part _) = Unit {0}
+IsApart _ (event_part _) = Unit {0}
+IsApart _ (blocks_part _) = Unit {0}
+IsApart _ (files_part _) = Unit {0}
+
+abbrev pub positions : List (ℕ × ℕ) → List ℕ
+positions = map (λ (place : ℕ × ℕ). place.1)
+
+-- What `encode` promises: its bytes are parts, and what a reader is given of them is what was wished, in that order. `places` are the events', as that reader has
+-- them.
+pub record Written (secret : ℕ) (wishes : List Wish) (places : List (ℕ × ℕ)) (bytes : List ℕ) : Type 0 where
+  pub parts : List Part
+  pub stand : StandAll parts 0 bytes
+  pub grant : Match (Grants secret bytes) wishes (given parts)
+  pub placed : places_of wishes (given parts) ≡ places
+  pub apart : All (IsApart (positions places)) (given parts)
+
+-- THE PAIR. Whatever `encode` wrote for a batch, `decode` gives, and part for part it says what was wished. The first premise is what `encode` promises, and the
+-- second what `decode` does, for bytes that aren't longer than a group.
+abbrev pub GivesBack : Type 0
+GivesBack =
+    (secret : ℕ) (wishes : List Wish) (places : List (ℕ × ℕ)) (bytes : List ℕ) (result : Option (List Part))
+    → Written secret wishes places bytes
+    → ((parts : List Part) → StandAll parts 0 bytes → result ≡ Some (given parts))
+    → (them : List Part) × (result ≡ Some them) × Match (Grants secret bytes) wishes them × (places_of wishes them ≡ places)
+
+-- ---- In the log
+
+-- `Log::put` gives a batch its place, `start`, and writes each event's position where its zeros are. `fill_in` in batch.rt does that, and its contract names this. `put` has
+-- no contract, as it works behind a lock. So that the log has these bytes, and that nothing else was put in, is read and tested.
+abbrev pub filled : (start : ℕ) → (places : List (ℕ × ℕ)) → List ℕ → List ℕ
+filled _ [] bytes = bytes
+filled start (place ∷ rest) bytes =
+    filled start rest (take place.1 bytes ++ (big_endian 8 (start + place.0) ++ drop (place.1 + 8) bytes))
+
+-- They have to be in the batch for that. A position's place isn't in front of the event that it belongs to.
+abbrev pub AreInside : (places : List (ℕ × ℕ)) → List ℕ → Type 0
+AreInside places bytes = All (λ (place : ℕ × ℕ). (place.0 ≤ place.1) × (place.1 + 8 ≤ length bytes)) places
+
+-- Those that `encode` gives are.
+abbrev pub Inside : Type 0
+Inside = (secret : ℕ) (wishes : List Wish) (places : List (ℕ × ℕ)) (bytes : List ℕ) → Written secret wishes places bytes → AreInside places bytes
+
+-- The event as it is there.
+pub record IsEventThere (secret start : ℕ) (bytes : List ℕ) (wish : NewEvent) (it : Event) : Type 0 where
+  pub time_ms : it.time_ms ≡ wish.time_ms
+  pub account : it.account ≡ wish.account
+  pub long : it.length ≡ length wish.bytes
+  pub there : part it.length it.at bytes ≡ take wish.seq_at wish.bytes ++ (big_endian 8 (start + it.at) ++ drop (wish.seq_at + 8) wish.bytes)
+  pub inside : it.at + it.length ≤ length bytes
+  pub seq_at : number 4 (it.at - 16) bytes ≡ wish.seq_at
+  pub long_there : number 4 (it.at - 12) bytes ≡ it.length
+  pub sum : it.length + 1 < 2 ^ 32 → number 8 (it.at - 8) bytes ≡ checksum secret (event wish.seq_at wish.bytes)
+
+-- What a part is to a wish then. All but the events is as it was.
+abbrev pub GrantsThere : (secret start : ℕ) (bytes : List ℕ) → Wish → Part → Type 0
+GrantsThere secret start bytes (event_wish wish) (event_part it) = IsEventThere secret start bytes wish it
+GrantsThere secret start bytes (account_wish its_number did) (account_part number_there did_there) =
+    (number_there ≡ its_number) × (did_there ≡ did)
+GrantsThere secret start bytes (commit_wish wish) (commit_part it) = IsCommitOf secret bytes wish it
+GrantsThere secret start bytes (row_wish owner key value) (row_part it) =
+    (it.owner ≡ owner) × (it.key ≡ key) × IsRowOf secret bytes value it
+GrantsThere secret start bytes (deletion_wish account) (deletion_part there) = there ≡ account
+GrantsThere secret start bytes (files_wish wish) (files_part it) = it ≡ wish
+GrantsThere _ _ _ _ _ = ⊥
+
+-- AND A START GETS THE SAME. It decodes what the log has, with the positions in it, and gets the parts that `decode` gave when the batch was submitted. The first
+-- premise is `encode`'s promise, and the others are what `decode` promises of the bytes without the positions and with them.
+abbrev pub GivesBackThere : Type 0
+GivesBackThere =
+    (secret start : ℕ) (wishes : List Wish) (places : List (ℕ × ℕ)) (bytes : List ℕ) (first later : Option (List Part))
+    → Written secret wishes places bytes
+    → ((parts : List Part) → StandAll parts 0 bytes → first ≡ Some (given parts))
+    → ((parts : List Part) → StandAll parts 0 (filled start places bytes) → later ≡ Some (given parts))
+    → (them : List Part)
+      × (first ≡ Some them)
+      × (later ≡ Some them)
+      × Match (GrantsThere secret start (filled start places bytes)) wishes them

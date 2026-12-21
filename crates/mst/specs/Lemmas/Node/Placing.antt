@@ -1,0 +1,378 @@
+-- `locate`: its loop finds the place of a key without keeping the keys that it passes.
+--
+-- The invariant to use is `PlaceSoFar`, for some keys `done` and trees `kids` that were read. `place_so_far_start` says that it holds
+-- before the loop, `place_less`, `place_equal` and `place_greater` that a turn keeps it, by how the entry's key compares with `key`, and
+-- `place_first` and `place_other` what follows from it at the end. Where the code gives nothing, `Decoding` says that there is no node.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.cbor.specs.Data use Cid, text_string
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.mst.specs.Blocks use block
+from Rattle.mst.specs.Edits use then_do
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Lemmas.Maps use All
+from Rattle.mst.specs.Lemmas.Node.Blocks use
+    AreEntries, block_is, entries, entries_joined, entries_size, entry_around, entry_front, last_key
+from Rattle.mst.specs.Lemmas.Node.Decoding use SoFar, so_far_end, so_far_turn
+from Rattle.mst.specs.Lemmas.Node.Entries use data_of, read_end, read_entry, read_start
+from Rattle.mst.specs.Lemmas.Order use comes_before, same_key
+from Rattle.mst.specs.Memory use IsLinkAt, IsNode, row_of
+from Rattle.mst.specs.Node use
+    IsDecoded, IsEntry, IsLink, IsPlace, Reads, ReadsAll, block_end, block_start, entry_bytes, has_items, kid_at, link_bytes, place_in,
+    value_bytes
+from Rattle.mst.specs.Records use Records
+from Rattle.mst.specs.Tree use Tree, empty
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use drop, get_or-append, length, length-append, length-drop, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The place with one more key
+
+-- All of them come before `key`.
+abbrev AreLess : Key → Records → Type 0
+AreLess key = All λ it. compare it.0 key ≡ Less
+
+-- They do if the last of them does.
+all_less : (before key : Key) (done : Records) (kids : List Tree)
+    → AreEntries before done kids
+    → compare (last_key before done) key ≡ Less
+    → AreLess key done × (compare before key ≡ Less)
+all_less before key [] kids are is = (tt, is)
+all_less before key (_ ∷ _) [] are is = absurd are
+all_less before key (one ∷ done) (_ ∷ kids) are is =
+    let there = all_less one.0 key done kids are.1 is in ((there.1, there.0), comes_before before one.0 key are.0.0.0 there.1)
+
+place_passes : (key : Key) (front back : Records)
+    → AreLess key front
+    → place_in key (front ++ back) ≡ (length front + (place_in key back).0, (place_in key back).1)
+place_passes key [] back are = λ i. (zero_and (place_in key back).0 i, (place_in key back).1)
+  where
+    zero_and : (n : ℕ) → n ≡ 0 + n
+    zero_and n = omega
+place_passes key (one ∷ front) back are =
+    let there = place_passes key front back are.1 in
+    let count : 1 + (place_in key (front ++ back)).0 ≡ suc (length front) + (place_in key back).0 = omega (ap (λ it. it.0) there) in
+    rw are.0 λ i. (count i, (there i).1)
+
+place_at_end : (key : Key) (done : Records) → AreLess key done → place_in key done ≡ (length done, false)
+place_at_end key done are =
+    ap (place_in key) (sym (append-nil done)) ∙ place_passes key done [] are ∙ λ i. (and_none i, false)
+  where
+    and_none : length done + 0 ≡ length done
+    and_none = omega
+
+-- A key after `key` changes nothing.
+one_after : (key : Key) (done : Records) (one : Key × Cid)
+    → compare one.0 key ≡ Greater
+    → place_in key (done ++ [ one ]) ≡ place_in key done
+one_after key [] one is = rw is refl
+one_after key (it ∷ done) one is = by (compare it.0 key) refl (one_after key done one is)
+  where
+    by : (order : Ordering)
+        → compare it.0 key ≡ order
+        → place_in key (done ++ [ one ]) ≡ place_in key done
+        → place_in key ((it ∷ done) ++ [ one ]) ≡ place_in key (it ∷ done)
+    by Less e there = rw e λ i. (1 + (there i).0, (there i).1)
+    by Equal e _ = rw e refl
+    by Greater e _ = rw e refl
+
+-- ---- Where the link after a key is
+
+-- The link after key number `index` stands at `at`, whichever tree it is of. `start` is what comes before the entries.
+pub record IsLinkIn (start : List ℕ) (done : Records) (kids : List Tree) (index at : ℕ) : Type 0 where
+  pub front : List ℕ
+  pub back : List ℕ
+  pub is_at : length front ≡ at
+  pub is : (child : Tree) → start ++ entries [] done (set kids index child) ≡ front ++ (link_bytes child ++ back)
+
+set_last : (kids : List Tree) (one other : Tree) → set (kids ++ [ one ]) (length kids) other ≡ kids ++ [ other ]
+set_last [] one other = refl
+set_last (kid ∷ kids) one other = ap (λ rest. kid ∷ rest) (set_last kids one other)
+
+set_before_last : (index : ℕ) (kids : List Tree) (one other : Tree)
+    → index < length kids
+    → set (kids ++ [ one ]) index other ≡ set kids index other ++ [ one ]
+set_before_last index [] one other within = absurd (omega within)
+set_before_last zero (kid ∷ kids) one other within = refl
+set_before_last (suc index) (kid ∷ kids) one other within = ap (λ rest. kid ∷ rest) (set_before_last index kids one other (omega within))
+
+last_kid : (kids : List Tree) (one : Tree) → kid_at (length kids) (kids ++ [ one ]) ≡ one
+last_kid [] one = refl
+last_kid (_ ∷ kids) one = last_kid kids one
+
+-- An entry more, whose own link that is
+link_in_last : (start : List ℕ) (done : Records) (kids : List Tree) (key : Key) (value : Cid) (child : Tree) (at : ℕ)
+    → length kids ≡ length done
+    → length ((start ++ entries [] done kids) ++ entry_front (last_key [] done) key) ≡ at
+    → IsLinkIn start (done ++ [ (key, value) ]) (kids ++ [ child ]) (length done) at
+link_in_last start done kids key value child at size is_at = record {
+  front = (start ++ entries [] done kids) ++ entry_front (last_key [] done) key; back = value_bytes value; is_at = is_at;
+  is = λ other.
+    ap (λ kids. start ++ entries [] (done ++ [ (key, value) ]) kids)
+      (ap (λ index. set (kids ++ [ child ]) index other) (sym size) ∙ set_last kids child other)
+    ∙ ap (λ it. start ++ it) (entries_joined [] done [ (key, value) ] kids [ other ] size)
+    ∙ ap (λ it. start ++ (entries [] done kids ++ it))
+      (append-nil (entry_bytes (last_key [] done) (key, value, other)) ∙ entry_around (last_key [] done) key value other)
+    ∙ sym (append_assoc start (entries [] done kids) (entry_front (last_key [] done) key ++ (link_bytes other ++ value_bytes value)))
+    ∙ sym (append_assoc (start ++ entries [] done kids) (entry_front (last_key [] done) key) (link_bytes other ++ value_bytes value))
+}
+
+-- An entry more, after that link
+link_in_others : (start : List ℕ) (done : Records) (kids : List Tree) (index : ℕ) (one : Key × Cid) (child : Tree) (at : ℕ)
+    → length kids ≡ length done
+    → index < length kids
+    → IsLinkIn start done kids index at
+    → IsLinkIn start (done ++ [ one ]) (kids ++ [ child ]) index at
+link_in_others start done kids index one child at size within it =
+    record {
+      front = it.front; back = it.back ++ entries (last_key [] done) [ one ] [ child ]; is_at = it.is_at;
+      is = λ other.
+        ap (λ kids. start ++ entries [] (done ++ [ one ]) kids) (set_before_last index kids child other within)
+        ∙ ap (λ it. start ++ it)
+          (entries_joined [] done [ one ] (set kids index other) [ child ] (length-set kids index other ∙ size))
+        ∙ sym (append_assoc start (entries [] done (set kids index other)) more)
+        ∙ ap (λ it. it ++ more) (it.is other)
+        ∙ append_assoc it.front (link_bytes other ++ it.back) more
+        ∙ ap (λ rest. it.front ++ rest) (append_assoc (link_bytes other) it.back more)
+    }
+  where
+    more : List ℕ
+    more = entries (last_key [] done) [ one ] [ child ]
+
+-- What `read_entry` says of where the link is says how many bytes there are from it on. They are among those that were left.
+pub left_is : (before : Key) (it : Key × Cid × Tree) (left after : List ℕ) (from_link : ℕ)
+    → left ≡ entry_bytes before it ++ after
+    → drop (length left - from_link) left ≡ link_bytes it.2 ++ value_bytes it.1 ++ after
+    → length left ≡ length (entry_front before it.0) + from_link
+left_is before it left after from_link same same' = omega (
+    ap length same, length-append (entry_bytes before it) after, ap length (entry_around before it.0 it.1 it.2),
+    length-append (entry_front before it.0) (link_bytes it.2 ++ value_bytes it.1),
+    length-append (link_bytes it.2 ++ value_bytes it.1) after,
+    ap length same', length-drop (length left - from_link) left)
+
+-- ---- The loop
+
+-- With no key before `key`, the child and its link are only known at the end.
+abbrev pub IsThere : (start : List ℕ) (done : Records) (kids : List Tree) (index : ℕ) (child : Tree) (at : ℕ) → Type 0
+IsThere _ _ _ zero _ _ = Unit {0}
+IsThere start done kids (suc last) child at = (child ≡ kid_at last kids) × last < length kids × IsLinkIn start done kids last at
+
+pub record PlaceSoFar (input : List ℕ) (key : Key) (count : ℕ) (done : Records) (kids : List Tree) (left : List ℕ)
+    (index : ℕ) (child : Tree) (at : ℕ) (is_between : Bool) : Type 0 where
+  pub so_far : SoFar input count done kids left
+  pub at_index : index ≡ (place_in key done).0
+  pub is_there : IsThere (block_start count) done kids index child at
+  pub between : is_between ≡ (ltb 0 count && not (place_in key done).1)
+
+pub place_so_far_start : (input : List ℕ) (key : Key) (count : ℕ) (rest : List ℕ)
+    → SoFar input count [] [] rest
+    → PlaceSoFar input key count [] [] rest 0 empty 0 (ltb 0 count)
+place_so_far_start input key count rest so_far = record { so_far = so_far; at_index = refl; is_there = tt; between = whole (ltb 0 count) }
+  where
+    whole : (it : Bool) → it ≡ (it && true)
+    whole true = refl
+    whole false = refl
+
+-- A link that is there already stays where it is.
+still : (start : List ℕ) (done : Records) (kids : List Tree) (one : Key × Cid) (kid : Tree) (index : ℕ) (child : Tree) (at : ℕ)
+    → length kids ≡ length done
+    → IsThere start done kids index child at
+    → IsThere start (done ++ [ one ]) (kids ++ [ kid ]) index child at
+still start done kids one kid zero child at size there = tt
+still start done kids one kid (suc last) child at size there =
+    (there.0 ∙ sym (get_or-append kids [ kid ] empty last there.1), omega (there.1, length-append kids [ kid ]),
+      link_in_others start done kids last one kid at size there.1 there.2)
+
+mod _ (input : List ℕ) (key : Key) (count : ℕ) (done : Records) (kids : List Tree) (left : List ℕ)
+    (index : ℕ) (child : Tree) (at : ℕ) (is_between : Bool)
+    (it : Key × Cid × Tree) (after : List ℕ)
+    (place : PlaceSoFar input key count done kids left index child at is_between)
+    (reads : Reads (IsEntry (last_key [] done)) (entry_bytes (last_key [] done)) left (some (it, after))) where
+  is_full : length kids ≡ length done
+  is_full = entries_size [] done kids place.so_far.are
+
+  -- The entry's key comes before `key`, so for now its child is the one.
+  pub place_less : (from_link : ℕ)
+      → drop (length left - from_link) left ≡ link_bytes it.2 ++ value_bytes it.1 ++ after
+      → compare it.0 key ≡ Less
+      → PlaceSoFar input key count (done ++ [ (it.0, it.1) ]) (kids ++ [ it.2 ]) after (suc (length done)) it.2 (length input - from_link)
+        is_between
+  place_less from_link same is = record {
+    so_far = so_far_turn input count done kids left it after place.so_far reads; at_index = omega (ap (λ it. it.0) place_is);
+    is_there =
+      (sym (last_kid kids it.2) ∙ ap (λ index. kid_at index (kids ++ [ it.2 ])) is_full,
+        omega (is_full, length-append kids [ it.2 ]),
+        link_in_last (block_start count) done kids it.0 it.1 it.2 (length input - from_link) is_full at_is);
+    between = place.between ∙ ap (λ found. ltb 0 count && not found.1) (place_at_end key done are ∙ λ i. (length done, (sym place_is i).1))
+  }
+    where
+      are : AreLess key done
+      are = (all_less [] key done kids place.so_far.are (comes_before (last_key [] done) it.0 key reads.0.0.0 is)).0
+
+      place_is : place_in key (done ++ [ (it.0, it.1) ]) ≡ (length done + 1, false)
+      place_is = place_passes key done [ (it.0, it.1) ] are ∙ rw is refl
+
+      before : List ℕ
+      before = block_start count ++ entries [] done kids
+
+      at_is : length (before ++ entry_front (last_key [] done) it.0) ≡ length input - from_link
+      at_is = omega (length-append before (entry_front (last_key [] done) it.0),
+          left_is (last_key [] done) it left after from_link reads.1 same,
+          ap length place.so_far.is_input, length-append (block_start count) (entries [] done kids ++ left),
+          length-append (entries [] done kids) left, length-append (block_start count) (entries [] done kids))
+
+  -- It is `key`.
+  pub place_equal :
+      compare it.0 key ≡ Equal
+      → PlaceSoFar input key count (done ++ [ (it.0, it.1) ]) (kids ++ [ it.2 ]) after index child at false
+  place_equal is = record {
+    so_far = so_far_turn input count done kids left it after place.so_far reads;
+    at_index = omega (place.at_index, ap (λ it. it.0) place_is, ap (λ it. it.0) (place_at_end key done are));
+    is_there = still (block_start count) done kids (it.0, it.1) it.2 index child at is_full place.is_there;
+    between = never (ltb 0 count) ∙ ap (λ found. ltb 0 count && not found.1) (sym place_is)
+  }
+    where
+      are : AreLess key done
+      are =
+          (all_less [] key done kids place.so_far.are
+            (subst (λ key. compare (last_key [] done) key ≡ Less) (same_key it.0 key is) reads.0.0.0)).0
+
+      place_is : place_in key (done ++ [ (it.0, it.1) ]) ≡ (length done + 0, true)
+      place_is = place_passes key done [ (it.0, it.1) ] are ∙ rw is refl
+
+      never : (test : Bool) → false ≡ (test && false)
+      never true = refl
+      never false = refl
+
+  -- It comes after `key`.
+  pub place_greater :
+      compare it.0 key ≡ Greater
+      → PlaceSoFar input key count (done ++ [ (it.0, it.1) ]) (kids ++ [ it.2 ]) after index child at is_between
+  place_greater is =
+      let same = one_after key done (it.0, it.1) is in
+      record {
+        so_far = so_far_turn input count done kids left it after place.so_far reads; at_index = place.at_index ∙ ap (λ it. it.0) (sym same);
+        is_there = still (block_start count) done kids (it.0, it.1) it.2 index child at is_full place.is_there;
+        between = place.between ∙ ap (λ found. ltb 0 count && not found.1) (sym same)
+      }
+
+-- ---- The end
+
+link_of_first : (done : Records) (kids : List Tree) (first : Tree) (at : ℕ)
+    → length ((block_start (length done) ++ entries [] done kids) ++ text_string (bytes "l")) ≡ at
+    → IsLinkAt done (first ∷ kids) 0 at
+link_of_first done kids first at is_at = record {
+  front = (block_start (length done) ++ entries [] done kids) ++ text_string (bytes "l"); back = []; is_at = is_at;
+  is = λ child.
+    block_is done child kids
+    ∙ sym (append_assoc (block_start (length done)) (entries [] done kids) (block_end child))
+    ∙ sym (append_assoc (block_start (length done) ++ entries [] done kids) (text_string (bytes "l")) (link_bytes child))
+    ∙ ap (λ it. ((block_start (length done) ++ entries [] done kids) ++ text_string (bytes "l")) ++ it)
+      (sym (append-nil (link_bytes child)))
+}
+
+link_of_other : (done : Records) (kids : List Tree) (first : Tree) (index at : ℕ)
+    → IsLinkIn (block_start (length done)) done kids index at
+    → IsLinkAt done (first ∷ kids) (suc index) at
+link_of_other done kids first index at it = record {
+  front = it.front; back = it.back ++ block_end first; is_at = it.is_at;
+  is = λ child.
+    block_is done first (set kids index child)
+    ∙ sym (append_assoc (block_start (length done)) (entries [] done (set kids index child)) (block_end first))
+    ∙ ap (λ front. front ++ block_end first) (it.is child)
+    ∙ append_assoc it.front (link_bytes child ++ it.back) (block_end first)
+    ∙ ap (λ rest. it.front ++ rest) (append_assoc (link_bytes child) it.back (block_end first))
+}
+
+-- The code's `count > 0` says whether the node has keys.
+some_are : (count : ℕ) (done : Records) → length done ≡ count → ltb 0 count ≡ has_items done
+some_are count [] all = ap (ltb 0) (sym all)
+some_are count (one ∷ done) all = (ltb-eq-true_iff 0 count).1 (omega all)
+
+mod _ (input : List ℕ) (key : Key) (count : ℕ) (done : Records) (kids : List Tree) (left : List ℕ)
+    (index : ℕ) (child : Tree) (at : ℕ) (is_between : Bool) (first : Tree)
+    (place : PlaceSoFar input key count done kids left index child at is_between)
+    (all : length done ≡ count)
+    (reads : ReadsAll IsLink block_end left (some first)) where
+  node : IsNode done (first ∷ kids) × (input ≡ block (row_of done (first ∷ kids)))
+  node = so_far_end input count done kids left first place.so_far all reads
+
+  lies : is_between ≡ (has_items done && not (place_in key done).1)
+  lies = place.between ∙ ap (λ it. it && not (place_in key done).1) (some_are count done all)
+
+  -- With no key before `key`, the child before the first key is the one, and its link is the last thing in the block.
+  pub place_first : index ≡ 0 → IsPlace key input index (length input - length left + 2) first is_between
+  place_first is_first = record {
+    items = done; kids = first ∷ kids; is_node = node.0; is_block = node.1; at_index = place.at_index;
+    is_child = ap (λ index. kid_at index (first ∷ kids)) (sym is_first);
+    is_link = subst (λ index. IsLinkAt done (first ∷ kids) index (length input - length left + 2)) (sym is_first)
+      (link_of_first done kids first (length input - length left + 2) at_is);
+    between = lies
+  }
+    where
+      start : List ℕ
+      start = block_start (length done) ++ entries [] done kids
+
+      at_is : length (start ++ text_string (bytes "l")) ≡ length input - length left + 2
+      at_is = omega (length-append start (text_string (bytes "l")), length-append (block_start (length done)) (entries [] done kids),
+          ap length place.so_far.is_input, length-append (block_start count) (entries [] done kids ++ left),
+          length-append (entries [] done kids) left, ap (λ count. length (block_start count)) all)
+
+  pub place_other : ¬ (index ≡ 0) → IsPlace key input index at child is_between
+  place_other some_are = by index some_are place.at_index place.is_there
+    where
+      by : (index : ℕ)
+          → ¬ (index ≡ 0)
+          → index ≡ (place_in key done).0
+          → IsThere (block_start count) done kids index child at
+          → IsPlace key input index at child is_between
+      by zero some_are at_index there = absurd (some_are refl)
+      by (suc last) some_are at_index there = record {
+        items = done; kids = first ∷ kids; is_node = node.0; is_block = node.1; at_index = at_index; is_child = there.0;
+        is_link = link_of_other done kids first last at (subst (λ count. IsLinkIn (block_start count) done kids last at) (sym all) there.2);
+        between = lies
+      }
+
+-- ---- All of it, as the code has it
+
+pub record Place : Type 0 where
+  pub index : ℕ
+  pub child : Tree
+  pub at : ℕ
+  pub is_between : Bool
+
+-- What the clause says of it
+abbrev pub Locates : (key : Key) (input : List ℕ) → Option Place → Type 0
+Locates key input (some it) = IsPlace key input it.index it.at it.child it.is_between
+Locates key input none = IsDecoded input none
+
+-- What a turn makes of the place, by how the entry's key compares with `key`. It is entry number `number`, counted from 1.
+abbrev pub step : Place → (number : ℕ) (child : Tree) (at : ℕ) → Ordering → Place
+step it number child at Less = record { index = number; child = child; at = at; is_between = it.is_between }
+step it _ _ _ Equal = record { index = it.index; child = it.child; at = it.at; is_between = false }
+step it _ _ _ Greater = it
+
+abbrev pub finish : Place → (first : Tree) (at : ℕ) → Place
+finish it first at =
+    cond (eqb it.index 0) (record { index = it.index; child = first; at = at; is_between = it.is_between }) it
+
+-- `size` is how many bytes the block has, `turns` how many entries are to come, `number` how many there were, and `last` the last key.
+abbrev pub locate_from : (key : Key) (size turns number : ℕ) (last : Key) (left : List ℕ) → Place → Option Place
+locate_from key size zero number last left it = then_do (read_end left) λ first. some (finish it first (size - length left + 2))
+locate_from key size (suc turns) number last left it =
+    then_do (read_entry last left) λ found.
+      let one = data_of last found.0 in
+      locate_from key size turns (suc number) one.0 found.1
+        (step it (suc number) found.0.child (size - found.0.left) (compare one.0 key))
+
+abbrev pub locate : (key : Key) (input : List ℕ) → Option Place
+locate key input =
+    then_do (read_start input) λ it.
+      locate_from key (length input) it.0 0 [] it.1 record { index = 0; child = empty; at = 0; is_between = ltb 0 it.0 }
+
+abbrev Goes : (input : List ℕ) (key : Key) (count : ℕ) (done : Records) (kids : List Tree) (left : List ℕ) → Place → Type 0
+Goes input key count done kids left it = PlaceSoFar input key count done kids left it.index it.child it.at it.is_between

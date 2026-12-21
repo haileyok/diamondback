@@ -1,0 +1,520 @@
+//! What the store has in memory of each account: who it is, its last commit, the files that hold its data, and what the log has beyond
+//! them. Every batch changes it in the same way, whether it was submitted just now or read from the log at a start.
+//!
+//! The types keep the order in which things have to happen. A start is a `Start`, and only `finish` makes an `Index` of it. Only what `check` gave can be
+//! applied to an `Index`, and that is the batch that was checked.
+
+#![dialect(Rust)]
+
+use crate::accounts::{self, Accounts, Whom};
+use crate::apply::{self, in_rows};
+use crate::batch::{Encoded, Files, Part, Seq, decode, encode, put_position};
+use crate::checkpoint::{Image, Outline};
+use crate::disk::DiskFile;
+use crate::events::{Feed, Told};
+use crate::heads::Heads;
+use crate::kept::Kept;
+use crate::log::{Log, Use};
+use crate::sum::Secret;
+use crate::tail::Map;
+use crate::tails::{Tail, TailAt};
+use crate::types::{Batch, Event, Head, SubmitError};
+use cbor::Codec;
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+ghost { from Rattle.store.specs.Batch use AreInside, Grants, Match };
+ghost { from Rattle.store.specs.Log use is_some };
+ghost { from Rattle.store.specs.Events use Follow, Nothing, all_told, in_memory, reopened, unreached };
+ghost { from Rattle.store.specs.Replay use All };
+ghost { from Rattle.store.types use Found };
+ghost { from Rattle.store.specs.Types use AllSayTheSame, Applies, Changed, DoesAgain, DoesAll, Each, FindsAll, FollowsOn, IsAsRead, IsNext, IsReady, LeftEach, MayShow, MayWrite, Begins, Remade, Restores, Same, Taken, kept_at, log_of, maps_of, maps_then, says, batch_of, event_data, feed_data, heads_of, only_server, option_map, outline_feed, part_data, place, seen_by, seen_in, wishes };
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use max };
+ghost { from std.List use map };
+
+/// The longest DID that atproto allows.
+const LONGEST_DID: usize = 2048;
+
+/// What an account has besides its DID.
+pub struct Account<F: DiskFile> {
+    pub head: Option<Head>,
+    pub top: Option<Arc<Kept<F>>>,
+    pub base: Option<Arc<Kept<F>>>,
+    /// When the first record was removed that is still in the base, or 0.
+    pub forget: u64,
+    /// What the log has that isn't in the files.
+    pub tail: Tail,
+}
+
+pub struct Index<F: DiskFile> {
+    accounts: Accounts<Account<F>>,
+    /// The end of the last batch.
+    applied: u64,
+    /// The memory that all maps take.
+    tail: usize,
+    /// Files that nothing names any more, with the end of the batch that said so.
+    retired: Vec<(u64, Arc<Kept<F>>)>,
+    // Views may be made of this state, and none was made of a later one.
+    ghost may: { Each (λ account. MayShow applied account.tail.maps) (kept_at accounts) },
+}
+
+/// A batch, its bytes for the log, and what these say when they are read. That is what happens to the index now, and again at a start.
+pub struct Ready {
+    batch: Batch,
+    files: Option<Files>,
+    encoded: Encoded,
+    parts: Vec<Part>,
+    ghost room: { All (λ event. event.seq_at + 8 ≤ length event.bytes) batch.events },
+    ghost inside: { AreInside (map place encoded.events) encoded.bytes },
+}
+
+/// A batch that the index can take. It holds both, so nothing changes the index in between, and no other batch comes in the place of this one.
+pub struct Checked<'a, F: DiskFile> {
+    index: &'a mut Index<F>,
+    ready: &'a mut Ready,
+}
+
+/// The index and the feed while a start puts them together. Both have the same checkpoint, and get the same batches.
+pub struct Start<F: DiskFile> {
+    accounts: accounts::Start<Account<F>>,
+    tail: usize,
+    feed: Feed,
+    /// Where the replay begins. The checkpoint was begun after everything before it.
+    from: u64,
+    /// The feed had everything up to here when the checkpoint was written.
+    reached: u64,
+    /// The end of the last batch that was done again.
+    applied: u64,
+    ghost may: { Each (λ account. MayShow applied account.tail.maps) (kept_at accounts.accounts) },
+}
+
+/// What a batch changes besides the accounts themselves. It stands from `start` to `end` in the log.
+struct Doing<'a, F: DiskFile> {
+    start: u64,
+    end: u64,
+    tail: &'a mut usize,
+    retired: &'a mut Vec<(u64, Arc<Kept<F>>)>,
+}
+
+impl<F: DiskFile> Account<F> {
+    fn new() -> Account<F>
+        ensures { log_of result ≡ (None, []) }
+    {
+        Account { head: None, top: None, base: None, forget: 0, tail: Tail::new() }
+    }
+
+    /// As a checkpoint has it.
+    fn of(image: &mut Image) -> Account<F>
+        ensures is { Remade image.old (log_of result) }
+        ensures may { MayShow 0 result.tail.maps }
+        ensures stays { (image.new.account ≡ image.old.account) × (image.new.did ≡ image.old.did) × (image.new.seen ≡ image.old.seen) }
+    {
+        let mut account = Account::new();
+        account.head = image.head;
+        account.forget = image.forget;
+        if image.top != 0 {
+            account.top = Some(Kept::top(image.account, image.top, image.base));
+        }
+        if image.base != 0 {
+            account.base = Some(Kept::base(image.account, image.base));
+        }
+        if !image.keys.is_empty() || !image.copies.is_empty() {
+            let (keys, copies) = (std::mem::take(&mut image.keys), std::mem::take(&mut image.copies));
+            account.tail = Tail::of(Map::again(image.from, image.seen, keys, copies));
+        }
+        account
+    }
+
+}
+
+impl Ready {
+    /// With `files` the batch names an account's files too. `None` if a length or a place is more than its field can say.
+    pub fn new(secret: &Secret, batch: Batch, files: Option<Files>) -> Option<Ready>
+        ensures {
+            elim result [
+              | Some it ↦ (it.batch ≡ batch) × (it.files ≡ files) × IsReady secret.now batch files it.encoded it.parts
+              | None ↦ ⊤
+            ]
+        }
+    {
+        let encoded = encode(secret, &batch, files.as_ref())?;
+        let parts = decode(&encoded.bytes)?;
+        Some(Ready { batch, files, encoded, parts })
+    }
+
+    /// The length of its bytes.
+    pub fn length(&self) -> usize {
+        self.encoded.bytes.len()
+    }
+}
+
+impl<F: DiskFile> Index<F> {
+    pub fn accounts(&self) -> &Accounts<Account<F>>
+        ensures { result.now ≡ self.now.accounts }
+    {
+        &self.accounts
+    }
+
+    /// The end of the last batch.
+    pub fn applied(&self) -> u64
+        ensures { result ≡ self.now.applied }
+    {
+        self.applied
+    }
+
+    /// The memory that all maps take.
+    pub fn tail(&self) -> usize {
+        self.tail
+    }
+
+    /// As `Accounts::reserve`.
+    pub fn reserve(&mut self) -> Option<u32>
+        ensures same { kept_at self.new.accounts ≡ kept_at self.old.accounts }
+        ensures applied { self.new.applied ≡ self.old.applied }
+    {
+        self.accounts.reserve()
+    }
+
+    /// Batches end at `end` or behind it from now on.
+    pub fn go_to(&mut self, end: u64)
+        ensures same { self.new.accounts ≡ self.old.accounts }
+        ensures applied { self.new.applied ≡ max self.old.applied end }
+    {
+        self.applied = self.applied.max(end);
+    }
+
+    /// Files that nothing names any more go if `is_free` says so of the batch's end and the file.
+    pub fn let_go(&mut self, mut is_free: impl FnMut(u64, &Arc<Kept<F>>) -> bool)
+        ensures same { (self.new.accounts ≡ self.old.accounts) × (self.new.applied ≡ self.old.applied) }
+    {
+        self.retired.retain(|(end, kept)| !is_free(*end, kept));
+    }
+
+    /// Lets later batches write into a new map of this account, so that the others stay as they are.
+    pub fn freeze(&mut self, account: u32)
+        ensures same { AllSayTheSame (says self.old.accounts) (says self.new.accounts) }
+        ensures applied { self.new.applied ≡ self.old.applied }
+    {
+        if let Some(account) = self.accounts.get_mut(account) {
+            account.tail.freeze();
+        }
+    }
+
+    /// For a view of this state: what the log has of the account, and what else the account has.
+    pub fn show(&mut self, account: u32) -> Option<(TailAt, &Account<F>)>
+        ensures same { Same (says self.old.accounts) (says self.new.accounts) }
+        ensures applied { self.new.applied ≡ self.old.applied }
+        ensures shows {
+            elim result [
+              | Some it ↦ (it.0.version ≡ self.old.applied) × (says self.old.accounts account ≡ Some (it.1.now.head, maps_then it.0.maps))
+              | None ↦ says self.old.accounts account ≡ None
+            ]
+        }
+    {
+        let account = self.accounts.get_mut(account)?;
+        Some((account.tail.show(self.applied), account))
+    }
+
+    // ---- Checking
+
+    /// Whether the batch can happen now. Only memory is asked, so nobody waits.
+    pub fn check<'a>(&'a mut self, ready: &'a mut Ready) -> Result<Checked<'a, F>, SubmitError>
+        // Nothing has changed yet.
+        ensures same {
+            elim result [
+              | Ok it ↦
+                  (it.ready ≡ ready) × (it.index.new ≡ self.new) × (it.index.old.applied ≡ self.old.applied)
+                  × Same (says self.old.accounts) (says it.index.old.accounts)
+              | Err _ ↦ (ready.new ≡ ready.old) × (self.new.applied ≡ self.old.applied) × Same (says self.old.accounts) (says self.new.accounts)
+            ]
+        }
+        // Whatever the batch changes is there. New files come on their own, and not with a deletion.
+        ensures finds {
+            elim result [
+              | Ok _ ↦
+                  (secret : _)
+                  → (ready.old.files ≡ None) ⊎ (ready.old.batch.deletions ≡ [])
+                  → Match (Grants secret ready.old.encoded.bytes) (wishes ready.old.batch ready.old.files) (map part_data ready.old.parts)
+                  → FindsAll ready.old.parts (λ number. is_some (says self.old.accounts number))
+              | Err _ ↦ ⊤
+            ]
+        }
+        // And the state is the one that the caller took it for.
+        ensures expects {
+            elim result [
+              | Ok _ ↦ All (IsAsRead (says self.old.accounts)) ready.old.batch.expect × FollowsOn ready.old.batch.commits (heads_of (says self.old.accounts))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let batch = &ready.batch;
+        self.accounts.check(batch)?;
+        if ready.files.is_some_and(|files| !self.accounts.has(files.account)) {
+            return Err(SubmitError::Conflict);
+        }
+        'expected: for (owner, key, version) in &batch.expect {
+            let account = self.accounts.get_mut(*owner).ok_or(SubmitError::Conflict)?;
+            // The files hide which batch wrote a row. So a state from before them can't be compared any more.
+            if account.top.as_ref().is_some_and(|top| top.position > version.0) {
+                return Err(SubmitError::Conflict);
+            }
+            if account.tail.is_written_since(&in_rows(key), version.0) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        let mut heads = Heads::new();
+        'commits: for commit in &batch.commits {
+            let before = match heads.get(commit.account) {
+                Some(head) => Some(head),
+                None => self.accounts.get(commit.account).and_then(|account| account.head).map(|head| (head.commit, head.rev)),
+            };
+            heads.follow(before, commit)?;
+        }
+        Ok(Checked { index: self, ready })
+    }
+
+    // ---- Checkpoints
+
+    /// The first account with this number or a higher one, as a checkpoint has it.
+    pub fn image(&mut self, from: u32) -> Option<Image>
+        ensures next { IsNext from (option_map (λ it. it.account) result) (says self.old.accounts) }
+        ensures takes { elim result [ | Some it ↦ (was : _) × (says self.old.accounts it.account ≡ Some was) × Taken self.old.applied was it | None ↦ ⊤ ] }
+        ensures same { Same (says self.old.accounts) (says self.new.accounts) × (self.new.applied ≡ self.old.applied) }
+    {
+        let (number, named) = self.accounts.from(from).next()?;
+        let (number, did) = (*number, named.did.clone());
+        let account = self.accounts.get_mut(number)?;
+        let (keys, copies) = account.tail.image();
+        Some(Image {
+            account: number,
+            seen: self.applied,
+            did,
+            head: account.head,
+            top: account.top.as_ref().map_or(0, |kept| kept.position),
+            base: account.base.as_ref().map_or(0, |kept| kept.position),
+            forget: account.forget,
+            from: account.tail.from(),
+            keys,
+            copies,
+        })
+    }
+}
+
+impl<F: DiskFile> Checked<'_, F> {
+    /// The memory that all maps take.
+    pub fn tail(&self) -> usize {
+        self.index.tail
+    }
+
+    /// Puts the batch into the log and makes it happen. After an error nothing has happened, but if the store is closed then, the next start may find the
+    /// batch in the log.
+    pub fn apply(self, log: &Log<F>, kind: Use, feed: &Mutex<Feed>) -> Result<Told, SubmitError>
+        ensures does {
+            elim result [
+              | Ok _ ↦ (start : ℕ) × Applies (self.index.old.applied) start (self.index.new.applied) self.ready.old.parts (says self.index.old.accounts) (says self.index.new.accounts)
+              | Err _ ↦ self.index.new ≡ self.index.old
+            ]
+        }
+    {
+        let Checked { index, ready } = self;
+        let encoded = std::mem::replace(&mut ready.encoded, Encoded { bytes: Vec::new(), events: Vec::new() });
+        let places = encoded.events;
+        let (start, end) = log.add(encoded.bytes, &places, kind)?;
+        if start < index.applied || end < start || end == start && !ready.parts.is_empty() {
+            log.stop(io::Error::other(format!("the batch at {start} isn't behind the one before")));
+            return Err(SubmitError::Closed);
+        }
+        let events = with_positions(std::mem::take(&mut ready.batch.events), start, &places);
+        // Whoever holds the index comes here with one batch after the other. If one ever came late, a consumer could miss its events and never hear of
+        // it. So the store closes then, as after a write that failed, and a start makes everything from the log again. The type asks that the feed was told of
+        // something. That it was this batch no contract says so far: whoever changes this has to look.
+        let told = feed.lock().unwrap().tell(start, end, &ready.parts, events);
+        let Some(told) = told else {
+            log.stop(io::Error::other(format!("the batch at {start} came too late for its events")));
+            return Err(SubmitError::Closed);
+        };
+        let mut doing = Doing { start, end, tail: &mut index.tail, retired: &mut index.retired };
+        'parts: for part in std::mem::take(&mut ready.parts) {
+            let whom = index.accounts.step(&part, Account::new());
+            doing.part(part, whom);
+        }
+        index.applied = end;
+        Ok(told)
+    }
+}
+
+impl<F: DiskFile> Start<F> {
+    /// Without a checkpoint. `from`: where the log begins. `room`: how many bytes of events the feed keeps in memory.
+    pub fn new(from: u64, room: usize) -> Start<F>
+        ensures { (feed_data result.feed ≡ Nothing) × (result.reached ≡ 0) }
+        ensures has { Same only_server (says result.accounts.accounts) }
+        ensures begins { (result.from ≡ from) × (result.applied ≡ 0) }
+    {
+        Start { accounts: accounts::Images::new(Account::new(), 0, 0).log(), tail: 0, feed: Feed::new(room), from, reached: 0, applied: 0 }
+    }
+
+    /// From a checkpoint. `first`: where the log starts now. `None`: no checkpoint is written like that.
+    pub fn from(outline: &Outline, images: Vec<Image>, first: u64, room: usize) -> Option<Start<F>>
+        ensures {
+            elim result [
+              | Some it ↦ (feed_data it.feed ≡ reopened first outline.now.end (outline_feed outline.now)) × (it.reached ≡ outline.now.end)
+              | None ↦ ⊤
+            ]
+        }
+        ensures has {
+            elim result [
+              | Some it ↦
+                  Restores images only_server (says it.accounts.accounts)
+                  × (seen_in it.accounts.replay ≡ seen_by images (λ _. None))
+                  × (it.accounts.replay.end ≡ outline.now.end)
+                  × (it.from ≡ outline.now.from)
+                  × (it.applied ≡ 0)
+              | None ↦ ⊤
+            ]
+        }
+    {
+        let feed = Feed::again(room, outline, first)?;
+        let reached = outline.end.position();
+        let mut accounts = accounts::Images::new(Account::new(), reached, outline.next_account);
+        let mut tail = 0;
+        'images: for mut image in images {
+            let account = Account::of(&mut image);
+            tail += account.tail.size();
+            accounts.restore(image.account, image.did, image.seen, account);
+        }
+        Some(Start { accounts: accounts.log(), tail, feed, from: outline.from, reached, applied: 0 })
+    }
+
+    /// Does again what a batch says, less what the checkpoint has already. `false`: it doesn't come behind the one before.
+    pub fn apply(&mut self, start: u64, end: u64, parts: Vec<Part>) -> bool
+        ensures tells {
+            let batches = unreached self.old.reached [ batch_of start end parts ] in
+            result ≡ true
+            → (feed_data self.new.feed ≡ all_told batches (feed_data self.old.feed)) × Follow batches (feed_data self.old.feed)
+        }
+        ensures does {
+            result ≡ true
+            → DoesAgain (seen_in self.old.accounts.replay) self.old.accounts.replay.end self.old.from start end parts (says self.old.accounts.accounts) (says self.new.accounts.accounts)
+              × (self.old.from < end → (self.old.applied ≤ start) × (start ≤ end) × (self.new.applied ≡ end))
+              × (end ≤ self.old.from → self.new.applied ≡ self.old.applied)
+        }
+        ensures same { (self.new.reached ≡ self.old.reached) × (self.new.from ≡ self.old.from) }
+        ensures seen { (self.new.accounts.replay.end ≡ self.old.accounts.replay.end) × (seen_in self.new.accounts.replay ≡ seen_in self.old.accounts.replay) }
+    {
+        if start < self.applied || end < start || end == start && !parts.is_empty() {
+            return false;
+        }
+        if end > self.reached && self.feed.tell(start, end, &parts, Vec::new()).is_none() {
+            return false;
+        }
+        if end <= self.from {
+            return true;
+        }
+        // Files that nothing names any more are found by the sweep.
+        let mut retired = Vec::new();
+        let mut doing = Doing { start, end, tail: &mut self.tail, retired: &mut retired };
+        'parts: for part in parts {
+            if let Some(whom) = self.accounts.step(&part, end, Account::new()) {
+                doing.part(part, whom);
+            }
+        }
+        self.applied = end;
+        true
+    }
+
+    /// After the last part from the log, which ends at `end`. The error is an account that the log speaks of and that nobody has made.
+    pub fn finish(self, end: u64) -> Result<(Index<F>, Feed), u32>
+        ensures { elim result [ Ok it ↦ it.1 ≡ self.feed | Err _ ↦ ⊤ ] }
+        ensures has { elim result [ Ok it ↦ Same (says self.accounts.accounts) (says it.0.accounts) × (it.0.applied ≡ max end self.applied) | Err _ ↦ ⊤ ] }
+    {
+        Ok((Index { accounts: self.accounts.finish()?, applied: end.max(self.applied), tail: self.tail, retired: Vec::new() }, self.feed))
+    }
+}
+
+impl<F: DiskFile> Doing<'_, F> {
+    /// What else a part changes in the index. `whom`: what `step` gave for it.
+    fn part(&mut self, part: Part, whom: Whom<'_, Account<F>>)
+        requires { (self.old.start < self.old.end) × elim whom [ | Found it ↦ MayWrite self.old.start it.old.tail.maps | _ ↦ ⊤ ] }
+        ensures same { (self.new.start ≡ self.old.start) × (self.new.end ≡ self.old.end) }
+        ensures may { elim whom [ | Found it ↦ MayWrite self.old.start it.new.tail.maps | _ ↦ ⊤ ] }
+        ensures does { elim whom [ | Found it ↦ Changed self.old.start self.old.end part (log_of it.old) (log_of it.new) | _ ↦ ⊤ ] }
+    {
+        let (start, end) = (self.start, self.end);
+        match (part, whom) {
+            (Part::Commit { rev, commit, data, changes, blocks, .. }, Whom::Found(owner)) => {
+                owner.head = Some(apply::head(commit, rev, data));
+                *self.tail += owner.tail.commit(start, end, rev, changes, blocks);
+            }
+            (Part::Row { key, at, length, sum, .. }, Whom::Found(account)) => {
+                *self.tail += account.tail.row(start, end, &key, at, length, sum);
+            }
+            (Part::Files(files), Whom::Found(account)) => self.name(&files, account),
+            (Part::Deletion { .. }, Whom::Gone(gone)) => {
+                *self.tail -= gone.tail.size();
+                self.retired.extend(gone.top.into_iter().chain(gone.base).map(|kept| (end, kept)));
+            }
+            // An account that was made has nothing yet. At a start the others may speak of one that was deleted later. The feed was told of the rest.
+            _ => {}
+        }
+    }
+
+    /// The account's older data are in other files from now on.
+    fn name(&mut self, files: &Files, account: &mut Account<F>)
+        requires { MayWrite self.old.start account.old.tail.maps }
+        ensures same { (self.new.start ≡ self.old.start) × (self.new.end ≡ self.old.end) }
+        ensures may { MayWrite self.old.start account.new.tail.maps }
+        ensures head { account.new.head ≡ account.old.head }
+        ensures leaves { All Begins (maps_of account.old.tail.maps) → LeftEach files.now.top (maps_of account.old.tail.maps) (maps_of account.new.tail.maps) }
+    {
+        let end = self.end;
+        let old = account.top.replace(Kept::top(files.account, files.top, files.base));
+        self.retired.extend(old.map(|kept| (end, kept)));
+        if account.base.as_ref().map_or(0, |kept| kept.position) != files.base {
+            let base = if files.base == 0 { None } else { Some(Kept::base(files.account, files.base)) };
+            let old = std::mem::replace(&mut account.base, base);
+            self.retired.extend(old.map(|kept| (end, kept)));
+        }
+        account.forget = files.forget;
+        *self.tail -= account.tail.size();
+        account.tail.forget(files.top);
+        *self.tail += account.tail.size();
+    }
+}
+
+/// The events of a batch that starts at `start` in the log, as consumers get them from memory: with the positions that the log has there too. They were the
+/// caller's, so nothing is copied.
+fn with_positions(events: Vec<Event>, start: u64, places: &[Seq]) -> Vec<Arc<Vec<u8>>>
+    requires { All (λ event. event.seq_at + 8 ≤ length event.bytes) events }
+    ensures { result ≡ in_memory start (map place places.now) (map event_data events) }
+{
+    let mut found = Vec::with_capacity(events.len());
+    'events: for (event, place) in events.into_iter().zip(places) {
+        let mut bytes = event.bytes;
+        put_position(&mut bytes, event.seq_at, start + place.event as u64);
+        found.push(Arc::new(bytes));
+    }
+    found
+}
+
+/// What can be said of a batch without knowing the state.
+pub fn check_shape(batch: &Batch) -> Result<(), SubmitError> {
+    let is_key = |key: &Vec<u8>| key.len() <= crate::table::MAX_KEY - 1;
+    let mut is_right = batch.accounts.iter().all(|(_, did)| !did.is_empty() && did.len() <= LONGEST_DID);
+    is_right &= batch.meta.iter().all(|(_, key, _)| is_key(key));
+    for commit in &batch.commits {
+        is_right &= commit.changes.iter().all(|change| is_key(&change.key));
+        let is_sorted = commit.changes.windows(2).all(|pair| pair[0].key < pair[1].key);
+        if !is_sorted {
+            let mut seen = BTreeSet::new();
+            is_right &= commit.changes.iter().all(|change| seen.insert(&change.key));
+        }
+        is_right &= commit.cid.codec == Codec::DagCbor && commit.data.codec == Codec::DagCbor;
+    }
+    for event in &batch.events {
+        let has_room = event.seq_at >= 1 && event.bytes.len() >= 8 && event.seq_at <= event.bytes.len() - 8;
+        is_right &= has_room && event.bytes[event.seq_at - 1] == 0x1b;
+    }
+    if is_right { Ok(()) } else { Err(SubmitError::Malformed) }
+}

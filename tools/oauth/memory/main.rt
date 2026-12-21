@@ -1,0 +1,151 @@
+//! Fills what OAuth remembers up to its bounds, and says what each table takes. For ../memory.py, which puts `used.rt` of crates/server beside this.
+
+#![dialect(Rust)]
+
+/// What `used.rt` takes from crates/server
+mod clock {
+    pub const MINUTE: u64 = 60_000;
+}
+mod used;
+
+use cbor::Limits;
+use oauth::{Client, Keys, Set};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::Arc;
+use used::{ASSERTIONS, Mark, PROOFS, Used};
+
+const X: &str = "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY";
+const Y: &str = "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+
+/// The most that this process had at once, and what it has now, in KB.
+fn memory() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let of = |name: &str| {
+        let line = status.lines().find(|line| line.starts_with(name)).unwrap_or("");
+        line.split_whitespace().nth(1).and_then(|number| number.parse::<u64>().ok()).unwrap_or(0)
+    };
+    (of("VmHWM:"), of("VmRSS:"))
+}
+
+fn say(what: &str, before: (u64, u64)) {
+    let after = memory();
+    println!("{}: {} KB when full, {} KB at most", what, after.1.saturating_sub(before.1), after.0.saturating_sub(before.1));
+}
+
+/// Marks look like chance, as they are a hash's bytes.
+fn mark(number: u64) -> [u8; 16] {
+    let mut state = number;
+    let mut mark = [0; 16];
+    for part in 0..2 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mark[part * 8..][..8].copy_from_slice(&(mixed ^ (mixed >> 31)).to_be_bytes());
+    }
+    mark
+}
+
+fn client(number: usize, redirects: usize, longest: usize, scope: &str) -> Client {
+    let id = format!("https://a{}.zz/client.json", number);
+    let redirects: Vec<String> = (0..redirects).map(|one| format!("\"https://a{}.zz/{}{}\"", number, one, "x".repeat(longest))).collect();
+    let text = format!("{{\"client_id\":\"{}\",\"dpop_bound_access_tokens\":true,\"response_types\":[\"code\"],\"redirect_uris\":[{}],\"scope\":\"{}\",\"token_endpoint_auth_method\":\"none\"}}", id, redirects.join(","), scope);
+    let json = json::parse(text.as_bytes(), &Limits { depth: 16, items: 1 << 14 }).ok().expect("JSON");
+    Client::read(&id, &json).expect("a client")
+}
+
+/// As many as `clients.rt` would keep: 1,000, and 8 MB by their own reckoning.
+fn fill_clients(what: &str, redirects: usize, longest: usize, scope: &str) {
+    let before = memory();
+    let mut all: HashMap<String, Arc<Client>, RandomState> = HashMap::with_hasher(RandomState::new());
+    let mut size = 0;
+    while all.len() < 1000 && size < 8 << 20 {
+        let client = client(all.len(), redirects, longest, scope);
+        size += client.id.len() + client.size() + 256;
+        all.insert(client.id.clone(), Arc::new(client));
+    }
+    say(&format!("{} clients with {}, {} KB as we reckon", all.len(), what, size >> 10), before);
+}
+
+/// Lists of as many keys as one may have, with names as long as they may be in a list of 64 KB, up to the same 8 MB.
+fn fill_keys() {
+    let before = memory();
+    let mut all: HashMap<String, Arc<Keys>, RandomState> = HashMap::with_hasher(RandomState::new());
+    let mut size = 0;
+    while size < 8 << 20 {
+        let name = format!("keys https://a{}.zz/keys.json", all.len());
+        // All have the same point, the generator of P-256. What a key takes doesn't depend on it.
+        let key = |one: usize| format!("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"{}{}\",\"x\":\"{}\",\"y\":\"{}\"}}", one, "k".repeat(200), X, Y);
+        let text = format!("{{\"keys\":[{}]}}", (0..100).map(key).collect::<Vec<String>>().join(","));
+        let set = json::parse(text.as_bytes(), &Limits { depth: 16, items: 1 << 14 }).ok().expect("JSON");
+        let keys = Keys::read(&set).expect("a list");
+        assert!(keys.size() > 100 * 200);
+        size += name.len() + keys.size() + 256;
+        all.insert(name, Arc::new(keys));
+    }
+    say(&format!("{} lists of 100 keys, {} KB as we reckon", all.len(), size >> 10), before);
+}
+
+/// Permission sets with as many names as one may have, a permission for each, up to the same 8 MB.
+fn fill_sets() {
+    let before = memory();
+    let mut all: HashMap<String, Arc<Set>, RandomState> = HashMap::with_hasher(RandomState::new());
+    let mut size = 0;
+    while size < 8 << 20 {
+        let id = format!("a.b.s{}", all.len());
+        let one = |number: usize| format!("{{\"type\":\"permission\",\"resource\":\"repo\",\"collection\":[\"a.b.n{}\"],\"action\":[\"create\",\"delete\"]}}", number);
+        let listed = (0..1000).map(one).collect::<Vec<String>>().join(",");
+        let text = format!("{{\"lexicon\":1,\"id\":\"{}\",\"defs\":{{\"main\":{{\"type\":\"permission-set\",\"permissions\":[{}]}}}}}}", id, listed);
+        let lexicon = json::parse(text.as_bytes(), &Limits { depth: 16, items: 1 << 14 }).ok().expect("JSON");
+        let set = Set::read(&id, &json::to_value(&lexicon).ok().expect("CBOR")).expect("a set");
+        let name = format!("set {}", id);
+        size += name.len() + set.size() + 256;
+        all.insert(name, Arc::new(set));
+    }
+    say(&format!("{} permission sets of 1,000 names, {} KB as we reckon", all.len(), size >> 10), before);
+}
+
+/// One of them for each run, by its number, since what one frees another would get.
+fn main() {
+    let which = std::env::args_os().nth(1).and_then(|text| text.to_str().and_then(|text| text.parse::<u64>().ok()));
+    let short: Vec<String> = (0..400).map(|one| format!("blob:a/{}", one)).collect();
+    match which {
+        Some(0) => fill_clients("many short scopes", 1, 0, &format!("atproto {}", short.join(" "))),
+        Some(1) => fill_clients("many short redirect URIs", 100, 0, "atproto"),
+        Some(2) => fill_clients("long redirect URIs", 4, 1900, "atproto"),
+        Some(3) => fill_keys(),
+        Some(4) => fill_known(),
+        Some(5) => fill_used("assertions", ASSERTIONS),
+        Some(6) => fill_sets(),
+        _ => fill_used("proofs", PROOFS),
+    }
+}
+
+/// As `served` does in `clients.rt`: beyond the bound the oldest goes for each new one.
+fn fill_known() {
+    let before = memory();
+    let mut known: HashMap<[u8; 16], u64, RandomState> = HashMap::with_hasher(RandomState::new());
+    for number in 0..40_000 {
+        if known.len() >= 28_672 {
+            known.remove(&mark(number - 28_672));
+        }
+        known.insert(mark(number), number);
+    }
+    say(&format!("{} apps that we know", known.len()), before);
+}
+
+/// One table, three times for as many minutes.
+fn fill_used(what: &str, most: usize) {
+    let before = memory();
+    let minute = clock::MINUTE;
+    let most = most as u64;
+    let used = Used::new(most as usize);
+    for at in 0..3 {
+        for number in 0..most {
+            assert!(used.add(5 + at, mark(number + at * most), 6 * minute) == Mark::New);
+        }
+        assert!(used.add(5 + at, mark(u64::MAX), 6 * minute) == Mark::Full);
+        say(&format!("{} of {} minutes, {} each", what, at + 1, most), before);
+    }
+}

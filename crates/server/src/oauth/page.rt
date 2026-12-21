@@ -1,0 +1,259 @@
+//! The page of the sign-in for apps, and what a browser has to be told about it. It runs nothing, loads nothing, and stands alone. What an app says
+//! of itself is a stranger's text: only its address is shown, since that is the one thing that we have checked.
+
+use crate::clock;
+use crate::fault::Fault;
+use crate::oauth::grants::{self, Coming};
+use crate::oauth::list;
+use crate::route::Route;
+use crate::rows::Grant;
+use crate::turn::Server;
+use encoding::{base64_encode, hex_encode};
+use hash::sha256;
+use http::{Body, Response};
+use oauth::{Html, Reach, Request, domain_of, powers, read_https, sets_in};
+
+const STYLE: &str = "\
+:root{color-scheme:light dark}\
+body{font:1rem/1.5 system-ui,sans-serif;margin:0;padding:1rem}\
+main{max-width:30rem;margin:auto}\
+h1{font-size:1.4rem;line-height:1.3}\
+h1,code,li,strong{overflow-wrap:anywhere}\
+label{display:block;margin:1rem 0}\
+input{display:block;box-sizing:border-box;width:100%;font:inherit;padding:.5rem}\
+button{font:inherit;padding:.5rem 1.5rem;margin:.5rem 1rem .5rem 0}\
+.grave,.bad{border-left:.3rem solid #c22;padding-left:.7rem}\
+.note{border-left:.3rem solid #27c;padding-left:.7rem}\
+h2{font-size:1.1rem;overflow-wrap:anywhere}\
+section{border-top:1px solid;margin-top:1.5rem}";
+
+/// What a person is asked.
+pub struct Form<'a> {
+    pub client: &'a str,
+    pub uri: &'a str,
+    pub request: &'a Request,
+    /// What the app would get, with what its permission sets list.
+    pub scope: &'a str,
+    /// What they wrote before, or whom the app named.
+    pub identifier: &'a str,
+    pub wants_code: bool,
+    pub note: Option<Note>,
+}
+
+/// Something that they have to know before they go on.
+pub struct Note {
+    pub is_bad: bool,
+    pub text: String,
+}
+
+pub fn ask(server: &Server, status: u16, form: &Form) -> Response {
+    let host = read_https(form.client).map(|url| url.host);
+    let mut page = Html::new().raw("<h1>Let ");
+    page = match host {
+        Some(host) => page.text(host),
+        None => page.raw("a program on this computer"),
+    };
+    page = page.raw(" use your account at ").text(&server.config.hostname).raw("?</h1><p>Its address is <code>").text(form.client).raw("</code>.</p>");
+    page = afterwards(page, host, &form.request.redirect);
+    page = noted(page, &form.note);
+    page = can(page.raw("<p>If you allow it, it can:</p>"), form.scope);
+    for set in sets_in(&form.request.scope) {
+        page = page.raw("<p>Some of this is what <code>").text(&set).raw("</code> lists today. Whoever has <strong>").text(&domain_of(&set));
+        page = page.raw("</strong> may change that, but only for things whose names start with <code>").text(&set[..set.rfind('.').unwrap_or(0)]).raw("</code>.</p>");
+    }
+    page = page.raw("<form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"client_id\" value=\"").text(form.client);
+    page = page.raw("\"><input type=\"hidden\" name=\"request_uri\" value=\"").text(form.uri);
+    // If the app has asked for this account, `decide` takes no other.
+    page = fields(page.raw("\">"), form.identifier, form.request.hint.is_some(), form.wants_code);
+    page = page.raw("<p>The app doesn't see your password. You can end its access again at <code>").text(&server.config.hostname).raw(list::PATH);
+    page = page.raw("</code>.</p><button name=\"answer\" value=\"allow\">Allow</button>");
+    page = page.raw("<button name=\"answer\" value=\"deny\" formnovalidate>Deny</button></form><p>If you didn't come here from that app just now, close this page.</p>");
+    finish(server, status, "Let an app use your account?", page)
+}
+
+fn noted(page: Html, note: &Option<Note>) -> Html {
+    let Some(note) = note else { return page };
+    page.raw(if note.is_bad { "<p class=\"bad\" role=\"alert\">" } else { "<p class=\"note\" role=\"status\">" }).text(&note.text).raw("</p>")
+}
+
+/// All that these scopes allow, the worst first.
+fn can(mut page: Html, scope: &str) -> Html {
+    page = page.raw("<ul>");
+    for power in powers(scope) {
+        page = page.raw(if power.reach == Reach::Grave { "<li class=\"grave\"><strong>Careful:</strong> " } else { "<li>" }).text(&power.text).raw("</li>");
+    }
+    page.raw("</ul>")
+}
+
+/// Who it is, and that it is them.
+fn fields(mut page: Html, identifier: &str, is_fixed: bool, wants_code: bool) -> Html {
+    page = page.raw("<label>Handle or email address<input name=\"identifier\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required");
+    page = page.raw(if is_fixed { " readonly value=\"" } else { " value=\"" }).text(identifier);
+    page = page.raw("\"></label><label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>");
+    if wants_code {
+        page = page.raw("<label>Code from the mail<input name=\"code\" autocomplete=\"one-time-code\" autocapitalize=\"characters\" spellcheck=\"false\"></label>");
+    }
+    page
+}
+
+/// Somebody who wants to see their apps.
+pub struct Who<'a> {
+    pub identifier: &'a str,
+    pub wants_code: bool,
+    pub note: Option<Note>,
+}
+
+const APPS: &str = "Apps that can use your account";
+
+pub fn who(server: &Server, status: u16, who: &Who) -> Response {
+    let mut page = Html::new().raw("<h1>Apps that can use your account at ").text(&server.config.hostname).raw("</h1>");
+    page = noted(page, &who.note).raw("<form method=\"post\" action=\"").raw(list::PATH).raw("\">");
+    page = fields(page, who.identifier, false, who.wants_code).raw("<button>Show them</button></form>");
+    finish(server, status, APPS, page)
+}
+
+/// How much of what apps can do is on one page, in bytes of their scopes. An account may have 200 apps, and each may have been allowed 32 KB.
+const MOST_SHOWN: usize = 128 * 1024;
+
+/// What somebody has allowed, with a button to end each, those first that may still come for it. `has_ended`: they have just ended one.
+pub fn apps(server: &Server, handle: &str, ticket: &str, coming: &[Coming], grants: &[([u8; 8], Grant)], has_ended: bool) -> Response {
+    let mut page = Html::new().raw("<h1>Apps that can use <strong>").text(handle).raw("</strong></h1>");
+    if has_ended {
+        page = page.raw("<p class=\"note\" role=\"status\">That app has no access any more.</p>");
+    }
+    if coming.is_empty() && grants.is_empty() {
+        page = page.raw("<p>There are none.</p>");
+    }
+    let mut shown = 0;
+    for one in coming {
+        page = whose(page, &one.client).raw("<p>Allowed within the last 5 minutes. It hasn't used that yet");
+        page = if server.config.lets_in(&one.client) { page.raw(", but still can.</p>") } else { page.raw(".</p>").raw(NOT_NOW) };
+        page = ending(abilities(page, &one.scope, &mut shown), ticket, &one.request);
+    }
+    for (id, grant) in grants {
+        page = whose(page, &grant.client).raw("<p>Allowed on ").text(&day(grant.created)).raw(", and last renewed on ").text(&day(grant.refreshed));
+        page = page.raw(if grant.signer.is_some() { ". Unless it is renewed again, its access ends on " } else { ". Its access ends on " });
+        page = page.text(&day(grants::ends_unused(grant))).raw(".</p>");
+        if !server.config.lets_in(&grant.client) {
+            page = page.raw(NOT_NOW);
+        }
+        page = ending(abilities(page, &grant.scope, &mut shown), ticket, id);
+    }
+    page = page.raw("<p>Apps that you gave a password aren't in this list. If one is here that you don't know, end its access and change your password.</p>");
+    finish(server, 200, APPS, page)
+}
+
+/// About an app that the settings don't name any more. If they name it again, all is as it was, so somebody has to be able to end it now.
+const NOT_NOW: &str = "<p class=\"note\">This server doesn't let the app in now, so it can do nothing here. If that changes, it can go on as before, unless you end its access.</p>";
+
+/// The beginning of what there is about one app.
+fn whose(page: Html, client: &str) -> Html {
+    let page = page.raw("<section><h2>");
+    let page = match read_https(client) {
+        Some(url) => page.text(url.host),
+        None => page.raw("A program on a computer"),
+    };
+    page.raw("</h2><p><code>").text(client).raw("</code></p>")
+}
+
+/// `shown`: how long the scopes are that the page has so far.
+fn abilities(page: Html, scope: &str, shown: &mut usize) -> Html {
+    *shown += scope.len();
+    if *shown > MOST_SHOWN {
+        page.raw("<p>What it can do is too much to show here.</p>")
+    } else {
+        can(page.raw("<details><summary>What it can do</summary>"), scope).raw("</details>")
+    }
+}
+
+/// And its end, with the button. `name`: of the grant, or of the request.
+fn ending(page: Html, ticket: &str, name: &[u8]) -> Html {
+    let page = page.raw("<form method=\"post\" action=\"").raw(list::END).raw("\"><input type=\"hidden\" name=\"ticket\" value=\"").text(ticket);
+    page.raw("\"><button name=\"grant\" value=\"").text(&hex_encode(name)).raw("\">End its access</button></form></section>")
+}
+
+/// In UTC, as we don't know where they are.
+fn day(ms: u64) -> String {
+    clock::iso(ms)[..10].to_string()
+}
+
+/// Where the browser goes with the answer, unless that is the app's own host.
+fn afterwards(page: Html, host: Option<&str>, redirect: &str) -> Html {
+    if let Some(url) = read_https(redirect) {
+        return if Some(url.host) == host { page } else { page.raw("<p>Your browser goes to <strong>").text(url.host).raw("</strong> afterwards.</p>") };
+    }
+    if redirect.starts_with("http://") {
+        // Whoever listens there gets the answer, and whoever runs here can say that it is any app of this kind.
+        return page.raw("<p class=\"bad\">The answer goes to a program on this computer. We can't see which one it is. Go on only if you started it yourself just now.</p>");
+    }
+    let scheme = redirect.split(':').next().unwrap_or("");
+    page.raw("<p>Your browser opens the app on this device afterwards that has registered <strong>").text(scheme).raw("</strong>.</p>")
+}
+
+/// What a person sees in place of the form if something is wrong that they can't mend here.
+pub fn refusal(server: &Server, route: &Route, fault: &Fault) -> Response {
+    let (title, text) = match (fault.status, is_ours(route)) {
+        (500.., false) => ("Something went wrong here", "Go back to the app, and try again in a moment."),
+        (500.., true) => ("Something went wrong here", "Open the page again in a moment."),
+        (429, false) => ("That was too often", "Wait a few minutes. Then go back to the app and start again."),
+        (429, true) => ("That was too often", "Wait a few minutes. Then open the page again."),
+        _ => ("This can't go on", fault.message.as_str()),
+    };
+    let mut response = finish(server, fault.status, title, Html::new().raw("<h1>").raw(title).raw("</h1><p>").text(text).raw("</p>"));
+    if fault.status == 503 {
+        response.headers.set("Retry-After", "1");
+    }
+    response
+}
+
+/// Whether they came to look at their apps, and not from one of those.
+fn is_ours(route: &Route) -> bool {
+    [list::PATH, list::END].contains(&route.nsid)
+}
+
+/// What somebody can do for whom this page is of no use any more.
+pub fn start_again(route: &Route) -> &'static str {
+    if is_ours(route) { "Open the page again." } else { "Go back to the app and start again." }
+}
+
+/// Sends the browser back to the app, by a GET, and without what the form had.
+pub fn send_back(server: &Server, request: &Request, answer: &[(&str, &str)]) -> Response {
+    let mut response = Response::new(303, Body::Empty);
+    response.headers.set("Location", &request.back(&server.config.url, answer));
+    guard(server, &mut response);
+    // Not even to a place of ours, if the app is there.
+    response.headers.set("Referrer-Policy", "no-referrer");
+    response
+}
+
+fn finish(server: &Server, status: u16, title: &'static str, content: Html) -> Response {
+    let page = Html::new().raw("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>");
+    let page = page.raw(title).raw("</title><style>").raw(STYLE).raw("</style></head><body><main>").part(content).raw("</main></body></html>\n");
+    let mut response = Response::new(status, Body::Bytes(page.done().into_bytes()));
+    response.headers.set("Content-Type", "text/html; charset=utf-8");
+    guard(server, &mut response);
+    response
+}
+
+/// What a browser may do with it: show it, by itself, and once. OAUTH.md, "The page", says why there is no `form-action`, and why the referrer is
+/// `same-origin`: with `no-referrer` our own form would come with `Origin: null`.
+fn guard(server: &Server, response: &mut Response) {
+    let policy = format!("default-src 'none'; style-src 'sha256-{}='; base-uri 'none'; frame-ancestors 'none'", base64_encode(&sha256(STYLE.as_bytes())));
+    for (name, value) in [
+        // Cloudflare puts a script of its own into a page that has a mail address in it, unless it may change nothing.
+        ("Cache-Control", "no-store, no-transform"),
+        ("Pragma", "no-cache"),
+        ("Content-Security-Policy", policy.as_str()),
+        ("X-Frame-Options", "DENY"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "same-origin"),
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+        ("Permissions-Policy", "camera=(), geolocation=(), microphone=(), payment=(), usb=()"),
+    ] {
+        response.headers.set(name, value);
+    }
+    if server.config.url.starts_with("https://") {
+        response.headers.set("Strict-Transport-Security", "max-age=63072000");
+    }
+}

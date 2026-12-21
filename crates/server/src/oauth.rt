@@ -1,0 +1,427 @@
+//! Sign-in for apps: this server is the authorization server of its accounts (OAUTH.md), and access.rt takes the tokens that it gives them.
+
+mod access;
+pub mod authorize;
+mod clients;
+pub mod exchange;
+pub mod grants;
+pub mod list;
+mod page;
+pub mod par;
+mod sets;
+mod signers;
+mod used;
+
+use crate::answer::{path_of, verb_of};
+use crate::clock;
+use crate::fault::Fault;
+use crate::input;
+use crate::job::Sent;
+use crate::obj::{Obj, set, text_of, texts};
+use crate::route::{Body, Kind, OAUTH, Route, Verb};
+use crate::turn::{Server, Stop, Turn};
+use cbor::Limits;
+use clients::Clients;
+use hash::{HmacKey, hmac_sha256};
+use http::{Head, Method, Response};
+use json::Json;
+use oauth::{Bad, Nonces, Wanted, members_sent};
+use used::{Mark, Used};
+
+pub use access::{App, greet, is_ours, over, seen, verify};
+pub use clients::check_name;
+
+pub const RESOURCE: &str = "/.well-known/oauth-protected-resource";
+pub const METADATA: &str = "/.well-known/oauth-authorization-server";
+pub const KEYS: &str = "/oauth/jwks";
+
+/// What there is of OAuth beside the rows. All of it is gone with the process.
+pub struct Apps {
+    nonces: Nonces,
+    used: Used,
+    used_assertions: Used,
+    clients: Clients,
+    /// For the MACs of what we give out: a `request_uri`, a code, the two kinds of tokens, and what comes with the list of apps. Each has a key of its own, so no text of one kind
+    /// can pass for one of another, nor for a session's token.
+    request_key: HmacKey,
+    code_key: HmacKey,
+    refresh_key: HmacKey,
+    list_key: HmacKey,
+    access_key: HmacKey,
+    /// What `access_key` is made of. The one signs, and the other checks.
+    access_secret: [u8; 32],
+}
+
+impl Apps {
+    pub fn new(session_secret: &[u8]) -> Apps {
+        let secret = |name: &str| hmac_sha256(session_secret, name.as_bytes());
+        let access_secret = secret("oauth access");
+        Apps {
+            nonces: Nonces::new(&clock::random(32)),
+            used: Used::new(used::PROOFS),
+            used_assertions: Used::new(used::ASSERTIONS),
+            clients: Clients::new(),
+            request_key: HmacKey::new(&secret("oauth request")),
+            code_key: HmacKey::new(&secret("oauth code")),
+            refresh_key: HmacKey::new(&secret("oauth refresh")),
+            list_key: HmacKey::new(&secret("oauth list")),
+            access_key: HmacKey::new(&access_secret),
+            access_secret,
+        }
+    }
+}
+
+/// Whether there is an endpoint at this path.
+pub fn has(server: &Server, path: &str) -> bool {
+    server.config.has_oauth && OAUTH.iter().any(|route| route.nsid == path)
+}
+
+/// The endpoint at this path, or the answer to a verb that it doesn't take. `None`: there is no endpoint.
+pub fn route_for(server: &Server, path: &str, method: Method) -> Option<Result<&'static Route, Response>> {
+    if !has(server, path) {
+        return None;
+    }
+    let verb = match method {
+        Method::Get | Method::Head => Some(Verb::Get),
+        Method::Post => Some(Verb::Post),
+        _ => None,
+    };
+    let mut verbs = "OPTIONS".to_string();
+    for route in OAUTH.iter().filter(|route| route.nsid == path) {
+        if Some(route.verb) == verb {
+            return Some(Ok(route));
+        }
+        verbs.push_str(if route.verb == Verb::Get { ", GET, HEAD" } else { ", POST" });
+    }
+    Some(Err(wrong_verb(&verbs)))
+}
+
+/// What anybody may read, if `path` is the place of a document. They are the same for everybody, and as long as the process lives.
+pub fn document(server: &Server, path: &str) -> Option<Response> {
+    if !server.config.has_oauth {
+        return None;
+    }
+    let url = &server.config.url;
+    match path {
+        RESOURCE => Some(resource(url).response()),
+        METADATA => Some(for_minutes(metadata(url))),
+        // Nobody but us has to check an access token, so those are MACs, and there is no key to publish. The reference has none here either.
+        KEYS => Some(for_minutes(Obj::new().put("keys", Json::Array(Vec::new())))),
+        _ => None,
+    }
+}
+
+fn for_minutes(document: Obj) -> Response {
+    let mut response = document.response();
+    response.headers.set("Cache-Control", "max-age=300");
+    response.headers.set("Content-Type", "application/json");
+    open_to_pages(&mut response);
+    response
+}
+
+/// Pages of any origin may read this, as `Access-Control-Allow-Origin`, which every answer has, says already. A browser looks at the rest in a
+/// preflight only, and that has its own answer. The reference sends them all the same.
+fn open_to_pages(response: &mut Response) {
+    response.headers.set("Access-Control-Allow-Methods", "*");
+    response.headers.set("Access-Control-Allow-Headers", "Content-Type,DPoP");
+    response.headers.set("Access-Control-Max-Age", "86400");
+}
+
+/// RFC 9728: who gives out tokens for us.
+fn resource(url: &str) -> Obj {
+    Obj::new()
+        .text("resource", url)
+        .put("authorization_servers", list(&[url]))
+        .put("scopes_supported", list(&[]))
+        .put("bearer_methods_supported", list(&["header"]))
+        .text("resource_documentation", "https://atproto.com")
+}
+
+/// RFC 8414, with what RFC 9101, 9126, 9207, 9449 and 9728 and the profile add. It names only what we have: OAUTH.md, "Differences from the reference".
+fn metadata(url: &str) -> Obj {
+    let place = |path: &str| format!("{}{}", url, path);
+    Obj::new()
+        .text("issuer", url)
+        // Those with parameters, such as `repo:..`, can't be listed.
+        .put("scopes_supported", list(&["atproto", "transition:email", "transition:generic", "transition:chat.bsky"]))
+        .put("subject_types_supported", list(&["public"]))
+        .put("response_types_supported", list(&["code"]))
+        .put("response_modes_supported", list(&["query", "fragment"]))
+        .put("grant_types_supported", list(&["authorization_code", "refresh_token"]))
+        .put("code_challenge_methods_supported", list(&["S256"]))
+        .put("ui_locales_supported", list(&["en-US"]))
+        .put("display_values_supported", list(&["page", "popup", "touch"]))
+        // Nobody is ever signed in already, so `none` always has `login_required` for an answer.
+        .put("prompt_values_supported", list(&["none", "login", "consent", "select_account"]))
+        .flag("authorization_response_iss_parameter_supported", true)
+        .flag("request_parameter_supported", false)
+        .flag("request_uri_parameter_supported", true)
+        .flag("require_request_uri_registration", true)
+        .text("jwks_uri", &place(KEYS))
+        .text("authorization_endpoint", &place("/oauth/authorize"))
+        .text("token_endpoint", &place(exchange::TOKEN))
+        .put("token_endpoint_auth_methods_supported", list(&["none", "private_key_jwt"]))
+        .put("token_endpoint_auth_signing_alg_values_supported", list(&["ES256"]))
+        .text("revocation_endpoint", &place(exchange::REVOKE))
+        .text("pushed_authorization_request_endpoint", &place("/oauth/par"))
+        .flag("require_pushed_authorization_requests", true)
+        .put("dpop_signing_alg_values_supported", list(&["ES256"]))
+        .put("protected_resources", list(&[url]))
+        .flag("client_id_metadata_document_supported", true)
+}
+
+fn list(values: &[&str]) -> Json {
+    texts(&values.iter().map(|value| value.to_string()).collect::<Vec<String>>())
+}
+
+// ---- Requests and answers
+
+/// How deep a body may be.
+const DEPTH: usize = 16;
+
+/// A form or JSON, as a JSON object. The page takes forms only, and from itself only.
+pub fn read_body(server: &Server, route: &Route, head: &Head, sent: &Sent) -> Result<Json, Fault> {
+    let is_page = route.kind == Kind::Page;
+    if is_page {
+        authorize::stands_alone(head)?;
+        from_our_page(server, route, head)?;
+    }
+    let kind = head.headers.get("content-type").unwrap_or("").to_ascii_lowercase();
+    let mut parts = kind.split(';').map(|part| part.trim());
+    let mime = parts.next().unwrap_or("");
+    let is_form = mime == "application/x-www-form-urlencoded";
+    if is_page && !is_form {
+        return Err(Fault::new(415, "invalid_request", "That isn't a form"));
+    }
+    if !is_form && mime != "application/json" && !(mime.starts_with("application/") && mime.ends_with("+json")) {
+        return Err(Fault::new(415, "invalid_request", "The body has to be application/x-www-form-urlencoded or application/json"));
+    }
+    if parts.any(|part| part.strip_prefix("charset=").is_some_and(|charset| !["utf-8", "utf8"].contains(&charset.trim_matches('"')))) {
+        return Err(Fault::new(415, "invalid_request", "Unsupported charset"));
+    }
+    if !input::is_plain(head) {
+        return Err(Fault::new(415, "invalid_request", "unsupported content-encoding"));
+    }
+    let (Sent::Whole(bytes), Body::Json { items, .. }) = (sent, route.body) else {
+        return Err(Fault::new(413, "invalid_request", "request entity too large"));
+    };
+    if is_form {
+        if bytes.iter().filter(|byte| **byte == b'&').count() >= items {
+            return Err(Fault::named("invalid_request", "There are too many parameters"));
+        }
+        let mut form = oauth::read_form(bytes).map_err(|why| Fault::named("invalid_request", why))?;
+        if is_page {
+            tidy(&mut form);
+        }
+        return Ok(form);
+    }
+    match json::parse(bytes, &Limits { depth: DEPTH, items }) {
+        Ok(Json::Object(members)) if members.len() == members_sent(bytes) => Ok(Json::Object(members)),
+        Ok(Json::Object(_)) => Err(Fault::named("invalid_request", "A parameter is there more than once")),
+        _ => Err(Fault::named("invalid_request", "Invalid JSON")),
+    }
+}
+
+/// Whether a form comes from our own page. It has nothing in it that would say so, and nobody needs a password to deny an app, so this is all that
+/// stands between another site and an answer in somebody's name. Browsers have sent `Origin` with every form for years.
+fn from_our_page(server: &Server, route: &Route, head: &Head) -> Result<(), Fault> {
+    let headers = &head.headers;
+    let is_ours = match headers.count("origin") {
+        0 => headers.count("sec-fetch-site") == 1 && headers.get("sec-fetch-site") == Some("same-origin"),
+        1 => headers.get("origin") == Some(server.config.url.as_str()),
+        _ => false,
+    };
+    if is_ours { Ok(()) } else { Err(Fault::new(403, "invalid_request", &format!("This form came from another page. {}", page::start_again(route)))) }
+}
+
+/// Phones like to put a space behind what they fill in, and people an `@` before a handle. This comes before the limits are counted, so what they
+/// count is what the password is looked up for.
+fn tidy(form: &mut Json) {
+    if let Some(identifier) = text_of(form, "identifier") {
+        let bare = identifier.trim();
+        let bare = bare.strip_prefix('@').unwrap_or(bare).to_lowercase();
+        set(form, "identifier", Some(Json::Text(bare)));
+    }
+}
+
+/// An answer that nobody may keep, with the nonce for the app's next proof.
+fn answer(server: &Server, status: u16, body: Obj) -> Response {
+    let mut response = body.response();
+    response.status = status;
+    // As RFC 6749 writes it, and as the reference does: without a charset.
+    response.headers.set("Content-Type", "application/json");
+    response.headers.set("Cache-Control", "no-store");
+    response.headers.set("Pragma", "no-cache");
+    add_nonce(&mut response, &next_nonce(server));
+    open_to_pages(&mut response);
+    response
+}
+
+/// The nonce for a proof that is made now.
+pub fn next_nonce(server: &Server) -> String {
+    server.apps.nonces.next(clock::now_ms())
+}
+
+/// Says it to the app, and to its scripts if it is a page.
+pub fn add_nonce(response: &mut Response, nonce: &str) {
+    response.headers.set("DPoP-Nonce", nonce);
+    response.headers.add("Access-Control-Expose-Headers", "DPoP-Nonce");
+}
+
+/// A refusal by one of OAuth's names (RFC 6749, section 5.2).
+fn refuse(name: &str, why: &str) -> Stop {
+    Fault::named(name, why).into()
+}
+
+/// What an app gets for a fault: `{"error", "error_description"}`. Those that the endpoints share with all other requests have names of XRPC's,
+/// which OAuth doesn't have. A person gets a page.
+pub fn refusal(server: &Server, route: &Route, fault: &Fault) -> Response {
+    if route.kind == Kind::Page {
+        return page::refusal(server, route, fault);
+    }
+    error(server, fault)
+}
+
+/// The same for an endpoint that is for apps.
+fn error(server: &Server, fault: &Fault) -> Response {
+    let name = match fault.name.as_str() {
+        _ if fault.status >= 500 => "server_error",
+        name if name.contains('_') => name,
+        _ => "invalid_request",
+    };
+    let mut response = answer(server, fault.status, Obj::new().text("error", name).text("error_description", &fault.message));
+    if fault.status == 503 {
+        response.headers.add("Retry-After", "1");
+    }
+    fault.challenge(&mut response);
+    response
+}
+
+fn wrong_verb(verbs: &str) -> Response {
+    let mut response = Obj::new().text("error", "invalid_request").text("error_description", "Method Not Allowed").response();
+    response.status = 405;
+    response.headers.set("Content-Type", "application/json");
+    response.headers.set("Allow", verbs);
+    open_to_pages(&mut response);
+    response
+}
+
+/// An access token, and the thumbprint of the only key whose proofs are good for it.
+struct Bound<'a> {
+    token: &'a str,
+    key: &'a str,
+}
+
+/// Checks the request's DPoP proof, once for all runs of the job, and gives the thumbprint of the key that made it. At a method it comes with a
+/// token.
+fn check_proof(turn: &mut Turn, bound: Option<Bound>) -> Result<String, Stop> {
+    let key = match &turn.facts.proof {
+        Some(key) => key.clone(),
+        None => {
+            let (token, key) = (bound.as_ref().map(|bound| bound.token), bound.as_ref().map(|bound| bound.key));
+            // Not by `turn.now`, which may be from before a wait: what was used is forgotten by the clock.
+            let key = prove(turn.server, turn.head, clock::now_ms(), token, key)?;
+            turn.facts.proof = Some(key.clone());
+            key
+        }
+    };
+    // When the proof was checked nobody may have known yet whose it had to be (`access::greet`).
+    if bound.is_some_and(|bound| bound.key != key) {
+        return Err(other_key());
+    }
+    Ok(key)
+}
+
+/// Checks the DPoP proof in a head, and uses it up: it counts for one request. `key`: whose it has to be, if anybody knows.
+fn prove(server: &Server, head: &Head, now: u64, token: Option<&str>, key: Option<&str>) -> Result<String, Stop> {
+    let invalid = |why: &str| -> Stop { Fault::denied("invalid_dpop_proof", why).into() };
+    let headers = &head.headers;
+    let proof = match (headers.count("dpop"), headers.get("dpop")) {
+        (0, _) => return Err(invalid("DPoP proof required")),
+        (1, Some("")) => return Err(invalid("DPoP header cannot be empty")),
+        (1, Some(proof)) => proof,
+        (1, None) => return Err(invalid("Failed to verify DPoP proof")),
+        _ => return Err(invalid("DPoP header must contain a single proof")),
+    };
+    let url = format!("{}{}", server.config.url, path_of(head));
+    let wanted = Wanted { method: verb_of(head), url: &url, token, key, now };
+    let apps = &server.apps;
+    let proof = match oauth::check_proof(proof, &wanted, &apps.nonces) {
+        Ok(proof) => proof,
+        Err(Bad::Nonce(why)) => return Err(wants_nonce(why, token)),
+        Err(Bad::Invalid(why)) => return Err(invalid(why)),
+        Err(Bad::OtherKey) => return Err(other_key()),
+    };
+    counts(apps.used.add(proof.minute, proof.mark, now), token)?;
+    Ok(proof.thumbprint)
+}
+
+/// The app may try again with the nonce in the answer.
+fn wants_nonce(why: &str, token: Option<&str>) -> Stop {
+    // RFC 9449, sections 8 and 9: another status for each of the two.
+    if token.is_some() { Fault::denied("use_dpop_nonce", why).into() } else { refuse("use_dpop_nonce", why) }
+}
+
+/// Whether a proof counts that is right otherwise.
+fn counts(mark: Mark, token: Option<&str>) -> Result<(), Stop> {
+    match mark {
+        Mark::New => Ok(()),
+        Mark::Old => Err(Fault::denied("invalid_dpop_proof", "DPoP proof replayed").into()),
+        Mark::Late => Err(wants_nonce("DPoP \"nonce\" mismatch", token)),
+        Mark::Full => Err(Fault::busy().into()),
+    }
+}
+
+fn other_key() -> Stop {
+    Fault::denied("invalid_token", "Invalid DPoP key binding").into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// An app whose proof came a moment too late asks once more by itself, if it hears that it is about the nonce.
+    #[test]
+    fn what_a_proof_hears_that_doesnt_count() {
+        let hears = |mark, token| match counts(mark, token) {
+            Err(Stop::Fault(fault)) => (fault.status, fault.name, fault.message),
+            Err(_) => panic!("no answer"),
+            Ok(()) => (200, String::new(), String::new()),
+        };
+        let text = |status, name: &str, message: &str| (status, name.to_string(), message.to_string());
+        assert_eq!(hears(Mark::New, None), text(200, "", ""));
+        for token in [None, Some("a token")] {
+            assert_eq!(hears(Mark::Old, token), text(401, "invalid_dpop_proof", "DPoP proof replayed"));
+            assert_eq!(hears(Mark::Full, token).0, 503);
+        }
+        assert_eq!(hears(Mark::Late, None), text(400, "use_dpop_nonce", "DPoP \"nonce\" mismatch"));
+        assert_eq!(hears(Mark::Late, Some("a token")), text(401, "use_dpop_nonce", "DPoP \"nonce\" mismatch"));
+    }
+
+    /// Lines that name a table of std's without the keys that it is to have.
+    fn without_keys(folder: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                without_keys(&path, found);
+                continue;
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines().map(|line| line.trim()) {
+                let named: usize = ["Map<", "Map::", "Set<", "Set::"].iter().map(|end| line.matches(&format!("Hash{end}")).count()).sum();
+                if named > line.matches("RandomState").count() {
+                    found.push(format!("{}: {line}", path.display()));
+                }
+            }
+        }
+    }
+
+    /// Rattle's std gives a table the same keys in every process unless it is told otherwise, and rustc's doesn't: no test under rustc could see it
+    /// from what a table does. A stranger who chooses what is in one could make all of it fall into one place.
+    #[test]
+    fn oauth_and_all_else_here_has_tables_with_keys_of_their_own() {
+        let mut found = Vec::new();
+        without_keys(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert_eq!(found, Vec::<String>::new());
+    }
+}

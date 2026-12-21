@@ -1,0 +1,278 @@
+//! The address of an account: whether its owner reads what is sent there, and another one. And whether signing in takes a code from
+//! there.
+
+use crate::account::{self, Found};
+use crate::email::{is_allowed, is_valid};
+use crate::fault::Fault;
+use crate::limits;
+use crate::mail;
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows::{self, Account};
+use crate::turn::{Done, Stop, Turn, batch};
+use crate::warnings;
+use encoding::hex_encode;
+use http::{Body, Response};
+use store::Batch;
+
+/// What the codes are for.
+const CONFIRM: &str = "confirm";
+const UPDATE: &str = "update";
+
+fn nothing() -> Response {
+    Response::new(200, Body::Empty)
+}
+
+/// The account of whoever asks, which has an address.
+fn of_owner(turn: &Turn) -> Result<Found, Stop> {
+    let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? else {
+        return Err(Fault::invalid("account not found").into());
+    };
+    if found.account.email.is_none() {
+        return Err(Fault::invalid("account does not have an email address").into());
+    }
+    Ok(found)
+}
+
+/// Another state of the account, for a batch that has nothing else to do with its row.
+fn change(found: &Found, account: &Account, batch: &mut Batch) {
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::ACCOUNT.to_vec(), Some(account.write())));
+}
+
+/// com.atproto.server.requestEmailConfirmation
+pub fn request_confirmation(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = of_owner(turn)?;
+    let (handle, name) = (&found.account.handle, &turn.server.config.hostname);
+    let before = format!("To confirm that this is the address of your account {} on {}, enter this code in the app:", handle, name);
+    let after = "If you have no such account, somebody else gave your address, and you can forget this mail.";
+    let batch = mail::send_code(turn, &found, CONFIRM, "email confirmation", &before, after)?;
+    Ok(Done { batch, ..Done::read(nothing()) })
+}
+
+/// com.atproto.server.confirmEmail
+pub fn confirm(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? else {
+        return Err(Fault::named("AccountNotFound", "user not found").into());
+    };
+    let email = text_of(turn.input, "email").unwrap_or_default().to_lowercase();
+    if found.account.email.as_deref() != Some(email.as_str()) {
+        return Err(Fault::named("InvalidEmail", "invalid email").into());
+    }
+    mail::check(turn, &found, CONFIRM, &text_of(turn.input, "token").unwrap_or_default())?;
+    let mut batch = batch();
+    mail::spend(&found, CONFIRM, &mut batch);
+    change(&found, &Account { confirmed: Some(turn.now), ..found.account.clone() }, &mut batch);
+    Ok(Done::write(nothing(), batch))
+}
+
+/// Mails the code that it takes to change a confirmed address, or to sign in without codes from then on.
+fn mail_update(turn: &mut Turn, found: &Found) -> Result<Option<Batch>, Stop> {
+    let (handle, name) = (&found.account.handle, &turn.server.config.hostname);
+    let before = format!("To change how your account {} on {} uses your email address, enter this code in the app:", handle, name);
+    mail::send_code(turn, found, UPDATE, "email update", &before, mail::NOT_YOU)
+}
+
+/// com.atproto.server.requestEmailUpdate
+pub fn request_update(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = of_owner(turn)?;
+    // An app asks for a code only if it hears `true`, and the owner of an account that is held may have the one that puts the old address back.
+    let is_held = found.account.held(turn.now).is_some();
+    let needs_code = found.account.confirmed.is_some() || is_held;
+    let response = Obj::new().flag("tokenRequired", needs_code).response();
+    // Whoever wants to change an address that nobody confirmed needs no code.
+    if !needs_code {
+        return if turn.is_over { Err(limits::exceeded().into()) } else { Ok(Done::read(response)) };
+    }
+    if !is_held {
+        if turn.is_over {
+            return Err(limits::exceeded().into());
+        }
+        let batch = mail_update(turn, &found)?;
+        return Ok(Done { batch, ..Done::read(response) });
+    }
+    // Then this mail matters less than the answer. Whoever changed the address could see to it that none can go out.
+    let batch = if turn.is_over {
+        None
+    } else {
+        match mail_update(turn, &found) {
+            Err(Stop::Fault(_)) => None,
+            sent => sent?,
+        }
+    };
+    Ok(Done { batch, ..Done::read(response) })
+}
+
+fn needs_a_code() -> Fault {
+    Fault::named("TokenRequired", "confirmation token required")
+}
+
+fn unsupported() -> Fault {
+    Fault::invalid("This email address is not supported, please use a different email.")
+}
+
+fn in_use() -> Fault {
+    Fault::invalid("This email address is already in use, please use a different email.")
+}
+
+/// com.atproto.server.updateEmail
+pub fn update(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = turn.who.did().unwrap_or("").to_string();
+    let Some(found) = account::find(turn, &did)? else {
+        return Err(Fault::invalid(&format!("Could not find user info for account: {}", did)).into());
+    };
+    let email = text_of(turn.input, "email").unwrap_or_default().to_lowercase();
+    let code = text_of(turn.input, "token").unwrap_or_default();
+    let is_the_same = found.account.email.as_deref() == Some(email.as_str());
+    let factor = flag_of(turn.input, "emailAuthFactor");
+    if factor != Some(true)
+        && !code.is_empty()
+        && let Some(before) = mail::goes_back_to(turn, &found, &code)
+    {
+        return go_back(turn, &found, before, &email);
+    }
+    match factor {
+        Some(true) if is_the_same && found.account.confirmed.is_some() => return want_codes(turn, &found),
+        // With another address it would be off again at once.
+        Some(true) => return Err(Fault::invalid("Please change and verify your email before enabling OTP").into()),
+        Some(false) if is_the_same => return want_no_codes(turn, &found, &code),
+        Some(false) | None => {}
+    }
+    if !is_allowed(&email) {
+        return Err(unsupported().into());
+    }
+    if !code.is_empty() {
+        mail::check(turn, &found, UPDATE, &code)?;
+    } else if found.account.confirmed.is_some() {
+        return Err(needs_a_code().into());
+    } else if is_the_same {
+        // Nothing changes, so nothing ends, and no code either: or whoever has a stolen session could keep the owner from ever using the one
+        // for a new password.
+        return Ok(Done::read(nothing()));
+    }
+
+    // A sign-up may be about to take it.
+    if !is_the_same && (!turn.hold(rows::email_key(&email)) || !account::is_free(turn, &email, Some(found.number))?) {
+        return Err(in_use().into());
+    }
+    // Without a code a stolen session is enough for this.
+    let is_proved = !code.is_empty();
+    let is_due = found.account.due().is_some();
+    if !is_proved && is_due && turn.server.config.mail_from.is_some() {
+        // At most one warning is ever due, or an address might never hear of what happened.
+        let words = "The address before this one still has to hear of the last change. Try again in a few minutes";
+        return Err(Fault::new(429, "RateLimitExceeded", words).into());
+    }
+    if !is_proved && !may_readdress(turn, &found) {
+        return Err(limits::exceeded().into());
+    }
+    let mut batch = batch();
+    // Codes that went to the old address are worth nothing now, also those for other things.
+    mail::forget_all(&found, &mut batch)?;
+    let mut account = found.account.clone();
+    if is_proved || is_due {
+        // A server that sends no mail can't warn anybody yet. If it does later, the first of the addresses is the one that has to hear of it.
+        account.readdress(email, true, turn.now);
+    } else {
+        account.readdress(email, false, turn.now);
+        if let Some(change) = &mut account.readdressed
+            && change.before.is_some()
+            && change.undo.is_none()
+        {
+            change.undo = Some(hex_encode(&turn.draw("the way back", 16)));
+        }
+        if account.due().is_some() {
+            warnings::owe(found.number, &did, &found.account.handle, &mut batch);
+        }
+    }
+    account::move_addresses(turn, &found, Some(&account), &mut batch)?;
+    change(&found, &account, &mut batch);
+    found.write(turn, nothing(), batch)
+}
+
+/// Whether an account may get one more address without a code. This counts once for each request. One whose session ends right after the look at its token may count for the new
+/// password. That is harmless: such a request can't be repeated, and it writes nothing any more.
+fn may_readdress(turn: &mut Turn, found: &Found) -> bool {
+    let (limits, now) = (&turn.server.limits, turn.now);
+    turn.drawn("another address", || vec![limits.may_readdress(found.number, found.account.epoch, now) as u8]) == [1]
+}
+
+/// The code from the warning puts the address from before back. Whoever has it reads what is sent there and is signed in here, which nobody
+/// but the owner can be. So nobody has to wait any more.
+fn go_back(turn: &Turn, found: &Found, before: String, email: &str) -> Result<Done, Stop> {
+    if before != email {
+        return Err(Fault::invalid("This code only puts back the email address that it was sent to").into());
+    }
+    let mut batch = batch();
+    mail::forget_all(found, &mut batch)?;
+    let mut account = found.account.clone();
+    account.readdress(before, true, turn.now);
+    account.readdressed = None;
+    account.confirmed = Some(turn.now);
+    account::move_addresses(turn, found, Some(&account), &mut batch)?;
+    warnings::forget(found.number, &mut batch);
+    change(found, &account, &mut batch);
+    Ok(Done::write(nothing(), batch))
+}
+
+/// com.atproto.admin.updateAccountEmail
+///
+/// The operator knows whose account it is. So it takes no code, the account isn't held after it, and the address from before is free. Whoever got at the
+/// account keeps their session and the password. DESIGN.md says what else it takes to give it back, and in which order.
+pub fn set(turn: &mut Turn) -> Result<Done, Stop> {
+    let name = text_of(turn.input, "account").unwrap_or_default();
+    let email = text_of(turn.input, "email").unwrap_or_default().to_lowercase();
+    let Some(found) = account::find(turn, &name)? else {
+        return Err(Fault::invalid(&format!("Account does not exist: {}", name)).into());
+    };
+    if !is_valid(&email) {
+        return Err(unsupported().into());
+    }
+    let is_the_same = found.account.email.as_deref() == Some(email.as_str());
+    // A sign-up may be about to take it.
+    if !is_the_same && (!turn.hold(rows::email_key(&email)) || !account::is_free(turn, &email, Some(found.number))?) {
+        return Err(in_use().into());
+    }
+    let mut batch = batch();
+    mail::forget_all(&found, &mut batch)?;
+    let mut account = found.account.clone();
+    account.readdress(email, true, turn.now);
+    account.readdressed = None;
+    account::move_addresses(turn, &found, Some(&account), &mut batch)?;
+    warnings::forget(found.number, &mut batch);
+    change(&found, &account, &mut batch);
+    Ok(Done::write(nothing(), batch))
+}
+
+/// From now on, signing in with the password takes a code from a mail too.
+fn want_codes(turn: &Turn, found: &Found) -> Result<Done, Stop> {
+    // Codes that go to somebody else would keep the owner out, with the right password.
+    found.trust_mails(turn.now)?;
+    if found.account.wants_code {
+        return Ok(Done::read(nothing()));
+    }
+    let mut batch = batch();
+    change(found, &Account { wants_code: true, ..found.account.clone() }, &mut batch);
+    Ok(Done::write(nothing(), batch))
+}
+
+/// The end of that. It takes a code itself, or a session that somebody stole would be enough.
+fn want_no_codes(turn: &mut Turn, found: &Found, code: &str) -> Result<Done, Stop> {
+    if !found.account.wants_code {
+        return Ok(Done::read(nothing()));
+    }
+    if code.is_empty() {
+        // The same mail as requestEmailUpdate's, so it counts there. Once for each request, and as in `may_readdress` also one of a session that just ended, which is as harmless here.
+        let (limits, now) = (&turn.server.limits, turn.now);
+        let count = || vec![limits.may_mail("com.atproto.server.requestEmailUpdate", found.number, found.account.epoch, now) as u8];
+        if turn.drawn("a mail about the second factor", count) != [1] {
+            return Err(limits::exceeded().into());
+        }
+        let batch = mail_update(turn, found)?;
+        return Ok(Done { batch, ..Done::read(needs_a_code().response()) });
+    }
+    mail::check(turn, found, UPDATE, code)?;
+    let mut batch = batch();
+    mail::spend(found, UPDATE, &mut batch);
+    change(found, &Account { wants_code: false, ..found.account.clone() }, &mut batch);
+    Ok(Done::write(nothing(), batch))
+}

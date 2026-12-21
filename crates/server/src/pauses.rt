@@ -1,0 +1,119 @@
+//! A pause between two mails to one address. Whoever has an account here can give it any address, so what the server mails may go to
+//! somebody who never heard of it. The pauses are in memory and not in the account's rows: the account may have another address a moment
+//! later, and a mail may be on its way though the mail server said that it isn't, or nothing at all.
+
+use crate::clock::MINUTE;
+use hash::sha256;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+
+/// How long it takes from one mail to the next.
+pub const PAUSE: u64 = 2 * MINUTE;
+/// So many pauses there can be at once. Whoever needs one more gets no mail: to forget one instead would be the way around it.
+const MOST: usize = 10_000;
+
+struct Pause {
+    /// The job that sends the mail, which runs more than once until it is sent.
+    job: u64,
+    until: u64,
+}
+
+pub struct Pauses {
+    /// By the digest of a name, which may be of any length.
+    all: HashMap<[u8; 32], Pause, RandomState>,
+}
+
+impl Pauses {
+    pub fn new() -> Pauses {
+        Pauses { all: HashMap::with_hasher(RandomState::new()) }
+    }
+
+    /// Whether this job may send its mail. Then all of these names have a pause for everybody else. It begins before the mail goes out, so
+    /// it doesn't matter what comes of that. A job sends one mail: if the account gets another address meanwhile, that one gets none.
+    pub fn begin(&mut self, names: &[String], job: u64, now: u64) -> bool {
+        let mut fresh = Vec::new();
+        for name in names {
+            let key = sha256(name.as_bytes());
+            match self.all.get(&key) {
+                Some(pause) if pause.until > now && pause.job != job => return false,
+                Some(pause) if pause.until > now => {}
+                _ => fresh.push(key),
+            }
+        }
+        if fresh.is_empty() {
+            return true;
+        }
+        if self.all.values().any(|pause| pause.job == job && pause.until > now) {
+            return false;
+        }
+        if self.all.len() + fresh.len() > MOST {
+            self.all.retain(|_, pause| pause.until > now);
+        }
+        if self.all.len() + fresh.len() > MOST {
+            return false;
+        }
+        for key in fresh {
+            self.all.insert(key, Pause { job, until: now + PAUSE });
+        }
+        true
+    }
+
+    /// Ends the pauses of these names. For whoever has a code from the mail, so that it was wanted.
+    pub fn end(&mut self, names: &[String]) {
+        for name in names {
+            self.all.remove(&sha256(name.as_bytes()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(all: &[&str]) -> Vec<String> {
+        all.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn one_mail_in_two_minutes() {
+        let mut pauses = Pauses::new();
+        let alice = names(&["alice"]);
+        assert!(pauses.begin(&alice, 1, 1000));
+        // The same job runs again, and nobody else gets in, until the end. The job's later runs don't make it longer.
+        for now in [1000, 1001, 1000 + PAUSE - 1] {
+            assert!(pauses.begin(&alice, 1, now) && !pauses.begin(&alice, 2, now));
+        }
+        assert!(pauses.begin(&names(&["bob"]), 2, 1000));
+        assert!(pauses.begin(&alice, 2, 1000 + PAUSE) && !pauses.begin(&alice, 1, 1000 + PAUSE));
+        pauses.end(&alice);
+        assert!(pauses.begin(&alice, 3, 1000 + PAUSE));
+    }
+
+    #[test]
+    fn a_mail_with_two_names_needs_both() {
+        let mut pauses = Pauses::new();
+        assert!(pauses.begin(&names(&["one", "two"]), 1, 0));
+        assert!(!pauses.begin(&names(&["one", "three"]), 2, 0) && !pauses.begin(&names(&["three", "two"]), 2, 0));
+        // Whoever was refused has made no pause for others.
+        assert!(pauses.begin(&names(&["three"]), 3, 0));
+        // Another run of a job may find another name. It has sent its mail.
+        assert!(!pauses.begin(&names(&["one", "four"]), 1, 0) && !pauses.begin(&names(&["four"]), 1, 0));
+        assert!(pauses.begin(&names(&["one", "two"]), 1, 0) && pauses.begin(&names(&["four"]), 4, 0));
+    }
+
+    #[test]
+    fn no_room_means_no_mail() {
+        let mut pauses = Pauses::new();
+        for i in 0..10_000 {
+            assert!(pauses.begin(&[i.to_string()], i, i / 1000));
+        }
+        let more = names(&["more"]);
+        assert!(!pauses.begin(&more, 10_000, PAUSE - 1));
+        // Nobody lost a pause to that, and who has one goes on.
+        assert!(!pauses.begin(&names(&["0"]), 1, PAUSE - 1) && pauses.begin(&names(&["0"]), 0, PAUSE - 1));
+        assert_eq!(pauses.all.len(), 10_000);
+        // The first thousand have ended.
+        assert!(pauses.begin(&more, 10_000, PAUSE) && !pauses.begin(&names(&["1000"]), 1, PAUSE));
+        assert_eq!(pauses.all.len(), 10_000 - 1000 + 1);
+    }
+}

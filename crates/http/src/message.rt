@@ -1,0 +1,212 @@
+//! Requests, responses and what a handler does with them.
+
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, OnceLock};
+
+use crate::body::Incoming;
+use crate::client::ClientError;
+use crate::headers::Headers;
+use crate::mailbox::{Reply, Waker};
+use http_wire::Method;
+
+pub struct Head {
+    pub method: Method,
+    /// Exactly as sent.
+    pub target: String,
+    /// What stands before the first `?`, with its `%` codes read once.
+    pub path: String,
+    /// Like the reference: `+` is a space, and a part whose `%` codes are wrong stays as it is. At most 1000 pairs.
+    pub query: Vec<(String, String)>,
+    pub headers: Headers,
+    pub peer: SocketAddr,
+    /// Who the request is from, for every limit that is a client's. It is the peer, or the one that the proxy names in
+    /// `ServerOptions::client_header`. An IPv6 address has zeros for its last 64 bits, since a client has all of those, and one
+    /// that stands for an IPv4 address is that. `None` if the proxy names nobody or several, as for a request that came past it: all of
+    /// those are best counted as one client.
+    pub client: Option<IpAddr>,
+    /// It asks for a WebSocket, so `Reply::upgrade` may be used.
+    pub upgrades: bool,
+    /// What `Handler::admit` leaves here for `handle` and `too_large`, which may come much later or not at all. Nothing in this crate looks at it.
+    pub note: OnceLock<String>,
+}
+
+impl Head {
+    /// The first value of a query parameter.
+    pub fn query_value(&self, name: &str) -> Option<&str> {
+        for (key, value) in &self.query {
+            if key.as_str() == name {
+                return Some(value.as_str());
+            }
+        }
+        None
+    }
+
+    /// About how much memory it takes. A text is three words and, if it isn't empty, a buffer of its own.
+    pub(crate) fn held(&self) -> usize {
+        let mut held = 256 + self.target.capacity() + self.path.capacity() + self.headers.held() + self.query.capacity() * 48;
+        for (name, value) in &self.query {
+            held += name.capacity() + value.capacity() + 64;
+        }
+        held + self.note.get().map_or(0, |note: &String| note.capacity())
+    }
+
+    /// The length that the client promised.
+    pub fn content_length(&self) -> Option<u64> {
+        match self.headers.bytes("content-length") {
+            Some(text) => http_wire::head::read_length(text),
+            None => None,
+        }
+    }
+}
+
+pub struct Request {
+    pub head: Head,
+    pub body: RequestBody,
+}
+
+pub enum RequestBody {
+    /// All of it. Empty if there was none.
+    Bytes(Vec<u8>),
+    /// What `Admit::Stream` asked for. It is a `Source`, so it can be the body of a `ClientRequest`, and a thread that
+    /// may wait reads it with `Incoming::read`.
+    Stream(Incoming),
+}
+
+/// What to do with a request, decided from its head.
+pub enum Admit {
+    /// Gather the body and call `handle`. A longer one gets `Handler::too_large`.
+    Body { max: usize },
+    /// Call `handle` at once, with a body to read as it comes.
+    Stream,
+    /// Answer without reading the body. The connection closes unless the body is short.
+    Answer(Response),
+    /// The same instead of a `Body { max }`. Many clients look for the answer only when they have sent all, so a body whose head says that it isn't
+    /// longer than `max` has as much time to come before the connection closes as if it were wanted. What comes of it is thrown away.
+    Refuse { max: usize, response: Response },
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Body,
+}
+
+impl Response {
+    pub fn new(status: u16, body: Body) -> Response {
+        Response { status, headers: Headers::new(), body }
+    }
+
+    pub fn text(status: u16, text: &str) -> Response {
+        let mut response = Response::new(status, Body::Bytes(text.as_bytes().to_vec()));
+        response.headers.add("Content-Type", "text/plain; charset=utf-8");
+        response
+    }
+}
+
+pub enum Body {
+    Empty,
+    Bytes(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+    /// The file must have those bytes. If it is shorter, the connection breaks off.
+    File { file: OwnedFd, offset: u64, length: u64 },
+    /// If the headers have a `Content-Length`, the source has to give just that many bytes. Otherwise it is chunked.
+    Stream(Box<dyn Source + Send>),
+}
+
+pub enum Next {
+    Data(Arc<Vec<u8>>),
+    /// Nothing yet: `Waker::wake` says when to ask again.
+    Wait,
+    End,
+    /// It can't go on. The peer sees a message that is cut short, and not one that ended.
+    Fail,
+}
+
+/// Bytes that are pulled as the socket takes them. For a WebSocket each `Data` is one binary message.
+pub trait Source {
+    /// Called once, before the first `next`.
+    fn start(&mut self, waker: Waker);
+
+    /// `room` is about how much the socket takes now. More is fine, but waits in memory.
+    fn next(&mut self, room: usize) -> Next;
+
+    /// After `Fail`: why.
+    fn failure(&self) -> ClientError {
+        ClientError::Broken
+    }
+
+    /// How much memory it keeps for this reader, such as what it has read ahead. It counts for the connection.
+    fn held(&self) -> usize {
+        0
+    }
+
+    /// The reader of this WebSocket is too slow, and what waited for it is thrown away. With `true` the source has a last
+    /// message to say so: `next` is asked for that, up to `End`, and `close` for the code. Otherwise the code is 1008. The source
+    /// is dropped at once, and not only when the client has answered.
+    fn too_slow(&mut self) -> bool {
+        false
+    }
+
+    /// After `End` on a WebSocket: the code and the reason that its close frame gives.
+    fn close(&mut self) -> (u16, String) {
+        (1000, String::new())
+    }
+}
+
+/// Called on an event loop's thread, which serves nobody else meanwhile. So neither may wait: work that takes long goes
+/// to another thread together with its `Reply`.
+pub trait Handler: Send + Sync {
+    fn admit(&self, head: &Head) -> Admit;
+
+    fn handle(&self, request: Request, reply: Reply);
+
+    /// The answer to a body over `Admit::Body`'s limit.
+    fn too_large(&self, _head: &Head) -> Response {
+        Response::text(413, "413 Payload Too Large")
+    }
+}
+
+pub(crate) fn reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "Status",
+    }
+}

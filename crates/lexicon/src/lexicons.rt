@@ -1,0 +1,147 @@
+//! What the server asks this crate.
+
+use crate::check::{MOST_STEPS, Mode, has_forbidden_key};
+use crate::formats::Format;
+use crate::issue::{Issue, text_value};
+use crate::load::load;
+use crate::params::read_params;
+use crate::schema::{KeyRule, Schema, Schemas};
+use json::Json;
+use std::marker::Model;
+
+/// Every lexicon that the reference's PDS has. Shared, and never changed.
+#[derive(Drop)]
+pub struct Lexicons {
+    schemas: Schemas,
+    ghost are_sound: { specs.schema.are_sound (specs.schemas_data schemas) ≡ true },
+}
+
+impl Model for Lexicons {
+    ghost Value = { specs.schema.Schemas };
+    ghost Lexicons = { λ schemas. specs.schemas_data schemas };
+}
+
+/// What a record is by its collection's lexicon.
+#[derive(Clone, Drop, PartialEq)]
+pub enum Validity {
+    Valid,
+    /// There is no lexicon for the collection.
+    Unknown,
+    /// The reference's message.
+    Invalid(String),
+}
+
+impl Lexicons {
+    /// The lexicons that are compiled in. This reads them, so a server does it once, as it starts. If one is wrong it panics and
+    /// names it: a server without its lexicons would check nothing.
+    pub fn builtin() -> Lexicons
+        panics_only_if { ⊤ }
+    {
+        // In parts, since the prover takes no text of over 65,536 characters.
+        let lists = [
+            include_str!("documents/1.json"), include_str!("documents/2.json"), include_str!("documents/3.json"), include_str!("documents/4.json"),
+        ];
+        match Lexicons::load(&lists) {
+            Ok(lexicons) => lexicons,
+            Err(message) => panic!("lexicon: {message}"),
+        }
+    }
+
+    /// The lexicons in some JSON arrays of documents, or which of them is wrong and why.
+    pub fn load(lists: &[&str]) -> Result<Lexicons, String>
+        ensures { elim result [ Ok lexicons ↦ specs.schema.are_sound lexicons ≡ true | Err _ ↦ ⊤ ] }
+    {
+        Ok(Lexicons { schemas: load(lists)? })
+    }
+
+    /// Whether a record that a client writes is as its collection's lexicon says. It has its `$type`, went through `json::check`, and
+    /// nothing in it is changed: a missing value doesn't get its default here. `at` says where it is in the body: "$.record".
+    pub fn validate_record(&self, collection: &str, rkey: &str, record: &Json, at: &str) -> Validity
+        ensures {
+            specs.is_sound (specs.json_data record.now) ≡ true
+            → specs.verdict_data result ≡ specs.lexicons.verdict self.now collection.now rkey.now (specs.json_data record.now) at.now
+        }
+    {
+        let Some(place) = self.schemas.find(collection) else { return Validity::Unknown };
+        let Schema::Record { key, .. } = self.schemas.at(place) else { return Validity::Unknown };
+        if let Err(issue) = check_key(rkey, key) {
+            return invalid("Invalid record key for ", collection, ": ", issue.message_at("$"));
+        }
+        match self.schemas.check(record, place, Mode::Check, MOST_STEPS) {
+            Ok(_) => Validity::Valid,
+            Err(issue) => invalid("Invalid ", collection, " record: ", issue.message_at(at)),
+        }
+    }
+
+    /// A method's parameters, from the names and values in the query string: with their types, and with defaults for those that
+    /// are missing. The error is the whole message. A method without a lexicon has them all as texts.
+    pub fn check_params(&self, method: &str, query: &[(String, String)]) -> Result<Vec<(String, Json)>, String>
+        ensures { specs.pairs_or_message result ≡ specs.lexicons.params_answer self.now method.now query.now }
+    {
+        let Some(known) = self.schemas.method(method) else {
+            let mut texts = Vec::with_capacity(query.len());
+            for (name, value) in query {
+                texts.push((name.clone(), Json::Text(value.clone())));
+            }
+            return Ok(texts);
+        };
+        match read_params(&self.schemas, known, query) {
+            Ok(params) => Ok(params),
+            Err(issue) => {
+                let mut message = String::from("Invalid ");
+                message.push_str(method);
+                message.push_str(" params: ");
+                message.push_str(issue.message().as_str());
+                Err(message)
+            }
+        }
+    }
+
+    /// The JSON body of a method, with defaults for what is missing, and with a text for a link where the lexicon has a text.
+    /// The error is the whole message. It is for a body that `json::check` may not have seen, since only routes that write records
+    /// run that.
+    pub fn check_input(&self, method: &str, body: Json) -> Result<Json, String>
+        ensures {
+            specs.is_sound (specs.json_data body) ≡ true
+            → specs.value_or_message result ≡ specs.lexicons.input_answer self.now method.now (specs.json_data body)
+        }
+    {
+        let Some(known) = self.schemas.method(method) else { return Ok(body) };
+        let Some(input) = known.input else { return Ok(body) };
+        if has_forbidden_key(&body, MOST_STEPS) {
+            return Err(String::from("Forbidden \"__proto__\" key"));
+        }
+        match self.schemas.check(&body, input, Mode::Read, MOST_STEPS) {
+            Ok(None) => Ok(body),
+            Ok(Some(read)) => Ok(read),
+            Err(issue) => Err(issue.message_at("$")),
+        }
+    }
+}
+
+fn invalid(start: &str, collection: &str, middle: &str, issue: String) -> Validity
+    ensures { specs.verdict_data result ≡ specs.lexicons.Verdict.Invalid (start.now ++ collection.now ++ middle.now ++ issue) }
+{
+    let mut message = String::from(start);
+    message.push_str(collection);
+    message.push_str(middle);
+    message.push_str(issue.as_str());
+    Validity::Invalid(message)
+}
+
+fn check_key(rkey: &str, rule: &KeyRule) -> Result<(), Issue>
+    ensures { specs.issue_of result ≡ specs.lexicons.key_issue (specs.key_data rule.now) rkey.now }
+{
+    let (format, name) = match rule {
+        KeyRule::Any => (Format::RecordKey, "Invalid record-key string format"),
+        KeyRule::Tid => (Format::Tid, "Invalid TID string format"),
+        KeyRule::Nsid => (Format::Nsid, "Invalid NSID string format"),
+        KeyRule::Literal(literal) => {
+            if literal.as_str() == rkey {
+                return Ok(());
+            }
+            return Err(Issue::wrong_value(&[text_value(literal.as_str())], &text_value(rkey)));
+        }
+    };
+    if format.fits(rkey.as_bytes()) { Ok(()) } else { Err(Issue::other(name)) }
+}

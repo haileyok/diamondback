@@ -1,0 +1,121 @@
+//! The log's files, one after the other, as a start reads them. Each has to end exactly where the next one begins, so none can be left out or be in the
+//! wrong place. `recover_all` in specs/Log.antt is what comes of all of them, and specs/Crash.antt says what that promises.
+
+#![dialect(Rattle)]
+
+use crate::group::{Recovery, recover, recover_finished};
+use crate::pen::Synced;
+use crate::segment::Header;
+use crate::sum::Secret;
+
+ghost { use Rattle.store.specs.Log as twin };
+ghost { from Rattle.store.specs.Sum use checksum };
+ghost { from std.List use map };
+
+/// The last file of a log that somebody walked over. Only a walk makes one.
+#[derive(Drop)]
+pub struct Ended<'a> {
+    file: Header,
+    /// Its groups, as they stand in it, without what is behind them.
+    groups: &'a [u8],
+    /// The end of the log.
+    end: u64,
+    ghost whole: { end ≡ file.first + length groups.now },
+}
+
+impl<'a> Ended<'a> {
+    #[total]
+    pub fn file(&self) -> &Header
+        ensures { result.now ≡ self.now.file }
+    {
+        &self.file
+    }
+
+    #[total]
+    pub fn groups(&self) -> &'a [u8]
+        ensures { result ≡ self.now.groups }
+    {
+        self.groups
+    }
+
+    #[total]
+    pub fn end(&self) -> u64
+        ensures { result ≡ self.now.end }
+    {
+        self.end
+    }
+}
+
+/// Where such a walk has come. What is before `file` was fine, and whoever walks has it already.
+#[derive(Drop)]
+pub struct Walk<'a> {
+    secret: &'a Secret,
+    /// The first page of the file that comes next.
+    file: &'a Header,
+}
+
+impl<'a> Walk<'a> {
+    /// A replay needs all that is behind `from`, so that has to be in `file` or in one behind it.
+    #[total]
+    pub fn new(from: u64, file: &'a Header) -> Option<Walk<'a>>
+        ensures {
+            elim result [
+              | Some it ↦ (it.secret.now ≡ file.now.secret) × (it.file ≡ file) × (file.now.first ≤ from)
+              | None ↦ from < file.now.first
+            ]
+        }
+    {
+        if from < file.first { None } else { Some(Walk { secret: &file.secret, file }) }
+    }
+
+    /// The groups of the file that comes next, from the bytes behind its first page. `next` is the first page of the file behind it. An error is the place
+    /// of something that was synced and isn't there any more. Then the log is damaged, and there is no going on.
+    ///
+    /// Whatever the files are that are still to come: the whole log gives what this gives, in front of what they give.
+    #[total]
+    pub fn finished<'b>(&mut self, next: &'a Header, bytes: &'b [u8]) -> Result<Vec<Vec<&'b [u8]>>, u64>
+        ensures whole {
+            (floor : ℕ) (more : List ℕ) (others : List twin.Segment)
+            → twin.recover_all (checksum self.old.secret.now) floor self.old.file.now.first bytes.now ((next.now.first, more) ∷ others)
+                ≡ elim result [
+                    | Ok groups ↦
+                        twin.prepend (map (map (λ batch. batch.now)) groups)
+                          (twin.recover_all (checksum self.new.secret.now) floor self.new.file.now.first more others)
+                    | Err at ↦ twin.damaged at
+                  ]
+        }
+        ensures next { (self.new.secret ≡ self.old.secret) × (self.new.file ≡ next) }
+    {
+        let here = recover_finished(self.secret, next.first, self.file.first, bytes);
+        self.file = next;
+        match here {
+            Recovery::Fine { groups, end: _ } => Ok(groups),
+            Recovery::Damaged { at } => Err(at),
+        }
+    }
+
+    /// The same for the last file, and the end of the log. Up to `floor` it has to be there.
+    #[total]
+    pub fn last<'b>(self, floor: Synced, bytes: &'b [u8]) -> Result<(Vec<Vec<&'b [u8]>>, Ended<'b>), u64>
+        ensures whole {
+            twin.recover_all (checksum self.secret.now) floor self.file.now.first bytes.now []
+              ≡ elim result [
+                  | Ok it ↦ twin.fine (map (map (λ batch. batch.now)) it.0) it.1.end
+                  | Err at ↦ twin.damaged at
+                ]
+        }
+        ensures ended {
+            elim result [
+              | Ok it ↦
+                  (it.1.file ≡ self.file.now)
+                  × (it.1.groups.now ≡ twin.log (checksum self.secret.now) self.file.now.first (map (map (λ batch. batch.now)) it.0))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        match recover(self.secret, floor, self.file.first, bytes) {
+            Recovery::Fine { groups, end } => Ok((groups, Ended { file: *self.file, groups: &bytes[..(end - self.file.first) as usize], end })),
+            Recovery::Damaged { at } => Err(at),
+        }
+    }
+}

@@ -1,0 +1,195 @@
+//! Arithmetic modulo the order of a curve's group, by Montgomery's method. Both orders are odd and just below 2 ^ 256.
+//!
+//! The Montgomery form of `a` is `a * 2 ^ 256` modulo the order. A product of two numbers divides by 2 ^ 256, so it takes
+//! two forms to a form, and a form and a plain number to a plain number.
+
+use crate::inverse;
+use crate::limbs::{Limbs, add_mod, equal, is_below, multiply, reduce_once, square, sub, sub_mod};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Modulus {
+    pub(crate) limbs: Limbs,
+    /// 2 ^ 256 less the modulus. That is also 1 in Montgomery form.
+    pub(crate) gap: Limbs,
+    /// 2 ^ 512 modulo the modulus.
+    pub(crate) square_of_r: Limbs,
+    /// It times the modulus is -1 modulo 2 ^ 64.
+    pub(crate) minus_inverse: u64,
+    /// Half of the modulus, rounded down.
+    pub(crate) half: Limbs,
+
+    ghost sum: { specs.value limbs + specs.value gap ≡ 2 ^ 256 },
+    ghost large: { specs.value gap < 2 ^ 225 },
+    ghost rest: { specs.value square_of_r ≡ 2 ^ 512 % specs.value limbs },
+    ghost inverse: { (minus_inverse * specs.value limbs + 1) % 2 ^ 64 ≡ 0 },
+    ghost halves: { specs.value half ≡ specs.value limbs / 2 },
+    // `from_montgomery` takes 2 ^ 256 out with a power, which is its inverse for these moduli, but not for every one.
+    ghost undoes: { specs.power_mod (2 ^ 256) (specs.value limbs - 2) (specs.value limbs) * 2 ^ 256 % specs.value limbs ≡ 1 },
+}
+
+/// Adds the multiple of the modulus that clears the lowest limb, and drops that limb.
+#[inline(always)]
+fn clear_limb(t: [u64; 5], carry: bool, m: &Modulus) -> ([u64; 4], bool)
+    ensures {
+        (k : ℕ) × (k < 2 ^ 64) ×
+        ((specs.value result.0 + cond result.1 (2 ^ 256) 0) * 2 ^ 64
+            ≡ specs.value t + cond carry (2 ^ 256) 0 + k * specs.value m.now.limbs)
+    }
+{
+    let ([t0, t1, t2, t3, t4], [m0, m1, m2, m3]) = (t, m.limbs);
+    let k = t0.wrapping_mul(m.minus_inverse);
+    let (_, high) = k.carrying_mul_add(m0, t0, 0);
+    let (t1, high) = k.carrying_mul_add(m1, t1, high);
+    let (t2, high) = k.carrying_mul_add(m2, t2, high);
+    let (t3, high) = k.carrying_mul_add(m3, t3, high);
+    let (t4, carry) = t4.carrying_add(high, carry);
+    ([t1, t2, t3, t4], carry)
+}
+
+/// `t` divided by 2 ^ 256.
+#[inline(always)]
+fn reduce(t: [u64; 8], m: &Modulus) -> Limbs
+    requires { specs.value t < 2 ^ 256 * specs.value m.now.limbs }
+    ensures below { specs.value result < specs.value m.now.limbs }
+    ensures same { (specs.value result * 2 ^ 256) % specs.value m.now.limbs ≡ specs.value t % specs.value m.now.limbs }
+{
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = t;
+    let ([t1, t2, t3, t4], carry) = clear_limb([t0, t1, t2, t3, t4], false, m);
+    let ([t2, t3, t4, t5], carry) = clear_limb([t1, t2, t3, t4, t5], carry, m);
+    let ([t3, t4, t5, t6], carry) = clear_limb([t2, t3, t4, t5, t6], carry, m);
+    let (rest, carry) = clear_limb([t3, t4, t5, t6, t7], carry, m);
+    reduce_once(rest, carry, m.gap)
+}
+
+impl Modulus {
+    /// The product divided by 2 ^ 256. Only `b` has to be below the modulus.
+    #[inline]
+    pub(crate) fn mul(&self, a: Limbs, b: Limbs) -> Limbs
+        requires { specs.value b < specs.value self.now.limbs }
+        ensures below { specs.value result < specs.value self.now.limbs }
+        ensures product {
+            (specs.value result * 2 ^ 256) % specs.value self.now.limbs
+            ≡ (specs.value a * specs.value b) % specs.value self.now.limbs
+        }
+    {
+        reduce(multiply(a, b), self)
+    }
+
+    #[inline]
+    fn squared(&self, a: Limbs, times: u32) -> Limbs
+        requires { specs.value a < specs.value self.now.limbs }
+        ensures below { specs.value result < specs.value self.now.limbs }
+        ensures power {
+            let modulus = specs.value self.now.limbs in
+            specs.from_montgomery modulus (specs.value result)
+            ≡ specs.power_mod (specs.from_montgomery modulus (specs.value a)) (2 ^ times) modulus
+        }
+    {
+        let mut a = a;
+        for _ in 0..times {
+            a = reduce(square(a), self);
+        }
+        a
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, a: Limbs, b: Limbs) -> Limbs
+        requires a { specs.value a < specs.value self.now.limbs }
+        requires b { specs.value b < specs.value self.now.limbs }
+        ensures { specs.value result ≡ (specs.value a + specs.value b) % specs.value self.now.limbs }
+    {
+        add_mod(a, b, self.gap)
+    }
+
+    #[inline]
+    pub(crate) fn negate(&self, a: Limbs) -> Limbs
+        requires { specs.value a < specs.value self.now.limbs }
+        ensures { specs.value result ≡ (specs.value self.now.limbs - specs.value a) % specs.value self.now.limbs }
+    {
+        sub_mod([0; 4], a, self.gap)
+    }
+
+    /// Any number of 256 bits, brought below the modulus. It is above half of 2 ^ 256, so once is enough.
+    #[inline]
+    pub(crate) fn below(&self, a: Limbs) -> Limbs
+        ensures { specs.value result ≡ specs.value a % specs.value self.now.limbs }
+    {
+        reduce_once(a, false, self.gap)
+    }
+
+    /// Whether `a` is from 1 to the modulus less 1. This may branch on the answer, and on nothing else.
+    #[inline]
+    pub(crate) fn is_unit(&self, a: Limbs) -> bool
+        ensures { result ≡ ltb 0 (specs.value a) && ltb (specs.value a) (specs.value self.now.limbs) }
+    {
+        !crate::limbs::is_zero(a) & is_below(a, self.limbs)
+    }
+
+    #[inline]
+    pub(crate) fn is_high(&self, a: Limbs) -> bool
+        ensures { result ≡ ltb (specs.value self.now.limbs / 2) (specs.value a) }
+    {
+        is_below(self.half, a)
+    }
+
+    #[inline]
+    pub(crate) fn to_montgomery(&self, a: Limbs) -> Limbs
+        ensures { specs.value result ≡ (specs.value a * 2 ^ 256) % specs.value self.now.limbs }
+    {
+        self.mul(a, self.square_of_r)
+    }
+
+    /// The inverse, from Montgomery form to Montgomery form. 0 gives 0.
+    ///
+    /// The guess is right, so `is_right` always holds and tells nothing of the number.
+    pub(crate) fn invert(&self, a: Limbs) -> Limbs
+        requires { specs.value a < specs.value self.now.limbs }
+        ensures below { specs.value result < specs.value self.now.limbs }
+        ensures inverse {
+            let modulus = specs.value self.now.limbs in
+            specs.from_montgomery modulus (specs.value result)
+            ≡ specs.inverse modulus (specs.from_montgomery modulus (specs.value a))
+        }
+    {
+        // This is the inverse of the form, so without two factors of 2 ^ 256 that the inverse's form has.
+        let guess = inverse::guess(a, self.limbs, 0u64.wrapping_sub(self.minus_inverse));
+        let result = self.mul(self.mul(guess, self.square_of_r), self.square_of_r);
+        let is_right = equal(self.mul(a, result), self.gap);
+        if is_right { result } else { self.invert_by_power(a) }
+    }
+
+    /// The same as the power that is 2 less than the modulus. By Fermat's little theorem that is the inverse, since the modulus
+    /// is prime.
+    ///
+    /// The exponent is public, and only it decides what is done: four squarings and a multiplication for each of its digits.
+    pub(crate) fn invert_by_power(&self, a: Limbs) -> Limbs
+        requires { specs.value a < specs.value self.now.limbs }
+        ensures below { specs.value result < specs.value self.now.limbs }
+        ensures inverse {
+            let modulus = specs.value self.now.limbs in
+            specs.from_montgomery modulus (specs.value result)
+            ≡ specs.inverse modulus (specs.from_montgomery modulus (specs.value a))
+        }
+    {
+        let one = self.gap;
+        let mut powers = [one; 16];
+        let mut i = 1;
+        while i < 16 {
+            powers[i] = self.mul(powers[i - 1], a);
+            i += 1;
+        }
+
+        let (exponent, _) = sub(self.limbs, [2, 0, 0, 0]);
+        let mut result = one;
+        let mut at = 64;
+        while at > 0 {
+            at -= 1;
+            result = self.squared(result, 4);
+            let digit = (exponent[at / 16] >> (4 * (at % 16)) & 15) as usize;
+            if digit != 0 {
+                result = self.mul(result, powers[digit]);
+            }
+        }
+        result
+    }
+}

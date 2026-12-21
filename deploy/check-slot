@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Whether a test notices when crates/http mixes up two connections: when a connection has gone, the next
+# one gets its slot, and a late answer to the first must not reach the second. A slot's generation prevents that. This
+# takes the generation away in a copy, and then one of http's tests has to fail, each time in three runs: some tests fail by
+# chance on a busy machine, and that would look like a test that notices. As the code is, all of them have to pass.
+#
+#   deploy/check-slot
+. "$(dirname "$0")/common.sh"
+work=$STATE/check-slot
+rm -rf "$work" && mkdir -p "$work/tmp"
+toolchain
+export TMPDIR=$work/tmp RUSTUP_TOOLCHAIN=nightly-2026-08-15
+
+# build NAME: the server's tests, in $work/NAME.
+build() {
+	local tree=$work/$1 out=$work/$1/out uses= crate file
+	"$tree/tools/net/build.sh" "$out" -Coverflow-checks=on -Cdebug-assertions=on >"$out.log" 2>&1 || die "$1 doesn't build: $out.log"
+	for crate in http_wire http hash encoding linux_shim; do uses+=" --extern $crate=$out/lib$crate.rlib"; done
+	for file in "$tree"/tools/net/tests/{wire,server}.rs; do
+		# shellcheck disable=SC2086
+		gently rustc --edition 2024 -O -L "$out" --out-dir "$out" $uses --test --crate-name "$(basename "$file" .rs)_t" "$file" 2>>"$out.log" || die "$1's tests don't build: $out.log"
+	done
+}
+# try NAME SECONDS: runs them, and prints the names of those that failed. A test that starts itself once more, as memory_is_bounded does, may be in there twice.
+try() {
+	local out=$work/$1/out file status
+	: >"$out.tests"
+	for file in wire server; do
+		status=0
+		(cd "$work/$1" && gently "$root/tools/limited" -t "$2" "$out/${file}_t" --test-threads 4) >>"$out.tests" 2>&1 || status=$?
+		# 101: some have failed. 124: some have no end. Without the generation that happens: an_upstream_that_only_announces waits for a request that went to nobody.
+		# Then those count that had failed by then. Anything else is no result.
+		[[ $status == 0 || $status == 101 || $1 == broken && $status == 124 ]] || die "$1's tests didn't finish (status $status): $out.tests"
+	done
+	sed -n 's/^test \(\S*\) \.\.\. FAILED.*/\1/p' "$out.tests" | sort -u
+}
+
+for name in healthy broken; do
+	mkdir -p "$work/$name/crates" "$work/$name/tools"
+	cp -r "$root"/crates/{http,http_wire} "$work/$name/crates/"
+	# build.sh takes the Rattle out of the crates with strip.py.
+	cp -r "$root/tools/net" "$root/tools/strip.py" "$work/$name/tools/"
+	[[ ! -d $root/vectors ]] || ln -s "$root/vectors" "$work/$name/vectors"
+done
+loop=$work/broken/crates/http/src/event_loop.rt
+[[ $(grep -c 'id.generation.wrapping_add(1)' "$loop") == 1 ]] || die "the generation isn't raised where it was: look at $loop"
+sed -i 's/id\.generation\.wrapping_add(1)/id.generation/' "$loop"
+
+build healthy
+build broken
+healthy=$(try healthy 600)
+[[ -z $healthy ]] || die "http's tests fail as the code is: ${healthy//$'\n'/ }"
+echo "pass  as the code is, all of $(awk '/^running [0-9]+ tests$/ { all += $2 } END { print all }' "$work/healthy/out.tests") tests pass"
+# As the code is they take about a minute.
+for run in 1 2 3; do try broken 240 >"$work/failed$run"; done
+always=$(comm -12 "$work/failed1" "$work/failed2" | comm -12 - "$work/failed3" | paste -sd' ')
+some=$(sort -u "$work"/failed? | paste -sd' ')
+[[ -n $always ]] || { echo "FAIL  no test notices that a slot keeps its generation (in some of three runs, by chance: ${some:-none})"; exit 1; }
+echo "pass  without the generation these fail each time: $always"

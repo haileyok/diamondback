@@ -1,0 +1,198 @@
+//! Decodes the bodies of requests as node's zlib and the reference's limit do.
+
+use common::Error;
+use crate::InflateError;
+use crate::Problem::{self, Cut, Damaged, TooLarge};
+use crate::frame::{gzip_header, gzip_trailer, zlib_header, zlib_trailer};
+use crate::why::why;
+
+/// Node hands its output on in parts of this size, and the reference compares their sum with the limit after each.
+const PART: usize = 16384;
+
+/// The most that a deflate stream grows by, which is with matches of 258 bytes in 2 bits.
+const MOST: usize = 1032;
+
+/// A body may have so many gzip members, and one more for each `SHARE` bytes. There is a limit since `inflate` takes 3 us
+/// for an empty member too. Those who write members to read a part of the file at a time have some
+/// tens of KB in each.
+const MEMBERS: usize = 64;
+const SHARE: usize = 1024;
+
+/// Decodes the deflate stream at the start of `input` to the start of `out`. It gives the lengths of both.
+fn stream(input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Problem>
+    ensures {
+        elim result [
+          | Ok n ↦
+              (n.0 ≤ length out.new) × (n.1 ≤ length input.now)
+              × (specs.inflate input.now ≡ Some (take n.0 out.new, drop n.1 input.now))
+          | Err types.Problem.TooLarge ↦ specs.IsLonger (specs.inflate_raw input.now) (length out.new)
+          | Err (types.Problem.Damaged _) ↦ specs.IsWrong (specs.inflate_raw input.now)
+          | Err (types.Problem.Cut _) ↦ specs.IsWrong (specs.inflate_raw input.now)
+        ]
+    }
+{
+    match inflate::inflate(input, out) {
+        Ok(lengths) => Ok(lengths),
+        Err(Error::TooSmall) => Err(TooLarge),
+        Err(Error::Invalid) => Err(why(input, out.len())),
+    }
+}
+
+/// Decodes gzip members until the input ends or a zero follows one, as node does. The rest is ignored.
+fn members(bytes: &[u8], out: &mut [u8]) -> Result<usize, Problem>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (specs.gunzip bytes.now ≡ Some (take n out.new))
+          | Err types.Problem.TooLarge ↦ specs.IsLonger (specs.gunzip bytes.now) (length out.new)
+          | Err (types.Problem.Damaged _) ↦ specs.IsWrong (specs.gunzip bytes.now)
+          | Err (types.Problem.Cut _) ↦ specs.IsWrong (specs.gunzip bytes.now)
+        ]
+    }
+{
+    let (mut at, mut end, mut left) = (0, 0, MEMBERS + bytes.len() / SHARE);
+    'members: loop {
+        if left == 0 {
+            return Err(Damaged("too many members"));
+        }
+        left -= 1;
+        let input = &bytes[at..];
+        let result = match gzip_header(input) {
+            Ok(head) => match stream(&input[head..], &mut out[end..]) {
+                Ok((len, used)) => {
+                    let after = head + used;
+                    match gzip_trailer(input, after, &out[end..end + len]) {
+                        Ok(()) => Ok((len, after + 8)),
+                        // The content is there, though its trailer isn't.
+                        Err(Cut(_)) => Err(Cut(len)),
+                        Err(problem) => Err(problem),
+                    }
+                }
+                Err(problem) => Err(problem),
+            },
+            Err(problem) => Err(problem),
+        };
+        match result {
+            Ok((len, used)) => {
+                at += used;
+                end += len;
+            }
+            Err(Cut(len)) => return Err(Cut(end + len)),
+            Err(problem) => return Err(problem),
+        }
+        if at == bytes.len() || bytes[at] == 0 {
+            return Ok(end);
+        }
+    }
+}
+
+fn zlib(bytes: &[u8], out: &mut [u8]) -> Result<usize, Problem>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (specs.inflate_zlib bytes.now ≡ Some (take n out.new))
+          | Err types.Problem.TooLarge ↦ specs.IsLonger (specs.inflate_zlib bytes.now) (length out.new)
+          | Err (types.Problem.Damaged _) ↦ specs.IsWrong (specs.inflate_zlib bytes.now)
+          | Err (types.Problem.Cut _) ↦ specs.IsWrong (specs.inflate_zlib bytes.now)
+        ]
+    }
+{
+    zlib_header(bytes)?;
+    let (len, used) = stream(&bytes[2..], out)?;
+    match zlib_trailer(bytes, 2 + used, &out[..len]) {
+        Ok(()) => Ok(len),
+        Err(Cut(_)) => Err(Cut(len)),
+        Err(problem) => Err(problem),
+    }
+}
+
+fn raw(bytes: &[u8], out: &mut [u8]) -> Result<usize, Problem>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (specs.inflate_raw bytes.now ≡ Some (take n out.new))
+          | Err types.Problem.TooLarge ↦ specs.IsLonger (specs.inflate_raw bytes.now) (length out.new)
+          | Err (types.Problem.Damaged _) ↦ specs.IsWrong (specs.inflate_raw bytes.now)
+          | Err (types.Problem.Cut _) ↦ specs.IsWrong (specs.inflate_raw bytes.now)
+        ]
+    }
+{
+    let (len, _) = stream(bytes, out)?;
+    Ok(len)
+}
+
+/// What a body is in.
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    Gzip,
+    Zlib,
+    Raw,
+}
+
+impl Format {
+    fn decode(self, bytes: &[u8], out: &mut [u8]) -> Result<usize, Problem>
+        ensures {
+            let decoded : Option (List ℕ) = elim self [
+              | types.bodies-Format.Gzip ↦ specs.gunzip bytes.now
+              | types.bodies-Format.Zlib ↦ specs.inflate_zlib bytes.now
+              | types.bodies-Format.Raw ↦ specs.inflate_raw bytes.now
+            ] in
+            elim result [
+              | Ok n ↦ (n ≤ length out.new) × (decoded ≡ Some (take n out.new))
+              | Err types.Problem.TooLarge ↦ specs.IsLonger decoded (length out.new)
+              | Err (types.Problem.Damaged _) ↦ specs.IsWrong decoded
+              | Err (types.Problem.Cut _) ↦ specs.IsWrong decoded
+            ]
+        }
+    {
+        match self {
+            Format::Gzip => members(bytes, out),
+            Format::Zlib => zlib(bytes, out),
+            Format::Raw => raw(bytes, out),
+        }
+    }
+
+    /// How long the content probably is. Room for less costs another try, and for more a little memory.
+    fn guess(self, bytes: &[u8]) -> usize {
+        if matches!(self, Format::Gzip) && bytes.len() >= 18 {
+            // The last member's trailer ends with its length.
+            let len = bytes::load32(bytes, bytes.len() - 4) as usize;
+            len.min(bytes.len().saturating_mul(MOST))
+        } else {
+            bytes.len().saturating_mul(8)
+        }
+    }
+}
+
+/// Decodes a body of `limit` bytes at most, with room for as many as it probably has, and then with all that the limit
+/// allows. So neither its length nor what it says of itself can make this take more memory or time than the limit does.
+pub(crate) fn decode(format: Format, bytes: &[u8], limit: usize) -> Result<Vec<u8>, InflateError>
+    ensures {
+        let decoded : Option (List ℕ) = elim format [
+          | types.bodies-Format.Gzip ↦ specs.gunzip bytes.now
+          | types.bodies-Format.Zlib ↦ specs.inflate_zlib bytes.now
+          | types.bodies-Format.Raw ↦ specs.inflate_raw bytes.now
+        ] in
+        elim result [
+          | Ok out ↦ specs.IsContent decoded limit out
+          | Err types.InflateError.TooLarge ↦ specs.IsLonger decoded limit
+          | Err (types.InflateError.Invalid _) ↦ specs.IsWrong decoded
+        ]
+    }
+{
+    let room = (limit.min(usize::MAX / 2) / PART + 1) * PART;
+    // The decoder is faster while there are some more bytes than it needs.
+    let first = format.guess(bytes).saturating_add(common::SLACK).min(room);
+    let mut out = Vec::zeroed(first);
+    let mut result = format.decode(bytes, &mut out);
+    if matches!(result, Err(TooLarge)) && first < room {
+        out = Vec::zeroed(room);
+        result = format.decode(bytes, &mut out);
+    }
+    match result {
+        Ok(len) if len <= limit => {
+            out.truncate(len);
+            Ok(out)
+        }
+        Err(Cut(len)) if len <= limit => Err(InflateError::Invalid("unexpected end of file")),
+        Err(Damaged(words)) => Err(InflateError::Invalid(words)),
+        _ => Err(InflateError::TooLarge),
+    }
+}

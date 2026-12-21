@@ -1,0 +1,115 @@
+-- What the functions of `src/batch.rt` and `src/event.rt` promise each other: what is noted of a batch on the way, and the
+-- parts of a message.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.car.specs use file
+from Rattle.cbor.specs.Data use Cid, Int, Map, Text, encode, entry_then, head, no_entries, text_string
+from Rattle.core.specs.Traits.Cmp use Less
+from Rattle.mst.specs.Blocks use Block, Has
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Memory use IsNodeOf
+from Rattle.mst.specs.Records use Records, find
+from Rattle.mst.specs.Tree use tree
+from Rattle.repo.specs.Batch use
+    Applied, HasNoKey, IsAbsent, IsThere, Outcome, absent, bad_key,
+    commit_of, done, exists, left_at, no_tree, not_given, too_big
+from Rattle.repo.specs.Commit use Commit, commit_cid, unsigned_value
+from Rattle.repo.specs.Writes use Write, keys_of
+from RattleIntegers.Integer use pos
+from native.List use drop, get_elem?, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A batch on the way
+
+-- What the batch does to one key. `was` is the commit's before.
+pub record Net : Type 0 where
+  pub key : Key
+  pub was : Option Cid
+  pub now : Option Block
+
+abbrev pub nets_for : (writes : List Write) (old : Records) → List Key → List Net
+nets_for _ _ [] = []
+nets_for writes old (key ∷ rest) = record { key = key; was = find key old; now = left_at key none writes } ∷ nets_for writes old rest
+
+-- `keys` are sorted, and `nets` has at `places` what is about each of them.
+pub record Noted : Type 0 where
+  pub nets : List Net
+  pub keys : List Key
+  pub places : List ℕ
+
+abbrev pub AreAscending : List Key → Type 0
+AreAscending [] = Unit {0}
+AreAscending (_ ∷ []) = Unit {0}
+AreAscending (key ∷ next ∷ rest) = (compare key next ≡ Less) × AreAscending (next ∷ rest)
+
+abbrev pub ArePlaces : List Key → (places : List ℕ) → List Net → Type 0
+ArePlaces [] [] _ = Unit {0}
+ArePlaces [] (_ ∷ _) _ = ⊥
+ArePlaces (_ ∷ _) [] _ = ⊥
+ArePlaces (key ∷ keys) (place ∷ places) nets =
+    ((it : Net) × (rest : List Net) × (drop place nets ≡ it ∷ rest) × (it.key ≡ key)) × ArePlaces keys places nets
+
+pub record IsNoted (writes : List Write) (old : Records) (it : Noted) : Type 0 where
+  pub nets : it.nets ≡ nets_for writes old (keys_of writes)
+  pub ascending : AreAscending it.keys
+  pub places : ArePlaces it.keys it.places it.nets
+  pub all : (key : Key) → Has (keys_of writes) key → Has it.keys key
+
+-- What keeps the code from panicking, whatever the writes were: each key has a place, and the net there is about it. So `search`'s index
+-- is one of `places` if it found the key, no more than their number if not, and each place is one of `nets`.
+pub record IsIndexed (it : Noted) : Type 0 where
+  pub ascending : AreAscending it.keys
+  pub places : ArePlaces it.keys it.places it.nets
+
+abbrev pub left_written : List Net → List Block
+left_written [] = []
+left_written (it ∷ rest) = elim it.now [ none ↦ left_written rest | some one ↦ one ∷ left_written rest ]
+
+-- None of the first is among the others, or twice in the first.
+abbrev pub AddsNoneTwice : (added others : List Block) → Type 0
+AddsNoneTwice [] _ = Unit {0}
+AddsNoneTwice (it ∷ rest) others = ¬ (Has others it) × ¬ (Has rest it) × AddsNoneTwice rest others
+
+-- Why the write at an index can't be done on what is there then.
+abbrev pub StopsAt : (index : ℕ) → Write → (now : Records) → Outcome → Type 0
+StopsAt _ _ _ (done _) = ⊥
+StopsAt index write now (bad_key at) = (at ≡ index) × HasNoKey write now
+StopsAt index write now (exists at) = (at ≡ index) × IsThere write now
+StopsAt index write now (absent at) = (at ≡ index) × IsAbsent write now
+StopsAt _ _ _ too_big = ⊥
+StopsAt _ _ now (not_given name) = IsNodeOf (tree now) name
+StopsAt _ _ _ no_tree = ⊥
+
+-- ---- Messages
+
+abbrev pub unsigned_block : Commit → List ℕ
+unsigned_block it = encode (unsigned_value it)
+
+-- What of a commit its message says, besides the ops.
+pub record IsSaidBy (did : List ℕ) (it : Applied) (before : Option Commit) (signature : List ℕ) (slice : List Block) : Type 0 where
+  pub cid : it.its_cid ≡ commit_cid (commit_of did it.rev it.root) signature
+  pub since : it.since ≡ elim before [ none ↦ none | some one ↦ some one.rev ]
+  pub prev_root : it.prev_root ≡ elim before [ none ↦ none | some one ↦ some one.root ]
+  pub car : it.car ≡ file [ it.its_cid ] slice
+
+-- A message's header, and the head of its body.
+abbrev pub message_start : (kind : List ℕ) (members : ℕ) → List ℕ
+message_start kind members =
+    encode (Map (entry_then (bytes "t") (Text kind) (entry_then (bytes "op") (Int (pos 1)) no_entries))) ++ head 5 members
+
+abbrev pub seq_member : ℕ → List ℕ
+seq_member seq = text_string (bytes "seq") ++ encode (Int (pos seq))
+
+-- The numbers that the store gives take eight bytes in CBOR, too, so that the head before them is always the same.
+abbrev pub IsSeq : ℕ → Type 0
+IsSeq seq = (2 ^ 32 ≤ seq) × seq < 2 ^ 64
+
+-- What the store checks of an event before it writes its number to the eight bytes from `at` on: they are in the message, and the byte
+-- before them is the head of a number that takes eight bytes. An event of which this isn't so is refused.
+pub record HasRoomAt (it : List ℕ) (at : ℕ) : Type 0 where
+  pub isnt_first : 1 ≤ at
+  pub is_inside : at + 8 ≤ length it
+  pub is_head : get_elem? it (at - 1) ≡ some 0x1b

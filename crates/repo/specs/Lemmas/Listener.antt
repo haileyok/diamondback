@@ -1,0 +1,339 @@
+-- Whoever reads a commit of ours finds nothing wrong, and learns just what it did: `OneCommitIsUnderstood`.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.car.specs use AreRoots
+from Rattle.car.specs.Lemmas use AreBlocks
+from Rattle.cbor.specs.Data use Cid, DagCbor, Fits, IsCid, IsText, cid_of
+from Rattle.cbor.specs.Lemmas.Encode use encode_tells_apart
+from Rattle.core.specs.Lemmas.Text.Str use test_out
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.curve.specs.Ecdsa use IsSignature
+from Rattle.curve.specs.Keys use Public, Secret, parameters, public_of
+from Rattle.mst.specs.Blocks use Block, Has, block, blocks, blocks_below, cid, root
+from Rattle.mst.specs.Covering use Accepts, AcceptsStrictly, AreTheDifference, Each, HasOp, Op
+from Rattle.mst.specs.Keys use Key
+from Rattle.mst.specs.Lemmas.Digests use cid_of_is
+from Rattle.mst.specs.Lemmas.Known use in_either, in_first, in_second
+from Rattle.mst.specs.Lemmas.Maps use change_keeps_order, find_changed, find_unchanged, same_records
+from Rattle.mst.specs.Lemmas.Relay use decide_list, decide_value, may_be_put
+from Rattle.mst.specs.Lemmas.RelayNoLie use relay_learns
+from Rattle.mst.specs.Parts use Store
+from Rattle.mst.specs.Records use AreRecords, Records, change, find
+from Rattle.mst.specs.Tree use Row, Tree, empty, highest, last, node, row, stored, tree, tree_in, upto
+from Rattle.repo.specs.Batch use Applied, Did, Head, IsBefore, commit_of, most_in_slice
+from Rattle.repo.specs.Commit use Commit, commit_block, signed_digest, signed_value
+from Rattle.repo.specs.Event use IsWritten
+from Rattle.repo.specs.Lemmas.Batch.Left use cid_left, found_is_left
+from Rattle.repo.specs.Lemmas.Reading use IsNamed, can_be_read, is_taken, same_reading
+from Rattle.repo.specs.Lemmas.Writes use all_performed, decide_has, event_is_accepted
+from Rattle.repo.specs.Listener use AreApart, Checks, Knows, OneCommitIsUnderstood, ReadsCar, SignaturePasses, after, started
+from Rattle.repo.specs.Promises use IsCommit
+from Rattle.repo.specs.Writes use Write, create, delete, key_of, keys_of, left_at, perform_all, update, written_by
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Every block that we send has the CID of its bytes
+
+row_is_named : (it : Row) → IsNamed (cid it, block it)
+unfolding cid
+row_is_named it = refl
+
+mutual
+  nodes_are_named : (it : Tree) (one : Block) → Has (blocks it) one → IsNamed one
+  nodes_are_named empty one has = absurd has
+  nodes_are_named (node it) one (inl same) = subst IsNamed (sym same) (row_is_named it)
+  nodes_are_named (node it) one (inr has) = below_are_named it one has
+  nodes_are_named (stored _) one has = absurd has
+
+  below_are_named : (it : Row) (one : Block) → Has (blocks_below it) one → IsNamed one
+  below_are_named (last it) one has = nodes_are_named it one has
+  below_are_named (upto it key value rest) one has =
+      elim (in_either (blocks it) (blocks_below rest) one has) [ inl has ↦ nodes_are_named it one has | inr has ↦ below_are_named rest one has ]
+
+record_is_named : (write : Write) (it : Block) → written_by write ≡ some it → IsNamed it
+record_is_named (create key content) it is = subst IsNamed {x = (cid_of DagCbor content, content)} {y = it} (cc only is) refl
+record_is_named (update key content) it is = subst IsNamed {x = (cid_of DagCbor content, content)} {y = it} (cc only is) refl
+record_is_named (delete key) it is = absurd (cc only is)
+
+left_is_named : (key : Key) (left : Option Block) (writes : List Write) (it : Block)
+    → ((one : Block) → left ≡ some one → IsNamed one)
+    → left_at key left writes ≡ some it
+    → IsNamed it
+left_is_named key left [] it was is = was it is
+left_is_named key left (write ∷ writes) it was is =
+    left_is_named key (cond (text_eq key (key_of write)) (written_by write) left) writes it (by (text_eq key (key_of write))) is
+  where
+    by : (is_here : Bool) (one : Block) → cond is_here (written_by write) left ≡ some one → IsNamed one
+    by true one is = record_is_named write one is
+    by false one is = was one is
+
+pub root_is_cid : (records : Records) → IsCid (root records)
+unfolding cid
+root_is_cid [] = cid_of_is DagCbor (block (last empty))
+root_is_cid (it ∷ rest) = by (row (highest (it ∷ rest)) (tree_in (highest (it ∷ rest))) [] (it ∷ rest))
+  where
+    by : (its : Row) → IsCid (cid its)
+    by its = cid_of_is DagCbor (block its)
+
+-- ---- A commit's block shows the commit
+
+fits : (it : Commit) (signature : List ℕ) → IsCommit it → length signature ≡ 64 → Fits 1 (signed_value it signature)
+fits it signature is whole =
+    (omega, (name (bytes "did") refl, refl, is.did,
+      (name (bytes "rev") refl, refl, is.rev,
+        (name (bytes "sig") refl, refl, omega whole,
+          (name (bytes "data") refl, refl, is.root,
+            (name (bytes "prev") refl, refl, tt,
+              (name (bytes "version") refl, tt, omega, tt)))))))
+  where
+    name : (it : List ℕ) → is_utf8 it && ltb (length it) 1000 ≡ true → IsText it
+    name it is =
+      let short : length it < 1000 = grind only is in (test_out it (grind only is), omega short)
+
+pub block_shows_commit : (one other : Commit) (its others : List ℕ)
+    → IsCommit one → length its ≡ 64
+    → IsCommit other → length others ≡ 64
+    → commit_block one its ≡ commit_block other others
+    → one ≡ other
+unfolding commit_block
+block_shows_commit one other its others is whole is' whole' same =
+    let values = encode_tells_apart 1 (signed_value one its) (signed_value other others) (fits one its is whole) (fits other others is' whole') same in
+    let did : one.did ≡ other.did = cc only values in
+    let rev : one.rev ≡ other.rev = cc only values in
+    let root : one.root ≡ other.root = cc only values in
+    λ i. record { did = did i; rev = rev i; root = root i }
+
+pub signature_is_whole : (secret : Secret) (digest signature : List ℕ)
+    → IsSignature (parameters secret.curve) secret.bytes digest signature → length signature ≡ 64
+signature_is_whole secret digest signature is = ap length is.3
+
+-- ---- The old records with the ops done to them are the new ones
+
+after_is : (its_ops : List Op) (now new : Records)
+    → AreRecords now
+    → AreRecords new
+    → Each (λ op. op.cid ≡ find op.key new) its_ops
+    → ((key : Key) → ¬ (HasOp its_ops key) → find key now ≡ find key new)
+    → after its_ops now ≡ new
+after_is [] now new are are' right others = same_records now new are are' λ key. others key λ has. has
+after_is (op ∷ rest) now new are are' right others =
+    after_is rest (change op.key op.cid now) new
+      (change_keeps_order now op.key op.cid are (may_be_put new op.key op.cid are' right.0))
+      are' right.1 λ key hasnt. by key hasnt (decide_list key op.key)
+  where
+    by : (key : Key) → ¬ (HasOp rest key) → (key ≡ op.key) ⊎ (key ≢ op.key) → find key (change op.key op.cid now) ≡ find key new
+    by key hasnt (inl same) =
+        subst (λ key. find key (change op.key op.cid now) ≡ find key new) (sym same) (find_changed now op.key op.cid are ∙ right.0)
+    by key hasnt (inr apart) =
+        find_unchanged now op.key key op.cid are apart ∙ others key λ has. elim has [ inl same ↦ apart same | inr has ↦ hasnt has ]
+
+abbrev IsRight : (old new : Records) → Op → Type 0
+IsRight old new op = (op.prev ≡ find op.key old) × (op.cid ≡ find op.key new) × (op.prev ≢ op.cid)
+
+values_after : (its_ops : List Op) (old new : Records) → Each (IsRight old new) its_ops → Each (λ op. op.cid ≡ find op.key new) its_ops
+values_after [] old new right = tt
+values_after (op ∷ rest) old new right = (right.0.1, values_after rest old new right.1)
+
+has_changed : (its_ops : List Op) (old new : Records) (key : Key) → Each (IsRight old new) its_ops → HasOp its_ops key
+    → find key old ≢ find key new
+has_changed [] old new key right has = absurd has
+has_changed (op ∷ rest) old new key right (inl same) = λ is. right.0.2 (
+    right.0.0 ∙ subst (λ key. find key old ≡ find key new) same is ∙ sym right.0.1)
+has_changed (op ∷ rest) old new key right (inr has) = has_changed rest old new key right.1 has
+
+pub done_to_old : (its_ops : List Op) (old new : Records) → AreRecords old → AreRecords new → AreTheDifference its_ops old new
+    → after its_ops old ≡ new
+done_to_old its_ops old new are are' is =
+    after_is its_ops old new are are' (values_after its_ops old new is.right) λ key hasnt. by key hasnt (decide_value (find key old) (find key new))
+  where
+    by : (key : Key) → ¬ (HasOp its_ops key) → (find key old ≡ find key new) ⊎ (find key old ≢ find key new) → find key old ≡ find key new
+    by key hasnt (inl same) = same
+    by key hasnt (inr differ) = absurd (hasnt (is.all key differ))
+
+-- What the writes left at a key that changed, if anything is there.
+left_there : (writes : List Write) (old new : Records) (key : Key) (value : Cid)
+    → AreRecords old
+    → perform_all writes old ≡ some new
+    → find key old ≢ find key new
+    → find key new ≡ some value
+    → (content : List ℕ) × (left_at key none writes ≡ some (value, content))
+left_there writes old new key value are done differ is = by (decide_has (keys_of writes) key)
+  where
+    from : (left : Option Block) → cid_left left ≡ some value → (content : List ℕ) × (left ≡ some (value, content))
+    from none e = absurd (cc only e)
+    from (some it) e = (it.1, ap (λ name. some (name, it.1)) (cc only e))
+    by : Has (keys_of writes) key ⊎ ¬ (Has (keys_of writes) key) → (content : List ℕ) × (left_at key none writes ≡ some (value, content))
+    by (inl has) = from _ (sym (found_is_left key writes old new none are done has) ∙ is)
+    by (inr hasnt) = absurd (differ (sym ((all_performed writes old new are done).1 key hasnt)))
+
+-- ---- One commit
+
+mod _ {store : Store} {secret : Secret} {did rev : List ℕ} (head : Option Head) {writes : List Write} {old : Records} {it : Applied}
+    (are : AreRecords old) (is_before : IsBefore store head old) (did_is : IsText did) (rev_is : IsText rev)
+    (all : Did store secret did rev head writes old it) where
+
+  abbrev ours : Commit
+  ours = commit_of did rev it.root
+
+  pub ours_is : IsCommit ours
+  ours_is = record { did = did_is; rev = rev_is; root = subst IsCid (sym all.is_root) (root_is_cid all.new) }
+
+  sent_are_named : (one : Block) → Has all.slice one → IsNamed one
+  sent_are_named one has = by (all.is_slice.no_more one has)
+    where
+      by : Has (blocks (tree all.new)) one ⊎ IsWritten writes one ⊎ (one ≡ (it.its_cid, it.block)) → IsNamed one
+      by (inl has) = nodes_are_named (tree all.new) one has
+      by (inr (inl (key, is))) = left_is_named key none writes one (λ one e. absurd (cc only e)) is
+      by (inr (inr same)) = subst IsNamed (sym same) (all.is_cid ∙ ap (cid_of DagCbor) (sym all.is_block))
+
+  pub taken : AreRoots [ it.its_cid ] × AreBlocks all.slice
+  taken =
+      is_taken it.its_cid all.slice most_in_slice (subst (λ car. length car ≤ most_in_slice) all.is_car all.is_small) omega
+        (subst IsCid (sym all.is_cid) (cid_of_is DagCbor (commit_block ours all.signature))) sent_are_named
+
+  pub passes : SignaturePasses secret (signed_digest ours) → Checks it.car did (public_of secret) (root old) it.its_ops
+  passes good = record {
+      name = it.its_cid;
+      sent = all.slice;
+      is_read = subst (λ car. ReadsCar car it.its_cid all.slice) (sym all.is_car) (can_be_read it.its_cid all.slice taken.0 taken.1);
+      commit = ours;
+      signature = all.signature;
+      has_commit = subst (λ its. Has all.slice (it.its_cid, its)) all.is_block all.is_slice.has_commit;
+      is_commit = ours_is;
+      is_whole = signature_is_whole secret (signed_digest ours) all.signature all.is_signed;
+      is_its = refl;
+      is_signed = good all.signature all.is_signed;
+      accepts =
+          subst (λ root. AcceptsStrictly all.slice (Rattle.mst.specs.Blocks.root old) root it.its_ops) (sym all.is_root)
+            (subst (AcceptsStrictly all.slice (Rattle.mst.specs.Blocks.root old) (Rattle.mst.specs.Blocks.root all.new)) (sym all.are_ops)
+              (event_is_accepted writes old all.new (it.its_cid, it.block) all.slice are all.are_done all.is_slice))
+    }
+
+  pub passes_names : (good : SignaturePasses secret (signed_digest ours)) → ((passes good).name ≡ it.its_cid) × ((passes good).commit ≡ ours)
+  unfolding passes
+  passes_names good = (refl, refl)
+
+  mod _ {key : Public} {its_ops : List Op} (read : Checks it.car did key (root old) its_ops)
+      (apart : AreApart store (it.new_nodes ++ read.sent ++ blocks read.accepts.accepts.before ++ started head)) where
+
+    abbrev made : List Block
+    made = blocks read.accepts.accepts.before
+
+    abbrev them : List Block
+    them = it.new_nodes ++ read.sent ++ made ++ started head
+
+    in_added : (one : Block) → Has it.new_nodes one → Has them one
+    in_added one has =
+        in_first (it.new_nodes ++ read.sent ++ made) (started head) one
+          (in_first (it.new_nodes ++ read.sent) made one (in_first it.new_nodes read.sent one has))
+
+    in_sent : (one : Block) → Has read.sent one → Has them one
+    in_sent one has = in_first (it.new_nodes ++ read.sent ++ made) (started head) one (in_first (it.new_nodes ++ read.sent) made one (in_second it.new_nodes read.sent one has))
+
+    in_made : (one : Block) → Has made one → Has them one
+    in_made one has = in_first (it.new_nodes ++ read.sent ++ made) (started head) one (in_second (it.new_nodes ++ read.sent) made one has)
+
+    in_started : (one : Block) → Has (started head) one → Has them one
+    in_started one has = in_second (it.new_nodes ++ read.sent ++ made) (started head) one has
+
+    abbrev IsHeld : Block → Type 0
+    IsHeld one = (store one.0 ≡ some one.1) ⊎ Has them one
+
+    held_agrees : (one other : Block) → Has them one → IsHeld other → one.0 ≡ other.0 → one.1 ≡ other.1
+    held_agrees one other has (inl is) same = apart.in_store one other.1 has (ap store same ∙ is)
+    held_agrees one other has (inr has') same = apart.among one other has has' same
+
+    new_is_held : (one : Block) → Has (blocks (tree all.new)) one → IsHeld one
+    new_is_held one has = by (all.is_enough one has)
+      where
+        by : (store one.0 ≡ some one.1) ⊎ Has it.new_nodes one → IsHeld one
+        by (inl is) = inl is
+        by (inr has) = inr (in_added one has)
+
+    old_is_held : (one : Block) → Has (blocks (tree old)) one → IsHeld one
+    old_is_held one has = by head is_before (in_started one)
+      where
+        by : (head : Option Head) → IsBefore store head old → (Has (started head) one → Has them one) → IsHeld one
+        by none is inner = inr (inner (subst (λ old. Has (blocks (tree old)) one) is has))
+        by (some _) is inner = inl (is.1 one has)
+
+    both_agree : (one other : Block) → IsHeld one → IsHeld other → one.0 ≡ other.0 → one.1 ≡ other.1
+    both_agree one other (inr has) is same = held_agrees one other has is same
+    both_agree one other (inl is) (inr has) same = sym (held_agrees other one has (inl is) (sym same))
+    both_agree one other (inl is) (inl is') same = cc only (sym is ∙ ap store same ∙ is')
+
+    same_sent : (read.name ≡ it.its_cid) × (read.sent ≡ all.slice)
+    same_sent = same_reading it.car read.name it.its_cid read.sent all.slice read.is_read taken.0 taken.1 all.is_car
+
+    was_sent : (one : Block) → Has all.slice one → Has read.sent one
+    was_sent one has = subst (λ sent. Has sent one) (sym same_sent.1) has
+
+    pub written_was_sent : (one : Block) → IsWritten writes one → Has read.sent one
+    written_was_sent one is = was_sent one (all.is_slice.has_records one is)
+
+    same_commit : read.commit ≡ ours
+    same_commit =
+        block_shows_commit read.commit ours read.signature all.signature read.is_commit read.is_whole ours_is
+          (signature_is_whole secret (signed_digest ours) all.signature all.is_signed)
+          (apart.among (read.name, commit_block read.commit read.signature) (it.its_cid, it.block)
+              (in_sent _ read.has_commit) (in_sent _ (was_sent _ all.is_slice.has_commit)) same_sent.0
+            ∙ all.is_block)
+
+    accepted : Accepts read.sent (root old) (root all.new) its_ops
+    accepted =
+        let its = read.accepts.accepts in
+        record {
+          part = its.part;
+          has_root = its.has_root;
+          is_sound = its.is_sound;
+          is_sent = its.is_sent;
+          is_new = its.is_new ∙ ap (λ commit. commit.root) same_commit ∙ all.is_root;
+          before = its.before;
+          undone = its.undone;
+          is_old = its.is_old;
+          are_ops = its.are_ops;
+          one_each = its.one_each
+        }
+
+    difference : AreTheDifference its_ops old all.new
+    unfolding accepted
+    difference =
+        relay_learns old all.new its_ops read.sent are all.are_records accepted
+          (λ one other has has'. held_agrees one other (in_sent one (accepted.is_sent one has)) (new_is_held other has'))
+          (λ one other has has'. held_agrees one other (in_made one has) (old_is_held other has'))
+          (λ one other has has'. both_agree one other (new_is_held one has) (old_is_held other has'))
+
+    pub knows : Knows writes old all.new read.sent its_ops
+    knows = record {
+        difference = difference;
+        records = done_to_old its_ops old all.new are all.are_records difference;
+        contents = λ key value has is. let its = left key value has is in (its.0, sent key (value, its.0) its.1, its.1);
+        no_others = λ key value content has is has'.
+            let its = left key value has is in
+            its.1 ∙ ap (λ content. some (value, content))
+              (apart.among (value, its.0) (value, content) (in_sent _ (sent key (value, its.0) its.1)) (in_sent _ has') refl)
+      }
+      where
+        left : (key : Key) (value : Cid) → HasOp its_ops key → find key all.new ≡ some value
+            → (content : List ℕ) × (left_at key none writes ≡ some (value, content))
+        left key value has is = left_there writes old all.new key value are all.are_done (has_changed its_ops old all.new key difference.right has) is
+        sent : (key : Key) (one : Block) → left_at key none writes ≡ some one → Has read.sent one
+        sent key one is = written_was_sent one (key, is)
+
+pub one_commit_is_understood : OneCommitIsUnderstood
+one_commit_is_understood store secret did rev head writes old it are is_before did_is rev_is applied =
+    let all = applied old are is_before in
+    record {
+      new = all.new;
+      are_asked = all.are_done;
+      are_records = all.are_records;
+      passes = passes head are is_before did_is rev_is all;
+      shows = λ key its_ops read apart. knows head are is_before did_is rev_is all read apart
+    }

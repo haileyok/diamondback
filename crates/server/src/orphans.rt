@@ -1,0 +1,270 @@
+//! DIDs that the PLC directory may know and that no account has.
+//!
+//! The directory never forgets a DID, and nobody but us can end one that we made. So its row is on disk before its first
+//! operation goes out, and only the batch that makes the account takes it away. If that never comes, or if the directory didn't
+//! answer, the row is still there, and `sweep` ends the DID.
+//!
+//! **Never that of an account that was made.** Its batch fails if the row is claimed (`Note::keep`), and nobody ends a DID before
+//! the claim is on disk. So of a row that says "claimed" no account was ever finished, and that is so in every copy of the data.
+//!
+//! A row that isn't claimed says less. The process that wrote it can claim it, since no other could make the account. But in the
+//! data of another process it means one of two things: that one ended in the middle of a sign-up, or the data are a copy, and the
+//! account was made right after it. Nothing here can tell a copy from a crash at the same moment, however old either is, and to ask
+//! the server's own name would only help if somebody else answers there. A DID that is left over costs nobody anything, and an
+//! account's DID can't be brought back. So such a row is only named in the log, and an operator decides.
+
+use crate::clock::{self, HOUR, MINUTE};
+use crate::did;
+use crate::pay::{self, Free};
+use crate::plc::{Genesis, Published, Writer};
+use crate::rows::{self, Orphan};
+use crate::turn::{Failure, Fetched, Question, Server, batch};
+use say::say;
+use store::{Batch, Reads, SubmitError, Ticket, Version};
+
+/// So long a sign-up may still be going on, and its operation be on its way.
+const SOON: u64 = 10 * MINUTE;
+/// The longest time between two tries.
+const LONGEST: u64 = 4 * HOUR;
+/// How often `sweep` should run.
+pub const PAUSE: u64 = 5 * MINUTE;
+/// How many rows are read at a time.
+const PAGE: usize = 100;
+/// How many DIDs one line of the log names.
+const NAMED: usize = 100;
+
+/// What a job knows of the row that it wrote.
+pub struct Note {
+    key: Vec<u8>,
+    row: Orphan,
+    /// Of a state that has the row.
+    version: Version,
+}
+
+/// Writes the row. The operation may go out once the ticket is on disk.
+pub fn note(server: &Server, genesis: &Genesis) -> Result<(Ticket, Note), SubmitError> {
+    let key = rows::orphan_key(genesis.did());
+    let row = Orphan { operation: genesis.operation().to_text(), sent: clock::now_ms(), by: server.process.clone(), is_claimed: false, tries: 0, next: 0, said: None };
+    let ticket = put(server, &key, Some(&row), None)?;
+    match server.store.view(0, Reads::Cached) {
+        Some(root) => Ok((ticket, Note { key, row, version: root.version() })),
+        None => Err(SubmitError::Closed),
+    }
+}
+
+fn put(server: &Server, key: &[u8], row: Option<&Orphan>, unchanged_since: Option<Version>) -> Result<Ticket, SubmitError> {
+    let mut batch = batch();
+    if let Some(version) = unchanged_since {
+        batch.expect.push((0, key.to_vec(), version));
+    }
+    batch.meta.push((0, key.to_vec(), row.map(|row: &Orphan| row.write())));
+    pay::submit_free(server, Free::Genesis, batch)
+}
+
+impl Note {
+    /// For the batch that makes the account: the row goes, and the batch fails if somebody has claimed it.
+    pub fn keep(&self, batch: &mut Batch) {
+        batch.expect.push((0, self.key.clone(), self.version));
+        batch.meta.push((0, self.key.clone(), None));
+    }
+
+    /// The account won't come, so `sweep` may end the DID however long that takes. If this fails, the row says less, and still
+    /// nothing wrong.
+    pub fn claim(&self, server: &Server) {
+        let mut row = self.row.clone();
+        row.is_claimed = true;
+        let _ = put(server, &self.key, Some(&row), None);
+    }
+
+    /// The directory doesn't have the DID, or it has ended.
+    pub fn forget(self, server: &Server) {
+        let _ = put(server, &self.key, None, None);
+    }
+}
+
+/// What came of a try to end a DID.
+enum Outcome {
+    /// Nobody has it now.
+    Over(&'static str),
+    /// It is still there.
+    Alive(String),
+    /// Nobody knows, and it is of no use to ask for the next one.
+    Away(String),
+}
+
+/// Ends the DIDs of accounts that never came, one after the other. `ask` sends a question and waits for the answer, and `sync` waits
+/// until a batch is on disk. For the first run after a start `is_first` is set: then each that is claimed is tried again, and what is
+/// left to the operator is named.
+pub fn sweep<A, S>(server: &Server, now: u64, is_first: bool, ask: &A, sync: &S)
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    if is_first {
+        check_names(server);
+        if let Some(line) = unclear(server) {
+            say!("{}", line);
+        }
+    }
+    let mut last: Option<Vec<u8>> = None;
+    while let Some((found, version)) = page(server, last.as_deref()) {
+        for (key, value) in &found {
+            if !look(server, now, is_first, (key, value), version, ask, sync) {
+                return;
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return,
+        }
+    }
+}
+
+/// The rows after this key.
+fn page(server: &Server, after: Option<&[u8]>) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, Version)> {
+    let root = server.store.view(0, Reads::Wait)?;
+    match root.scan_meta(rows::ORPHANS, after, PAGE) {
+        Ok(found) => Some((found, root.version())),
+        Err(_) => {
+            say!("can't read which DIDs have no account");
+            None
+        }
+    }
+}
+
+/// An operator who writes a DID wrong should hear of it.
+fn check_names(server: &Server) {
+    let Some(root) = server.store.view(0, Reads::Wait) else { return };
+    for did in &server.config.end_dids {
+        if let Ok(None) = root.meta(&rows::orphan_key(did)) {
+            say!("DIAMONDBACK_END_DIDS names {}, and that isn't one that was sent to the PLC directory and has no account", did);
+        }
+    }
+}
+
+/// Whether these data alone can't say that no account came of it.
+fn is_unclear(server: &Server, did: &str, row: &Orphan) -> bool {
+    !row.is_claimed && row.by != server.process && !server.config.end_dids.iter().any(|named| named == did)
+}
+
+/// What the log says at a start about the DIDs that are left to the operator.
+pub fn unclear(server: &Server) -> Option<String> {
+    let mut count = 0;
+    let mut dids: Vec<String> = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    while let Some((found, _)) = page(server, last.as_deref()) {
+        for (key, value) in &found {
+            if let (Some(did), Some(row)) = (rows::orphan_of(key), Orphan::read(value))
+                && is_unclear(server, &did, &row)
+            {
+                count += 1;
+                if dids.len() < NAMED {
+                    dids.push(did);
+                }
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => break,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let which = if count > NAMED { format!("The first {} of them are here. ", NAMED) } else { String::new() };
+    Some(format!(
+        "{} DIDs may be in the PLC directory and have no account, since the last process ended before it was done with them. Nothing is \
+         done about them, as these data could also be a copy, of a server that has made the accounts since. Nobody can take back the \
+         end of a DID. {}If these data are no copy, start once with DIAMONDBACK_END_DIDS={}",
+        count,
+        which,
+        dids.join(",")
+    ))
+}
+
+/// Does what is due about one row. `false`: the others have to wait.
+fn look<A, S>(server: &Server, now: u64, is_first: bool, found: (&[u8], &[u8]), version: Version, ask: &A, sync: &S) -> bool
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    let (key, value) = found;
+    let (Some(did), Some(mut row)) = (rows::orphan_of(key), Orphan::read(value)) else {
+        say!("the row of a DID without an account can't be read");
+        return true;
+    };
+    if now.saturating_sub(row.sent) < SOON || is_unclear(server, &did, &row) {
+        return true;
+    }
+    let Some(writer) = Writer::of(&server.config) else {
+        if is_first {
+            say!("{} may be in the PLC directory and has no account, and DIAMONDBACK_PLC_WRITES doesn't let us end it", did);
+        }
+        return true;
+    };
+    // It can't be, as the account's batch takes the row away. But an end can't be taken back.
+    if server.store.account(&did).is_some() {
+        if is_first {
+            say!("{} has an account, and a row as if it had none, so nothing is done about it", did);
+        }
+        return true;
+    }
+    if !row.is_claimed {
+        row.is_claimed = true;
+        match put(server, key, Some(&row), Some(version)) {
+            Ok(ticket) => sync(ticket),
+            // Its sign-up was faster.
+            Err(SubmitError::Conflict) => return true,
+            Err(_) => return false,
+        }
+    } else if now < row.next && !is_first {
+        return true;
+    }
+
+    let outcome = end(server, writer, &did, &row, ask);
+    let goes_on = !matches!(&outcome, Outcome::Away(_));
+    match outcome {
+        Outcome::Over(how) => {
+            say!("{} has no account: {}", did, how);
+            return put(server, key, None, None).is_ok();
+        }
+        Outcome::Alive(said) | Outcome::Away(said) => {
+            row.tries += 1;
+            // 10 minutes, 20, 40, and so on
+            row.next = now + LONGEST.min(SOON << (row.tries - 1).min(10));
+            if row.said.as_ref() != Some(&said) {
+                say!("{} has no account, and can't be ended yet: {}. It is tried again and again", did, said);
+                row.said = Some(said);
+            }
+        }
+    }
+    put(server, key, Some(&row), None).is_ok() && goes_on
+}
+
+fn end<A>(server: &Server, writer: Writer, did: &str, row: &Orphan, ask: &A) -> Outcome
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+{
+    let away = |answer: &Result<Fetched, Failure>| match answer {
+        Ok(answer) => Outcome::Away(format!("the PLC directory answered {}", answer.status)),
+        Err(_) => Outcome::Away("the PLC directory can't be reached".to_string()),
+    };
+    let Some(published) = Published::of_row(did, row) else { return Outcome::Alive("its row has no operation".to_string()) };
+    let answer = ask(published.tombstone(writer));
+    let status = match &answer {
+        Ok(answer) if answer.status >= 200 && answer.status < 300 => return Outcome::Over("ended in the PLC directory"),
+        Ok(answer) if answer.status == 404 => return Outcome::Over("the PLC directory never had it"),
+        Ok(answer) if answer.status >= 400 && answer.status < 500 && answer.status != 429 => answer.status,
+        _ => return away(&answer),
+    };
+    // The directory refuses an end for a DID that it doesn't have or that has ended, and doesn't say that this is why.
+    let answer = ask(Question::get(did::place(&server.config.plc_url, did)));
+    match &answer {
+        Ok(answer) if answer.status == 404 => Outcome::Over("the PLC directory doesn't have it"),
+        Ok(answer) if answer.status == 410 => Outcome::Over("it had ended in the PLC directory already"),
+        Ok(answer) if answer.status >= 200 && answer.status < 300 => {
+            Outcome::Alive(format!("the PLC directory has it, and answered {} to its end", status))
+        }
+        _ => away(&answer),
+    }
+}

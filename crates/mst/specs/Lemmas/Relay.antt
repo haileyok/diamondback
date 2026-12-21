@@ -1,0 +1,249 @@
+-- A relay accepts what is true: the covering proof of the changed keys is enough to undo the ops, in whatever order they come.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cbor.specs.Data use Cid, Codec, DagCbor, Raw, cid_bytes
+from Rattle.cbor.specs.Lemmas.Encode use cid_shows
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq
+from Rattle.mst.specs.Blocks use Has, IsSound
+from Rattle.mst.specs.Covering use AreForOneKeyEach, Each, HasOp, IsCidIfAny, IsOp, Op, cover, is_same, op_keys, undo
+from Rattle.mst.specs.Edits use change, get
+from Rattle.mst.specs.Keys use Key, compare, is_key
+from Rattle.mst.specs.Lemmas.Changes use change_is_change, get_is_find
+from Rattle.mst.specs.Lemmas.Covers use
+    IsRecord, are_each_records, cover_fits, cover_has_only, cover_has_shape, cover_is_part, cover_is_sound, fits_sorted, is_open, is_sound
+from Rattle.mst.specs.Lemmas.Maps use find_changed, find_unchanged, is_record, same_records
+from Rattle.mst.specs.Lemmas.Open use Fits, change_fits, get_fits, what_is_given
+from Rattle.mst.specs.Lemmas.Order use is_itself, same_key
+from Rattle.mst.specs.Lemmas.Shape use tree_has_the_shape, tree_holds_the_map
+from Rattle.mst.specs.Lemmas.SomeNodes use part_changes_the_same, part_gets_the_same, part_has_the_root
+from Rattle.mst.specs.Parts use IsPartOf
+from Rattle.mst.specs.Promises use IsChange, RelayAcceptsTheTruth
+use Rattle.mst.specs.Records
+from Rattle.mst.specs.Records use AreRecords, Records, find
+from Rattle.mst.specs.Tree use HasTheShape, IsKnown, Tree, records_of, tree
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Values that aren't different are the same
+
+pub decide_list : (one other : List ℕ) → (one ≡ other) ⊎ (one ≢ other)
+decide_list one other = by (compare one other) refl
+  where
+    apart : ¬ (compare one other ≡ Equal) → one ≢ other
+    apart isnt same = isnt (subst (λ other. compare one other ≡ Equal) same (is_itself one))
+
+    by : (order : Ordering) → compare one other ≡ order → (one ≡ other) ⊎ (one ≢ other)
+    by Less e = inr (apart λ same. cc only (e, same))
+    by Equal e = inl (same_key one other e)
+    by Greater e = inr (apart λ same. cc only (e, same))
+
+decide_codec : (one other : Codec) → (one ≡ other) ⊎ (one ≢ other)
+decide_codec DagCbor DagCbor = inl refl
+decide_codec DagCbor Raw = inr λ e. cc only e
+decide_codec Raw DagCbor = inr λ e. cc only e
+decide_codec Raw Raw = inl refl
+
+pub decide_cid : (one other : Cid) → (one ≡ other) ⊎ (one ≢ other)
+decide_cid one other = by (decide_codec one.codec other.codec) (decide_list one.digest other.digest)
+  where
+    by : (one.codec ≡ other.codec) ⊎ (one.codec ≢ other.codec)
+        → (one.digest ≡ other.digest) ⊎ (one.digest ≢ other.digest)
+        → (one ≡ other) ⊎ (one ≢ other)
+    by (inl e) (inl e') = inl λ i. record { codec = e i; digest = e' i }
+    by (inl _) (inr apart) = inr λ e. apart (ap (λ it. it.digest) e)
+    by (inr apart) _ = inr λ e. apart (ap (λ it. it.codec) e)
+
+pub decide_value : (one other : Option Cid) → (one ≡ other) ⊎ (one ≢ other)
+decide_value none none = inl refl
+decide_value none (some _) = inr λ e. cc only e
+decide_value (some _) none = inr λ e. cc only e
+decide_value (some one) (some other) = by (decide_cid one other)
+  where
+    by : (one ≡ other) ⊎ (one ≢ other) → (some one ≡ some other) ⊎ (some one ≢ some other)
+    by (inl e) = inl (ap some e)
+    by (inr apart) = inr λ e. apart (cc only e)
+
+some_injective : {A : Type 0} {one other : A} → some one ≡ some other → one ≡ other
+some_injective {one} e = ap (λ it. elim it [ none ↦ one | some its ↦ its ]) e
+
+-- And the other way round.
+pub same_value : (one other : Option Cid) → IsCidIfAny one → IsCidIfAny other → is_same one other ≡ true → one ≡ other
+same_value none none is are e = refl
+same_value none (some _) is are e = absurd (grind only e)
+same_value (some _) none is are e = absurd (grind only e)
+same_value (some one) (some other) is are e = by (compare (cid_bytes one) (cid_bytes other)) refl e
+  where
+    by : (order : Ordering) → compare (cid_bytes one) (cid_bytes other) ≡ order → is_eq order ≡ true → some one ≡ some other
+    by Less _ e = absurd (grind only e)
+    by Equal same _ =
+        ap some (cid_shows one other [] [] is are (ap (λ it. it ++ []) (same_key (cid_bytes one) (cid_bytes other) same))).0
+    by Greater _ e = absurd (grind only e)
+
+pub is_same_itself : (it : Option Cid) → is_same it it ≡ true
+is_same_itself none = refl
+is_same_itself (some it) = ap is_eq (is_itself (cid_bytes it))
+
+-- ---- Undoing
+
+pub has_op_key : (ops : List Op) (key : Key) → Has (op_keys ops) key → HasOp ops key
+has_op_key [] key has = has
+has_op_key (op ∷ ops) key (inl same) = inl same
+has_op_key (op ∷ ops) key (inr has) = inr (has_op_key ops key has)
+
+pub op_key_has : (ops : List Op) (key : Key) → HasOp ops key → Has (op_keys ops) key
+op_key_has [] key has = has
+op_key_has (op ∷ ops) key (inl same) = inl same
+op_key_has (op ∷ ops) key (inr has) = inr (op_key_has ops key has)
+
+pub each_map : (Is Are : Op → Type 0) (ops : List Op) → ((op : Op) → HasOp ops op.key → Is op → Are op) → Each Is ops → Each Are ops
+each_map Is Are [] each are = tt
+each_map Is Are (op ∷ ops) each are = (each op (inl refl) are.0, each_map Is Are ops (λ op has. each op (inr has)) are.1)
+
+-- What `find` gave may be put there.
+pub may_be_put : (records : Records) (key : Key) (value : Option Cid) → AreRecords records → value ≡ find key records → IsChange key value
+may_be_put records key none are is = tt
+may_be_put records key (some value) are is = is_record records key value are (sym is)
+
+-- `now` is the map after the ops that are still to be undone, and `part` has what is there of its tree.
+pub undone : (keys : List Key) (ops : List Op) (now old : Records) (part : Tree)
+    → AreRecords now
+    → AreRecords old
+    → IsPartOf part (tree now)
+    → Fits keys none none part
+    → ((key : Key) → HasOp ops key → Has keys key)
+    → AreForOneKeyEach ops
+    → Each (λ op. (op.prev ≡ find op.key old) × (op.cid ≡ find op.key now)) ops
+    → ((key : Key) → ¬ (HasOp ops key) → find key now ≡ find key old)
+    → (before : Tree) × (undo ops part ≡ some before) × IsPartOf before (tree old)
+undone keys [] now old part are are' is_part fits has one_each right others =
+    (part, refl, subst (λ them. IsPartOf part (tree them)) (same_records now old are are' (λ key. others key λ it. it)) is_part)
+undone keys (op ∷ ops) now old part are are' is_part fits has one_each right others =
+    let its = undone keys ops next old changed.0 (one_step.0) are' is_part_of_next changed.2 (λ key has_it. has key (inr has_it)) one_each.1 right_next others_next in
+    (its.0, step ∙ its.1, its.2)
+  where
+    is_in : Has keys op.key
+    is_in = has op.key (inl refl)
+
+    may_be : IsChange op.key op.prev
+    may_be = may_be_put old op.key op.prev are' right.0.0
+
+    next : Records
+    next = Records.change op.key op.prev now
+
+    one_step : AreRecords next × (change op.key op.prev (tree now) ≡ some (tree next))
+    one_step = change_is_change now op.key op.prev are may_be
+
+    found : (it : Option Cid) × (get op.key part ≡ some it) × Unit {0}
+    found = what_is_given (λ _. Unit {0}) (get op.key part) (get_fits keys op.key is_in none none part tt tt fits)
+
+    found_is : found.0 ≡ op.cid
+    found_is =
+        let whole = part_gets_the_same part (tree now) op.key found.0 is_part found.1 in
+        let same : some found.0 ≡ some (find op.key now) = sym whole ∙ get_is_find now op.key are in
+        some_injective same ∙ sym right.0.1
+
+    changed : (it : Tree) × (change op.key op.prev part ≡ some it) × Fits keys none none it
+    changed = what_is_given (Fits keys none none) (change op.key op.prev part) (change_fits keys op.key is_in op.prev part fits)
+
+    is_part_of_next : IsPartOf changed.0 (tree next)
+    is_part_of_next =
+        let its = part_changes_the_same part (tree now) op.key op.prev changed.0 is_part changed.1 in
+        let same : its.0 ≡ tree next = some_injective (sym its.1 ∙ one_step.1) in
+        subst (IsPartOf changed.0) same its.2
+
+    step : undo (op ∷ ops) part ≡ undo ops changed.0
+    step = rw (found.1, found_is, is_same_itself op.cid, changed.1) refl
+
+    right_next : Each (λ op. (op.prev ≡ find op.key old) × (op.cid ≡ find op.key next)) ops
+    right_next =
+        each_map _ _ ops
+          (λ other has_it is.
+            (is.0, is.1 ∙ sym (find_unchanged now op.key other.key op.prev are λ same. one_each.0 (subst (HasOp ops) same has_it))))
+          right.1
+
+    others_next : (key : Key) → ¬ (HasOp ops key) → find key next ≡ find key old
+    others_next key hasnt = by (decide_list key op.key)
+      where
+        either : key ≢ op.key → ¬ (HasOp (op ∷ ops) key)
+        either apart (inl same) = apart same
+        either apart (inr has_it) = hasnt has_it
+
+        by : (key ≡ op.key) ⊎ (key ≢ op.key) → find key next ≡ find key old
+        by (inl same) =
+            ap (λ key. find key next) same ∙ find_changed now op.key op.prev are ∙ right.0.0 ∙ ap (λ key. find key old) (sym same)
+        by (inr apart) =
+            find_unchanged now op.key key op.prev are apart ∙ others key (either apart)
+
+-- ---- What it needs to know of the ops
+
+is_op : (old new : Records) (op : Op)
+    → AreRecords old
+    → AreRecords new
+    → op.prev ≡ find op.key old
+    → op.cid ≡ find op.key new
+    → op.prev ≢ op.cid
+    → IsOp op
+is_op old new op are are' before after differ =
+    record { key = by op.prev op.cid before after differ; prev = is_cid op.prev before; differ = differ }
+  where
+    by : (one other : Option Cid) → one ≡ find op.key old → other ≡ find op.key new → one ≢ other → is_key op.key ≡ true
+    by none none one other differ = absurd (differ refl)
+    by (some value) _ one other differ = (is_record old op.key value are (sym one)).0
+    by none (some value) one other differ = (is_record new op.key value are' (sym other)).0
+
+    is_cid : (value : Option Cid) → value ≡ find op.key old → IsCidIfAny value
+    is_cid none is = tt
+    is_cid (some value) is = (is_record old op.key value are (sym is)).1
+
+pub relay_accepts_the_truth : RelayAcceptsTheTruth
+relay_accepts_the_truth old new ops keys sent are are' ops_are has all_sent =
+    record {
+      accepts = record {
+          part = part;
+          has_root = λ is. subst HasTheShape is shape;
+          is_sound = sound;
+          is_sent = all_sent;
+          is_new = part_has_the_root part (tree new) (cover_is_part keys (tree new));
+          before = result.0;
+          undone = result.1;
+          is_old = part_has_the_root result.0 (tree old) result.2;
+          are_ops = each_map _ _ ops (λ op _ is. is_op old new op are are' is.0 is.1 is.2) ops_are.right;
+          one_each = ops_are.one_each;
+        };
+      has_shape = shape;
+      in_order = (fits_sorted (op_keys ops) none none part fits (cover_has_only keys IsRecord (tree new) (are_each_records (records_of (tree new)) sorted))).0;
+      is_open = is_open (op_keys ops) none none part fits;
+    }
+  where
+    part : Tree
+    part = cover keys (tree new)
+
+    shape : HasTheShape part
+    shape = cover_has_shape keys (tree new) (tree_has_the_shape new).0
+
+    known : IsKnown (tree new)
+    known = (tree_has_the_shape new).1
+
+    sorted : AreRecords (records_of (tree new))
+    sorted = subst AreRecords (sym (tree_holds_the_map new)) are'
+
+    sound : IsSound part
+    sound = cover_is_sound keys (tree new) (is_sound (tree new) known sorted)
+
+    fits : Fits (op_keys ops) none none part
+    fits = cover_fits (op_keys ops) keys (λ key has_it. has key (has_op_key ops key has_it)) (tree new) known sorted
+
+    result : (before : Tree) × (undo ops part ≡ some before) × IsPartOf before (tree old)
+    result =
+        undone (op_keys ops) ops new old part are' are (cover_is_part keys (tree new)) fits (op_key_has ops) ops_are.one_each
+          (each_map _ _ ops (λ op _ is. (is.0, is.1)) ops_are.right) (λ key hasnt. unchanged key hasnt)
+      where
+        unchanged : (key : Key) → ¬ (HasOp ops key) → find key new ≡ find key old
+        unchanged key hasnt = by (decide_value (find key old) (find key new))
+          where
+            by : (find key old ≡ find key new) ⊎ (find key old ≢ find key new) → find key new ≡ find key old
+            by (inl same) = sym same
+            by (inr differ) = absurd (hasnt (ops_are.all key differ))

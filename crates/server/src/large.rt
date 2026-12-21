@@ -1,0 +1,720 @@
+//! The import of a repository that doesn't fit into one batch. Only an account that isn't active can have one: nobody follows it, and nobody reads it but its
+//! owner and the server's.
+//!
+//! The file is looked at from its beginning to its end first, and nothing is written before all of it is known to be right, and paid for. Then the repository here
+//! becomes the file's in the order of the keys: each part takes about 8 MB of records, and leaves a signed repository that is as the file's up to some key,
+//! and as it was behind that. So a kill leaves one of those, and a file that is sent again goes on where the last one stopped. At the end the root of the tree
+//! that was made here is the one that the file says, or the answer is an error.
+//!
+//! The look goes in strides, each of which is paid for before it is made, and after each the import goes behind the others that wait for the thread. A block is hashed
+//! once, when its place in the file is noted, and not again for each key that names it. What is done for each key all the same counts for each, by the record's bytes and by its values. A look ends as soon as it is clear that the account doesn't have the points for
+//! what the file would write. So nobody gets more work out of a small file than out of a large one that costs as much.
+//!
+//! A row says from the first part to the last that this is going on, and nobody can activate the account while there is one, unless its password changed (status.rt).
+//!
+//! The file stays on disk. In memory there are where each of its blocks is, a path through its tree, and one part.
+
+use crate::arrival::Arrived;
+use crate::fault::Fault;
+use crate::import::{Claims, DELETED, LONGEST, LONGEST_KEY, MOST_READ, NODE, Next, Now, PART, Plan, RECORD, ROOM, SMALL, TAKEN};
+use crate::import::{broken, in_tree, long_key, no_record, read_commit, too_large, values_of_record, wrong};
+use crate::lanes::Portion;
+use crate::turn::{Done, Part, Server, Stop};
+use crate::weight::weigh;
+use crate::write::{Ready, weigh_old};
+use car::Reader;
+use cbor::{Cid, Codec};
+use encoding::varint_decode;
+use http::{Body, Response};
+use mst::{BlockError, Blocks, Step, Tree, Walk};
+use repo::Action;
+use say::say;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{self, AtomicU64};
+use std::time::Duration;
+use store::{Change, Head, Record, View};
+use syntax::Tid;
+
+const MOST_BLOCKS: usize = 3_500_000;
+/// What a block takes of a file at the least: a number, its CID, and a byte.
+const LEAST: usize = 1 + CID + 1;
+/// What all imports have together for their indexes: three of the largest there can be, or thirty that are as large as the tunnel lets through (PUBLIC.md).
+pub const INDEXES: usize = 330_000_000;
+/// How long an import waits for the store before it looks again, and one that has no memory for its index.
+const CATCHES_UP: Duration = Duration::from_millis(20);
+const HAS_NONE: Duration = Duration::from_millis(1);
+/// So much of the file is read at once while all of it is looked at.
+const CHUNK: usize = 1 << 20;
+/// What a block's CID takes in the file.
+const CID: usize = 36;
+/// What the number before a block takes, at the most.
+const NUMBER: usize = 9;
+/// What one record may weigh with its rows. A part is a little less than it should have, and then one more.
+const MOST_ONE: usize = 16_000_000;
+/// How many records of the file may wait for a part that changes some behind them.
+const MOST_AHEAD: usize = 100_000;
+/// The old records are read in pages of so many, and so many bytes.
+const PAGE: usize = 1000;
+const PAGE_BYTES: usize = 2_000_000;
+/// So much is looked at before others have their turn. A byte that is read or hashed counts as one.
+const STRIDE: usize = 40_000_000;
+/// The points that a stride costs. That is a hundredth of what as many bytes cost that are written.
+pub const STRIDE_COSTS: u32 = 20;
+/// What a key of a tree counts beside its record, and a block's place in the index. While one is looked at, about so many bytes could be hashed.
+const KEY: usize = 1000;
+/// What each value in a record counts beside its bytes. A record of 2 MB can have half a million, and to read one of those takes as long as to hash 12 MB.
+const VALUE: usize = 25;
+/// A part ends when so much was looked at for it, though it weighs little. Those of ordinary records come to a third of that.
+const MOST_SPENT: usize = 4 * STRIDE;
+const PLACE: usize = 200;
+/// How often the file is compared with the repository, if somebody else writes in between.
+const MOST_STARTS: u32 = 4;
+
+/// The file that came.
+pub enum Source<'a> {
+    Memory(&'a [u8]),
+    File(&'a Arrived),
+}
+
+impl Source<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Source::Memory(bytes) => bytes.len() as u64,
+            Source::File(file) => file.len(),
+        }
+    }
+
+    /// So much of it from there on. It has as much.
+    fn read(&self, at: u64, count: usize) -> Result<Vec<u8>, BlockError> {
+        match self {
+            Source::Memory(bytes) => {
+                let rest = usize::try_from(at).ok().and_then(|at| bytes.get(at..));
+                rest.and_then(|rest| rest.get(..count)).map(|piece| piece.to_vec()).ok_or(BlockError::Failed)
+            }
+            Source::File(file) => {
+                let mut piece = vec![0; count];
+                match file.read(at, &mut piece) {
+                    Ok(()) => Ok(piece),
+                    Err(error) => {
+                        say!("can't read a repository that is being imported: {}", error);
+                        Err(BlockError::Failed)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What all imports in parts have looked at since the start, in bytes, keys and values. Only tests ask: how long something takes says less.
+pub struct Looked {
+    pub hashed: AtomicU64,
+    pub read: AtomicU64,
+    pub keys: AtomicU64,
+    pub values: AtomicU64,
+}
+
+impl Looked {
+    pub fn new() -> Looked {
+        Looked { hashed: AtomicU64::new(0), read: AtomicU64::new(0), keys: AtomicU64::new(0), values: AtomicU64::new(0) }
+    }
+}
+
+fn add(count: &AtomicU64, more: usize) {
+    count.fetch_add(more as u64, atomic::Ordering::Relaxed);
+}
+
+/// Where each block is in the file, by the first eight bytes of its digest: the place in 40 bits, and the length in 24. Whoever makes two blocks with the same
+/// first bytes has one of them missing.
+struct Index(HashMap<u64, u64, RandomState>);
+
+/// What an index takes for so many blocks, at the most: a table of 17 bytes for each place, whose number is a power of two with an eighth of them empty.
+fn memory_for(blocks: usize) -> usize {
+    (blocks * 8 / 7 + 8).next_power_of_two() * 17
+}
+
+fn name_of(cid: &Cid) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = cid.digest;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+fn unread(_: BlockError) -> Stop {
+    Stop::Fault(Fault::internal("the file of a repository can't be read"))
+}
+
+/// The file's one root, and where its first block begins.
+fn head_of(source: &Source) -> Result<(Cid, u64), Stop> {
+    let chunk = source.read(0, (CHUNK as u64).min(source.len()) as usize).map_err(unread)?;
+    let root = match Reader::new(&chunk) {
+        Ok(reader) => match reader.roots() {
+            &[root] => root,
+            _ => return Err(wrong("expected one root")),
+        },
+        Err(_) => return Err(wrong("the body isn't a CAR file of version 1")),
+    };
+    let start = varint_decode(&chunk).map_or(0, |(size, start)| size + start as u64);
+    Ok((root, start))
+}
+
+impl Index {
+    /// Looks at each block from there on, for one stride, and gives where the next one begins.
+    fn go_on(&mut self, looked: &Looked, source: &Source, from: u64) -> Result<u64, Stop> {
+        let length = source.len();
+        // `chunk` is what the file has from `begin` on, and `at` how far it has been read.
+        let (mut begin, mut at) = (from, 0);
+        let mut chunk = Vec::new();
+        let mut spent = 0;
+        loop {
+            let left = length - begin - at as u64;
+            if left == 0 || spent >= STRIDE {
+                return Ok(begin + at as u64);
+            }
+            let rest = chunk.get(at..).unwrap_or(&[]);
+            let block = match varint_decode(rest) {
+                Some((size, start)) => {
+                    // A node can't be longer either (`mst::MAX_NODE`).
+                    if size > (LONGEST + CID) as u64 {
+                        return Err(if size > left { broken() } else { too_large("one of its blocks is longer than a record may be") });
+                    }
+                    let end = start + size as usize;
+                    if end as u64 > left {
+                        return Err(broken());
+                    }
+                    match rest.get(start..end) {
+                        Some(block) => Ok((block, start, end)),
+                        None => Err(end),
+                    }
+                }
+                None if (rest.len() as u64) < left && rest.len() < NUMBER => Err(NUMBER),
+                None => return Err(broken()),
+            };
+            match block {
+                // The rest of it is behind this chunk.
+                Err(least) => {
+                    begin += at as u64;
+                    at = 0;
+                    chunk = source.read(begin, (CHUNK.max(least) as u64).min(length - begin) as usize).map_err(unread)?;
+                }
+                Ok((block, start, end)) => {
+                    let Some((cid, content)) = block.split_first_chunk::<CID>() else { return Err(broken()) };
+                    add(&looked.hashed, content.len());
+                    match Cid::from_bytes(cid) {
+                        Some(cid) if cid == Cid::of(cid.codec, content) => {
+                            let place = begin + (at + start + CID) as u64;
+                            self.0.insert(name_of(&cid), place << 24 | content.len() as u64);
+                        }
+                        _ => return Err(broken()),
+                    }
+                    at += end;
+                    spent += end + PLACE;
+                    if self.0.len() > MOST_BLOCKS {
+                        return Err(too_large(&format!("it has more than {} blocks", MOST_BLOCKS)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The blocks of the file, for one run.
+struct Kept<'a> {
+    source: &'a Source<'a>,
+    index: &'a Index,
+    looked: &'a Looked,
+    /// What this run has looked at
+    spent: Cell<usize>,
+}
+
+// Nothing is promised: this crate has no contracts.
+impl Blocks for Kept<'_> {
+    ghost holds = { λ _ _ _. ⊤ };
+    ghost fails = { λ _ _ _. ⊤ };
+
+    /// It isn't hashed again. Its CID stands right before it, and was compared with it when the index was made. The file has no name, so nobody can have changed it.
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        let Some(place) = self.index.0.get(&name_of(cid)) else { return Err(BlockError::Missing) };
+        let mut bytes = self.source.read((place >> 24) - CID as u64, CID + (place & 0xff_ffff) as usize)?;
+        add(&self.looked.read, bytes.len());
+        self.spend(bytes.len());
+        if !bytes.starts_with(&cid.to_bytes()) {
+            return Err(BlockError::Missing);
+        }
+        bytes.drain(..CID);
+        Ok(bytes)
+    }
+}
+
+impl Kept<'_> {
+    fn spend(&self, more: usize) {
+        self.spent.set(self.spent.get() + more);
+    }
+
+    fn walk(&self) {
+        add(&self.looked.keys, 1);
+        self.spend(KEY);
+    }
+
+    /// It is time that others have their turn.
+    fn is_tired(&self) -> bool {
+        self.spent.get() >= STRIDE
+    }
+
+    /// The record at this key, if the file has it and it is one.
+    fn record(&self, name: &str, cid: &Cid) -> Result<Vec<u8>, Stop> {
+        let bytes = match self.get(cid) {
+            Ok(bytes) if cid.codec == Codec::DagCbor => bytes,
+            Err(BlockError::Failed) => return Err(unread(BlockError::Failed)),
+            _ => return Err(no_record(name)),
+        };
+        let (is_right, values) = match values_of_record(&bytes) {
+            Ok(values) => (true, values),
+            Err(values) => (false, values),
+        };
+        add(&self.looked.values, values);
+        self.spend(values * VALUE);
+        if is_right { Ok(bytes) } else { Err(no_record(name)) }
+    }
+}
+
+/// An import on its way: what one run leaves to the next.
+pub struct Large {
+    index: Index,
+    /// Its memory
+    piece: Portion,
+    /// The commit in the file.
+    root: Cid,
+    stage: Stage,
+    starts: u32,
+    /// What the parts weigh that are written.
+    written: usize,
+}
+
+/// What an import is at.
+enum Stage {
+    /// The file's blocks, from this place on
+    Blocks(u64),
+    /// Its tree beside the one that is here. `None`: from the beginning
+    Trees(Option<Box<Look>>),
+    Parts(Box<Goal>),
+}
+
+/// The file's tree beside the one that is here, each key of both. Nothing changes meanwhile.
+struct Look {
+    claims: Claims,
+    /// The commit of the repository that it is compared with
+    head: Option<Cid>,
+    walk: Walk,
+    /// The record that it is at in the file
+    next: Option<(Vec<u8>, Cid)>,
+    is_end: bool,
+    now: Now,
+    /// As in `Goal`
+    later: BTreeSet<Vec<u8>>,
+    /// What everything weighs that has to be written, up to here
+    whole: usize,
+    /// Up to this key both have the same.
+    reached: Vec<u8>,
+    is_same: bool,
+}
+
+/// What the repository is to become, and how far it is.
+struct Goal {
+    data: Cid,
+    rev: Option<Tid>,
+    /// The file's tree, and the records that were taken from it already.
+    walk: Walk,
+    ahead: VecDeque<(Vec<u8>, Cid)>,
+    /// Up to this key the repository is as it will be. Empty: nothing is known of it.
+    reached: Vec<u8>,
+    /// The repository's commit, and the one of the part that the last run made: how far that goes, and what it weighs. Whether the store took it is only known
+    /// when the next one looks.
+    before: Option<Cid>,
+    after: Option<Cid>,
+    until: Vec<u8>,
+    weight: usize,
+    /// The keys of blobs that are here and that the file's records name. None of them may go only because the old records do.
+    later: BTreeSet<Vec<u8>>,
+    /// What everything weighs that is written or has to be.
+    whole: usize,
+}
+
+/// What a run comes to.
+pub enum More {
+    Done(Done),
+    Part(Box<Part>),
+    /// It has looked at some of what it has to, and nothing is written. So much would be in the end, by what is known up to here.
+    Looked(usize),
+}
+
+/// An import waits until the store has written more of what it has, if that is more than it should have. At twice as much the store would refuse what everybody writes.
+pub fn wait_for_store(server: &Server) -> Result<(), Stop> {
+    if server.store.figures().tail > server.config.tail_bytes { Err(Stop::Behind(CATCHES_UP)) } else { Ok(()) }
+}
+
+/// The next stride of an import, or its next part. Whoever calls it keeps what it gives, also with the last part: the store may refuse that one as well.
+pub fn go_on(plan: &Plan, source: &Source, begun: Option<Large>) -> Result<(More, Large), Stop> {
+    let server = plan.turn.server;
+    let Some(Large { mut index, mut piece, root, stage, mut starts, mut written }) = begun else {
+        // While a table grows there is the one before too, which has half of its places.
+        let most = memory_for(usize::try_from(source.len()).unwrap_or(usize::MAX).div_ceil(LEAST).min(MOST_BLOCKS));
+        let Some(piece) = server.indexes.take(most + most / 2) else { return Err(Stop::Behind(HAS_NONE)) };
+        let (root, start) = head_of(source)?;
+        let index = Index(HashMap::with_hasher(RandomState::new()));
+        // The first stride isn't paid for yet.
+        return Ok((More::Looked(0), Large { index, piece, root, stage: Stage::Blocks(start), starts: 0, written: 0 }));
+    };
+    let head = plan.found.view.head().map(|head: Head| head.commit);
+    let (more, stage) = match stage {
+        Stage::Blocks(at) => {
+            let at = index.go_on(&server.looked, source, at)?;
+            if at < source.len() {
+                (More::Looked(0), Stage::Blocks(at))
+            } else {
+                piece.shrink(memory_for(index.0.len()));
+                (More::Looked(0), Stage::Trees(None))
+            }
+        }
+        Stage::Trees(look) => {
+            let kept = Kept { source, index: &index, looked: &server.looked, spent: Cell::new(0) };
+            let mut look = match look.filter(|look| look.head == head) {
+                Some(look) => look,
+                None => {
+                    starts += 1;
+                    if starts > MOST_STARTS {
+                        say!("somebody else writes to a repository while it is imported: {}", plan.found.did);
+                        return Err(Fault::busy().into());
+                    }
+                    Box::new(Look::new(plan, &kept, root)?)
+                }
+            };
+            if look.go_on(plan, &kept)? {
+                let goal = look.goal(written);
+                if written == 0 {
+                    plan.has_room(goal.whole)?;
+                }
+                (More::Looked(goal.whole), Stage::Parts(Box::new(goal)))
+            } else {
+                (More::Looked(written + look.whole), Stage::Trees(Some(look)))
+            }
+        }
+        Stage::Parts(goal) => {
+            let kept = Kept { source, index: &index, looked: &server.looked, spent: Cell::new(0) };
+            let goal = if goal.after == head && head.is_some() {
+                written += goal.weight;
+                Some(goal.reaches(head))
+            } else if goal.before == head {
+                // The store didn't take the last part, or there was none.
+                Some(*goal)
+            } else {
+                None
+            };
+            match goal {
+                Some(mut goal) => {
+                    let more = if goal.catches_up(&kept)? { goal.part(plan, &kept, root, written)? } else { None };
+                    (more.unwrap_or(More::Looked(goal.whole)), Stage::Parts(Box::new(goal)))
+                }
+                None => (More::Looked(written), Stage::Trees(None)),
+            }
+        }
+    };
+    Ok((more, Large { index, piece, root, stage, starts, written }))
+}
+
+/// The old records from some key on.
+struct Olds<'a> {
+    view: &'a View,
+    page: VecDeque<(Vec<u8>, Record)>,
+    /// The last one of the page, or where it begins
+    last: Vec<u8>,
+    has_more: bool,
+}
+
+impl Olds<'_> {
+    fn next(&mut self) -> Result<Option<&(Vec<u8>, Record)>, Stop> {
+        if self.page.is_empty() && self.has_more {
+            let after = if self.last.is_empty() { None } else { Some(self.last.as_slice()) };
+            let listed = self.view.list(b"", after, PAGE, PAGE_BYTES, false)?;
+            self.has_more = listed.is_full;
+            if let Some(last) = listed.records.last() {
+                self.last = last.0.clone();
+            }
+            self.page = listed.records.into_iter().collect();
+        }
+        Ok(self.page.front())
+    }
+}
+
+/// The changes of one part, in the order of the keys, and what is written with each.
+struct Changes {
+    changes: Vec<Change>,
+    writes: Vec<Ready>,
+    /// Beside the nodes
+    weight: usize,
+}
+
+impl Changes {
+    fn push(&mut self, change: Change, write: Ready) {
+        self.changes.push(change);
+        self.writes.push(write);
+    }
+}
+
+/// What a record that comes takes of a batch, with its rows. Those of its files that are here already have a row that changes too.
+fn weigh_new(write: &Ready, record: &[u8]) -> usize {
+    RECORD + write.key().len() + record.len() + write.weigh_rows() + write.blob_keys().len() * TAKEN
+}
+
+impl Look {
+    fn new(plan: &Plan, kept: &Kept, root: Cid) -> Result<Look, Stop> {
+        let view = &plan.found.view;
+        let claims = read_commit(plan.found, root, kept.get(&root).ok().as_deref())?;
+        Ok(Look {
+            walk: Walk::strict(claims.data),
+            claims,
+            head: view.head().map(|head: Head| head.commit),
+            next: None,
+            is_end: false,
+            now: Now::of(view, false)?,
+            later: BTreeSet::new(),
+            whole: 0,
+            reached: Vec::new(),
+            is_same: true,
+        })
+    }
+
+    /// `false`: not at the end yet.
+    fn go_on(&mut self, plan: &Plan, kept: &Kept) -> Result<bool, Stop> {
+        let view = &plan.found.view;
+        let tree = view.blocks();
+        loop {
+            if kept.is_tired() {
+                return Ok(false);
+            }
+            if self.next.is_none() && !self.is_end {
+                match self.walk.next(kept).map_err(in_tree)? {
+                    Some(Step::Node { block, .. }) => {
+                        self.whole += if self.is_same { 0 } else { NODE + block.len() };
+                        continue;
+                    }
+                    Some(Step::Record { key, value }) => {
+                        kept.walk();
+                        self.next = Some((key, value));
+                    }
+                    None => self.is_end = true,
+                }
+            }
+            if let Some(gone) = self.now.before(&tree, self.next.as_ref().map(|next| next.0.as_slice()))? {
+                kept.walk();
+                self.is_same = false;
+                self.whole += DELETED + gone.len();
+                continue;
+            }
+            let Some((key, cid)) = self.next.take() else { return Ok(true) };
+            let old = self.now.next.as_ref().filter(|next| next.0 == key).map(|next| next.1);
+            if old.is_some() {
+                kept.walk();
+                self.now.go_on(&tree)?;
+            }
+            if old == Some(cid) {
+                if self.is_same {
+                    self.reached = key;
+                }
+                continue;
+            }
+            self.is_same = false;
+            let name = String::from_utf8_lossy(&key).into_owned();
+            if key.len() > LONGEST_KEY {
+                return Err(long_key(&name));
+            }
+            let record = kept.record(&name, &cid)?;
+            let write = Ready::imported(Action::Create, name, &record);
+            let weight = weigh_new(&write, &record);
+            if weight > MOST_ONE {
+                return Err(too_large("one of its records names too many files"));
+            }
+            self.whole += weight;
+            // Each file that it names is looked for.
+            kept.spend(weight - record.len());
+            for blob in write.blob_keys() {
+                if !self.later.contains(&blob) && view.meta(&blob)?.is_some() {
+                    self.later.insert(blob);
+                }
+            }
+        }
+    }
+
+    /// All of it was looked at, and `written` is there already.
+    fn goal(self, written: usize) -> Goal {
+        // Each part writes the nodes on the way to where it ends once more.
+        let whole = written + self.whole + self.whole / 100 + SMALL;
+        Goal {
+            data: self.claims.data,
+            rev: self.claims.rev,
+            walk: Walk::new(self.claims.data),
+            ahead: VecDeque::new(),
+            reached: self.reached,
+            before: self.head,
+            after: None,
+            until: Vec::new(),
+            weight: 0,
+            later: self.later,
+            whole,
+        }
+    }
+}
+
+impl Goal {
+    /// Goes on to the file's first record behind `reached`. `false`: not there yet.
+    fn catches_up(&mut self, kept: &Kept) -> Result<bool, Stop> {
+        while self.has(kept, 0)? && self.ahead.front().is_some_and(|next| next.0 <= self.reached) {
+            self.ahead.pop_front();
+            if kept.is_tired() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The last part is written, with this commit.
+    fn reaches(self, commit: Option<Cid>) -> Goal {
+        let mut goal = self;
+        while goal.ahead.front().is_some_and(|next| next.0 <= goal.until) {
+            goal.ahead.pop_front();
+        }
+        Goal { reached: goal.until, before: commit, after: None, until: Vec::new(), weight: 0, ..goal }
+    }
+
+    /// Whether the file has so many more records and one, which are in `ahead` then.
+    fn has(&mut self, kept: &Kept, count: usize) -> Result<bool, Stop> {
+        while self.ahead.len() <= count {
+            match self.walk.next(kept).map_err(in_tree)? {
+                Some(Step::Record { key, value }) => {
+                    kept.walk();
+                    self.ahead.push_back((key, value));
+                }
+                Some(Step::Node { .. }) => {}
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes the next part, or the last. `None`: it has only come by records that are the same already.
+    fn part(&mut self, plan: &Plan, kept: &Kept, root: Cid, written: usize) -> Result<Option<More>, Stop> {
+        let Some((mut changes, is_end)) = self.gather(plan, kept)? else { return Ok(None) };
+        loop {
+            let count = changes.changes.len();
+            let is_last = is_end && count == changes.writes.len();
+            if let Some(more) = self.make(plan, &mut changes, root, is_last, written)? {
+                return Ok(Some(more));
+            }
+            // The nodes on the way to so many are too much for one batch.
+            if count <= 1 {
+                return Err(plan.stuck());
+            }
+            changes.changes.truncate(count / 2);
+        }
+    }
+
+    /// What changes from `reached` on, until it is enough for one part. `true`: that is all. `None`: nothing has yet, and it is time for others.
+    fn gather(&mut self, plan: &Plan, kept: &Kept) -> Result<Option<(Changes, bool)>, Stop> {
+        let mut olds = Olds { view: &plan.found.view, page: VecDeque::new(), last: self.reached.clone(), has_more: true };
+        let mut all = Changes { changes: Vec::new(), writes: Vec::new(), weight: 0 };
+        // How many of those that are ahead have been looked at, and what was read
+        let (mut seen, mut reads) = (0, 0);
+        loop {
+            if all.changes.is_empty() {
+                if kept.is_tired() {
+                    return Ok(None);
+                }
+            } else if all.weight >= PART || reads >= MOST_READ || seen >= MOST_AHEAD || kept.spent.get() >= MOST_SPENT {
+                return Ok(Some((all, false)));
+            }
+            let new = if self.has(kept, seen)? { self.ahead.get(seen).cloned() } else { None };
+            let order = match (&new, olds.next()?) {
+                (None, None) => return Ok(Some((all, true))),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(new), Some(old)) => new.0.cmp(&old.0),
+            };
+            let old = if order == Ordering::Less { None } else { olds.page.pop_front() };
+            if let Some((key, old)) = &old {
+                reads += old.bytes.len();
+                kept.spend(old.bytes.len());
+                if order == Ordering::Greater {
+                    all.weight += weigh_old(olds.view, key, &old.bytes)? + DELETED + key.len();
+                    all.push(Change { key: key.clone(), record: None }, Ready::delete(String::from_utf8_lossy(key).into_owned()));
+                    continue;
+                }
+            }
+            let Some((key, cid)) = new else { continue };
+            match &old {
+                Some((_, old)) if old.cid == cid => {
+                    if all.changes.is_empty() {
+                        self.ahead.pop_front();
+                        self.reached = key;
+                    } else {
+                        seen += 1;
+                    }
+                    continue;
+                }
+                Some((_, old)) => all.weight += weigh_old(olds.view, &key, &old.bytes)?,
+                None => {}
+            }
+            seen += 1;
+            let name = String::from_utf8_lossy(&key).into_owned();
+            let record = kept.record(&name, &cid)?;
+            reads += record.len();
+            let write = Ready::imported(if old.is_some() { Action::Update } else { Action::Create }, name, &record);
+            all.weight += weigh_new(&write, &record);
+            all.push(Change { key, record: Some((cid, record)) }, write);
+        }
+    }
+
+    /// The batch of these changes. `None`: they don't fit into one, and are still there.
+    fn make(&mut self, plan: &Plan, all: &mut Changes, root: Cid, is_last: bool, written: usize) -> Result<Option<More>, Stop> {
+        let view = &plan.found.view;
+        let mut tree = match view.head() {
+            Some(head) => Tree::open(head.data),
+            None => Tree::empty(),
+        };
+        let mut weight = SMALL;
+        for change in &all.changes {
+            match &change.record {
+                Some((cid, record)) => {
+                    tree.put(&view.blocks(), &change.key, *cid)?;
+                    weight += RECORD + change.key.len() + record.len();
+                }
+                None => {
+                    tree.remove(&view.blocks(), &change.key)?;
+                    weight += DELETED + change.key.len();
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        let data = tree.finish(&mut nodes);
+        if is_last && data != self.data {
+            let message = format!("the import of {} would end with the tree {} and not with {}", plan.found.did, data.to_text(), self.data.to_text());
+            return Err(Fault::internal(&message).into());
+        }
+        weight += nodes.iter().map(|node: &(Cid, Vec<u8>)| NODE + node.1.len()).sum::<usize>();
+        if weight > ROOM {
+            return Ok(None);
+        }
+        let writes = all.writes.get(..all.changes.len()).unwrap_or(&[]);
+        let step = Next { root, theirs: self.rev, writes, later: &self.later, data, room: ROOM - weight, is_last };
+        let until = all.changes.last().map(|change| change.key.clone());
+        let Some((batch, unneeded, at)) = plan.next(step, &mut all.changes, nodes)? else { return Ok(None) };
+        let weighed = weigh(&batch);
+        self.after = Some(at);
+        self.until = until.unwrap_or_else(|| self.reached.clone());
+        self.weight = weighed.records + weighed.rest;
+        if is_last {
+            return Ok(Some(More::Done(Done { response: Response::new(200, Body::Empty), batch: Some(batch), unneeded, gone: None, ended: None })));
+        }
+        let whole = self.whole.max(written + self.weight);
+        Ok(Some(More::Part(Box::new(Part { batch, unneeded, whole }))))
+    }
+}

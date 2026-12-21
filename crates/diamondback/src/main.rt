@@ -1,0 +1,111 @@
+//! The program: reads its settings, opens the store, and serves until it gets a SIGTERM.
+//!
+//! All settings are variables of the environment, `settings.rt` has them. The command line takes none, since everybody on the
+//! machine can read that.
+
+#![dialect(Rust)]
+
+mod settings;
+
+use http::{ServerOptions, Stop};
+use lexicon::Lexicons;
+use say::say;
+use server::{Pds, Server};
+use settings::Settings;
+use std::net::TcpListener;
+use std::process::ExitCode;
+use std::signal::{Signal, Signals};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use store::{Options, Store};
+
+/// How long requests may go on after a SIGTERM while their clients wait, and then without them. Docker kills a container
+/// 10 s after its SIGTERM.
+const GRACE_MS: u64 = 5000;
+const REST_MS: u64 = 2000;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            say!("diamondback: {}", why);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    say::prepare()?;
+    // Before any thread starts, as each has to leave these signals to the one that waits for them.
+    let signals = Signals::new(&[Signal::Terminate, Signal::Interrupt]).map_err(|error| format!("can't wait for signals: {}", error))?;
+    if std::env::args_os().len() > 1 {
+        return Err("it takes no arguments, only variables of the environment".to_string());
+    }
+    let settings = settings::read(std::env::vars_os())?;
+    let Settings { listen, client_header, client_connections, connections, data, loops, config } = settings;
+    settings::make_private(&data)?;
+    let hostname = config.hostname.clone();
+    if !config.plc_writes {
+        say!("diamondback: writes to the PLC directory are off, so nobody gets a new did:plc (DIAMONDBACK_PLC_WRITES)");
+    }
+
+    match &config.appview {
+        Some(appview) => say!("diamondback: what isn't ours is passed on to {}", appview.url),
+        None => say!("diamondback: there is no AppView, so app.bsky's methods don't work (DIAMONDBACK_APPVIEW)"),
+    }
+    if config.lookups_accounts_only {
+        say!("diamondback: records and handles that aren't here are looked up for nobody who isn't signed in (DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY)");
+    }
+    if config.any_service {
+        say!("diamondback: clients may have requests passed on to any service (DIAMONDBACK_ANY_SERVICE)");
+    }
+    if !config.crawlers.is_empty() {
+        say!("diamondback: relays are asked to crawl {}: {} (DIAMONDBACK_CRAWLERS)", hostname, config.crawlers.join(", "));
+    }
+    match &config.oauth_apps {
+        _ if !config.has_oauth => {}
+        Some(apps) => say!("diamondback: OAuth is on for these apps and for no other: {} (DIAMONDBACK_OAUTH)", apps.join(" ")),
+        None => say!("diamondback: OAuth is on for any app (DIAMONDBACK_OAUTH)"),
+    }
+    if config.has_oauth && !config.oauth_refused.is_empty() {
+        say!("diamondback: these apps are refused: {} (DIAMONDBACK_OAUTH_REFUSED)", config.oauth_refused.join(" "));
+    }
+
+    let options = Options { keep_events_ms: config.keep_events_ms(), tail_bytes: config.tail_bytes, ..Options::new() };
+    let store = Store::open(&data.join("store"), &options).map_err(|error| format!("the store doesn't open: {}", error))?;
+    let server = Arc::new(Server::new(config, store, Lexicons::builtin()));
+    let pds = Arc::new(Pds::new(server));
+    let listener = TcpListener::bind(listen).map_err(|error| format!("can't listen on {}: {}", listen, error))?;
+
+    let stop = Stop::new();
+    let stopped = stop.clone();
+    let wait = move || match signals.wait() {
+        Ok(_) => stopped.stop(),
+        Err(error) => say!("diamondback: can't wait for signals any more: {}", error),
+    };
+    if let Err(error) = thread::Builder::new().name("signals".to_string()).spawn(wait) {
+        return Err(format!("can't start a thread: {}", error));
+    }
+
+    say!("diamondback: {} is served on {}", hostname, listen);
+    if let Some(name) = &client_header {
+        say!("diamondback: {} says who the client is, and a request without it is refused", name);
+    }
+    say!("diamondback: it has places for {} connections at once", connections);
+    let options = ServerOptions {
+        loops,
+        connections,
+        client_header,
+        client_connections,
+        stop: Some(stop),
+        grace_ms: GRACE_MS,
+        ..ServerOptions::new()
+    };
+    let served = http::serve(listener, pds.clone(), &options);
+    // Also if that failed: what was written must be on disk, and the store marked as closed.
+    pds.close(Duration::from_millis(REST_MS)).map_err(|error| format!("the store didn't close well: {}", error))?;
+    served.map_err(|error| format!("the event loop failed: {}", error))?;
+    say!("diamondback: stopped");
+    Ok(())
+}

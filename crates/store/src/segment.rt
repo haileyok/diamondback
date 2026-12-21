@@ -1,0 +1,191 @@
+//! What stands in the first page of each file of the log, and in the file that says how far the log was synced. `specs/Pages.antt` has both as bytes. Both
+//! readers take just what the writers make, so a start reads what was written, or nothing.
+
+#![dialect(Rattle)]
+
+use crate::fields::{Fields, put_u32, put_u64};
+use crate::pen::Synced;
+use crate::sum::{Secret, checksum};
+
+ghost { use Rattle.store.specs.Pages as twin };
+ghost { from Rattle.store.specs.Fields use number };
+ghost { from Rattle.store.specs.Lives use IsLife, life_start };
+ghost { from native.List use replicate };
+
+/// The bytes in front of the first group.
+pub const HEADER: usize = 4096;
+
+/// "DBL2". The last one is the format's number. Another format, of whatever file, needs another number here, as a start looks at this one first.
+const LOG: u32 = 0x324c_4244;
+
+/// "DBM1"
+const MARK: u32 = 0x314d_4244;
+
+/// No file starts behind this, as nobody has written so much. So a position and a file's length can always be added.
+const LAST: u64 = 1 << 62;
+
+/// The start of 2026, in milliseconds since 1970. This program is younger.
+const YOUNGEST: u64 = 1_767_225_600_000;
+
+/// So many milliseconds later, in 2091, a new store would have only 2^49 positions left before 2^53. A program in JavaScript reads no higher number well.
+const MOST: u64 = (1 << 41) - (1 << 37) - (1 << 20);
+
+/// Where the positions of a store begin that is made now: at 2^32, and a page further for each millisecond since 2026. So if a host lost its data and starts
+/// anew under its old name, the new store begins behind all that the old one had written, unless that was more than 4 MB for each second between the two
+/// starts. Then whoever still has a cursor from the old one gets all events of the new one. `None`: the clock can't be right.
+#[total]
+pub fn first_position(now_ms: u64) -> Option<u64>
+    ensures {
+        elim result [
+          | Some first ↦ IsLife now_ms × (first ≡ life_start now_ms)
+          | None ↦ IsLife now_ms → ⊥
+        ]
+    }
+{
+    let since = now_ms.checked_sub(YOUNGEST)?;
+    if since > MOST { None } else { Some((1 << 32) + since * HEADER as u64) }
+}
+
+/// The first page of a file of the log.
+#[derive(Clone, Copy)]
+pub struct Header {
+    /// The store's, the same in all files. It is drawn when the store is made.
+    pub secret: Secret,
+    /// The first position in this file.
+    pub first: u64,
+    /// The first position in the file before it, or 0 if this is the first ever.
+    pub before: u64,
+    /// The first position that the store ever had. Without a checkpoint the log is only whole if it reaches back to here.
+    pub origin: u64,
+    /// When this file was begun, in milliseconds since 1970.
+    pub begun_ms: u64,
+    ghost low: { first ≤ 2 ^ 62 },
+}
+
+impl Header {
+    /// `None` if `first` is too far.
+    #[total]
+    pub fn new(secret: Secret, first: u64, before: u64, origin: u64, begun_ms: u64) -> Option<Header>
+        ensures {
+            elim result [
+              | Some it ↦ (it.secret ≡ secret) × (it.first ≡ first) × (it.before ≡ before) × (it.origin ≡ origin) × (it.begun_ms ≡ begun_ms)
+              | None ↦ 2 ^ 62 < first
+            ]
+        }
+    {
+        if first > LAST { None } else { Some(Header { secret, first, before, origin, begun_ms }) }
+    }
+}
+
+#[total]
+pub fn write_header(header: &Header) -> Vec<u8>
+    ensures {
+        result ≡ twin.header header.now.secret header.now.first header.now.before header.now.origin header.now.begun_ms ++ replicate 4040 0
+    }
+{
+    let mut out = Vec::with_capacity(HEADER);
+    put_u32(&mut out, LOG);
+    put_u32(&mut out, 0);
+    put_u64(&mut out, header.secret.number());
+    put_u64(&mut out, header.first);
+    put_u64(&mut out, header.before);
+    put_u64(&mut out, header.origin);
+    put_u64(&mut out, header.begun_ms);
+    let sum = checksum(&header.secret, &out);
+    put_u64(&mut out, sum);
+    out.resize(HEADER, 0);
+    out
+}
+
+/// Bytes that aren't a header with a good sum give `None`.
+#[total]
+pub fn read_header(bytes: &[u8]) -> Option<Header>
+    ensures {
+        elim result [
+          | Some it ↦ take 56 bytes.now ≡ twin.header it.secret it.first it.before it.origin it.begun_ms
+          | None ↦
+              (secret first before origin begun_ms : ℕ) → twin.IsHeader secret first before origin begun_ms
+              → take 56 bytes.now ≢ twin.header secret first before origin begun_ms
+        ]
+    }
+{
+    let mut fields = Fields::new(bytes);
+    if fields.u32()? != LOG || fields.u32()? != 0 {
+        return None;
+    }
+    let secret = Secret::again(fields.u64()?)?;
+    let first = fields.u64()?;
+    let before = fields.u64()?;
+    let origin = fields.u64()?;
+    let begun_ms = fields.u64()?;
+    let sum = checksum(&secret, bytes.get(..fields.at())?);
+    if fields.u64()? != sum { None } else { Header::new(secret, first, before, origin, begun_ms) }
+}
+
+/// The letter or digit that is the format's number in a header that another version of diamondback wrote, so that nobody takes its data for damaged. `None` if this
+/// isn't one of ours, or if only that byte is wrong and all else is as `write_header` writes it.
+#[total]
+pub fn other_format(bytes: &[u8]) -> Option<u8>
+    ensures { elim result [ | Some it ↦ (number 4 0 bytes.now ≡ 0x4c_4244 + it * 2 ^ 24) × (it ≢ 0x32) | None ↦ ⊤ ] }
+{
+    let (start, rest) = bytes.split_first_chunk::<4>()?;
+    let number = u32::from_le_bytes(*start);
+    let format = (number >> 24) as u8;
+    if number == LOG || number % (1 << 24) != LOG % (1 << 24) || !format.is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut mended = LOG.to_le_bytes().to_vec();
+    mended.extend_from_slice(rest);
+    if read_header(&mended).is_some() { None } else { Some(format) }
+}
+
+/// Up to where the log was surely synced once. Two of them are kept, in turns, and the one with the higher counter counts.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub counter: u64,
+    pub synced: Synced,
+    /// The store was closed, and nothing was written after `synced`.
+    pub is_clean: bool,
+}
+
+/// The bytes of a mark, in a page of its own.
+pub const MARK_SIZE: usize = 32;
+
+#[total]
+pub fn write_mark(secret: &Secret, mark: &Mark) -> Vec<u8>
+    ensures { result ≡ twin.mark secret.now mark.now.counter mark.now.synced mark.now.is_clean }
+{
+    let mut out = Vec::with_capacity(MARK_SIZE);
+    put_u32(&mut out, MARK);
+    put_u32(&mut out, if mark.is_clean { 1 } else { 0 });
+    put_u64(&mut out, mark.counter);
+    mark.synced.put(&mut out);
+    let sum = checksum(secret, &out);
+    put_u64(&mut out, sum);
+    out
+}
+
+#[total]
+pub fn read_mark(secret: &Secret, bytes: &[u8]) -> Option<Mark>
+    ensures {
+        elim result [
+          | Some it ↦ take 32 bytes.now ≡ twin.mark secret.now it.counter it.synced it.is_clean
+          | None ↦
+              (counter synced : ℕ) (is_clean : Bool) → counter < 2 ^ 64 → synced < 2 ^ 64
+              → take 32 bytes.now ≢ twin.mark secret.now counter synced is_clean
+        ]
+    }
+{
+    let mut fields = Fields::new(bytes);
+    if fields.u32()? != MARK {
+        return None;
+    }
+    let is_clean = match fields.u32()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let mark = Mark { counter: fields.u64()?, synced: Synced::read(&mut fields)?, is_clean };
+    let sum = checksum(secret, bytes.get(..fields.at())?);
+    if fields.u64()? != sum { None } else { Some(mark) }
+}

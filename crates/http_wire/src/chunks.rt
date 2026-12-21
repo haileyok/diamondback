@@ -1,0 +1,244 @@
+//! `Transfer-Encoding: chunked`.
+//!
+//! A chunk's size is one to eight hex digits, so a chunk is below 4 GiB. An extension after a `;` is passed over, as RFC
+//! 9112 asks, and so are trailing fields, of which nothing is used. Each line ends with CRLF, and no other blanks are
+//! allowed. Between two pieces of data, and after the last, only so many bytes may stand.
+
+use crate::chars::{hex_digit, is_token, is_value};
+use std::marker::Model;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+enum State {
+    /// In a size, with this many digits so far.
+    Size(u64, u8),
+    Extension(u64),
+    /// After the CR of a size's line.
+    SizeEnd(u64),
+    /// This many bytes are left, and it isn't 0.
+    Data(u64),
+    DataCr,
+    DataLf,
+    /// At the start of a trailing line.
+    Trailer,
+    TrailerName,
+    TrailerValue,
+    TrailerLf,
+    LastLf,
+    Done,
+    Refused,
+}
+
+impl Model for State {
+    ghost Value = { specs.machine.State };
+    ghost Size = { λ value digits. specs.machine.Size value digits };
+    ghost Extension = { λ value. specs.machine.Extension value };
+    ghost SizeEnd = { λ value. specs.machine.SizeEnd value };
+    ghost Data = { λ left. specs.machine.Data left };
+    ghost DataCr = { specs.machine.DataCr };
+    ghost DataLf = { specs.machine.DataLf };
+    ghost Trailer = { specs.machine.Trailer };
+    ghost TrailerName = { specs.machine.TrailerName };
+    ghost TrailerValue = { specs.machine.TrailerValue };
+    ghost TrailerLf = { specs.machine.TrailerLf };
+    ghost LastLf = { specs.machine.LastLf };
+    ghost Done = { specs.machine.Done };
+    ghost Refused = { specs.machine.Refused };
+}
+
+/// A reader of one chunked body, which takes it in pieces of any size.
+#[derive(Clone, Copy)]
+pub struct Chunks {
+    state: State,
+    limit: u32,
+    /// How many more bytes may come before the next data.
+    spare: u32,
+    // A size has eight digits at most, and in data something is left.
+    ghost small: { specs.machine.IsSmall state },
+}
+
+impl Model for Chunks {
+    ghost Value = { specs.machine.Reader };
+    ghost Chunks = { λ state limit spare. record { state = state; limit = limit; spare = spare } };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChunkStep {
+    /// The slice is used up.
+    More,
+    /// The bytes from `.0` up to `.1` are data, and the rest starts at `.1`.
+    Data(usize, usize),
+    /// The body ended before this place.
+    Done(usize),
+    Refused,
+}
+
+impl Chunks {
+    /// `limit` is for the bytes that aren't data, in one place.
+    #[total]
+    pub fn new(limit: u32) -> Chunks
+        ensures { result ≡ specs.machine.start limit }
+        ensures nothing_yet { specs.machine.HasRead [] [] result }
+    {
+        Chunks { state: State::Size(0, 0), limit, spare: limit }
+    }
+
+    /// Goes on from `from`, up to the next data. Call it again from where the data ends. At the end of `bytes` and beyond it is `More`.
+    #[total]
+    pub fn step(&mut self, bytes: &[u8], from: usize) -> ChunkStep
+        ensures keeps { self.new.limit ≡ self.old.limit }
+        ensures more {
+            result ≡ types.More
+            → (seen payload : List ℕ)
+            → specs.machine.HasRead seen payload self.old
+            → specs.machine.HasRead (seen ++ drop from bytes.now) payload self.new
+              × specs.machine.HasNoBody self.old.limit (seen ++ drop from bytes.now)
+        }
+        ensures data {
+            (start end : ℕ)
+            → result ≡ types.Data start end
+            → from ≤ start
+              × start < end
+              × end ≤ length bytes.now
+              × ((seen payload : List ℕ)
+                → specs.machine.HasRead seen payload self.old
+                → specs.machine.HasRead (seen ++ specs.piece bytes.now from end) (payload ++ specs.piece bytes.now start end)
+                    self.new)
+        }
+        ensures done {
+            (end : ℕ)
+            → result ≡ types.Done end
+            → from < end
+              × end ≤ length bytes.now
+              × (self.new.state ≡ specs.machine.Done)
+              × ((seen payload : List ℕ)
+                → specs.machine.HasRead seen payload self.old
+                → specs.machine.IsBody self.old.limit (seen ++ specs.piece bytes.now from end) payload)
+        }
+        ensures refused {
+            result ≡ types.Refused
+            → (self.new.state ≡ specs.machine.Refused)
+              × ((seen payload : List ℕ)
+                → specs.machine.HasRead seen payload self.old
+                → specs.machine.WillHaveNoBody self.old.limit (seen ++ drop from bytes.now))
+        }
+        ensures over {
+            specs.machine.IsOver self.old
+            → specs.machine.IsOver self.new × ((result ≡ types.More) ⊎ (result ≡ types.Refused))
+        }
+    {
+        let mut at = from;
+        while at < bytes.len() {
+            if let State::Data(left) = self.state {
+                let here = bytes.len() - at;
+                if left > here as u64 {
+                    self.state = State::Data(left - here as u64);
+                    return ChunkStep::Data(at, bytes.len());
+                }
+                self.state = State::DataCr;
+                self.spare = self.limit;
+                return ChunkStep::Data(at, at + left as usize);
+            }
+            if self.spare == 0 {
+                self.state = State::Refused;
+            }
+            self.state = after(self.state, bytes[at]);
+            if self.state == State::Refused {
+                return ChunkStep::Refused;
+            }
+            at += 1;
+            if self.state == State::Done {
+                return ChunkStep::Done(at);
+            }
+            self.spare -= 1;
+        }
+        ChunkStep::More
+    }
+}
+
+/// The state after one byte that isn't data.
+#[total]
+fn after(state: State, byte: u8) -> State
+    requires { specs.machine.IsSmall state }
+    ensures { result ≡ specs.machine.after state byte }
+{
+    match state {
+        State::Size(size, digits) => match hex_digit(byte) {
+            Some(digit) => if digits < 8 { State::Size(size * 16 + digit as u64, digits + 1) } else { State::Refused },
+            None => if digits == 0 {
+                State::Refused
+            } else if byte == b'\r' {
+                State::SizeEnd(size)
+            } else if byte == b';' {
+                State::Extension(size)
+            } else {
+                State::Refused
+            },
+        },
+        State::Extension(size) => if byte == b'\r' {
+            State::SizeEnd(size)
+        } else if is_value(byte) {
+            State::Extension(size)
+        } else {
+            State::Refused
+        },
+        State::SizeEnd(size) => if byte != b'\n' {
+            State::Refused
+        } else if size == 0 {
+            State::Trailer
+        } else {
+            State::Data(size)
+        },
+        State::DataCr => if byte == b'\r' { State::DataLf } else { State::Refused },
+        State::DataLf => if byte == b'\n' { State::Size(0, 0) } else { State::Refused },
+        State::Trailer => if byte == b'\r' {
+            State::LastLf
+        } else if is_token(byte) {
+            State::TrailerName
+        } else {
+            State::Refused
+        },
+        State::TrailerName => if byte == b':' {
+            State::TrailerValue
+        } else if is_token(byte) {
+            State::TrailerName
+        } else {
+            State::Refused
+        },
+        State::TrailerValue => if byte == b'\r' {
+            State::TrailerLf
+        } else if is_value(byte) {
+            State::TrailerValue
+        } else {
+            State::Refused
+        },
+        State::TrailerLf => if byte == b'\n' { State::Trailer } else { State::Refused },
+        State::LastLf => if byte == b'\n' { State::Done } else { State::Refused },
+        State::Data(_) | State::Done | State::Refused => State::Refused,
+    }
+}
+
+/// Appends a chunk's size line. A size of 0 is what ends a body, so whoever has a piece without bytes must leave it out.
+#[total]
+pub fn write_size(size: u32, out: &mut Vec<u8>)
+    ensures {
+        (digits : List ℕ)
+            × (out.new ≡ out.old ++ specs.write_size digits [])
+            × specs.IsSize digits [] size
+    }
+{
+    let mut shift = 28;
+    while shift > 0 && size >> shift == 0 {
+        shift -= 4;
+    }
+    loop {
+        let digit = (size >> shift & 15) as u8;
+        out.push(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) });
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    out.push(b'\r');
+    out.push(b'\n');
+}

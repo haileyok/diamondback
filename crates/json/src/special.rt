@@ -1,0 +1,240 @@
+//! Objects that stand for something else, and the reference's strict pass over what a client writes.
+
+use crate::base64::decode_base64;
+use crate::error::JsonError;
+use crate::json::Json;
+use crate::number::{integer, number_text};
+use crate::text::write_text;
+use cbor::{Cid, Codec};
+use syntax::cid_bytes;
+
+/// The most items of a container, and the most bytes of a key, in what a client writes.
+const MOST_ITEMS: usize = 131_072;
+const MOST_KEY: usize = 8192;
+
+/// What an object stands for, in the order in which the reference looks.
+#[derive(Drop)]
+pub enum Special {
+    /// `{"$link": ".."}` with a CID of the kind that atproto writes.
+    Link(Cid),
+    /// `{"$bytes": ".."}`
+    Bytes(Vec<u8>),
+    /// `{"$type": "blob", "mimeType": "../..", "ref": {"$link": ".."}, "size": 1}` and nothing else.
+    Blob,
+    Plain,
+    /// It has one of those keys, but isn't one of these. The message is the reference's. Where it isn't strict, such an object is a
+    /// plain one.
+    Wrong(&'static str),
+}
+
+pub fn special(members: &[(String, Json)]) -> Special
+    ensures { specs.special_data result ≡ specs.special (specs.pairs (specs.members_data members.now)) }
+{
+    let marks = marks(members);
+    if let Some(link) = marks.link {
+        return match link_of(members, link) {
+            Some(cid) => Special::Link(cid),
+            None => Special::Wrong("Invalid $link object"),
+        };
+    }
+    if let Some(bytes) = marks.bytes {
+        if members.len() == 1
+            && let Json::Text(text) = bytes
+            && let Some(bytes) = decode_base64(text.as_bytes())
+        {
+            return Special::Bytes(bytes);
+        }
+        return Special::Wrong("Invalid $bytes object");
+    }
+    let Some(kind) = marks.kind else { return Special::Plain };
+    match kind {
+        Json::Text(kind) => {
+            if kind.as_str() == "blob" {
+                if is_blob(members) { Special::Blob } else { Special::Wrong("Invalid blob object") }
+            } else if kind.len() == 0 {
+                Special::Wrong("Empty $type property")
+            } else {
+                Special::Plain
+            }
+        }
+        Json::Surrogates(_) => Special::Plain,
+        Json::Bool(_) => Special::Wrong("Invalid $type property (boolean)"),
+        Json::Number(_) => Special::Wrong("Invalid $type property (number)"),
+        Json::Null | Json::Array(_) | Json::Object(_) => Special::Wrong("Invalid $type property (object)"),
+    }
+}
+
+/// What an object has under the three keys that make it something else
+#[derive(Clone, Copy)]
+struct Marks<'a> {
+    link: Option<&'a Json>,
+    bytes: Option<&'a Json>,
+    kind: Option<&'a Json>,
+}
+
+/// Every object of every record comes by here, so this goes over the keys once, and mostly looks at their lengths only.
+fn marks<'a>(members: &'a [(String, Json)]) -> Marks<'a>
+    ensures link { specs.optional specs.borrowed_json result.link ≡ specs.member_of (specs.bytes "$link") (specs.pairs (specs.members_data members.now)) }
+    ensures bytes { specs.optional specs.borrowed_json result.bytes ≡ specs.member_of (specs.bytes "$bytes") (specs.pairs (specs.members_data members.now)) }
+    ensures kind { specs.optional specs.borrowed_json result.kind ≡ specs.member_of (specs.bytes "$type") (specs.pairs (specs.members_data members.now)) }
+{
+    let mut marks = Marks { link: None, bytes: None, kind: None };
+    for (key, value) in members {
+        let key = key.as_str();
+        if key.len() == 5 {
+            if marks.kind.is_none() && key == "$type" {
+                marks.kind = Some(value);
+            } else if marks.link.is_none() && key == "$link" {
+                marks.link = Some(value);
+            }
+        } else if marks.bytes.is_none() && key == "$bytes" {
+            marks.bytes = Some(value);
+        }
+    }
+    marks
+}
+
+pub fn member<'a>(members: &'a [(String, Json)], key: &str) -> Option<&'a Json>
+    ensures {
+        specs.optional specs.borrowed_json result ≡ specs.member_of key.now (specs.pairs (specs.members_data members.now))
+    }
+{
+    let mut i = 0;
+    while i < members.len() {
+        if members[i].0.as_str() == key {
+            return Some(&members[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The CID of an object whose only key is `$link`, if it is version 1 with SHA-256 and one of atproto's two codecs.
+fn link_of(members: &[(String, Json)], link: &Json) -> Option<Cid>
+    requires { specs.IsMember (specs.bytes "$link") (specs.pairs (specs.members_data members.now)) (specs.json_data link.now) }
+    ensures { specs.optional specs.cid_data result ≡ specs.link_of (specs.pairs (specs.members_data members.now)) }
+{
+    if members.len() != 1 {
+        return None;
+    }
+    let Json::Text(text) = link else { return None };
+    // The usual text, and else base58 or base36 or padding, which the reference takes too.
+    if let Some(cid) = Cid::from_text(text.as_str()) {
+        return Some(cid);
+    }
+    Cid::from_bytes(cid_bytes(text.as_bytes())?.as_slice())
+}
+
+fn is_blob(members: &[(String, Json)]) -> bool
+    ensures { result ≡ specs.is_blob (specs.pairs (specs.members_data members.now)) }
+{
+    // With no key twice, four that are all found are all that there are.
+    if members.len() != 4 {
+        return false;
+    }
+    let Some(Json::Object(reference)) = member(members, "ref") else { return false };
+    let Some(link) = member(reference.as_slice(), "$link") else { return false };
+    let Some(cid) = link_of(reference.as_slice(), link) else { return false };
+    let Codec::Raw = cid.codec else { return false };
+    let has_type = match member(members, "mimeType") {
+        Some(Json::Text(mime)) => has_slash(mime.as_bytes()),
+        Some(Json::Surrogates(mime)) => has_slash(mime.as_slice()),
+        _ => false,
+    };
+    let Some(Json::Number(size)) = member(members, "size") else { return false };
+    let Some(size) = integer(size.as_str()) else { return false };
+    has_type && size >= 0
+}
+
+fn has_slash(text: &[u8]) -> bool
+    ensures { result ≡ specs.has_slash text.now }
+{
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] == b'/' {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether a client may write this: the reference's strict `jsonToLex`, whose message is the error. It runs over a whole body
+/// before any lexicon does. The body itself is at depth 0, and no container may be deeper than `depth`.
+pub fn check(json: &Json, depth: usize) -> Result<(), JsonError>
+    ensures { specs.refusal_data result ≡ specs.refusal depth (specs.json_data json.now) }
+{
+    check_at(json, Some(depth))
+}
+
+/// `left` is how many more containers may be around those in this value. With `None` it may not be a container itself.
+fn check_at(json: &Json, left: Option<usize>) -> Result<(), JsonError>
+    ensures { specs.refusal_data result ≡ specs.refused_with left (specs.json_data json.now) }
+{
+    match json {
+        Json::Null | Json::Bool(_) | Json::Text(_) | Json::Surrogates(_) => Ok(()),
+        Json::Number(number) => match integer(number.as_str()) {
+            Some(_) => Ok(()),
+            None => Err(bad_number(number.as_str())),
+        },
+        Json::Array(values) => {
+            let Some(left) = left else { return Err(JsonError::TooDeep) };
+            if values.len() > MOST_ITEMS {
+                let mut message = String::from("Array is too long (length ");
+                message.push_str(values.len().to_string().as_str());
+                message.push(')');
+                return Err(JsonError::Data(message));
+            }
+            let below = left.checked_sub(1);
+            for value in values.as_slice() {
+                check_at(value, below)?;
+            }
+            Ok(())
+        }
+        Json::Object(members) => {
+            match special(members.as_slice()) {
+                Special::Link(_) | Special::Bytes(_) | Special::Blob => return Ok(()),
+                Special::Wrong(message) => return Err(JsonError::Data(String::from(message))),
+                Special::Plain => {}
+            }
+            let Some(left) = left else { return Err(JsonError::TooDeep) };
+            if members.len() > MOST_ITEMS {
+                return Err(JsonError::Data(String::from("Object has too many entries")));
+            }
+            let below = left.checked_sub(1);
+            for (key, value) in members.as_slice() {
+                check_key(key.as_str())?;
+                check_at(value, below)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn bad_number(number: &str) -> JsonError
+    ensures { specs.error_data result ≡ specs.bad_number number.now }
+{
+    let mut message = String::from("Invalid number (got ");
+    message.push_str(number_text(number).as_str());
+    message.push(')');
+    JsonError::Data(message)
+}
+
+fn check_key(key: &str) -> Result<(), JsonError>
+    ensures { specs.refusal_data result ≡ specs.refused_key key.now }
+{
+    if key == "__proto__" {
+        return Err(JsonError::Data(String::from("Forbidden \"__proto__\" key")));
+    }
+    if key.len() <= MOST_KEY {
+        return Ok(());
+    }
+    // Its first ten UTF-16 units, as JSON, with an ellipsis before the last quote
+    let mut start = Vec::new();
+    write_text(crate::text::first_units(key.as_bytes(), 10).as_slice(), &mut start);
+    start.pop();
+    let mut message = String::from("Object key is too long (");
+    message.push_str(crate::text::lossy(start.as_slice()).as_str());
+    message.push_str("\u{2026}\")");
+    Err(JsonError::Data(message))
+}

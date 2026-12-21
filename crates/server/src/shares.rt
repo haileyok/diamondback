@@ -1,0 +1,264 @@
+//! Places among the requests to other servers: those that a client sends through us, and those that we send because of one. Each takes a connection to the
+//! egress proxy, for as long as the other server likes, and what is passed on also up to half a megabyte. So there are only so many, and each place ends by the clock.
+//!
+//! **Whose it is counts here and nowhere else**, so no method has to think of it: an account has only so many, whatever its sessions and their addresses are.
+//!
+//! For what is passed on, the client's side may last longer. Whoever reads nothing of an answer keeps their own connection, and what waits there for them,
+//! until http's `pause_ms`. So more clients than there are places can have such a rest of an answer in memory.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// How many there are of one kind. Strangers have theirs apart from those who have a session, so that neither can take the others'.
+struct Room {
+    /// With a session: in all, for one account and from one address. An address may be a whole company's.
+    all: usize,
+    each_account: usize,
+    each_address: usize,
+    /// Without one: in all, and from one address
+    strangers: usize,
+    each_stranger: usize,
+}
+
+/// For what is passed on. Of strangers it is only getRecord.
+const PASSAGES: Room = Room { all: 512, each_account: 32, each_address: 64, strangers: 128, each_stranger: 16 };
+/// For what we ask others because of a request, such as the PLC directory, or where a handle leads. An app has one of these under way for a user, or two.
+const QUESTIONS: Room = Room { all: 192, each_account: 8, each_address: 16, strangers: 160, each_stranger: 16 };
+/// For who waits for the answer to a question that somebody else has asked (crowds.rt). Each is a request that is here, whose text http counts, and takes no connection to the proxy. One address
+/// may have the most of these: an app's server asks for all of its people. They count by address, also with a session.
+const CROWDS: Room = Room { all: 0, each_account: 0, each_address: 0, strangers: 1536, each_stranger: 150 };
+/// What the operator asks isn't a stranger's, and is one more account's.
+pub const OPERATOR: &str = "the operator";
+
+/// And nobody has more than one part in so many of what is free. So whoever would take them all has to be more people the fewer there
+/// are, and who has none yet gets one until the last few.
+const PART: usize = 8;
+
+/// How many places there are of one kind, and who has them.
+struct Shares {
+    taken: Arc<Mutex<Taken>>,
+    most: usize,
+    most_each: usize,
+}
+
+struct Taken {
+    /// Who has each, by when it ends. The number tells those apart that end together.
+    places: BTreeMap<(Instant, u64), String>,
+    holders: HashMap<String, usize, RandomState>,
+    next: u64,
+}
+
+/// Dropping it gives it back. If its time is over, somebody else may have it already.
+struct Share {
+    taken: Arc<Mutex<Taken>>,
+    key: (Instant, u64),
+}
+
+impl Taken {
+    fn end(&mut self, key: (Instant, u64)) {
+        let Some(holder) = self.places.remove(&key) else { return };
+        let count = self.holders.get(&holder).copied().unwrap_or(0);
+        if count > 1 {
+            self.holders.insert(holder, count - 1);
+        } else {
+            self.holders.remove(&holder);
+        }
+    }
+
+    /// Ends those whose time is over.
+    fn pass(&mut self, now: Instant) {
+        while let Some((key, _)) = self.places.first_key_value() {
+            let key = *key;
+            if key.0 > now {
+                return;
+            }
+            self.end(key);
+        }
+    }
+}
+
+impl Shares {
+    fn new(most: usize, most_each: usize) -> Shares {
+        let taken = Taken { places: BTreeMap::new(), holders: HashMap::with_hasher(RandomState::new()), next: 0 };
+        Shares { taken: Arc::new(Mutex::new(taken)), most, most_each }
+    }
+
+    /// `None` if there is none left for this holder.
+    fn take(&self, holder: &str, now: Instant, end: Instant) -> Option<Share> {
+        let mut taken = self.taken.lock().unwrap();
+        taken.pass(now);
+        let count = taken.holders.get(holder).copied().unwrap_or(0);
+        let free = self.most - taken.places.len();
+        if count >= self.most_each.min(free.div_ceil(PART)) {
+            return None;
+        }
+        taken.next += 1;
+        let key = (end, taken.next);
+        taken.places.insert(key, holder.to_string());
+        taken.holders.insert(holder.to_string(), count + 1);
+        Some(Share { taken: self.taken.clone(), key })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.taken.lock().unwrap().end(self.key);
+    }
+}
+
+/// The places of one kind.
+pub struct Outgoing {
+    accounts: Shares,
+    addresses: Shares,
+    strangers: Shares,
+}
+
+/// What one request takes, until it is dropped or its time is over.
+pub struct Passing {
+    _shares: Vec<Share>,
+}
+
+impl Outgoing {
+    pub fn passages() -> Outgoing {
+        Outgoing::with(&PASSAGES)
+    }
+
+    pub fn questions() -> Outgoing {
+        Outgoing::with(&QUESTIONS)
+    }
+
+    pub fn crowds() -> Outgoing {
+        Outgoing::with(&CROWDS)
+    }
+
+    fn with(room: &Room) -> Outgoing {
+        Outgoing {
+            accounts: Shares::new(room.all, room.each_account),
+            addresses: Shares::new(room.all, room.each_address),
+            strangers: Shares::new(room.strangers, room.each_stranger),
+        }
+    }
+
+    /// `None` if there is no place for this account, if it has one, or for this address.
+    pub fn take(&self, account: Option<&str>, client: IpAddr, now: Instant, end: Instant) -> Option<Passing> {
+        let address = client.to_string();
+        let shares = match account {
+            Some(did) => vec![self.accounts.take(did, now, end)?, self.addresses.take(&address, now, end)?],
+            None => vec![self.strangers.take(&address, now, end)?],
+        };
+        Some(Passing { _shares: shares })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn address(number: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, number])
+    }
+
+    /// How many places each takes that takes all it can get, one after the other in turns.
+    fn grab(passages: &Outgoing, who: &[(Option<&str>, IpAddr)], now: Instant, end: Instant) -> (Vec<Passing>, Vec<usize>) {
+        let (mut all, mut counts) = (Vec::new(), vec![0; who.len()]);
+        loop {
+            let before = all.len();
+            for (at, (account, client)) in who.iter().enumerate() {
+                if let Some(place) = passages.take(*account, *client, now, end) {
+                    all.push(place);
+                    counts[at] += 1;
+                }
+            }
+            if all.len() == before {
+                return (all, counts);
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_takes_them_all() {
+        let (now, passages) = (Instant::now(), Outgoing::passages());
+        let Room { all: most, each_account, strangers: most_strangers, .. } = PASSAGES;
+        let end = now + Duration::from_secs(9);
+        let names: Vec<String> = (0..64).map(|number| format!("did:plc:{}", number)).collect();
+        // One account from everywhere, and one address with all accounts
+        let one: Vec<(Option<&str>, IpAddr)> = (0..64).map(|number| (Some("did:plc:x"), address(number))).collect();
+        let (first, counts) = grab(&passages, &one, now, end);
+        assert_eq!(counts.iter().sum::<usize>(), each_account);
+        drop(first);
+        let one: Vec<(Option<&str>, IpAddr)> = names.iter().map(|name| (Some(name.as_str()), address(1))).collect();
+        let (first, counts) = grab(&passages, &one, now, end);
+        // Fewer than 64, for an eighth of the 455 that are left then is 57.
+        assert_eq!(counts.iter().sum::<usize>(), 57);
+        assert!(passages.take(Some("did:plc:y"), address(1), now, end).is_none());
+        // Neither keeps out anybody else, and a refusal takes nothing.
+        let (second, counts) = grab(&passages, &[(Some("did:plc:0"), address(2))], now, end);
+        assert_eq!((second.len(), counts[0]), (each_account - 1, each_account - 1));
+        drop((first, second));
+
+        // 64 accounts from 64 addresses, each with all that it gets, leave some for whoever comes then.
+        let many: Vec<(Option<&str>, IpAddr)> =
+            names.iter().enumerate().map(|(at, name)| (Some(name.as_str()), address(at as u8))).collect();
+        let (all, counts) = grab(&passages, &many, now, end);
+        assert!(counts.iter().all(|count| (6..=8).contains(count)), "{:?}", counts);
+        assert!(all.len() < most - 32, "{}", all.len());
+        let next = passages.take(Some("did:plc:next"), address(100), now, end);
+        assert!(next.is_some());
+        // Strangers have their own.
+        let strangers: Vec<(Option<&str>, IpAddr)> = (0..200).map(|number| (None, address(number))).collect();
+        let (theirs, counts) = grab(&passages, &strangers, now, end);
+        assert!((100..=most_strangers).contains(&theirs.len()) && counts.iter().all(|count| *count <= 2), "{:?}", counts);
+        assert!(passages.take(Some("did:plc:last"), address(101), now, end).is_some());
+        drop((all, next, theirs));
+        for shares in [&passages.accounts, &passages.addresses, &passages.strangers] {
+            let taken = shares.taken.lock().unwrap();
+            assert!(taken.places.is_empty() && taken.holders.is_empty());
+        }
+    }
+
+    /// Somebody turns their account on and off from everywhere, and strangers have us ask servers of theirs. Neither keeps anybody else from a handle or a sign-up.
+    #[test]
+    fn whoever_asks_much_has_eight() {
+        let (now, questions) = (Instant::now(), Outgoing::questions());
+        let end = now + Duration::from_secs(9);
+        let storm: Vec<(Option<&str>, IpAddr)> = (0..200).map(|number| (Some("did:plc:x"), address(number))).collect();
+        let (first, counts) = grab(&questions, &storm, now, end);
+        assert_eq!((first.len(), counts.iter().max()), (8, Some(&1)));
+        let flood: Vec<(Option<&str>, IpAddr)> = (0..200).map(|number| (None, address(number))).collect();
+        let (second, _) = grab(&questions, &flood, now, end);
+        assert_eq!(second.len(), QUESTIONS.strangers);
+        for who in [Some("did:plc:y"), Some(OPERATOR)] {
+            // From an address that has some already, too
+            let (theirs, _) = grab(&questions, &[(who, address(1))], now, end);
+            assert_eq!(theirs.len(), 8);
+        }
+        assert!(questions.take(None, address(201), now, end).is_none());
+        drop(second);
+        // An address without a session has as many as before, whoever else asks.
+        assert_eq!(grab(&questions, &[(None, address(1))], now, end).1, [16]);
+        drop(first);
+        assert_eq!(grab(&questions, &storm[..1], now, end).1, [8]);
+    }
+
+    #[test]
+    fn a_place_ends_by_the_clock() {
+        let (now, passages) = (Instant::now(), Outgoing::passages());
+        let each_account = PASSAGES.each_account;
+        let at = |seconds: u64| now + Duration::from_secs(seconds);
+        let who = [(Some("did:plc:x"), address(1))];
+        let (first, _) = grab(&passages, &who, now, at(10));
+        assert_eq!(first.len(), each_account);
+        assert!(passages.take(who[0].0, who[0].1, at(9), at(19)).is_none());
+        let (second, _) = grab(&passages, &who, at(10), at(20));
+        assert_eq!(second.len(), each_account);
+        // The first have nothing left to give back.
+        drop(first);
+        assert!(passages.take(who[0].0, who[0].1, at(11), at(21)).is_none());
+        drop(second);
+        assert!(passages.take(who[0].0, who[0].1, at(12), at(22)).is_some());
+    }
+}

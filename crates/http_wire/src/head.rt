@@ -1,0 +1,794 @@
+//! A message's head: its first line, its fields, and what they say of the body that follows.
+//!
+//! A head is read whole or not at all, so nothing of a head is acted on before its last line is there. RFC 9112 lets a
+//! server accept a bare LF, a folded line or an empty line before the request. We don't: a proxy in front may read those
+//! otherwise.
+
+ghost { from std.List use map };
+
+use crate::chars::{blank_end, is_host, same_name, target_end, token_end, trimmed_end, value_end};
+use std::marker::Model;
+
+/// The bytes from `start` up to `end` of the slice that was parsed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    pub name: Span,
+    /// With no blanks around it.
+    pub value: Span,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Options,
+    Patch,
+    /// Any other. Names are told apart by case, as RFC 9110 says.
+    Other,
+}
+
+/// How long a message's body is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub enum Framing {
+    Empty,
+    Length(u64),
+    Chunked,
+    /// Up to the connection's end. Only a response has it.
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The first line isn't `METHOD TARGET HTTP/1.x`, or a response's `HTTP/1.x STATUS`.
+    Line,
+    Version,
+    /// A line that isn't `name: value` with its CRLF.
+    Field,
+    /// More bytes or more fields than allowed.
+    TooLarge,
+    /// No `Host` in HTTP/1.1, two, or one that isn't a host.
+    Host,
+    /// `Content-Length` twice, beside a `Transfer-Encoding`, or not a plain decimal number.
+    Length,
+    /// A `Transfer-Encoding` other than `chunked`.
+    Coding,
+    /// An `Expect` other than `100-continue`.
+    Expectation,
+}
+
+#[derive(Clone, Copy)]
+pub struct HeadLimits {
+    pub bytes: usize,
+    pub fields: usize,
+}
+
+#[derive(Drop)]
+pub struct RequestHead {
+    /// The head's bytes, up to and with its empty line. The body starts there.
+    pub size: usize,
+    pub method: Method,
+    pub name: Span,
+    pub target: Span,
+    /// The 0 or 1 of HTTP/1.0 or HTTP/1.1.
+    pub minor: u8,
+    pub fields: Vec<Field>,
+    pub framing: Framing,
+    /// Another request may follow on this connection.
+    pub keeps_alive: bool,
+    /// The client waits for a `100 Continue` before it sends the body.
+    pub waits: bool,
+    /// It has `Connection: upgrade` and `Upgrade: websocket`.
+    pub upgrades: bool,
+}
+
+#[derive(Drop)]
+pub enum RequestStart {
+    /// There is no refusing it yet, and no reading it.
+    More,
+    Refused(Refusal),
+    Whole(RequestHead),
+}
+
+#[derive(Drop)]
+pub struct ResponseHead {
+    pub size: usize,
+    pub status: u16,
+    pub minor: u8,
+    pub fields: Vec<Field>,
+    pub framing: Framing,
+    pub keeps_alive: bool,
+}
+
+#[derive(Drop)]
+pub enum ResponseStart {
+    More,
+    Refused(Refusal),
+    Whole(ResponseHead),
+}
+
+// ---- Lines
+
+/// One step through a head.
+#[derive(Clone, Copy)]
+enum Line {
+    More,
+    Refused(Refusal),
+    /// The empty line, and where it ends.
+    Last(usize),
+    /// A field, and where its line ends.
+    Field(Field, usize),
+}
+
+/// Whether CRLF stands at `at`. `None` if the slice ends too early to tell.
+#[total]
+fn has_crlf(bytes: &[u8], at: usize) -> Option<bool>
+    requires { at ≤ length bytes.now }
+    ensures yes { result ≡ Some true → at + 2 ≤ length bytes.now × (drop at bytes.now ≡ specs.crlf ++ drop (at + 2) bytes.now) }
+    ensures no {
+        result ≡ Some false
+        → at < length bytes.now × ((more rest : List ℕ) → ¬ (drop at bytes.now ++ more ≡ specs.crlf ++ rest))
+    }
+    ensures more { result ≡ None → (rest : List ℕ) → ¬ (drop at bytes.now ≡ specs.crlf ++ rest) }
+{
+    if at == bytes.len() {
+        return None;
+    }
+    if bytes[at] != b'\r' {
+        return Some(false);
+    }
+    if bytes.len() - at < 2 {
+        return None;
+    }
+    Some(bytes[at + 1] == b'\n')
+}
+
+#[total]
+fn read_line(bytes: &[u8], at: usize) -> Line
+    requires { at ≤ length bytes.now }
+    ensures field {
+        (field : types.head-Field) (end : ℕ)
+        → result ≡ types.head-Line.Field field end
+        → (it : specs.Field)
+            × specs.IsField it
+            × (drop at bytes.now ≡ specs.write_field it ++ drop end bytes.now)
+            × at < end
+            × end ≤ length bytes.now
+            × (specs.piece bytes.now field.name.start field.name.end ≡ it.name)
+            × (specs.piece bytes.now field.value.start field.value.end ≡ specs.trim it.text)
+            × field.name.start ≤ field.name.end
+            × field.name.end ≤ length bytes.now
+            × field.value.start ≤ field.value.end
+            × field.value.end ≤ length bytes.now
+    }
+    ensures last {
+        (end : ℕ)
+        → result ≡ types.head-Line.Last end
+        → (drop at bytes.now ≡ specs.crlf ++ drop end bytes.now) × at < end × end ≤ length bytes.now
+    }
+    ensures refused {
+        (why : types.head-Refusal)
+        → result ≡ types.head-Line.Refused why
+        → (more : List ℕ)
+        → specs.HasNoLine (drop at bytes.now ++ more)
+    }
+    ensures more { result ≡ types.head-Line.More → specs.HasNoLine (drop at bytes.now) }
+{
+    if at == bytes.len() {
+        return Line::More;
+    }
+    if bytes[at] == b'\r' {
+        return match has_crlf(bytes, at) {
+            None => Line::More,
+            Some(false) => Line::Refused(Refusal::Field),
+            Some(true) => Line::Last(at + 2),
+        };
+    }
+    let name_end = token_end(bytes, at);
+    if name_end == bytes.len() {
+        return Line::More;
+    }
+    // This refuses a space before the colon, and a line that starts with one.
+    if name_end == at || bytes[name_end] != b':' {
+        return Line::Refused(Refusal::Field);
+    }
+    let start = blank_end(bytes, name_end + 1);
+    let line_end = value_end(bytes, start);
+    match has_crlf(bytes, line_end) {
+        None => Line::More,
+        Some(false) => Line::Refused(Refusal::Field),
+        Some(true) => {
+            let end = trimmed_end(bytes, start, line_end);
+            let field = Field { name: Span { start: at, end: name_end }, value: Span { start, end } };
+            Line::Field(field, line_end + 2)
+        }
+    }
+}
+
+#[derive(Drop)]
+enum Fields {
+    More,
+    Refused(Refusal),
+    Whole(Vec<Field>, usize),
+}
+
+/// The lines from `from` up to and with the empty one.
+#[total]
+fn read_fields(bytes: &[u8], from: usize, most: usize) -> Fields
+    requires { from ≤ length bytes.now }
+    ensures whole {
+        (found : List types.head-Field) (end : ℕ)
+        → result ≡ types.head-Fields.Whole found end
+        → from < end
+            × end ≤ length bytes.now
+            × (them : List specs.Field)
+            × specs.AreFields them
+            × (drop from bytes.now ≡ specs.write_fields them ++ drop end bytes.now)
+            × specs.count them ≤ most
+            × specs.ArePlaces bytes.now (map {B = specs.Place} (λ field.
+                ((field.name.start, field.name.end), (field.value.start, field.value.end))) found) them
+    }
+    ensures refused {
+        (why : types.head-Refusal)
+        → result ≡ types.head-Fields.Refused why
+        → (more : List ℕ)
+        → specs.HasNoFields most (drop from bytes.now ++ more)
+    }
+    ensures more { result ≡ types.head-Fields.More → specs.HasNoFields most (drop from bytes.now) }
+{
+    let mut fields = Vec::new();
+    let mut at = from;
+    loop {
+        match read_line(bytes, at) {
+            Line::More => return Fields::More,
+            Line::Refused(refusal) => return Fields::Refused(refusal),
+            Line::Last(end) => return Fields::Whole(fields, end),
+            Line::Field(field, end) => {
+                if fields.len() >= most {
+                    return Fields::Refused(Refusal::TooLarge);
+                }
+                fields.push(field);
+                at = end;
+            }
+        }
+    }
+}
+
+/// `HTTP/1.0` or `HTTP/1.1` at `at`, which has eight bytes.
+#[total]
+fn read_version(bytes: &[u8], at: usize) -> Result<u8, Refusal>
+    requires { at + 8 ≤ length bytes.now }
+    ensures minor {
+        (minor : ℕ)
+        → result ≡ Ok minor
+        → minor ≤ 1 × (drop at bytes.now ≡ specs.ascii "HTTP/1." ++ (b'0' + minor) ∷ drop (at + 8) bytes.now)
+    }
+    ensures refused {
+        (why : types.head-Refusal) → result ≡ Err why → (more : List ℕ) → specs.HasNoVersion (drop at bytes.now ++ more)
+    }
+{
+    let is_http = bytes[at] == b'H'
+        && bytes[at + 1] == b'T'
+        && bytes[at + 2] == b'T'
+        && bytes[at + 3] == b'P'
+        && bytes[at + 4] == b'/'
+        && is_digit(bytes[at + 5])
+        && bytes[at + 6] == b'.'
+        && is_digit(bytes[at + 7]);
+    if !is_http {
+        return Err(Refusal::Line);
+    }
+    if bytes[at + 5] != b'1' {
+        return Err(Refusal::Version);
+    }
+    match bytes[at + 7] {
+        b'0' => Ok(0),
+        b'1' => Ok(1),
+        _ => Err(Refusal::Version),
+    }
+}
+
+#[total]
+fn is_digit(byte: u8) -> bool
+    ensures { result ≡ specs.is_digit byte }
+{
+    b'0' <= byte && byte <= b'9'
+}
+
+// ---- What the fields say
+
+/// A plain decimal number: digits alone, no zero in front, at most 15 of them.
+#[total]
+pub fn read_length(text: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.read_length text.now }
+    ensures small { (length : ℕ) → result ≡ Some length → length < 10 ^ 15 }
+{
+    if text.len() == 0 || text.len() > 15 {
+        return None;
+    }
+    if text[0] == b'0' && text.len() > 1 {
+        return None;
+    }
+    let mut number: u64 = 0;
+    let mut at = 0;
+    while at < text.len() {
+        if !is_digit(text[at]) {
+            return None;
+        }
+        number = number * 10 + (text[at] - b'0') as u64;
+        at += 1;
+    }
+    Some(number)
+}
+
+/// What the fields that say how to read a message come to.
+#[derive(Clone, Copy)]
+struct Facts {
+    hosts: u8,
+    host_is_bad: bool,
+    lengths: u8,
+    length: Option<u64>,
+    codings: u8,
+    is_chunked: bool,
+    expects: bool,
+    expects_else: bool,
+    closes: bool,
+    keeps: bool,
+    may_upgrade: bool,
+    to_websocket: bool,
+}
+
+impl Model for Facts {
+    ghost Value = { specs.Facts };
+    ghost Facts = {
+        λ hosts host_is_bad lengths length codings is_chunked expects expects_else closes keeps may_upgrade to_websocket. record {
+            hosts = hosts; host_is_bad = host_is_bad; lengths = lengths; length = length; codings = codings;
+            is_chunked = is_chunked; expects = expects; expects_else = expects_else; closes = closes; keeps = keeps;
+            may_upgrade = may_upgrade; to_websocket = to_websocket }
+    };
+}
+
+/// 0, 1 or 2 for "more than one".
+#[total]
+fn one_more(count: u8) -> u8
+    ensures { result ≡ specs.one_more count }
+{
+    if count == 0 { 1 } else { 2 }
+}
+
+#[total]
+fn is_valid_host(host: &[u8]) -> bool
+    ensures { result ≡ specs.all_are specs.is_host host.now }
+{
+    for &byte in host {
+        if !is_host(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads a `Connection`'s list into `facts`. A list may have empty items.
+#[total]
+fn read_connection(list: &[u8], facts: &mut Facts)
+    ensures { facts.new ≡ specs.after_options (specs.trims (specs.split b',' list.now)) facts.old }
+{
+    let mut at = 0;
+    while at < list.len() {
+        let mut end = at;
+        while end < list.len() && list[end] != b',' {
+            end += 1;
+        }
+        let start = blank_end(list, at);
+        if start < end {
+            let option = &list[start..trimmed_end(list, start, end)];
+            if same_name(option, b"close") {
+                facts.closes = true;
+            } else if same_name(option, b"keep-alive") {
+                facts.keeps = true;
+            } else if same_name(option, b"upgrade") {
+                facts.may_upgrade = true;
+            }
+        }
+        if end == list.len() {
+            return;
+        }
+        at = end + 1;
+    }
+}
+
+#[total]
+fn read_field(name: &[u8], value: &[u8], facts: &mut Facts)
+    ensures { facts.new ≡ specs.after_field name.now value.now facts.old }
+{
+    match name.len() {
+        4 => if same_name(name, b"host") {
+            facts.hosts = one_more(facts.hosts);
+            facts.host_is_bad = !is_valid_host(value);
+        },
+        6 => if same_name(name, b"expect") {
+            if same_name(value, b"100-continue") {
+                facts.expects = true;
+            } else {
+                facts.expects_else = true;
+            }
+        },
+        7 => if same_name(name, b"upgrade") && same_name(value, b"websocket") {
+            facts.to_websocket = true;
+        },
+        10 => if same_name(name, b"connection") {
+            read_connection(value, facts);
+        },
+        14 => if same_name(name, b"content-length") {
+            facts.lengths = one_more(facts.lengths);
+            facts.length = read_length(value);
+        },
+        17 => if same_name(name, b"transfer-encoding") {
+            facts.codings = one_more(facts.codings);
+            facts.is_chunked = same_name(value, b"chunked");
+        },
+        _ => {}
+    }
+}
+
+#[total]
+fn read_facts(bytes: &[u8], fields: &[Field]) -> Facts
+    requires {
+        specs.AreInside (length bytes.now) (map {B = specs.Place} (λ field.
+            ((field.name.start, field.name.end), (field.value.start, field.value.end))) fields.now)
+    }
+    ensures {
+        result ≡ specs.facts_of (map {B = List ℕ × List ℕ} (λ field.
+            (specs.piece bytes.now field.name.start field.name.end, specs.piece bytes.now field.value.start field.value.end)) fields.now)
+    }
+{
+    let mut facts = Facts {
+        hosts: 0,
+        host_is_bad: false,
+        lengths: 0,
+        length: None,
+        codings: 0,
+        is_chunked: false,
+        expects: false,
+        expects_else: false,
+        closes: false,
+        keeps: false,
+        may_upgrade: false,
+        to_websocket: false,
+    };
+    for field in fields {
+        let name = &bytes[field.name.start..field.name.end];
+        read_field(name, &bytes[field.value.start..field.value.end], &mut facts);
+    }
+    facts
+}
+
+/// The body's length from `Content-Length` and `Transfer-Encoding`. `None` if neither is there.
+#[total]
+fn read_framing(facts: &Facts, minor: u8) -> Result<Option<Framing>, Refusal>
+    ensures neither { result ≡ Ok None → specs.said minor facts.now ≡ specs.neither }
+    ensures said {
+        (framing : types.head-Framing)
+        → result ≡ Ok (Some framing)
+        → elim framing [
+            | types.head-Framing.Empty ↦ ⊥
+            | types.head-Framing.Length length ↦ specs.said minor facts.now ≡ specs.is_said (specs.sized length)
+            | types.head-Framing.Chunked ↦ specs.said minor facts.now ≡ specs.is_said specs.chunked
+            | types.head-Framing.Close ↦ ⊥
+          ]
+    }
+    ensures refused { (why : types.head-Refusal) → result ≡ Err why → specs.said minor facts.now ≡ specs.is_refused }
+{
+    if facts.codings > 0 {
+        // HTTP/1.0 has no codings, so a proxy may have passed this one on unread.
+        if facts.lengths > 0 || minor == 0 {
+            return Err(Refusal::Length);
+        }
+        if facts.codings > 1 || !facts.is_chunked {
+            return Err(Refusal::Coding);
+        }
+        return Ok(Some(Framing::Chunked));
+    }
+    if facts.lengths == 0 {
+        return Ok(None);
+    }
+    if facts.lengths > 1 {
+        return Err(Refusal::Length);
+    }
+    match facts.length {
+        Some(length) => Ok(Some(Framing::Length(length))),
+        None => Err(Refusal::Length),
+    }
+}
+
+#[total]
+fn read_method(name: &[u8]) -> Method
+    ensures {
+        elim result [
+            | types.head-Method.Get ↦ name.now ≡ specs.ascii "GET"
+            | types.head-Method.Head ↦ name.now ≡ specs.ascii "HEAD"
+            | types.head-Method.Post ↦ name.now ≡ specs.ascii "POST"
+            | types.head-Method.Put ↦ name.now ≡ specs.ascii "PUT"
+            | types.head-Method.Delete ↦ name.now ≡ specs.ascii "DELETE"
+            | types.head-Method.Options ↦ name.now ≡ specs.ascii "OPTIONS"
+            | types.head-Method.Patch ↦ name.now ≡ specs.ascii "PATCH"
+            | types.head-Method.Other ↦ specs.is_known name.now ≡ false
+        ]
+    }
+{
+    if name == b"GET" {
+        Method::Get
+    } else if name == b"POST" {
+        Method::Post
+    } else if name == b"HEAD" {
+        Method::Head
+    } else if name == b"OPTIONS" {
+        Method::Options
+    } else if name == b"PUT" {
+        Method::Put
+    } else if name == b"DELETE" {
+        Method::Delete
+    } else if name == b"PATCH" {
+        Method::Patch
+    } else {
+        Method::Other
+    }
+}
+
+// ---- Whole heads
+
+/// Whether `bytes` may hold a whole head, when no head ended before `from`. A head that comes in many small pieces is
+/// parsed again only if this says so, since that would otherwise take a time quadratic in its length.
+#[total]
+pub fn may_end(bytes: &[u8], from: usize) -> bool
+    ensures request {
+        result ≡ false
+        → (most_bytes most_fields : ℕ)
+        → specs.HasNone most_bytes most_fields (take from bytes.now)
+        → specs.HasNone most_bytes most_fields bytes.now
+    }
+    ensures response {
+        result ≡ false
+        → (most_bytes most_fields : ℕ)
+        → specs.HasNoAnswer most_bytes most_fields (take from bytes.now)
+        → specs.HasNoAnswer most_bytes most_fields bytes.now
+    }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        if bytes[at] == b'\n' && (at < 2 || bytes[at - 1] != b'\r' || bytes[at - 2] == b'\n') {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// What to say of a slice that ends before the head does.
+#[total]
+fn too_short(size: usize, limits: &HeadLimits) -> RequestStart
+    ensures {
+        elim result [
+            | types.head-RequestStart.More ↦ size < limits.now.bytes
+            | types.head-RequestStart.Refused _ ↦ limits.now.bytes ≤ size
+            | types.head-RequestStart.Whole _ ↦ ⊥
+        ]
+    }
+{
+    if size >= limits.bytes { RequestStart::Refused(Refusal::TooLarge) } else { RequestStart::More }
+}
+
+/// Bytes beyond the limit aren't looked at, so that the answer doesn't depend on how many came at once.
+#[total]
+fn within<'a>(bytes: &'a [u8], limits: &HeadLimits) -> &'a [u8]
+    ensures { result.now ≡ take limits.now.bytes bytes.now }
+{
+    if bytes.len() > limits.bytes { &bytes[..limits.bytes] } else { bytes }
+}
+
+/// Reads the request that starts `bytes`, as far as it is there.
+///
+/// The contract leaves open why a head is refused, and whether one that can't become a request any more is refused at once or only at the limit. `More` comes only below
+/// `limits.bytes`, so whoever sends such a head can make a reader keep that much for a connection and no more.
+#[total]
+pub fn parse_request(bytes: &[u8], limits: &HeadLimits) -> RequestStart
+    ensures found {
+        (it : types.head-RequestHead)
+        → result ≡ types.Whole it
+        → (head : specs.Head)
+            × specs.StartsWith limits.now.bytes limits.now.fields bytes.now head
+            × (it.size ≡ length (specs.write_head head))
+            × (specs.piece bytes.now it.name.start it.name.end ≡ head.method)
+            × (elim it.method [
+                | types.head-Method.Get ↦ specs.ascii "GET"
+                | types.head-Method.Head ↦ specs.ascii "HEAD"
+                | types.head-Method.Post ↦ specs.ascii "POST"
+                | types.head-Method.Put ↦ specs.ascii "PUT"
+                | types.head-Method.Delete ↦ specs.ascii "DELETE"
+                | types.head-Method.Options ↦ specs.ascii "OPTIONS"
+                | types.head-Method.Patch ↦ specs.ascii "PATCH"
+                | types.head-Method.Other ↦ head.method
+              ] ≡ head.method)
+            × (it.method ≡ types.head-Method.Other → specs.is_known head.method ≡ false)
+            × (specs.piece bytes.now it.target.start it.target.end ≡ head.target)
+            × (it.minor ≡ head.minor)
+            × (map {B = List ℕ × List ℕ} (λ field.
+                (specs.piece bytes.now field.name.start field.name.end, specs.piece bytes.now field.value.start field.value.end)) it.fields
+              ≡ specs.read_fields head.fields)
+            × (elim it.framing [
+                | types.head-Framing.Empty ↦ Some specs.empty
+                | types.head-Framing.Length length ↦ Some (specs.sized length)
+                | types.head-Framing.Chunked ↦ Some specs.chunked
+                | types.head-Framing.Close ↦ None
+              ] ≡ specs.framing head.minor head.fields)
+            × (it.waits ≡ specs.waits head.minor head.fields)
+            × (it.keeps_alive ≡ specs.keeps_alive head.minor head.fields)
+            × (it.upgrades ≡ specs.upgrades head)
+    }
+    ensures refused {
+        (why : types.head-Refusal) → result ≡ types.Refused why → specs.IsHopeless limits.now.bytes limits.now.fields bytes.now
+    }
+    ensures more {
+        result ≡ types.More → length bytes.now < limits.now.bytes × specs.HasNone limits.now.bytes limits.now.fields bytes.now
+    }
+{
+    let bytes = within(bytes, limits);
+
+    let name_end = token_end(bytes, 0);
+    if name_end == bytes.len() {
+        return too_short(bytes.len(), limits);
+    }
+    if name_end == 0 || bytes[name_end] != b' ' {
+        return RequestStart::Refused(Refusal::Line);
+    }
+    let target = Span { start: name_end + 1, end: target_end(bytes, name_end + 1) };
+    if target.end == bytes.len() {
+        return too_short(bytes.len(), limits);
+    }
+    // Only a path, or the `*` of OPTIONS. An absolute target would name a second host.
+    let is_path = target.start < target.end && (bytes[target.start] == b'/' || bytes[target.start] == b'*');
+    if !is_path || bytes[target.end] != b' ' {
+        return RequestStart::Refused(Refusal::Line);
+    }
+    if bytes.len() - target.end < 11 {
+        return too_short(bytes.len(), limits);
+    }
+    let minor = match read_version(bytes, target.end + 1) {
+        Ok(minor) => minor,
+        Err(refusal) => return RequestStart::Refused(refusal),
+    };
+    if bytes[target.end + 9] != b'\r' || bytes[target.end + 10] != b'\n' {
+        return RequestStart::Refused(Refusal::Line);
+    }
+
+    let (fields, size) = match read_fields(bytes, target.end + 11, limits.fields) {
+        Fields::More => return too_short(bytes.len(), limits),
+        Fields::Refused(refusal) => return RequestStart::Refused(refusal),
+        Fields::Whole(fields, size) => (fields, size),
+    };
+    let facts = read_facts(bytes, &fields);
+    let framing = match read_framing(&facts, minor) {
+        Ok(Some(framing)) => framing,
+        Ok(None) => Framing::Empty,
+        Err(refusal) => return RequestStart::Refused(refusal),
+    };
+    if facts.hosts > 1 || facts.host_is_bad || (facts.hosts == 0 && minor == 1) {
+        return RequestStart::Refused(Refusal::Host);
+    }
+    if facts.expects_else {
+        return RequestStart::Refused(Refusal::Expectation);
+    }
+    let method = read_method(&bytes[..name_end]);
+    if bytes[target.start] == b'*' && (method != Method::Options || target.end - target.start != 1) {
+        return RequestStart::Refused(Refusal::Line);
+    }
+    RequestStart::Whole(RequestHead {
+        size,
+        method,
+        name: Span { start: 0, end: name_end },
+        target,
+        minor,
+        fields,
+        framing,
+        keeps_alive: !facts.closes && (minor == 1 || facts.keeps),
+        waits: facts.expects && minor == 1 && framing != Framing::Empty && framing != Framing::Length(0),
+        upgrades: facts.may_upgrade && facts.to_websocket && minor == 1 && method == Method::Get,
+    })
+}
+
+/// Whether a response with this status never has a body.
+#[total]
+pub fn is_bodiless(status: u16) -> bool
+    ensures { result ≡ specs.is_bodiless status }
+{
+    status < 200 || status == 204 || status == 304
+}
+
+/// Reads the response that starts `bytes`. `to_head` says that it answers a HEAD, and so has no body.
+///
+/// The contract leaves the same open as `parse_request`'s, with the same bound.
+#[total]
+pub fn parse_response(bytes: &[u8], limits: &HeadLimits, to_head: bool) -> ResponseStart
+    ensures found {
+        (it : types.head-ResponseHead)
+        → result ≡ types.head-ResponseStart.Whole it
+        → (head : specs.Answer)
+            × specs.AnswersWith limits.now.bytes limits.now.fields bytes.now head
+            × (it.size ≡ length (specs.write_answer head))
+            × (it.status ≡ specs.status_of head)
+            × (it.minor ≡ head.minor)
+            × (map {B = List ℕ × List ℕ} (λ field.
+                (specs.piece bytes.now field.name.start field.name.end, specs.piece bytes.now field.value.start field.value.end)) it.fields
+              ≡ specs.read_fields head.fields)
+            × (Some (elim it.framing [
+                | types.head-Framing.Empty ↦ specs.at_once
+                | types.head-Framing.Length length ↦ specs.after length
+                | types.head-Framing.Chunked ↦ specs.after_chunks
+                | types.head-Framing.Close ↦ specs.at_close
+              ]) ≡ specs.ends to_head head)
+            × (it.keeps_alive ≡ specs.stays to_head head)
+    }
+    ensures refused {
+        (why : types.head-Refusal)
+        → result ≡ types.head-ResponseStart.Refused why
+        → specs.HasNoAnswerEver limits.now.bytes limits.now.fields bytes.now
+    }
+    ensures more {
+        result ≡ types.head-ResponseStart.More
+        → length bytes.now < limits.now.bytes × specs.HasNoAnswer limits.now.bytes limits.now.fields bytes.now
+    }
+{
+    let bytes = within(bytes, limits);
+    let short = if bytes.len() >= limits.bytes {
+        ResponseStart::Refused(Refusal::TooLarge)
+    } else {
+        ResponseStart::More
+    };
+
+    // "HTTP/1.1 200" and one byte more
+    if bytes.len() < 13 {
+        return short;
+    }
+    let minor = match read_version(bytes, 0) {
+        Ok(minor) => minor,
+        Err(refusal) => return ResponseStart::Refused(refusal),
+    };
+    let has_status = bytes[8] == b' ' && is_digit(bytes[9]) && is_digit(bytes[10]) && is_digit(bytes[11]);
+    if !has_status || bytes[9] == b'0' {
+        return ResponseStart::Refused(Refusal::Line);
+    }
+    let status = (bytes[9] - b'0') as u16 * 100 + (bytes[10] - b'0') as u16 * 10 + (bytes[11] - b'0') as u16;
+    if bytes[12] != b' ' && bytes[12] != b'\r' {
+        return ResponseStart::Refused(Refusal::Line);
+    }
+    let line_end = value_end(bytes, 12);
+    match has_crlf(bytes, line_end) {
+        None => return short,
+        Some(false) => return ResponseStart::Refused(Refusal::Line),
+        Some(true) => {}
+    }
+    let (fields, size) = match read_fields(bytes, line_end + 2, limits.fields) {
+        Fields::More => return short,
+        Fields::Refused(refusal) => return ResponseStart::Refused(refusal),
+        Fields::Whole(fields, size) => (fields, size),
+    };
+    let facts = read_facts(bytes, &fields);
+    let framing = match read_framing(&facts, minor) {
+        Ok(Some(framing)) => framing,
+        Ok(None) => Framing::Close,
+        Err(refusal) => return ResponseStart::Refused(refusal),
+    };
+    let framing = if to_head || is_bodiless(status) { Framing::Empty } else { framing };
+    let keeps_alive = !facts.closes && (minor == 1 || facts.keeps) && framing != Framing::Close;
+    ResponseStart::Whole(ResponseHead { size, status, minor, fields, framing, keeps_alive })
+}

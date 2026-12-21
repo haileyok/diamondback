@@ -1,0 +1,852 @@
+//! A request from its arrival to its answer, whoever runs it.
+//!
+//! `Job::run` goes as far as it can and says what has to happen next. It never waits, never starts a thread and never opens a
+//! connection, so a test can drive one by hand.
+
+use crate::after::Theirs;
+use crate::answer;
+use crate::arrival::{Arrived, Arriving, LOOK, Unarrived};
+use crate::auth;
+use crate::clock::{self, MINUTE};
+use crate::did;
+use crate::fault::Fault;
+use crate::files::Pin;
+use crate::holds::Hold;
+use crate::import;
+use crate::input::{self, Input};
+use crate::limits::{self, Counted};
+use crate::oauth;
+use crate::orphans::{self, Note};
+use crate::pay::{self, Payer, Unwritten};
+use crate::plc::{Genesis, Publication, Writer};
+use crate::proxy::Passage;
+use crate::refusals::Why;
+use crate::route::{Body as Takes, Kind, Route};
+use crate::rows::{self, Account};
+use crate::shares::OPERATOR;
+use crate::staged;
+use crate::turn::{Done, Facts, Failure, Fetched, Hashed, Hashing, Need, Question, Server, Stop, Turn};
+use crate::weight::Weight;
+use cbor::Cid;
+use encoding::base32_encode;
+use http::{Body, Head, Incoming, Response};
+use json::Json;
+use say::say;
+use std::io::ErrorKind;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use store::{Batch, Reads, SubmitError, Ticket, Version};
+
+/// More needs than any method has. The most is createAccount's five.
+const MOST_NEEDS: u32 = 8;
+/// An app may name ten permission sets, and each is up to four questions (oauth/sets.rt).
+const MOST_NEEDS_OAUTH: u32 = 48;
+/// How often others may come first before we give up, on an event loop or for an import.
+const MOST_CONFLICTS: u32 = 8;
+/// The same on a lane's thread. Several of those work for one account, with its long records or its uploads, and of each round one wins. With 8, one in 20 of an account's records of
+/// 20 KB was a 503 if it sent 30 at once, and 18 of 22,500 uploads by 16 at once. A run is far cheaper than all that the client would have to send again.
+const MOST_ON_A_THREAD: u32 = 40;
+/// After so many a job without a session gets the right of way at the account that it is about.
+const PATIENT: u32 = 4;
+/// How long a job waits for the store's next file, which is usually there within a fraction of a second.
+const MOST_WAIT: Duration = Duration::from_secs(5);
+/// How long one waits that has written a part, and for whatever the store has no room.
+const MOST_HALFWAY: Duration = Duration::from_secs(30);
+/// The shortest and the longest pause between two of its tries.
+const SOON: Duration = Duration::from_millis(25);
+const A_MOMENT: Duration = Duration::from_millis(500);
+/// How long an import may wait for others between two of its parts, or before the first.
+const MOST_BEHIND: u64 = 10 * MINUTE;
+
+/// Whether the account still has the password that it had when its body began to come, and the app that sends it still has access (`Turn::grant`). If that can't be read now, somebody
+/// finds out later.
+fn is_current(server: &Server, place: &Arriving, grant: Option<&[u8]>) -> bool {
+    let Some(view) = server.store.view(place.account, Reads::Wait) else { return false };
+    if grant.is_some_and(|key: &[u8]| matches!(view.meta(key), Ok(None))) {
+        return false;
+    }
+    match view.meta(rows::ACCOUNT) {
+        Ok(row) => row.and_then(|row| Account::read(&row)).is_some_and(|account: Account| account.epoch == place.epoch),
+        Err(_) => true,
+    }
+}
+
+/// A request for an XRPC method, or for one of OAuth's endpoints.
+pub struct Asked {
+    pub route: &'static Route,
+    pub head: Head,
+    pub body: Sent,
+    /// Whose limits it counts against: `Head::client`.
+    pub client: IpAddr,
+}
+
+/// The body that came.
+pub enum Sent {
+    Whole(Vec<u8>),
+    /// It was over the method's limit, so nobody read it.
+    TooLong,
+    /// Nobody has read it yet. It is for another server (`Body::Unread`), or it goes into a file (`Body::Car`).
+    Coming(Incoming),
+    /// It is in a file.
+    Kept(Arrived),
+}
+
+pub enum Step {
+    Answer(Response),
+    /// The answer goes out once this is on disk.
+    Commit(Ticket, Response),
+    /// Run it again with `Reads::Wait`, on a thread that may.
+    Cold,
+    /// Then `hashed`, and run it again.
+    Hash(Hashing),
+    /// Then `fetched`, and run it again.
+    Fetch(Question),
+    /// Run it again when somebody else has found out what has this name.
+    Join(String),
+    /// The same as `Fetch`, once this is on disk and not before.
+    Publish(Ticket, Question),
+    /// Another server has the answer. Its request gets `take_body`, and its answer goes through `passed`, or to `heard`, and the job runs
+    /// again.
+    Pass(Box<Passage>),
+    /// Then `keep`, on a thread that may wait for the disk, and run it again.
+    Keep,
+    /// Then `receive`, on a thread that may wait for the client, and run it again.
+    Receive,
+    /// It has written a part of what it does. Run it again with `Reads::Wait`, after others that wait for the same thread.
+    Again,
+    /// The store has no room for it yet. Run it again with `Reads::Wait` after this pause, in which it takes nobody's thread.
+    Later(Duration),
+    /// The store is closed, so memory may be ahead of the disk: end the process, and answer nobody.
+    Exit,
+}
+
+pub struct Job {
+    asked: Asked,
+    params: Option<Vec<(String, Json)>>,
+    /// While it runs. Bytes until its end.
+    input: Option<Input>,
+    facts: Facts,
+    holds: Vec<Hold>,
+    needs: u32,
+    conflicts: u32,
+    /// Whether it has written a part. Then it is on a lane's thread.
+    has_part: bool,
+    /// Since when it waits for others (`Stop::Behind`).
+    behind: Option<u64>,
+    /// Since when it waits for room in the store and for nothing else.
+    unwritten: Option<Instant>,
+    is_begun: bool,
+    /// When it first ran.
+    begun: Option<u64>,
+    is_private: bool,
+    /// The account that it is about, as far as that is known.
+    about: String,
+    /// `Turn::session` and `Turn::grant` of the last run
+    session: Option<(u32, Version)>,
+    grant: Option<Vec<u8>>,
+    /// The last run took a token of an account that wasn't here.
+    is_of_nobody: bool,
+    /// Whose places it takes among the requests to other servers. `None`: a stranger's.
+    holder: Option<String>,
+    payer: Option<Payer>,
+    trusted: Option<String>,
+    counted: Option<Counted>,
+    /// The genesis operation that is on its way to the PLC directory.
+    sending: Option<Box<Genesis>>,
+    /// The row that remembers its DID, until an account has it or nobody does.
+    note: Option<Note>,
+    /// The answer that waits for a DID to be tombstoned.
+    ending: Option<Response>,
+    /// The directory took the tombstone.
+    has_ended: bool,
+    /// The blob whose file is to be written.
+    keeping: Option<(u32, Cid, Pin)>,
+    /// Its place among the bodies that are in files, from the first byte to its end.
+    arriving: Option<Arriving>,
+    unneeded: Vec<(u32, Cid)>,
+    gone: Option<u32>,
+    ended: Option<u32>,
+}
+
+impl Job {
+    pub fn new(asked: Asked) -> Job {
+        let mut facts = Facts::new();
+        (facts.proof, facts.was_newest) = oauth::seen(&asked.head);
+        Job {
+            asked,
+            params: None,
+            input: None,
+            facts,
+            holds: Vec::new(),
+            needs: 0,
+            conflicts: 0,
+            has_part: false,
+            behind: None,
+            unwritten: None,
+            is_begun: false,
+            begun: None,
+            is_private: false,
+            about: String::new(),
+            session: None,
+            grant: None,
+            is_of_nobody: false,
+            holder: None,
+            payer: None,
+            trusted: None,
+            counted: None,
+            sending: None,
+            note: None,
+            ending: None,
+            has_ended: false,
+            keeping: None,
+            arriving: None,
+            unneeded: Vec::new(),
+            gone: None,
+            ended: None,
+        }
+    }
+
+    pub fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
+    pub fn hashed(&mut self, question: Hashing, answer: Hashed) {
+        self.facts.hashes.push((question, answer));
+    }
+
+    pub fn fetched(&mut self, question: Question, answer: Result<Fetched, Failure>) {
+        if self.ending.is_some() {
+            // It was the tombstone.
+            match &answer {
+                Ok(fetched) if fetched.status >= 200 && fetched.status < 300 => self.has_ended = true,
+                Ok(fetched) => say!("the PLC directory answered {} to the end of a DID: {}", fetched.status, question.url),
+                Err(_) => say!("the PLC directory didn't hear of the end of a DID, or didn't answer: {}", question.url),
+            }
+            return;
+        }
+        match self.sending.take() {
+            Some(genesis) => self.facts.publication = genesis.sent(&answer),
+            None => self.facts.fetches.push((question, answer)),
+        }
+    }
+
+    /// Writes the body into the blob's file. `false`: it can't be written, and `refuse` has the answer. If the account was deleted meanwhile its folder goes too, and the next run says so.
+    pub fn keep(&mut self, server: &Server) -> bool {
+        let (Some((account, cid, pin)), Sent::Whole(bytes)) = (self.keeping.take(), &self.asked.body) else { return false };
+        match server.files.keep(account, &cid, &base32_encode(&clock::random(10)), bytes) {
+            Ok(()) => {
+                self.facts.file = Some((account, cid, pin));
+                true
+            }
+            Err(_) if server.store.view(account, Reads::Wait).is_none() => true,
+            Err(error) if error.kind() == ErrorKind::StorageFull => {
+                server.refusals.add(Why::Room);
+                false
+            }
+            Err(error) => {
+                say!("can't write a blob's file: {}", error);
+                false
+            }
+        }
+    }
+
+    /// Puts the body into a file while it comes in, or into memory if it is no longer than one that comes at once. `Err`: `give_up` has the answer.
+    pub fn receive(&mut self, server: &Server) -> Result<(), Fault> {
+        let Sent::Coming(body) = std::mem::replace(&mut self.asked.body, Sent::TooLong) else { return Err(import::too_long()) };
+        let length = self.asked.head.content_length();
+        if let Some(length) = length {
+            self.pay_for(server, length)?;
+        }
+        let Some(place) = &self.arriving else { return Err(Fault::internal("a body without a place")) };
+        let (holds, grant, mut looked, mut came) = (&self.holds, self.grant.as_deref(), clock::now_ms(), 0);
+        let each = |length: u64| {
+            came = length;
+            let now = clock::now_ms();
+            let has_place = place.goes_on(length, now);
+            if now >= looked + LOOK || !has_place {
+                looked = now;
+                // It may take longer than a hold lasts.
+                holds.iter().for_each(|hold: &Hold| { hold.renew(now); });
+                if !is_current(server, place, grant) {
+                    return Err(Unarrived::Revoked);
+                }
+            }
+            if has_place { Ok(()) } else { Err(Unarrived::Slow) }
+        };
+        let arrived = Arrived::receive(&server.files, body, length, import::MOST_FILE, each);
+        let place = self.arriving.as_ref();
+        if arrived.is_ok() {
+            place.iter().for_each(|place: &&Arriving| { place.has_come(); });
+        }
+        if length.is_none() {
+            // Also for a part of it, or nobody would pay for a place that is held by one that never ends.
+            let paid = self.pay_for(server, came);
+            if arrived.is_ok() {
+                paid?;
+            }
+        }
+        let arrived = match arrived {
+            Ok(arrived) => arrived,
+            Err(Unarrived::Cut) => return Err(Fault::invalid("the body ended too early, or came too slowly")),
+            Err(Unarrived::TooLong) => return Err(import::too_long()),
+            Err(Unarrived::Full) => {
+                server.refusals.add(Why::Room);
+                return Err(Fault::busy());
+            }
+            // As for whoever begins with such a token
+            Err(Unarrived::Revoked) => return Err(auth::over(self.grant.as_deref())),
+            Err(Unarrived::Slow) => {
+                server.refusals.add(Why::Arrivals);
+                // It has kept others waiting, so it isn't free to try again.
+                if let Some(counted) = &mut self.counted {
+                    counted.keep();
+                }
+                return Err(import::too_slow());
+            }
+            Err(Unarrived::Failed(error)) => return Err(Fault::internal(&format!("a body can't be written: {}", error))),
+        };
+        if arrived.len() > import::MOST as u64 {
+            self.asked.body = Sent::Kept(arrived);
+            return Ok(());
+        }
+        let mut bytes = vec![0; arrived.len() as usize];
+        match arrived.read(0, &mut bytes) {
+            Ok(()) => self.asked.body = Sent::Whole(bytes),
+            Err(error) => return Err(Fault::internal(&format!("a body can't be read again: {}", error))),
+        }
+        Ok(())
+    }
+
+    /// What goes through a file costs points by its length, also if nothing comes of it, but a tenth of what the same bytes cost in the store. That is for the
+    /// disk's work and not for its room: the file is gone at the end of the request, whatever comes of it, and `Arrivals` says how many there are at once.
+    fn pay_for(&mut self, server: &Server, length: u64) -> Result<(), Fault> {
+        let weight = Weight { records: 0, rest: usize::try_from(length / 10).unwrap_or(usize::MAX) };
+        let counted = self.counted.get_or_insert_with(Counted::new);
+        let paid = pay::charge(server, self.asked.route, counted, &[], &weight);
+        counted.has_come();
+        paid
+    }
+
+    /// Whether it has a place for its body, of which there are few. Then it isn't refused another one.
+    pub fn has_place(&self) -> bool {
+        self.arriving.is_some()
+    }
+
+    /// The end of a job that can't go on for this reason.
+    pub fn give_up(&mut self, server: &Server, fault: Fault) -> Step {
+        self.fail(server, fault)
+    }
+
+    /// The body, for another server.
+    pub fn take_body(&mut self) -> Body {
+        match std::mem::replace(&mut self.asked.body, Sent::TooLong) {
+            Sent::Whole(bytes) if !bytes.is_empty() => Body::Bytes(bytes),
+            Sent::Coming(incoming) => Body::Stream(Box::new(incoming)),
+            Sent::Whole(_) | Sent::TooLong | Sent::Kept(_) => Body::Empty,
+        }
+    }
+
+    /// Another server's answer, with what every answer of this request has.
+    pub fn passed(&self, mut response: Response) -> Response {
+        self.add_headers(&mut response);
+        response
+    }
+
+    /// Another server's answer, to which something may have to be added.
+    pub fn heard(&mut self, theirs: Theirs) {
+        self.facts.theirs = Some(Arc::new(theirs));
+    }
+
+    /// Once the commit is durable: removes the files of blobs that it left without a use, those of the account that it
+    /// deleted, or what a password that it ended has put up. An upload that failed removes its own. May wait for the disk.
+    pub fn clean(&mut self, server: &Server) {
+        if let Some(account) = self.gone.take() {
+            server.files.forget(account);
+        }
+        for (account, cid) in std::mem::take(&mut self.unneeded) {
+            server.files.remove(server, account, &cid);
+        }
+        if let Some(account) = self.ended.take() {
+            staged::clear(server, account, &|ticket: Ticket| server.wait_for_disk(ticket));
+        }
+    }
+
+    pub fn needs_cleaning(&self) -> bool {
+        !self.unneeded.is_empty() || self.gone.is_some() || self.ended.is_some()
+    }
+
+    pub fn run(&mut self, server: &Server, reads: Reads) -> Step {
+        let step = self.go(server, reads);
+        // Something was written, or it waits for something else now. That time isn't the store's, and the next wait has all of its own.
+        if !matches!(step, Step::Later(_)) {
+            self.unwritten = None;
+        }
+        // Whatever comes next may take long, and a parsed body can take a hundred times as much memory as its text. http has counted the text, so that is all that
+        // waits, and another run parses it again. Bytes stay, as they are unpacked by now.
+        if let Some(Input::Json(_)) = self.input {
+            self.input = None;
+        }
+        step
+    }
+
+    fn go(&mut self, server: &Server, reads: Reads) -> Step {
+        if let Some(response) = self.ending.take() {
+            if self.has_ended {
+                say!("that DID has ended in the PLC directory");
+                self.forget(server);
+            }
+            return Step::Answer(response);
+        }
+        loop {
+            match self.once(server, reads) {
+                Ok(Done { response, batch: None, .. }) => return self.end_unwritten(server, response),
+                Ok(Done { mut response, batch: Some(batch), unneeded, gone, ended }) => match self.submit(server, batch, None) {
+                    Ok(ticket) => {
+                        // From here on the rows say what is taken, and a use of a code that is spent doesn't count twice.
+                        self.holds.clear();
+                        self.facts.large = None;
+                        self.unneeded.extend(unneeded);
+                        (self.gone, self.ended) = (gone, ended);
+                        self.add_headers(&mut response);
+                        return Step::Commit(ticket, response);
+                    }
+                    Err(Unwritten::Unpaid(fault)) => return self.fail(server, fault),
+                    Err(Unwritten::Store(error)) => {
+                        if let Some(step) = self.not_written(server, error, reads) {
+                            return step;
+                        }
+                    }
+                },
+                Err(Stop::Fault(fault)) => return self.fail(server, fault),
+                Err(Stop::Late(fault, weight)) => {
+                    let paid = pay::charge(server, self.asked.route, self.counted.get_or_insert_with(Counted::new), &[], &weight);
+                    return self.fail(server, paid.err().unwrap_or(fault));
+                }
+                Err(Stop::Pass(passage)) => return Step::Pass(passage),
+                Err(Stop::Part(part)) => match self.submit(server, part.batch, Some(part.whole)) {
+                    Ok(_) => {
+                        self.behind = None;
+                        // The answer waits for this one too, as it comes after it.
+                        self.unneeded.extend(part.unneeded);
+                        self.conflicts = 0;
+                        self.has_part = true;
+                        return Step::Again;
+                    }
+                    Err(Unwritten::Unpaid(fault)) => return self.fail(server, fault),
+                    Err(Unwritten::Store(error)) => {
+                        if let Some(step) = self.not_written(server, error, reads) {
+                            return step;
+                        }
+                    }
+                },
+                Err(Stop::Looked(whole)) => {
+                    self.behind = None;
+                    // Once a part is written all of it is paid for, and nothing stops it any more for want of points.
+                    if !self.has_part && let Err(fault) = pay::look(server, self.asked.route, self.counted.get_or_insert_with(Counted::new), whole) {
+                        return self.fail(server, fault);
+                    }
+                    return Step::Again;
+                }
+                Err(Stop::Behind(time)) => {
+                    let now = clock::now_ms();
+                    if now > *self.behind.get_or_insert(now) + MOST_BEHIND {
+                        server.refusals.add(Why::Arrivals);
+                        return self.fail(server, Fault::busy());
+                    }
+                    thread::sleep(time);
+                    return Step::Again;
+                }
+                Err(Stop::Cold) => {
+                    return match reads {
+                        Reads::Cached => Step::Cold,
+                        Reads::Wait => self.fail(server, Fault::internal("a read that may wait was cold")),
+                    };
+                }
+                Err(Stop::Need(need)) => {
+                    self.needs += 1;
+                    let most = if self.asked.route.kind == Kind::Method { MOST_NEEDS } else { MOST_NEEDS_OAUTH };
+                    if self.needs > most {
+                        self.gave_up(server, most);
+                        return self.fail(server, Fault::busy());
+                    }
+                    if need.is_lasting() && !pay::charge_ahead(server, self.asked.route, self.counted.get_or_insert_with(Counted::new)) {
+                        return self.fail(server, limits::exceeded());
+                    }
+                    let step = match need {
+                        Need::Hash(hashing) => Step::Hash(hashing),
+                        Need::Fetch(question) => Step::Fetch(question),
+                        Need::Join(name) => Step::Join(name),
+                        Need::Keep(account, cid) => {
+                            self.keeping = Some((account, cid, server.files.pin(account, &cid)));
+                            Step::Keep
+                        }
+                        Need::Receive(account, epoch) => match server.arrivals.take(self.asked.client, account, epoch, clock::now_ms()) {
+                            Some(place) => {
+                                self.arriving = Some(place);
+                                Step::Receive
+                            }
+                            None => {
+                                server.refusals.add(Why::Arrivals);
+                                return self.fail(server, Fault::busy());
+                            }
+                        },
+                        Need::Publish(genesis, question) => match orphans::note(server, &genesis) {
+                            Ok((ticket, note)) => {
+                                self.note = Some(note);
+                                self.sending = Some(genesis);
+                                Step::Publish(ticket, question)
+                            }
+                            Err(error) => match self.not_written(server, error, reads) {
+                                // Then it asks for the same again, and that is no other need.
+                                Some(Step::Later(pause)) => {
+                                    self.needs -= 1;
+                                    Step::Later(pause)
+                                }
+                                Some(step) => step,
+                                // Not as things are: that batch expects nothing, so nothing can come before it.
+                                None => continue,
+                            },
+                        },
+                    };
+                    return step;
+                }
+            }
+        }
+    }
+
+    /// `whole`: more comes after it, and what all of it weighs.
+    fn submit(&mut self, server: &Server, mut batch: Batch, whole: Option<usize>) -> Result<Ticket, Unwritten> {
+        if let Some(note) = &self.note {
+            note.keep(&mut batch);
+        }
+        let now = clock::now_ms();
+        let way = |account: u32| format!("way/{}", account).into_bytes();
+        // An account may have come for the DID since the token was looked at, and then the token is one of the account from before. The next run looks again.
+        if self.is_of_nobody {
+            return Err(Unwritten::Store(SubmitError::Conflict));
+        }
+        let own = self.session.map(|session| session.0);
+        // Whoever has a session has no such right at their own account. The moderation service may have one here too, and has it at all others.
+        let about = batch.expect.iter().find(|row| row.1 == rows::ACCOUNT && Some(row.0) != own).map(|row| row.0);
+        if let Some((account, version)) = self.session {
+            if server.holds.is_held(&way(account), now) {
+                return Err(Unwritten::Store(SubmitError::Conflict));
+            }
+            // Somebody may just have ended all sessions, and then this one writes nothing any more, whatever its method expects itself. The next run refuses its
+            // token.
+            batch.expect.push((account, rows::ACCOUNT.to_vec(), version));
+            // The same for an app password that somebody revokes, and for an app whose access somebody ends.
+            if let Some(grant) = &self.grant {
+                batch.expect.push((account, grant.clone(), version));
+            }
+        }
+        let (route, counted) = (self.asked.route, self.counted.get_or_insert_with(Counted::new));
+        let result = match whole {
+            Some(whole) => pay::submit_part(server, route, counted, batch, whole),
+            None => pay::submit(server, route, counted, batch),
+        };
+        // Somebody with a session can change an account so fast that a new password for it always comes too late, and that is what would put them out. So
+        // from here on sessions wait. Those who are writing just now are no more than there are threads.
+        if matches!(result, Err(Unwritten::Store(SubmitError::Conflict)))
+            && self.conflicts + 1 >= PATIENT
+            && let Some(account) = about
+            && let Some(hold) = server.holds.take(way(account), 1, now)
+        {
+            self.holds.push(hold);
+            self.conflicts = 0;
+        }
+        let ticket = result?;
+        self.note = None;
+        Ok(ticket)
+    }
+
+    /// No request should get here, so the log says for which account one did. Whoever causes it can do that all the time, so it says that once a day.
+    fn gave_up(&self, server: &Server, most: u32) {
+        let (nsid, about) = (self.asked.route.nsid, if self.about.is_empty() { "nobody that we know" } else { &self.about });
+        if server.limits.is_first(&format!("{} gave up for {}", nsid, about), clock::now_ms()) {
+            say!("{}: gave up after {} needs, for {}", nsid, most, about);
+        }
+    }
+
+    /// What to do if the store doesn't take a batch. `None`: run again.
+    fn not_written(&mut self, server: &Server, error: SubmitError, reads: Reads) -> Option<Step> {
+        match error {
+            SubmitError::Conflict => {
+                self.conflicts += 1;
+                // One run of an import may take seconds, and others wait for the same thread.
+                let is_import = matches!(self.asked.route.body, Takes::Car { .. });
+                if self.conflicts <= if reads == Reads::Wait && !is_import { MOST_ON_A_THREAD } else { MOST_CONFLICTS } {
+                    return if is_import { Some(Step::Again) } else { None };
+                }
+                server.refusals.add(Why::Conflicts);
+                // It was the account's own requests that came first, so this isn't our fault. Each run may have made a large tree. But an import would have cost up to a
+                // third of what an hour has, and whoever writes now and then during three of them couldn't write any more. It pays for its file.
+                if let Some(counted) = &mut self.counted {
+                    match self.asked.route.body {
+                        Takes::Car { .. } => server.limits.give_unwritten(counted),
+                        _ => counted.keep(),
+                    }
+                }
+                Some(self.fail(server, Fault::busy()))
+            }
+            SubmitError::Full | SubmitError::NotYet => {
+                let most = match error {
+                    // Nothing has to stay half done only because others write much at the moment.
+                    _ if self.has_part => MOST_HALFWAY,
+                    // Nobody has to hear that a file isn't there which is being made.
+                    SubmitError::NotYet => MOST_WAIT,
+                    _ => Duration::ZERO,
+                };
+                let now = Instant::now();
+                let waited = now - *self.unwritten.get_or_insert(now);
+                if waited < most {
+                    // As long again as until now. So it waits no more than twice as long as it has to, and a run that takes long isn't made all the time.
+                    return Some(Step::Later(waited.clamp(SOON, A_MOMENT).min(most - waited)));
+                }
+                server.refusals.add(Why::Store);
+                Some(self.fail(server, Fault::busy()))
+            }
+            SubmitError::Malformed => {
+                let fault = Fault::internal(&format!("the store refused a batch of {}", self.asked.route.nsid));
+                Some(self.fail(server, fault))
+            }
+            SubmitError::Closed => Some(Step::Exit),
+        }
+    }
+
+    /// The account, whichever of its sessions this is, or the operator. `None`: nobody has signed in, or we don't know yet, as with a refresh token, which may have ended
+    /// long ago. Whoever has one of those must not take the account's places.
+    pub fn holder(&self) -> Option<&str> {
+        self.holder.as_deref()
+    }
+
+    /// Whoever goes before strangers where passwords are hashed.
+    pub fn trusted(&self) -> Option<&str> {
+        self.trusted.as_deref().or(self.holder.as_deref())
+    }
+
+    /// Whether it may still have to ask about a DID that it made, or to end it. Then it must not have to wait for a place among
+    /// the requests to other servers, or lose its own.
+    pub fn keeps_its_place(&self) -> bool {
+        self.note.is_some()
+    }
+
+    fn forget(&mut self, server: &Server) {
+        if let Some(note) = self.note.take() {
+            note.forget(server);
+        }
+    }
+
+    /// The answer when there is no room for what the job needs next.
+    pub fn refuse(&mut self, server: &Server) -> Step {
+        if let Some(response) = self.ending.take() {
+            // `orphans::sweep` ends the DID.
+            return Step::Answer(response);
+        }
+        self.sending = None;
+        self.keeping = None;
+        if let Some((_, taken)) = self.facts.own.take() {
+            server.limits.give_own_back(taken);
+        }
+        self.fail(server, Fault::busy())
+    }
+
+    /// For a job whose answer goes out before it has removed files. Nothing reads its body any more, and http counts that only until the answer is out.
+    pub fn let_go(&mut self) {
+        self.asked.body = Sent::TooLong;
+    }
+
+    /// The end of a request that has changed nothing, and whose answer isn't an error.
+    fn end_unwritten(&mut self, server: &Server, response: Response) -> Step {
+        if let Some(counted) = &mut self.counted {
+            server.limits.give_change(counted);
+        }
+        self.end(server, response)
+    }
+
+    fn fail(&mut self, server: &Server, fault: Fault) -> Step {
+        if let Some(counted) = &mut self.counted {
+            if fault.status >= 500 { server.limits.give_back(counted) } else { server.limits.give_change(counted) }
+        }
+        let response = match self.facts.theirs.take() {
+            // It is better than an error, even if something is missing.
+            Some(theirs) => theirs.as_it_is(),
+            None if self.asked.route.kind != Kind::Method => oauth::refusal(server, self.asked.route, &fault),
+            None => fault.response(),
+        };
+        self.end(server, response)
+    }
+
+    /// A DID that this job published but that no account has now is tombstoned before the answer goes out. Only
+    /// `Genesis::sent` makes what that takes, so a DID that a client brought can't get here. What isn't sure or fails is left to
+    /// `orphans::sweep`.
+    fn end(&mut self, server: &Server, mut response: Response) -> Step {
+        self.add_headers(&mut response);
+        // The file has no row, unless there was one before.
+        if let Some((account, cid, pin)) = self.facts.file.take() {
+            drop(pin);
+            self.unneeded.push((account, cid));
+        }
+        match std::mem::replace(&mut self.facts.publication, Publication::None) {
+            Publication::Done(published) => {
+                if let Some(note) = &self.note {
+                    note.claim(server);
+                }
+                // There is one, or nothing would have been published.
+                let Some(writer) = Writer::of(&server.config) else { return Step::Answer(response) };
+                say!("a sign-up failed after its DID was published, so that is ended: {}", published.did());
+                self.ending = Some(response);
+                Step::Fetch(published.tombstone(writer))
+            }
+            Publication::Unclear => {
+                if let Some(note) = self.note.take() {
+                    note.claim(server);
+                }
+                Step::Answer(response)
+            }
+            Publication::Refused | Publication::None => {
+                self.forget(server);
+                Step::Answer(response)
+            }
+        }
+    }
+
+    fn add_headers(&self, response: &mut Response) {
+        if self.is_private {
+            answer::set_private(response);
+        }
+        if let Some(nonce) = &self.facts.nonce {
+            oauth::add_nonce(response, nonce);
+        }
+        if let Some(counted) = &self.counted {
+            counted.add_headers(response);
+        }
+    }
+
+    /// One run: parameters, credentials, body, limits, handler. The first of these that fails gives the answer, as in the
+    /// reference. But whoever has no points left gets no body parsed.
+    fn once(&mut self, server: &Server, reads: Reads) -> Result<Done, Stop> {
+        let route = self.asked.route;
+        (self.session, self.grant, self.trusted) = (None, None, None);
+        // Whoever had an operation sent to the PLC directory may be refused by now. The document has changed all the same, or may have.
+        if let Some((question, _)) = self.facts.fetches.last()
+            && question.is_post
+            && question.url == did::place(&server.config.plc_url, &self.about)
+        {
+            did::forget(server, &self.about);
+        }
+        if !self.is_begun {
+            // Before the credentials, as a service token makes us ask others for its issuer's key.
+            // If somebody has looked at its proof already it has counted then (`Pds::greet`).
+            self.counted = if self.asked.head.note.get().is_some() { None } else { server.limits.count_client(self.asked.client, route, &self.asked.head) };
+            if self.counted.is_some() {
+                return Err(limits::exceeded().into());
+            }
+            self.is_begun = true;
+        }
+        if self.params.is_none() {
+            self.params = Some(input::params(server, route, &self.asked.head)?);
+        }
+        let params = self.params.as_deref().unwrap_or(&[]);
+        let nothing = Json::Null;
+        let root = match server.store.view(0, reads) {
+            Some(view) => view,
+            None => return Err(Fault::internal("the store has no owner 0").into()),
+        };
+        let mut turn = Turn {
+            server,
+            head: &self.asked.head,
+            who: auth::Who::Nobody,
+            params,
+            input: &nothing,
+            bytes: &[],
+            mime: "",
+            client: self.asked.client,
+            root,
+            now: clock::now_ms(),
+            is_coming: false,
+            file: None,
+            is_over: false,
+            reads,
+            facts: &mut self.facts,
+            kept: &mut self.holds,
+            is_private: &mut self.is_private,
+            about: &mut self.about,
+            session: &mut self.session,
+            grant: &mut self.grant,
+            payer: &mut self.payer,
+            trusted: &mut self.trusted,
+        };
+        // A file takes long to come and to be written. A token that was good when it began to come is good to its end, or an import could stop halfway for that.
+        // What the account's rows say of the session and of the account counts as it is now.
+        let now = turn.now;
+        if let Takes::Car { .. } = route.body {
+            turn.now = *self.begun.get_or_insert(now);
+        }
+        turn.who = auth::verify(&mut turn, route)?;
+        turn.now = now;
+        if let Some(did) = turn.who.did() {
+            *turn.about = did.to_string();
+        }
+        self.is_of_nobody = matches!(turn.who, auth::Who::User { .. } | auth::Who::App(_)) && turn.session.is_none();
+        self.holder = match &turn.who {
+            auth::Who::User { did, .. } => Some(did.clone()),
+            // The account's sessions and its apps have the same places.
+            auth::Who::App(app) => Some(app.did.clone()),
+            auth::Who::Admin => Some(OPERATOR.to_string()),
+            _ => None,
+        };
+        let asker = if self.counted.is_none() { pay::asker(&turn, route)? } else { None };
+        if self.input.is_none() {
+            if let Some(asker) = &asker
+                && let Some(none) = server.limits.count_none(route, asker)
+            {
+                self.counted = Some(none);
+                return Err(limits::exceeded().into());
+            }
+            let mut parsed = 0;
+            match input::read(server, route, &self.asked.head, &mut self.asked.body, reads, &mut parsed) {
+                Ok(input) => self.input = Some(input),
+                Err(stop) => {
+                    if let (Stop::Fault(_), Some(asker)) = (&stop, &asker) {
+                        self.counted = Some(server.limits.count_refused(route, asker, parsed));
+                    }
+                    return Err(stop);
+                }
+            }
+        }
+        match &self.input {
+            Some(Input::Json(json)) => turn.input = json,
+            Some(Input::Bytes(mime)) => {
+                turn.mime = mime;
+                match &self.asked.body {
+                    Sent::Whole(bytes) => turn.bytes = bytes,
+                    Sent::Kept(arrived) => turn.file = Some(arrived),
+                    Sent::Coming(_) => turn.is_coming = true,
+                    Sent::TooLong => {}
+                }
+            }
+            Some(Input::Nothing) | None => {}
+        }
+        if self.counted.is_none() {
+            self.counted = Some(server.limits.count(&turn, route, asker));
+        }
+        turn.is_over = self.counted.as_ref().is_some_and(|counted: &Counted| counted.is_over);
+        if turn.is_over && !route.limit.is_soft() {
+            return Err(limits::exceeded().into());
+        }
+        let result = (route.handler)(&mut turn);
+        let is_asked = if let auth::Who::App(app) = &turn.who { app.is_asked() } else { true };
+        if let (Some(counted), Some(payer)) = (&mut self.counted, self.payer.take()) {
+            counted.asker = Some(payer);
+        }
+        let done = result?;
+        // What goes on to another server ends above, and proxy.rt has asked by then.
+        if !is_asked {
+            return Err(Fault::internal(&format!("{} never asked what an app may do", route.nsid)).into());
+        }
+        Ok(done)
+    }
+}

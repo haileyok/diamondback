@@ -1,0 +1,592 @@
+-- What a removal needs in memory: `open_top`, `open_seam` and `open_beside` in `src/tree.rt`. There is one lemma for each way through them,
+-- and each says all that the function's clauses do. `open` may have read the node before.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cbor.specs.Data use Cid
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.mst.specs.Blocks use Block
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Lemmas.Memory.Below use within_below, within_passed, within_under, within_with
+from Rattle.mst.specs.Lemmas.Memory.GivingTurns use IsError, IsGiven, given_if
+from Rattle.mst.specs.Lemmas.Memory.Reads use bare_below, below, no_fault_below, reads_below, reads_nothing, reads_then, whole_below
+from Rattle.mst.specs.Lemmas.Memory.ReadsUnder use reads_under
+from Rattle.mst.specs.Lemmas.Memory.Standing use opened
+from Rattle.mst.specs.Lemmas.Memory.Turns use Along, IsAt, along, children_of
+from Rattle.mst.specs.Lemmas.Memory.Unchanged use clean_at
+from Rattle.mst.specs.Lemmas.Node.Children use empty_is
+from Rattle.mst.specs.Memory use
+    AreAllEmpty, Any, Child, Children, Empty, Open, Outcome, Passed, Show, Stored, child_then, done, no_children, no_key, no_tree, not_given
+from Rattle.mst.specs.Node use is_empty, kid_at
+from Rattle.mst.specs.Parts use Store
+from Rattle.mst.specs.Records use Records
+from Rattle.mst.specs.Steps use
+    Answers, CanBeOne, CanBeRemoved, CanBeRemovedIn, HasKey, HasKeyIn, IsNoFault, IsOpenAtTop, IsSeamOpen, IsSeamOpenIn, IsWhole,
+    IsWithin, ReadsMore, Stands
+from Rattle.mst.specs.Tree use Tree, empty, last, node
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- An open node's children
+
+-- There is one more than the items, so that the program finds those that it asks for.
+pub as_many_children : (layer : ℕ) (items : Records) (children : List Child) (read : Option Block)
+    → IsWithin layer (Open items (children_of children) read)
+    → length children ≡ suc (length items)
+as_many_children layer items children read (_, _, (kids, show, full, _, _)) = as_many children kids show ∙ full
+  where
+    as_many : (children : List Child) (kids : List Tree) → Show Any (children_of children) kids → length children ≡ length kids
+    as_many [] [] show = refl
+    as_many [] (_ ∷ _) show = absurd show
+    as_many (_ ∷ _) [] show = absurd show
+    as_many (_ ∷ children) (_ ∷ kids) show = ap suc (as_many children kids show.1)
+
+pub found_among : (key : Key) (items : Records) (front : List Child) → IsAt key items front true → length front < length items
+found_among key items front at = there items front (along key items front true at)
+  where
+    there : (items : Records) (front : List Child) → Along key items front true → length front < length items
+    there [] [] at = absurd (grind only at)
+    there [] (_ ∷ _) at = absurd at
+    there (_ ∷ _) [] at = omega
+    there (_ ∷ items) (_ ∷ front) at = omega (there items front at.1)
+
+-- What one of the children stands for, if the node stands for a whole tree or an empty map's.
+record Kid (store : Store) (layer : ℕ) (it : Tree) (child : Child) : Type 0 where
+  whole : Tree
+  stands : Stands store child whole
+  is_whole : IsWhole layer it ⊎ (it ≡ node (last empty)) → IsWhole (layer - 1) whole
+  no_fault : (outcome : Outcome (Unit {0})) → IsNoFault whole outcome → IsNoFault it outcome
+
+kid_of : (store : Store) (layer : ℕ) (it : Tree) (items : Records) (read : Option Block) (front : List Child) (child : Child)
+    → (back : List Child)
+    → 1 ≤ layer
+    → Stands store (Open items (children_of (front ++ child ∷ back)) read) it
+    → Kid store layer it child
+kid_of store layer it items read front child back above stands =
+    let its = (opened store items (children_of (front ++ child ∷ back)) read it stands).0 in
+    record {
+      whole = kid_at (length front) its.wholes;
+      stands =
+        (below store front child child back its.kids its.wholes (clean_at items read front child back its.is_clean) its.shows its.are_loaded
+          its.are_known).stands;
+      is_whole = λ whole_is. elim whole_is [
+          inl whole ↦ whole_below layer it items its.wholes (length front) above its.is its.are_full its.are_known whole
+        | inr bare ↦ bare_below (layer - 1) items its.wholes (length front) its.are_full (sym its.is ∙ bare) ];
+      no_fault = λ outcome is. subst (λ it. IsNoFault it outcome) (sym its.is)
+        (no_fault_below items its.wholes (length front) outcome its.are_full is)
+    }
+
+-- What was read stays read, however a call ends.
+reads_so_far : (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before after : Child) (outcome : Outcome (Unit {0}))
+    → ReadsMore holds layer before after outcome
+    → ReadsMore holds layer before after (done tt)
+reads_so_far holds layer before after outcome reads = λ store it answers stands. ((reads store it answers stands).0, λ _. tt)
+
+nothing_given : (outcome : Outcome (Unit {0})) (It : Type 0) → IsError outcome → IsGiven outcome It
+nothing_given (done _) It is = absurd is
+nothing_given no_key It is = tt
+nothing_given (not_given _) It is = tt
+nothing_given no_tree It is = tt
+
+-- A node that `open` left.
+pub record IsOpen (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before : Child) (items : Records) (children : List Child)
+    (read : Option Block) : Type 0 where
+  pub reads : ReadsMore holds layer before (Open items (children_of children) read) (done tt)
+  pub is_within : IsWithin layer (Open items (children_of children) read)
+
+-- ---- `open_top`: from `child` down to the first node that has a key
+
+-- ITS CLAUSES
+pub record OpensTop (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before after : Child) (outcome : Outcome (Unit {0})) : Type 0 where
+  pub reads : ReadsMore holds layer before after outcome
+  pub is_ready : IsGiven outcome (IsOpenAtTop after)
+  pub is_within : IsWithin layer after
+
+mod _ (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before : Child) where
+  pub top_fails : (outcome : Outcome (Unit {0}))
+      → IsError outcome
+      → ReadsMore holds layer before before outcome
+      → IsWithin layer before
+      → OpensTop holds layer before before outcome
+  top_fails outcome is_error reads within =
+      record { reads = reads; is_ready = nothing_given outcome (IsOpenAtTop before) is_error; is_within = within }
+
+  pub top_nothing : ReadsMore holds layer before Empty (done tt) → IsWithin layer Empty → OpensTop holds layer before Empty (done tt)
+  top_nothing reads within = record { reads = reads; is_ready = tt; is_within = within }
+
+  pub top_bottom : (items : Records) (children : List Child) (read : Option Block)
+      → layer ≡ 0
+      → IsOpen holds layer before items children read
+      → OpensTop holds layer before (Open items (children_of children) read) (done tt)
+  top_bottom items children read bottom is = record {
+        reads = is.reads;
+        is_ready =
+          ready items children (as_many_children layer items children read is.is_within)
+            (subst (λ layer. IsWithin layer (Open items (children_of children) read)) bottom is.is_within).0;
+        is_within = is.is_within
+      }
+    where
+      ready : (items : Records) (children : List Child)
+          → length children ≡ suc (length items)
+          → AreAllEmpty (children_of children)
+          → IsOpenAtTop (Open items (children_of children) read)
+      ready (_ ∷ _) children full are = tt
+      ready [] [] full are = absurd (omega full)
+      ready [] (child ∷ _) full are = subst IsOpenAtTop (sym are.0) tt
+
+  pub top_has_key : (one : Key × Cid) (items : Records) (children : List Child) (read : Option Block)
+      → IsOpen holds layer before (one ∷ items) children read
+      → OpensTop holds layer before (Open (one ∷ items) (children_of children) read) (done tt)
+  top_has_key one items children read is = record { reads = is.reads; is_ready = tt; is_within = is.is_within }
+
+  pub top_below : (child after : Child) (back : List Child) (read : Option Block) (outcome : Outcome (Unit {0}))
+      → 1 ≤ layer
+      → IsOpen holds layer before [] (child ∷ back) read
+      → OpensTop holds (layer - 1) child after outcome
+      → OpensTop holds layer before (Open [] (children_of (after ∷ back)) read) outcome
+  top_below child after back read outcome above is under = record {
+        reads =
+          reads_then holds layer before (Open [] (children_of (child ∷ back)) read) (Open [] (children_of (after ∷ back)) read) tt outcome
+            is.reads tt (reads_below holds layer [] read [] child after back outcome above under.reads);
+        is_ready = under.is_ready;
+        is_within = within_with layer [] read [] child after back above is.is_within under.is_within
+      }
+
+-- ---- `open_seam`: two trees at one layer, as far down as merging them needs
+
+-- ITS CLAUSES. An error is no fault of one of the two, if both are whole. Neither becomes `Empty`, and one that is stays so.
+pub record OpensSeam (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before after before' after' : Child) (outcome : Outcome (Unit {0})) :
+    Type 0 where
+  pub reads : ReadsMore holds layer before before' (done tt)
+  pub reads_other : ReadsMore holds layer after after' (done tt)
+  pub no_fault : (store : Store) (it its : Tree)
+      → Answers holds store
+      → Stands store before it
+      → Stands store after its
+      → IsWhole layer it
+      → IsWhole layer its
+      → IsNoFault it outcome ⊎ IsNoFault its outcome
+  pub is_ready : IsGiven outcome (IsSeamOpen before' after')
+  pub still : (is_empty before' ≡ is_empty before) × (is_empty after' ≡ is_empty after)
+  pub is_within : IsWithin layer before' × IsWithin layer after'
+
+mod _ (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before after : Child) where
+  pub seam_nothing : (is_empty before || is_empty after) ≡ true
+      → IsWithin layer before
+      → IsWithin layer after
+      → OpensSeam holds layer before after before after (done tt)
+  seam_nothing one_is within within' = record {
+        reads = reads_nothing holds layer before tt;
+        reads_other = reads_nothing holds layer after tt;
+        no_fault = λ _ _ _ _ _ _ _ _. inl tt;
+        is_ready = by (is_empty before) refl one_is;
+        still = (refl, refl);
+        is_within = (within, within')
+      }
+    where
+      nothing_after : (before : Child) → IsSeamOpen before Empty
+      nothing_after Empty = tt
+      nothing_after (Stored _) = refl
+      nothing_after (Open _ _ _) = tt
+      nothing_after (Passed _ _ _ _ _) = refl
+
+      by : (is : Bool) → is_empty before ≡ is → (is || is_empty after) ≡ true → IsSeamOpen before after
+      by true is _ = subst (λ before. IsSeamOpen before after) (sym (empty_is before is)) tt
+      by false _ other = subst (IsSeamOpen before) (sym (empty_is after other)) (nothing_after before)
+
+  pub seam_first_fails : (outcome : Outcome (Unit {0}))
+      → IsError outcome
+      → ReadsMore holds layer before before outcome
+      → IsWithin layer before
+      → IsWithin layer after
+      → OpensSeam holds layer before after before after outcome
+  seam_first_fails outcome is_error reads within within' = record {
+      reads = reads_nothing holds layer before tt;
+      reads_other = reads_nothing holds layer after tt;
+      no_fault = λ store it its answers stands _ whole _. inl ((reads store it answers stands).1 (inl whole));
+      is_ready = nothing_given outcome (IsSeamOpen before after) is_error;
+      still = (refl, refl);
+      is_within = (within, within')
+    }
+
+  pub seam_second_fails : (items : Records) (children : List Child) (read : Option Block) (outcome : Outcome (Unit {0}))
+      → is_empty before ≡ false
+      → IsOpen holds layer before items children read
+      → IsError outcome
+      → ReadsMore holds layer after after outcome
+      → IsWithin layer after
+      → OpensSeam holds layer before after (Open items (children_of children) read) after outcome
+  seam_second_fails items children read outcome there is is_error reads within = record {
+      reads = is.reads;
+      reads_other = reads_nothing holds layer after tt;
+      no_fault = λ store it its answers _ stands _ whole. inr ((reads store its answers stands).1 (inl whole));
+      is_ready = nothing_given outcome (IsSeamOpen (Open items (children_of children) read) after) is_error;
+      still = (sym there, refl);
+      is_within = (is.is_within, within)
+    }
+
+  -- At layer 0 there is nothing below them.
+  pub seam_bottom : (items more : Records) (children others : List Child) (read read' : Option Block)
+      → is_empty before ≡ false
+      → is_empty after ≡ false
+      → layer ≡ 0
+      → IsOpen holds layer before items children read
+      → IsOpen holds layer after more others read'
+      → OpensSeam holds layer before after (Open items (children_of children) read) (Open more (children_of others) read') (done tt)
+  seam_bottom items more children others read read' there there' bottom is is' = record {
+        reads = is.reads;
+        reads_other = is'.reads;
+        no_fault = λ _ _ _ _ _ _ _ _. inl tt;
+        is_ready =
+          ready children others (as_many_children layer items children read is.is_within)
+            (as_many_children layer more others read' is'.is_within)
+            (subst (λ layer. IsWithin layer (Open items (children_of children) read)) bottom is.is_within).0;
+        still = (sym there, sym there');
+        is_within = (is.is_within, is'.is_within)
+      }
+    where
+      ready_in : (first : Child) (children : List Child) (other : Child)
+          → AreAllEmpty (children_of (first ∷ children))
+          → IsSeamOpenIn (children_of (first ∷ children)) other
+      ready_in first [] other are = subst (λ child. IsSeamOpen child other) (sym are.0) tt
+      ready_in first (second ∷ children) other are = ready_in second children other are.1
+
+      ready : (children others : List Child)
+          → length children ≡ suc (length items)
+          → length others ≡ suc (length more)
+          → AreAllEmpty (children_of children)
+          → IsSeamOpen (Open items (children_of children) read) (Open more (children_of others) read')
+      ready [] others full full' are = absurd (omega full)
+      ready (_ ∷ _) [] full full' are = absurd (omega full')
+      ready (first ∷ children) (other ∷ _) full full' are = ready_in first children other are
+
+  -- Above that the last child of the one and the first of the other become one.
+  pub seam_below : (items more : Records) (front : List Child) (final final' next next' : Child) (back : List Child)
+      → (read read' : Option Block)
+      → (outcome : Outcome (Unit {0}))
+      → is_empty before ≡ false
+      → is_empty after ≡ false
+      → 1 ≤ layer
+      → IsOpen holds layer before items (front ++ [ final ]) read
+      → IsOpen holds layer after more (next ∷ back) read'
+      → OpensSeam holds (layer - 1) final next final' next' outcome
+      → OpensSeam holds layer before after (Open items (children_of (front ++ [ final' ])) read)
+        (Open more (children_of (next' ∷ back)) read')
+        outcome
+  seam_below items more front final final' next next' back read read' outcome there there' above is is' under = record {
+        reads =
+          reads_then holds layer before (Open items (children_of (front ++ [ final ])) read)
+            (Open items (children_of (front ++ [ final' ])) read)
+            tt (done tt) is.reads tt (reads_below holds layer items read front final final' [] (done tt) above under.reads);
+        reads_other =
+          reads_then holds layer after (Open more (children_of (next ∷ back)) read') (Open more (children_of (next' ∷ back)) read')
+            tt (done tt) is'.reads tt (reads_below holds layer more read' [] next next' back (done tt) above under.reads_other);
+        no_fault = λ store it its answers stands stands' whole whole'.
+          let one = kid_of store layer it items read front final [] above (is.reads store it answers stands).0.0 in
+          let other = kid_of store layer its more read' [] next back above (is'.reads store its answers stands').0.0 in
+          elim (under.no_fault store one.whole other.whole answers one.stands other.stands (one.is_whole (inl whole))
+            (other.is_whole (inl whole'))) [
+              inl is_none ↦ inl (one.no_fault outcome is_none)
+            | inr is_none ↦ inr (other.no_fault outcome is_none) ];
+        is_ready =
+          given_if outcome (IsSeamOpen final' next')
+            (IsSeamOpen (Open items (children_of (front ++ [ final' ])) read) (Open more (children_of (next' ∷ back)) read'))
+            (at_last front) under.is_ready;
+        still = (sym there, sym there');
+        is_within =
+          (within_with layer items read front final final' [] above is.is_within under.is_within.0,
+            within_with layer more read' [] next next' back above is'.is_within under.is_within.1)
+      }
+    where
+      at_last_in : (front : List Child) → IsSeamOpen final' next' → IsSeamOpenIn (children_of (front ++ [ final' ])) next'
+      at_last_in [] ready = ready
+      at_last_in (_ ∷ []) ready = ready
+      at_last_in (_ ∷ second ∷ front) ready = at_last_in (second ∷ front) ready
+
+      at_last : (front : List Child)
+          → IsSeamOpen final' next'
+          → IsSeamOpen (Open items (children_of (front ++ [ final' ])) read) (Open more (children_of (next' ∷ back)) read')
+      at_last [] ready = ready
+      at_last (first ∷ front) ready = at_last_in (first ∷ front) ready
+
+-- ---- `open_beside`: what a removal of a key merges, or may leave as the root
+
+-- ITS CLAUSES
+pub record OpensBeside (holds : Cid → List ℕ → Type 0) (layer : ℕ) (key : Key) (before after : Child) (outcome : Outcome (Unit {0})) :
+    Type 0 where
+  pub reads : ReadsMore holds layer before after outcome
+  pub is_ready : HasKey key before → IsGiven outcome (CanBeRemoved key after)
+  pub is_within : IsWithin layer after
+
+-- The key is in one of the children, or between two of them.
+has_below : (key : Key) (items : Records) (front : List Child) (child : Child) (back : List Child)
+    → IsAt key items front false
+    → HasKeyIn key items (children_of (front ++ child ∷ back))
+    → HasKey key child
+has_below key items front child back at = there items front (along key items front false at)
+  where
+    there : (items : Records) (front : List Child)
+        → Along key items front false
+        → HasKeyIn key items (children_of (front ++ child ∷ back))
+        → HasKey key child
+    there [] [] at has = has
+    there [] (_ ∷ _) at has = absurd at
+    there (one ∷ items) [] at has =
+        subst (λ order. elim order [ Less ↦ HasKey key child | Equal ↦ Unit {0} | Greater ↦ HasKeyIn key items (children_of back) ]) at has
+    there (one ∷ items) (first ∷ front) at has =
+        there items front at.1
+          (subst (λ order. elim order [
+                Less ↦ HasKey key first | Equal ↦ Unit {0} | Greater ↦ HasKeyIn key items (children_of (front ++ child ∷ back)) ])
+            at.0 has)
+
+can_below : (key : Key) (items : Records) (front : List Child) (child : Child) (back : List Child)
+    → IsAt key items front false
+    → length (front ++ child ∷ back) ≡ suc (length items)
+    → CanBeRemoved key child
+    → CanBeRemovedIn key items (children_of (front ++ child ∷ back))
+can_below key items front child back at full can = there items front back (along key items front false at) full
+  where
+    there : (items : Records) (front back : List Child)
+        → Along key items front false
+        → length (front ++ child ∷ back) ≡ suc (length items)
+        → CanBeRemovedIn key items (children_of (front ++ child ∷ back))
+    there [] [] back at full = can
+    there [] (_ ∷ _) back at full = absurd at
+    there (one ∷ items) [] [] at full = absurd (omega full)
+    there (one ∷ items) [] (_ ∷ _) at full = rw at can
+    there (one ∷ items) (first ∷ []) back at full = rw at.0 (there items [] back at.1 (omega full))
+    there (one ∷ items) (first ∷ second ∷ front) back at full = rw at.0 (there items (second ∷ front) back at.1 (omega full))
+
+can_here : (key : Key) (items : Records) (front : List Child) (child after : Child) (back : List Child)
+    → IsAt key items front true
+    → CanBeOne child after
+    → CanBeRemovedIn key items (children_of (front ++ child ∷ after ∷ back))
+can_here key items front child after back at can = there items front (along key items front true at)
+  where
+    there : (items : Records) (front : List Child)
+        → Along key items front true
+        → CanBeRemovedIn key items (children_of (front ++ child ∷ after ∷ back))
+    there [] [] at = absurd (grind only at)
+    there [] (_ ∷ _) at = absurd at
+    there (one ∷ items) [] at = rw at can
+    there (one ∷ items) (first ∷ []) at = rw at.0 (there items [] at.1)
+    there (one ∷ items) (first ∷ second ∷ front) at = rw at.0 (there items (second ∷ front) at.1)
+
+-- What the calls for the children beside the key ask for.
+pub within_beside : (layer : ℕ) (items : Records) (read : Option Block) (front : List Child) (before after : Child) (back : List Child)
+    → 1 ≤ layer
+    → IsWithin layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+    → IsWithin (layer - 1) before × IsWithin (layer - 1) after
+within_beside layer items read front before after back above within =
+    (within_below layer items read front before (after ∷ back) above within,
+      within_below layer items read (front ++ [ before ]) after back above
+        (subst (λ children. IsWithin layer (Open items (children_of children) read))
+          (sym (append_assoc front [ before ] (after ∷ back))) within))
+
+-- With both there it is as `open_seam` left them, and with one it is the other's top.
+can_be_one : (before after : Child)
+    → is_empty before ≡ false
+    → is_empty after ≡ false
+    → IsSeamOpen before after
+    → CanBeOne before after
+can_be_one before after there there' ready = rw (there, there') ready
+
+can_with_top : (child : Child) → IsOpenAtTop child → CanBeOne child Empty
+can_with_top Empty ready = tt
+can_with_top (Stored _) ready = ready
+can_with_top (Open _ _ _) ready = ready
+can_with_top (Passed _ _ _ _ _) ready = ready
+
+mod _ (holds : Cid → List ℕ → Type 0) (key : Key) where
+  pub beside_nothing : (layer : ℕ) → IsWithin layer Empty → OpensBeside holds layer key Empty Empty (done tt)
+  beside_nothing layer within = record { reads = reads_nothing holds layer Empty tt; is_ready = λ has. absurd has; is_within = within }
+
+  pub beside_stored : (layer : ℕ) (name : Cid)
+      → IsWithin layer (Stored name)
+      → OpensBeside holds layer key (Stored name) (Stored name) (done tt)
+  beside_stored layer name within =
+      record { reads = reads_nothing holds layer (Stored name) tt; is_ready = λ has. absurd has; is_within = within }
+
+  -- At layer 0 there is nothing beside a key.
+  pub beside_bottom : (child : Child) → IsWithin 0 child → OpensBeside holds 0 key child child (done tt)
+  beside_bottom child within = record { reads = reads_nothing holds 0 child tt; is_ready = ready child within; is_within = within }
+    where
+      ready_in : (items : Records) (children : Children) (kids : List Tree)
+          → AreAllEmpty children
+          → Show Any children kids
+          → length kids ≡ suc (length items)
+          → HasKeyIn key items children
+          → CanBeRemovedIn key items children
+      ready_in items no_children kids are show full has = absurd has
+      ready_in [] (child_then child rest) kids are show full has = absurd (subst (HasKey key) are.0 has)
+      ready_in (_ ∷ _) (child_then _ _) [] are show full has = absurd show
+      ready_in (_ ∷ _) (child_then _ no_children) (_ ∷ []) are show full has = absurd (omega full)
+      ready_in (_ ∷ _) (child_then _ no_children) (_ ∷ _ ∷ _) are show full has = absurd show.1
+      ready_in (one ∷ items) (child_then child (child_then after rest)) (_ ∷ kids) are show full has =
+          by (compare key one.0) has (ready_in items (child_then after rest) kids are.1 show.1 (omega full))
+        where
+          by : (order : Ordering)
+              → elim order [ Less ↦ HasKey key child | Equal ↦ Unit {0} | Greater ↦ HasKeyIn key items (child_then after rest) ]
+              → (HasKeyIn key items (child_then after rest) → CanBeRemovedIn key items (child_then after rest))
+              → elim order [
+                  Less ↦ CanBeRemoved key child
+                | Equal ↦ CanBeOne child after
+                | Greater ↦ CanBeRemovedIn key items (child_then after rest) ]
+          by Less has others = absurd (subst (HasKey key) are.0 has)
+          by Equal has others = subst (λ child. CanBeOne child after) (sym are.0) (subst IsOpenAtTop (sym are.1.0) tt)
+          by Greater has others = others has
+
+      ready : (child : Child) → IsWithin 0 child → HasKey key child → CanBeRemoved key child
+      ready Empty within has = absurd has
+      ready (Stored _) within has = absurd has
+      ready (Open items children read) (deep, _, (kids, show, full, _, _)) has = ready_in items children kids deep show full has
+      ready (Passed _ _ _ _ _) (deep, _, _) has = absurd deep
+
+  pub beside_passed : (layer : ℕ) (its_bytes : List ℕ) (its_cid : Option Cid) (index at : ℕ) (child after : Child)
+      → (outcome : Outcome (Unit {0}))
+      → IsWithin layer (Passed its_bytes its_cid index at child)
+      → OpensBeside holds (layer - 1) key child after outcome
+      → OpensBeside holds layer key (Passed its_bytes its_cid index at child) (Passed its_bytes its_cid index at after) outcome
+  beside_passed layer its_bytes its_cid index at child after outcome within under = record {
+      reads =
+        reads_under holds layer its_bytes its_cid index at child after outcome
+          (within_under layer its_bytes its_cid index at child within).0 under.reads;
+      is_ready = λ has.
+        given_if outcome (CanBeRemoved key after) (CanBeRemoved key (Passed its_bytes its_cid index at after)) (λ can. (has.0, can))
+          (under.is_ready has.1);
+      is_within = within_passed layer its_bytes its_cid index at child after within under.is_within
+    }
+
+  -- The key is further below.
+  pub beside_below : (layer : ℕ) (items : Records) (read : Option Block) (front : List Child) (child after : Child) (back : List Child)
+      → (outcome : Outcome (Unit {0}))
+      → 1 ≤ layer
+      → IsAt key items front false
+      → IsWithin layer (Open items (children_of (front ++ child ∷ back)) read)
+      → OpensBeside holds (layer - 1) key child after outcome
+      → OpensBeside holds layer key (Open items (children_of (front ++ child ∷ back)) read)
+        (Open items (children_of (front ++ after ∷ back)) read)
+        outcome
+  beside_below layer items read front child after back outcome above at within under = record {
+        reads = reads_below holds layer items read front child after back outcome above under.reads;
+        is_ready = λ has.
+          given_if outcome (CanBeRemoved key after) (CanBeRemoved key (Open items (children_of (front ++ after ∷ back)) read))
+            (can_below key items front after back at (as_many_children layer items (front ++ after ∷ back) read new_within))
+            (under.is_ready (has_below key items front child back at has));
+        is_within = new_within
+      }
+    where
+      new_within : IsWithin layer (Open items (children_of (front ++ after ∷ back)) read)
+      new_within = within_with layer items read front child after back above within under.is_within
+
+  -- The key is here, with a tree on either side of it. If both are whole, one of them says whose fault an error is.
+  pub beside_seam : (layer : ℕ) (items : Records) (read : Option Block) (front : List Child) (before after before' after' : Child)
+      → (back : List Child) (outcome : Outcome (Unit {0}))
+      → 1 ≤ layer
+      → IsAt key items front true
+      → is_empty before ≡ false
+      → is_empty after ≡ false
+      → IsWithin layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+      → OpensSeam holds (layer - 1) before after before' after' outcome
+      → OpensBeside holds layer key (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+        (Open items (children_of (front ++ before' ∷ after' ∷ back)) read) outcome
+  beside_seam layer items read front before after before' after' back outcome above at there there' within under = record {
+        reads = λ store it answers stands.
+          ((both store it answers stands).0, λ whole_is.
+            let one = kid_of store layer it items read front before (after ∷ back) above stands in
+            let other = kid_of store layer it items read (front ++ [ before ]) after back above
+                (subst (λ children. Stands store (Open items (children_of children) read) it) (sym (moved before after)) stands) in
+            let is : IsWhole layer it ⊎ (it ≡ node (last empty))
+                  = elim whole_is [ inl whole ↦ inl whole | inr bare ↦ inr bare.1 ] in
+            elim (under.no_fault store one.whole other.whole answers one.stands other.stands (one.is_whole is) (other.is_whole is)) [
+                inl is_none ↦ one.no_fault outcome is_none
+              | inr is_none ↦ other.no_fault outcome is_none ]);
+        is_ready = λ _.
+          given_if outcome (IsSeamOpen before' after') (CanBeRemoved key (Open items (children_of (front ++ before' ∷ after' ∷ back)) read))
+            (λ ready. can_here key items front before' after' back at
+              (can_be_one before' after' (under.still.0 ∙ there) (under.still.1 ∙ there') ready))
+            under.is_ready;
+        is_within =
+          subst (λ children. IsWithin layer (Open items (children_of children) read)) (moved before' after')
+            (within_with layer items read (front ++ [ before' ]) after after' back above
+              (subst (λ children. IsWithin layer (Open items (children_of children) read)) (sym (moved before' after))
+                (within_with layer items read front before before' (after ∷ back) above within under.is_within.0))
+              under.is_within.1)
+      }
+    where
+      moved : (one other : Child) → (front ++ [ one ]) ++ other ∷ back ≡ front ++ one ∷ other ∷ back
+      moved one other = append_assoc front [ one ] (other ∷ back)
+
+      -- First the one before the key changes, and then the one after it.
+      both : ReadsMore holds layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+          (Open items (children_of (front ++ before' ∷ after' ∷ back)) read) (done tt)
+      both =
+          reads_then holds layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+            (Open items (children_of (front ++ before' ∷ after ∷ back)) read)
+            (Open items (children_of (front ++ before' ∷ after' ∷ back)) read)
+            tt (done tt)
+            (reads_below holds layer items read front before before' (after ∷ back) (done tt) above under.reads) tt
+            (subst (λ children. ReadsMore holds layer (Open items (children_of (front ++ before' ∷ after ∷ back)) read)
+                  (Open items (children_of children) read) (done tt))
+                (moved before' after')
+              (subst (λ children. ReadsMore holds layer (Open items (children_of children) read)
+                    (Open items (children_of ((front ++ [ before' ]) ++ after' ∷ back)) read) (done tt))
+                  (moved before' after)
+                (reads_below holds layer items read (front ++ [ before' ]) after after' back (done tt) above under.reads_other)))
+
+  -- The key is here, and only one of the trees beside it is there.
+  pub beside_after : (layer : ℕ) (items : Records) (read : Option Block) (front : List Child) (before after after' : Child)
+      → (back : List Child)
+      → (outcome : Outcome (Unit {0}))
+      → 1 ≤ layer
+      → IsAt key items front true
+      → is_empty before ≡ true
+      → IsWithin layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+      → OpensTop holds (layer - 1) after after' outcome
+      → OpensBeside holds layer key (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+        (Open items (children_of (front ++ before ∷ after' ∷ back)) read) outcome
+  beside_after layer items read front before after after' back outcome above at none_before within under = record {
+        reads =
+          subst (λ children. ReadsMore holds layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+                (Open items (children_of children) read) outcome)
+              (moved after')
+            (subst (λ children. ReadsMore holds layer (Open items (children_of children) read)
+                  (Open items (children_of ((front ++ [ before ]) ++ after' ∷ back)) read) outcome)
+                (moved after)
+              (reads_below holds layer items read (front ++ [ before ]) after after' back outcome above under.reads));
+        is_ready = λ _.
+          given_if outcome (IsOpenAtTop after') (CanBeRemoved key (Open items (children_of (front ++ before ∷ after' ∷ back)) read))
+            (λ ready. can_here key items front before after' back at (rw none_before ready))
+            under.is_ready;
+        is_within =
+          subst (λ children. IsWithin layer (Open items (children_of children) read)) (moved after')
+            (within_with layer items read (front ++ [ before ]) after after' back above
+              (subst (λ children. IsWithin layer (Open items (children_of children) read)) (sym (moved after)) within)
+              under.is_within)
+      }
+    where
+      moved : (other : Child) → (front ++ [ before ]) ++ other ∷ back ≡ front ++ before ∷ other ∷ back
+      moved other = append_assoc front [ before ] (other ∷ back)
+
+  pub beside_before : (layer : ℕ) (items : Records) (read : Option Block) (front : List Child) (before after before' : Child)
+      → (back : List Child)
+      → (outcome : Outcome (Unit {0}))
+      → 1 ≤ layer
+      → IsAt key items front true
+      → is_empty after ≡ true
+      → IsWithin layer (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+      → OpensTop holds (layer - 1) before before' outcome
+      → OpensBeside holds layer key (Open items (children_of (front ++ before ∷ after ∷ back)) read)
+        (Open items (children_of (front ++ before' ∷ after ∷ back)) read) outcome
+  beside_before layer items read front before after before' back outcome above at none_after within under = record {
+      reads = reads_below holds layer items read front before before' (after ∷ back) outcome above under.reads;
+      is_ready = λ _.
+        given_if outcome (IsOpenAtTop before') (CanBeRemoved key (Open items (children_of (front ++ before' ∷ after ∷ back)) read))
+          (λ ready. can_here key items front before' after back at
+            (subst (CanBeOne before') (sym (empty_is after none_after)) (can_with_top before' ready)))
+          under.is_ready;
+      is_within = within_with layer items read front before before' (after ∷ back) above within under.is_within
+    }

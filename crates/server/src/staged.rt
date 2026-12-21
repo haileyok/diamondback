@@ -1,0 +1,490 @@
+//! What an account's blobs take, and what becomes of those that no record names.
+//!
+//! Whoever uploads means to write a record soon that names the blob. So a password can have only so many of these at a time, and each goes
+//! after 6 hours, as uploadBlob's lexicon says. An operator can also set how many bytes all blobs of an account may take, with those that
+//! records name. Otherwise uploads alone could fill the disk.
+//!
+//! What a password has put up ends with it. Whoever has stolen a session, or has an app password, could else use up what the owner needs, and a new
+//! password wouldn't help for 6 hours. From the batch on by which a password ends its uploads count for nobody, and once that is on disk `clear`
+//! removes them.
+//!
+//! `b/` of the account has these numbers. Every batch by which a blob comes, goes or gets its first record writes it and `expect`s it, so uploads
+//! at the same time can't pass a limit together. A blob has one row, however many records name it, and counts once. That is what its file
+//! takes, and not what the records say. A row that is only left for a takedown has no file, and counts for nothing.
+//! `b/<created>/<account>/<cid>` of owner 0 is only a note to look at an upload later. The blob's own row says what it is then.
+
+use crate::account::Found;
+use crate::blob;
+use crate::clock::{self, HOUR};
+use crate::fault::Fault;
+use crate::oauth::grants;
+use crate::pay::{self, Free, PASSWORDS};
+use crate::rows::{self, Account, Blob, Staged};
+use crate::turn::{Server, Stop, Turn, batch};
+use cbor::Cid;
+use say::say;
+use std::collections::BTreeSet;
+use store::{Batch, Reads, SubmitError, Ticket, View};
+
+pub const KEEPS: u64 = 6 * HOUR;
+
+/// How many a password can have, and how many of the largest size. All of an account's together have `PASSWORDS` times as much.
+const MOST: u64 = 1000;
+const MOST_LARGE: u64 = 20;
+
+const MB: u64 = 1_000_000;
+
+/// How many rows are read at a time, and how many uploads go with one batch.
+const PAGE: usize = 100;
+/// How often others may come first.
+const TRIES: usize = 8;
+/// The same for what has nobody that waits for it, and comes back to it only at the sweeper's next round.
+const MOST_TRIES: usize = 30;
+
+/// Which password a request came with, as `Blob::by` has it: the account's epoch, which every new password of its own raises, and for a program also the key of the
+/// row that goes when somebody ends what it has, be that an app password or an app's grant.
+fn password(turn: &Turn, found: &Found) -> String {
+    match &*turn.grant {
+        Some(row) => format!("{} {}", found.account.epoch, String::from_utf8_lossy(row)),
+        None => found.account.epoch.to_string(),
+    }
+}
+
+/// `Blob::by` for an upload that no record names. If the same blob waits already it is the last who sent it, but no program takes over what came with the account's
+/// own password: it would go when somebody ends that program. And what counts for none stays so, as it must not go with any.
+pub fn keeper(turn: &Turn, found: &Found, known: Option<&Blob>) -> Option<String> {
+    let own = Some(found.account.epoch.to_string());
+    match known {
+        Some(Blob { by, .. }) if by.is_none() || *by == own => by.clone(),
+        _ => Some(password(turn, found)),
+    }
+}
+
+/// Whether that one has ended, for an account that has this `epoch`.
+fn has_ended(view: &View, epoch: u64, by: &str, now: u64) -> Result<bool, Stop> {
+    let (begun, row) = match by.split_once(' ') {
+        Some((begun, row)) => (begun, Some(row)),
+        None => (by, None),
+    };
+    match row {
+        _ if begun.parse::<u64>() != Ok(epoch) => Ok(true),
+        Some(key) => Ok(match view.meta(key.as_bytes())? {
+            None => true,
+            // Nobody is there to remove an app's when its time is over.
+            Some(row) => key.as_bytes().starts_with(rows::GRANTS) && grants::has_run_out(&row, now),
+        }),
+        None => Ok(false),
+    }
+}
+
+/// What the account has with this upload of so many bytes, unless there is no room for it. `known`: the row that the blob has already. `by`: its `keeper`, or
+/// nothing if a record names it already.
+pub fn with_one_more(turn: &Turn, found: &Found, size: u64, known: Option<&Blob>, by: &Option<String>) -> Result<Staged, Stop> {
+    let config = &turn.server.config;
+    let mut staged = read_without(&found.view, turn.reads, known.as_slice())?;
+    if known.is_none() {
+        staged.all = staged.all.saturating_add(size);
+        if let Some(most) = config.account_blobs
+            && staged.all > most
+        {
+            return Err(full(most).into());
+        }
+    }
+    if by.is_none() {
+        return Ok(staged);
+    }
+    staged.add(by, size);
+    let (mut count, mut bytes) = (0u64, 0u64);
+    let is_full = |count: u64, bytes: u64, times: u64| count > times * MOST || bytes > times * MOST_LARGE * config.blob_limit as u64;
+    for one in &staged.waiting {
+        // What an import left without a record for a while had room before, and nobody waits for it.
+        let Some(name) = &one.by else { continue };
+        if one.by == *by && is_full(one.count, one.bytes, 1) {
+            return Err(too_many().into());
+        }
+        if !has_ended(&found.view, found.account.epoch, name, turn.now)? {
+            count += one.count;
+            bytes = bytes.saturating_add(one.bytes);
+        }
+    }
+    if is_full(count, bytes, PASSWORDS as u64) { Err(too_many().into()) } else { Ok(staged) }
+}
+
+fn too_many() -> Fault {
+    Fault::named("TooManyBlobs", "Too many blobs were uploaded that no record refers to yet. They are deleted after 6 hours.")
+}
+
+/// Whoever uploads sees this in an app, which has no words of its own for it.
+fn full(most: u64) -> Fault {
+    let room = if most < MB { format!("{} bytes", most) } else { format!("{} MB", most / MB) };
+    let message = format!("This account's images, videos and other files may take {} here, and this one doesn't fit. Delete posts that have some to make room.", room);
+    Fault::named("AccountBlobsFull", &message)
+}
+
+/// As the row says, unless there is none, or it is an older program's.
+fn read(view: &View, reads: Reads) -> Result<Staged, Stop> {
+    match view.meta(rows::STAGED)?.and_then(|row: Vec<u8>| Staged::read(&row)) {
+        Some(staged) => Ok(staged),
+        None => count_anew(view, reads),
+    }
+}
+
+/// What the account has once these wait no longer. If they aren't counted as their rows say, an older program has written some of these.
+fn read_without(view: &View, reads: Reads, blobs: &[&Blob]) -> Result<Staged, Stop> {
+    let mut staged = read(view, reads)?;
+    if !blobs.iter().all(|blob| staged.remove(&blob.by, blob.size)) {
+        staged = count_anew(view, reads)?;
+        for blob in blobs {
+            staged.remove(&blob.by, blob.size);
+        }
+    }
+    Ok(staged)
+}
+
+/// By the rows of all its blobs. This is written after that, so it happens only once.
+fn count_anew(view: &View, reads: Reads) -> Result<Staged, Stop> {
+    let mut staged = Staged { waiting: Vec::new(), all: 0 };
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let found = view.scan_meta(rows::BLOBS, last.as_deref(), PAGE)?;
+        for (_, value) in &found {
+            if let Some(blob) = Blob::read(value)
+                && blob.is_counted()
+            {
+                staged.all = staged.all.saturating_add(blob.size);
+                if blob.is_temporary {
+                    staged.add(&blob.by, blob.size);
+                }
+            }
+        }
+        match found.last() {
+            Some(_) if found.len() == PAGE && reads == Reads::Cached => return Err(Stop::Cold),
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return Ok(staged),
+        }
+    }
+}
+
+/// Writes what `with_one_more` found, or what is left after a change.
+pub fn put(view: &View, account: u32, staged: &Staged, batch: &mut Batch) {
+    let is_empty = staged.waiting.is_empty() && staged.all == 0;
+    batch.expect.push((account, rows::STAGED.to_vec(), view.version()));
+    batch.meta.push((account, rows::STAGED.to_vec(), if is_empty { None } else { Some(staged.write()) }));
+}
+
+/// The note about an upload that waits for its first record. `before`: when it came the last time, if it had one. `now`: `None` if no note has to stay.
+pub fn note(account: u32, cid: &Cid, before: Option<u64>, now: Option<u64>, batch: &mut Batch) {
+    if let Some(before) = before
+        && now != Some(before)
+    {
+        batch.meta.push((0, rows::staged_key(before, account, cid), None));
+    }
+    if let Some(now) = now {
+        batch.meta.push((0, rows::staged_key(now, account, cid), Some(Vec::new())));
+    }
+}
+
+/// Records name these now for the first time, or no longer and will again soon, and the rows of others go that had `freed` bytes. All with their rows
+/// as they were, but for those that wait: they come with their new ones.
+pub fn take(turn: &Turn, found: &Found, blobs: &[(Cid, Blob)], waiting: &[(Cid, Blob)], freed: u64, batch: &mut Batch) -> Result<(), Stop> {
+    if blobs.is_empty() && waiting.is_empty() && freed == 0 {
+        return Ok(());
+    }
+    let named: Vec<&Blob> = blobs.iter().map(|one| &one.1).collect();
+    let mut staged = read_without(&found.view, turn.reads, &named)?;
+    staged.free(freed);
+    for (cid, blob) in blobs {
+        note(found.number, cid, Some(blob.created), None, batch);
+    }
+    // It had room for them, so nobody is refused.
+    for (cid, blob) in waiting {
+        staged.add(&blob.by, blob.size);
+        note(found.number, cid, None, Some(blob.created), batch);
+    }
+    put(&found.view, found.number, &staged, batch);
+    Ok(())
+}
+
+/// For an account that is deleted: nothing of it stays, so its notes go too. To find them, this may have to read the rows of all its blobs.
+pub fn forget(turn: &Turn, view: &View, account: u32, batch: &mut Batch) -> Result<(), Stop> {
+    let mut left = match view.meta(rows::STAGED)? {
+        Some(row) => Staged::read(&row).map_or(u64::MAX, |staged: Staged| staged.waiting.iter().map(|one| one.count).sum::<u64>()),
+        None => 0,
+    };
+    // An upload may come before the batch.
+    batch.expect.push((account, rows::STAGED.to_vec(), view.version()));
+    if left > 0 && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let mut last: Option<Vec<u8>> = None;
+    while left > 0 {
+        let found = view.scan_meta(rows::BLOBS, last.as_deref(), PAGE)?;
+        for (key, value) in &found {
+            if let (Some(cid), Some(blob)) = (rows::blob_of(key), Blob::read(value))
+                && blob.is_temporary
+            {
+                batch.meta.push((0, rows::staged_key(blob.created, account, &cid), None));
+                left = left.saturating_sub(1);
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// For all accounts: an app's time may be over (`grants::has_run_out`), for which nobody calls `clear`, a crash may have come between the end of a password and that, or it gave up.
+pub fn clear_all<S: Fn(Ticket)>(server: &Server, sync: &S) {
+    let mut accounts = BTreeSet::new();
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some(notes) = notes(server, last.as_deref()) else { return };
+        accounts.extend(notes.iter().filter_map(|note| rows::staged_of(&note.0)).map(|upload| upload.1));
+        match notes.last() {
+            Some((key, _)) if notes.len() == PAGE => last = Some(key.clone()),
+            _ => break,
+        }
+    }
+    for account in accounts {
+        clear(server, account, sync);
+    }
+}
+
+fn notes(server: &Server, after: Option<&[u8]>) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let notes = server.store.view(0, Reads::Wait)?.scan_meta(rows::STAGED_NOTES, after, PAGE).ok();
+    if notes.is_none() {
+        say!("can't read which uploads no record refers to");
+    }
+    notes
+}
+
+/// Removes what passwords of this account have left waiting that have ended. `sync` waits until a batch is on disk. Only for a thread that may take long.
+pub fn clear<S: Fn(Ticket)>(server: &Server, account: u32, sync: &S) {
+    let ended = match ended(server, account) {
+        Ok(ended) if ended.is_empty() => return,
+        Ok(ended) => ended,
+        Err(_) => return say!("can't look for the uploads of a password that has ended, of account {}", account),
+    };
+    // One look at all of the blobs is enough: hardly any is added to these now. What was let in a moment ago and is written after this look stays in the count, and the
+    // next round finds it.
+    let Ok(mut left) = uploads_of(server, account, &ended) else {
+        return say!("can't look at the uploads of a password that has ended, of account {}", account);
+    };
+    let is_wrong = left.is_empty();
+    let (mut tries, mut ticket, mut files) = (0usize, None, Vec::new());
+    loop {
+        // The owner may upload all the while, and each of those comes before a batch that takes longer. So the more often that happens the smaller it gets.
+        let rest = left.len().saturating_sub((PAGE >> tries).max(1));
+        let part = match clear_part(server, account, &ended, &left[rest..], is_wrong) {
+            Ok(Some(part)) => part,
+            // The account is gone, and its files go too.
+            Ok(None) => break,
+            Err(_) => {
+                say!("can't look at an upload of a password that has ended, of account {}", account);
+                break;
+            }
+        };
+        // Another thread that does the same may have come first.
+        let result = if part.batch.meta.is_empty() { Ok(None) } else { pay::submit_free(server, Free::Sweep, part.batch).map(Some) };
+        match result {
+            Ok(written) => {
+                (tries, ticket) = (tries.saturating_sub(1), written.or(ticket));
+                files.extend(part.files);
+                left.truncate(rest);
+                if rest == 0 {
+                    break;
+                }
+            }
+            Err(SubmitError::Conflict) if tries < MOST_TRIES => tries += 1,
+            // They count for nobody all the same, and go with the sweeper's next round.
+            Err(_) => {
+                say!("uploads of a password that has ended stay for a while, of account {}", account);
+                break;
+            }
+        }
+    }
+    // They were written one after the other, so all are there with the last one.
+    if let Some(ticket) = ticket {
+        sync(ticket);
+        for cid in &files {
+            server.files.remove(server, account, cid);
+        }
+    }
+}
+
+/// Those passwords of an account that have ended and have left something.
+fn ended(server: &Server, account: u32) -> Result<Vec<Option<String>>, Stop> {
+    let (mut ended, now) = (Vec::new(), clock::now_ms());
+    let Some(view) = server.store.view(account, Reads::Wait) else { return Ok(ended) };
+    let Some(row) = view.meta(rows::ACCOUNT)? else { return Ok(ended) };
+    let Some(Account { epoch, .. }) = Account::read(&row) else { return Err(Fault::internal("an account's row can't be read").into()) };
+    for one in read(&view, Reads::Wait)?.waiting {
+        if let Some(by) = &one.by
+            && has_ended(&view, epoch, by, now)?
+        {
+            ended.push(one.by);
+        }
+    }
+    Ok(ended)
+}
+
+/// What these have put up, and no record names.
+fn uploads_of(server: &Server, account: u32, ended: &[Option<String>]) -> Result<Vec<Cid>, Stop> {
+    let (mut uploads, mut last) = (Vec::new(), None::<Vec<u8>>);
+    let Some(view) = server.store.view(account, Reads::Wait) else { return Ok(uploads) };
+    loop {
+        let found = view.scan_meta(rows::BLOBS, last.as_deref(), PAGE)?;
+        for (key, value) in &found {
+            if let (Some(cid), Some(blob)) = (rows::blob_of(key), Blob::read(value))
+                && ended.contains(&blob.by)
+            {
+                uploads.push(cid);
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return Ok(uploads),
+        }
+    }
+}
+
+struct Part {
+    /// Without a row: there is nothing to change.
+    batch: Batch,
+    files: Vec<Cid>,
+}
+
+/// `is_wrong`: their count says that there are some, but there are none.
+fn clear_part(server: &Server, account: u32, ended: &[Option<String>], uploads: &[Cid], is_wrong: bool) -> Result<Option<Part>, Stop> {
+    let Some(view) = server.store.view(account, Reads::Wait) else { return Ok(None) };
+    let mut part = Part { batch: batch(), files: Vec::new() };
+    let mut blobs = Vec::new();
+    for cid in uploads {
+        // A record may name it by now, or it is gone.
+        if let Some(blob) = blob::row_of(&view, cid)?
+            && ended.contains(&blob.by)
+        {
+            blobs.push((*cid, blob));
+        }
+    }
+    let mut staged = if is_wrong {
+        count_anew(&view, Reads::Wait)?
+    } else {
+        let going: Vec<&Blob> = blobs.iter().map(|one| &one.1).collect();
+        read_without(&view, Reads::Wait, &going)?
+    };
+    let has_changed = is_wrong || !blobs.is_empty();
+    for (cid, blob) in blobs {
+        note(account, &cid, Some(blob.created), None, &mut part.batch);
+        if delete(&view, account, &cid, blob, &mut staged, &mut part.batch)? {
+            part.files.push(cid);
+        }
+    }
+    if has_changed {
+        put(&view, account, &staged, &mut part.batch);
+    }
+    Ok(Some(part))
+}
+
+/// Deletes those whose time is over. `sync` waits until a batch is on disk. Only for a thread that may take long.
+pub fn sweep<S: Fn(Ticket)>(server: &Server, now: u64, sync: &S) {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some(notes) = notes(server, last.as_deref()) else { return };
+        for (key, _) in &notes {
+            let Some((created, account, cid)) = rows::staged_of(key) else {
+                say!("a note about an upload can't be read");
+                continue;
+            };
+            // They are in the order of their times.
+            if now < created.saturating_add(KEEPS) || !end(server, key, (created, account, &cid), sync) {
+                return;
+            }
+        }
+        match notes.last() {
+            Some((key, _)) if notes.len() == PAGE => last = Some(key.clone()),
+            _ => return,
+        }
+    }
+}
+
+/// `false`: the store takes nothing now.
+fn end<S: Fn(Ticket)>(server: &Server, key: &[u8], upload: (u64, u32, &Cid), sync: &S) -> bool {
+    let (created, account, cid) = upload;
+    for _ in 0..TRIES {
+        let mut batch = batch();
+        batch.meta.push((0, key.to_vec(), None));
+        let Ok(is_over) = end_one(server, created, account, cid, &mut batch) else {
+            // The note stays, and so does the blob.
+            say!("can't look at an upload that no record refers to: {}", cid.to_text());
+            return true;
+        };
+        match pay::submit_free(server, Free::Sweep, batch) {
+            Ok(ticket) => {
+                if is_over {
+                    sync(ticket);
+                    server.files.remove(server, account, cid);
+                }
+                return true;
+            }
+            Err(SubmitError::Conflict) => {}
+            Err(SubmitError::Full) | Err(SubmitError::NotYet) | Err(SubmitError::Closed) => return false,
+            Err(SubmitError::Malformed) => {
+                say!("the store refused the end of an upload: {}", cid.to_text());
+                return true;
+            }
+        }
+    }
+    true
+}
+
+/// Puts the end of the blob into the batch if its row is still the one that the note is about. `true`: its file goes then.
+fn end_one(server: &Server, created: u64, account: u32, cid: &Cid, batch: &mut Batch) -> Result<bool, Stop> {
+    // The account may be gone, with all that it had.
+    let Some(view) = server.store.view(account, Reads::Wait) else { return Ok(false) };
+    let row = match blob::row_of(&view, cid)? {
+        Some(row) if row.is_temporary && row.created == created => row,
+        // A record names it, or it was uploaded again and has another note.
+        _ => return Ok(false),
+    };
+    let mut staged = read_without(&view, Reads::Wait, &[&row])?;
+    let is_over = delete(&view, account, cid, row, &mut staged, batch)?;
+    put(&view, account, &staged, batch);
+    Ok(is_over)
+}
+
+/// The end of an upload that waited for a record until now. `staged` is without it already. `true`: its file goes then.
+fn delete(view: &View, account: u32, cid: &Cid, row: Blob, staged: &mut Staged, batch: &mut Batch) -> Result<bool, Stop> {
+    batch.expect.push((account, rows::blob_key(cid), view.version()));
+    // An imported record may name it.
+    let is_used = blob::is_used(view, cid)?;
+    if !is_used {
+        staged.free(row.size);
+    }
+    let left = if is_used { Some(row.named()) } else { row.without_file() };
+    batch.meta.push((account, rows::blob_key(cid), left.map(|blob: Blob| blob.write())));
+    Ok(!is_used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The store takes the last of two changes of the same row, but a batch should have only one.
+    #[test]
+    fn an_upload_has_one_note() {
+        let cid = Cid::of(cbor::Codec::Raw, b"hello");
+        let rows = |before: Option<u64>, now: Option<u64>| {
+            let mut batch = batch();
+            note(7, &cid, before, now, &mut batch);
+            batch.meta.iter().map(|row| (rows::staged_of(&row.1).unwrap().0, row.2.is_some())).collect::<Vec<(u64, bool)>>()
+        };
+        assert_eq!(rows(None, Some(2)), [(2, true)]);
+        assert_eq!(rows(Some(1), Some(2)), [(1, false), (2, true)]);
+        assert_eq!(rows(Some(2), Some(2)), [(2, true)]);
+        assert_eq!(rows(Some(1), None), [(1, false)]);
+        assert!(rows(None, None).is_empty());
+    }
+}

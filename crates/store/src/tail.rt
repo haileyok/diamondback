@@ -1,0 +1,340 @@
+//! What the log has of one account since its files were written, by key and by digest, with places in the log.
+//!
+//! Entries stay beside newer ones, and each says which batch made it. So a view of an older state goes on reading the same
+//! map: it passes over what is newer than itself.
+
+#![dialect(Rattle)]
+
+ghost { from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp };
+ghost { from Rattle.std.specs.Collections.BTree use Ascends };
+ghost { from Rattle.std.specs.Collections.KeyRanges use below, not_below };
+ghost { from Rattle.store.specs.Accounts use code };
+ghost { from Rattle.store.specs.Content use copy_key };
+ghost { use Rattle.store.specs.Replay as model };
+ghost { from Rattle.store.specs.Replay use All, filter };
+ghost { from Rattle.store.specs.Types use Begins, IsBetween, IsLast, NeedsFrom, Puts, copies_at, image_copies, image_keys, in_state, put_copies, seen_at, versions_data, versions_in, written_in };
+ghost { from Rattle.store.specs.Versions use InTurn, NotAfter, Rising, behind, latest, put_keys, triple_cmp };
+ghost { from std.List use reverse as reversed };
+ghost { from std.Option use none };
+
+use std::collections::BTreeMap;
+
+/// What a key has from some batch on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The value's place in the log. 0: the key was deleted.
+    pub at: u64,
+    pub length: u32,
+    /// The commit's rev, or 0 for a row.
+    pub rev: u64,
+    /// What `batch::is_whole` needs to say whether the bytes that stand there are the right ones.
+    pub sum: u64,
+}
+
+/// A block, or one of the keys that a record is stored under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub at: u64,
+    /// The place of the record's key, or 0 for a node or a commit.
+    pub key_at: u64,
+    pub key_length: u16,
+    pub length: u32,
+    pub rev: u64,
+    /// As in `Entry`.
+    pub sum: u64,
+}
+
+/// All versions of a key. Few keys have more than one, so the newest has no allocation of its own.
+#[derive(Clone, Drop)]
+struct Versions {
+    /// The end of the batch that wrote it.
+    stamp: u64,
+    newest: Entry,
+    /// The others with their stamps, oldest first.
+    older: Vec<(u64, Entry)>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Map {
+    keys: BTreeMap<Vec<u8>, Versions>,
+    /// By a digest's first 8 bytes, the block's place, and its key's. Two blocks may well have the first in common.
+    copies: BTreeMap<(u64, u64, u64), (u32, u16, u64, u64)>,
+    /// The start of the first batch in it, from which on the log is needed.
+    from: u64,
+    /// The end of the last batch in it.
+    last: u64,
+    /// The memory that it takes, roughly. Saturates.
+    size: usize,
+    // As in accounts.rt.
+    ghost sorted: { Ascends (list_cmp nat_cmp) keys × Ascends triple_cmp copies },
+    // No key was written later, and what each has stands in the order of the batches. `Versions` could say this for itself, but then the closure of a
+    // `retain` would tell nobody.
+    ghost in_order: { All (λ it. (it.1.stamp ≤ last) × Rising it.1.older it.1.stamp) keys },
+}
+
+// What `tools/cost.py` measures, with what the heap keeps for itself.
+
+/// What an entry takes beyond its key, with its part of the map's nodes.
+const KEY_COST: usize = 170;
+/// For each older version that there is room for.
+const OLDER_COST: usize = 44;
+const COPY_COST: usize = 80;
+
+/// How many older versions there is room for if `count` of them came one after the other.
+#[total]
+fn room(count: usize) -> usize
+    ensures { count ≤ result }
+{
+    if count < 2 { count } else { count.checked_next_power_of_two().unwrap_or(count).max(4) }
+}
+
+/// Adds an older version. The first gets room for itself alone and not for four, as most keys never have another one.
+#[total]
+fn add_older(older: &mut Vec<(u64, Entry)>, version: (u64, Entry))
+    ensures { older.new ≡ older.old ++ [ version ] }
+{
+    if older.is_empty() {
+        *older = Vec::with_capacity(1);
+    }
+    older.push(version);
+}
+
+impl Map {
+    #[total]
+    pub fn new() -> Map
+        ensures { (version key : ℕ) → seen_at result version key ≡ None }
+        ensures nothing { (result.keys ≡ []) × (result.copies ≡ []) × (result.last ≡ 0) × (result.from + 1 ≡ 2 ^ 64) }
+    {
+        Map { keys: BTreeMap::new(), copies: BTreeMap::new(), from: u64::MAX, last: 0, size: 0 }
+    }
+
+    /// What `newest` and `copies` gave of the maps of one account, oldest first, as one map. `from` was the start of the first batch in them, and `last` the
+    /// end of the last one that anybody has applied.
+    #[total]
+    pub fn again(from: u64, last: u64, keys: Vec<(Vec<u8>, u64, Entry)>, copies: Vec<(u64, Copy)>) -> Map
+        ensures keys { (version : ℕ) → NotAfter version keys → InTurn keys → seen_at result version ≡ put_keys keys (λ _. none) }
+        ensures copies { copies_at result ≡ put_copies copies (λ _. none) }
+        ensures from { result.from ≡ from }
+        ensures last { NotAfter last keys → result.last ≡ last }
+        ensures needs {
+            All (λ it. (from < it.1) × ((it.2.at ≡ 0) ⊎ (from ≤ it.2.at))) keys → All (λ it. from ≤ it.1.at) copies → NeedsFrom from result
+        }
+        ensures begins { All (λ it. from < it.1) keys → Begins result }
+    {
+        let mut map = Map::new();
+        map.begin(from, last);
+        'keys: for (key, stamp, entry) in keys {
+            map.put(key, stamp, entry);
+        }
+        'copies: for (prefix, copy) in copies {
+            map.add_copy(prefix, copy);
+        }
+        map
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true ↔ (self.now.keys ≡ []) × (self.now.copies ≡ []) }
+    {
+        self.keys.is_empty() && self.copies.is_empty()
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { result ≡ self.now.size }
+    {
+        self.size
+    }
+
+    /// The oldest position in the log that it needs. `u64::MAX` if it is empty.
+    #[total]
+    pub fn from(&self) -> u64
+        ensures { result ≡ self.now.from }
+    {
+        self.from
+    }
+
+    /// The end of the last batch in it, or 0.
+    #[total]
+    pub fn last(&self) -> u64
+        ensures { result ≡ self.now.last }
+    {
+        self.last
+    }
+
+    /// Notes that the batch from `start` to `end` is in it.
+    #[total]
+    pub fn begin(&mut self, start: u64, end: u64)
+        ensures {
+            (self.new.keys ≡ self.old.keys) × (self.new.copies ≡ self.old.copies)
+            × (self.new.from ≡ min self.old.from start) × (self.new.last ≡ max self.old.last end)
+        }
+    {
+        self.from = self.from.min(start);
+        self.last = self.last.max(end);
+    }
+
+    /// `stamp` is the end of the batch, and isn't below that of any entry before.
+    #[total]
+    pub fn put(&mut self, key: Vec<u8>, stamp: u64, entry: Entry)
+        ensures { Puts self.old self.new (code key) stamp entry }
+    {
+        // `begin` has said it, but nothing here knows that it was called.
+        self.last = self.last.max(stamp);
+        if let Some(versions) = self.keys.get_mut(&key) {
+            // Within one batch only the last one counts.
+            if versions.stamp < stamp {
+                let before = room(versions.older.len());
+                add_older(&mut versions.older, (versions.stamp, versions.newest));
+                versions.stamp = stamp;
+                self.size = self.size.saturating_add(OLDER_COST.saturating_mul(room(versions.older.len()).saturating_sub(before)));
+            }
+            versions.newest = entry;
+            return;
+        }
+        self.size = self.size.saturating_add(KEY_COST + key.len());
+        self.keys.insert(key, Versions { stamp, newest: entry, older: Vec::new() });
+    }
+
+    #[total]
+    pub fn add_copy(&mut self, prefix: u64, copy: Copy)
+        ensures adds {
+            copies_at self.new
+            ≡ model.put (copies_at self.old) (copy_key prefix copy.at copy.key_at)
+                (Some (record { length = copy.length; key_length = copy.key_length; rev = copy.rev; sum = copy.sum }))
+        }
+        ensures stays { (self.new.keys ≡ self.old.keys) × (self.new.from ≡ self.old.from) × (self.new.last ≡ self.old.last) }
+    {
+        self.size = self.size.saturating_add(COPY_COST);
+        self.copies.insert((prefix, copy.at, copy.key_at), (copy.length, copy.key_length, copy.rev, copy.sum));
+    }
+
+    /// What `key` had in the state `version`.
+    #[total]
+    pub fn get(&self, key: &[u8], version: u64) -> Option<Entry>
+        ensures { result ≡ seen_at self.now version (code key.now) }
+    {
+        self.keys.get(key)?.at(version)
+    }
+
+    /// The end of the last batch that wrote `key`.
+    #[total]
+    pub fn last_written(&self, key: &[u8]) -> Option<u64>
+        ensures { result ≡ written_in self.now (code key.now) }
+    {
+        Some(self.keys.get(key)?.stamp)
+    }
+
+    /// Adds up to `count` entries of the state `version`: keys from `from` on, or with `reverse` those below it from the last one down.
+    #[total]
+    pub fn take_from(&self, from: &[u8], reverse: bool, version: u64, count: usize, out: &mut Vec<(Vec<u8>, Entry)>)
+        ensures up {
+            reverse ≡ false
+            → out.new ≡ out.old ++ take (count - length out.old) (in_state version (not_below (list_cmp nat_cmp from.now) self.now.keys))
+        }
+        ensures down {
+            reverse ≡ true
+            → out.new ≡ out.old ++ take (count - length out.old) (reversed (in_state version (below (list_cmp nat_cmp from.now) self.now.keys)))
+        }
+    {
+        let from = from.to_vec();
+        if reverse {
+            'down: for (key, versions) in self.keys.range(..from).rev() {
+                if out.len() >= count {
+                    return;
+                }
+                if let Some(entry) = versions.at(version) {
+                    out.push((key.clone(), entry));
+                }
+            }
+            return;
+        }
+        'up: for (key, versions) in self.keys.range(from..) {
+            if out.len() >= count {
+                return;
+            }
+            if let Some(entry) = versions.at(version) {
+                out.push((key.clone(), entry));
+            }
+        }
+    }
+
+    /// The last block of the state `version` whose digest starts with `prefix`, or the last one before that with the places `before`. A repo that comes
+    /// back to an earlier state brings the same nodes once more, so there can be very many, and the newest is as good as any.
+    #[total]
+    pub fn last_copy(&self, prefix: u64, before: Option<(u64, u64)>, version: u64) -> Option<Copy>
+        ensures { IsLast self.now prefix before version result }
+    {
+        let to = match before {
+            Some((at, key_at)) if at < version => (prefix, at, key_at),
+            _ => (prefix, version, 0),
+        };
+        let (&(found, at, key_at), &(length, key_length, rev, sum)) = self.copies.range(..to).next_back()?;
+        if found != prefix {
+            return None;
+        }
+        Some(Copy { at, key_at, key_length, length, rev, sum })
+    }
+
+    /// Forgets what batches wrote that end at `position` or before. Not `#[total]`, as the library doesn't promise that `retain` ends.
+    pub fn forget(&mut self, position: u64)
+        ensures keys { (key : ℕ) → versions_in self.new key ≡ behind position (versions_in self.old key) }
+        ensures copies { self.new.copies ≡ filter (λ it. leb position it.0.1) self.old.copies }
+        ensures last { self.new.last ≡ self.old.last }
+        ensures from {
+            ((self.new.keys ≡ []) × (self.new.copies ≡ []) × (self.new.from ≡ 0xffff_ffff_ffff_ffff))
+            ⊎ (((self.new.keys ≡ []) × (self.new.copies ≡ []) → ⊥) × (self.new.from ≡ max self.old.from position))
+        }
+        ensures needs { IsBetween position self.old → NeedsFrom self.old.from self.old → NeedsFrom self.new.from self.new }
+    {
+        let mut size = 0usize;
+        self.keys.retain(|key, versions| {
+            versions.older.retain(|(stamp, _)| *stamp > position);
+            let stays = versions.stamp > position;
+            if stays {
+                size = size.saturating_add(KEY_COST + key.len()).saturating_add(OLDER_COST.saturating_mul(room(versions.older.len())));
+            }
+            stays
+        });
+        self.copies.retain(|(_, at, _), _| *at >= position);
+        self.size = size.saturating_add(COPY_COST.saturating_mul(self.copies.len()));
+        self.from = if self.is_empty() { u64::MAX } else { self.from.max(position) };
+    }
+
+    /// The newest entry of each key, with its stamp.
+    #[total]
+    pub fn newest(&self) -> Vec<(Vec<u8>, u64, Entry)>
+        ensures { result ≡ image_keys self.now }
+    {
+        let mut all = Vec::with_capacity(self.keys.len());
+        'keys: for (key, versions) in &self.keys {
+            all.push((key.clone(), versions.stamp, versions.newest));
+        }
+        all
+    }
+
+    #[total]
+    pub fn copies(&self) -> Vec<(u64, Copy)>
+        ensures { result ≡ image_copies self.now }
+    {
+        let mut all = Vec::with_capacity(self.copies.len());
+        'copies: for (&(prefix, at, key_at), &(length, key_length, rev, sum)) in &self.copies {
+            all.push((prefix, Copy { at, key_at, key_length, length, rev, sum }));
+        }
+        all
+    }
+}
+
+impl Versions {
+    #[total]
+    fn at(&self, version: u64) -> Option<Entry>
+        requires { Rising self.now.older self.now.stamp }
+        ensures { result ≡ latest version (versions_data self.now) }
+    {
+        if self.stamp <= version {
+            return Some(self.newest);
+        }
+        let after = self.older.partition_point(|(stamp, _)| *stamp <= version);
+        Some(self.older[after.checked_sub(1)?].1)
+    }
+}

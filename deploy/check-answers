@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Asks the running server for every method in good and in broken ways, at the place where cloudflared would, and looks in
+# the answers and in the logs for what no visitor has to learn. Exit status 1 if there is any.
+. "$(dirname "$0")/common.sh"
+load_settings
+# shellcheck disable=SC1091
+. "$here/unwanted.sh"
+TAG=$(cat "$STATE/tag")
+mapfile -t methods < <(grep -hoE '"(com|app|chat|tools)\.[A-Za-z]+(\.[A-Za-z]+)+"' "$root/crates/server/src/route.rt" | tr -d '"' | sort -u)
+out=$STATE/answers.txt
+docker run --rm "${walls[@]}" --network none --user 10004:10012 --memory 256m \
+	--mount "type=volume,src=$NAME-in,dst=/in,readonly" --entrypoint /tools "$IMAGES-tools:$TAG" \
+	sweep /in/http.sock "$HOSTNAME_PUBLIC" "${methods[@]}" >"$out"
+# Also what belongs to the inside: the sandbox's paths and ports, the proxy, and how our programs speak of failures.
+inside='/data|/secrets|egress|127\.0\.0\.1|:258[34]|panicked|dial tcp|x509|lookup |Traceback|os error'
+bad=0
+echo "${#methods[@]} methods, $(tail -1 "$out"); answers by status:"
+grep -aE '^[1-5][0-9][0-9] [A-Z]' "$out" | sort | uniq -c
+grep -aE '^no (answer|connection)' "$out" | sort | uniq -c || true
+if grep -avE '^>>>' "$out" | grep -anE "$unwanted|$inside"; then bad=1; else echo "nothing unwanted in $(wc -c <"$out") bytes of answers"; fi
+for one in server relay egress; do
+	if docker logs "$NAME-$one" 2>&1 | grep -nE "$unwanted"; then bad=1; else echo "log of $one: nothing in $(docker logs "$NAME-$one" 2>&1 | wc -l) lines"; fi
+done
+for secret in rotation-key session-secret admin-password; do
+	value=$(docker run --rm "${walls[@]}" --network none --user 10001:10001 --mount "type=volume,src=$NAME-secrets,dst=/secrets,readonly" \
+		--entrypoint /tools "$IMAGES-tools:$TAG" show "/secrets/$secret")
+	[[ ${#value} == 64 ]] || die "no $secret"
+	for place in "docker inspect $NAME-server" "docker logs $NAME-server" "docker logs $NAME-relay" "docker logs $NAME-egress" "docker history --no-trunc $IMAGES-server:$TAG" "cat $out"; do
+		if $place 2>&1 | grep -qaF "$value"; then echo "$secret is in: $place" && bad=1; fi
+	done
+	if grep -qaF "$value" "$STATE"/context/{diamondback,confine}; then echo "$secret is in the image" && bad=1; fi
+done
+[[ $bad == 1 ]] || echo "no secret in docker inspect, the logs, the image or the answers"
+exit $bad

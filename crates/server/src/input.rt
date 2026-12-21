@@ -1,0 +1,253 @@
+//! Parameters and bodies, checked in the reference's order and with its messages.
+
+use crate::fault::Fault;
+use crate::job::Sent;
+use crate::oauth;
+use crate::route::{Body, Kind, Route};
+use crate::turn::{Server, Stop};
+use cbor::Limits;
+use gzip::InflateError;
+use http::Head;
+use json::Json;
+use store::Reads;
+
+/// No body is deeper than records may be, and the few levels around them.
+pub const DEPTH: usize = 131;
+
+/// An event loop parses no more than this at a time, whatever is in it. A thread of the disk's lane does the rest (DESIGN.md, "The driver", has the numbers).
+pub const MOST_ON_LOOP: usize = 16 << 10;
+
+/// How often a body may be packed. The reference allows as many, though not for JSON, which is packed once.
+const MOST_CODINGS: usize = 8;
+
+/// What the reference calls it if there is too much of JSON, and of anything else.
+const JSON_TOO_LARGE: &str = "PayloadTooLargeError";
+const BYTES_TOO_LARGE: &str = "PayloadTooLarge";
+
+pub enum Input {
+    Nothing,
+    Json(Json),
+    /// Bytes of this type.
+    Bytes(String),
+}
+
+pub fn params(server: &Server, route: &Route, head: &Head) -> Result<Vec<(String, Json)>, Fault> {
+    if route.kind != Kind::Method {
+        // No lexicon has them. What apps say is in the body, and the page looks at its URL itself.
+        return Ok(Vec::new());
+    }
+    let plain;
+    let query = if route.is_loose {
+        plain = loosened(&head.query);
+        &plain
+    } else {
+        &head.query
+    };
+    match server.lexicons.check_params(route.nsid, query) {
+        Ok(params) => Ok(params),
+        Err(message) => Err(Fault::invalid(&message)),
+    }
+}
+
+/// `name[]=x&name[0]=y` is `name=x&name=y`, behind all that is written as it should be.
+fn loosened(query: &[(String, String)]) -> Vec<(String, String)> {
+    let (mut plain, mut others) = (Vec::new(), Vec::new());
+    for (name, value) in query {
+        match name.strip_suffix(']').and_then(|start| start.split_once('[')) {
+            Some((name, number)) if number.bytes().all(|byte| byte.is_ascii_digit()) => others.push((name.to_string(), value.clone())),
+            _ => plain.push((name.clone(), value.clone())),
+        }
+    }
+    plain.append(&mut others);
+    plain
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Presence {
+    Missing,
+    Empty,
+    Present,
+}
+
+/// Whether there is a body goes by what the head says, and not by what came.
+fn presence(head: &Head) -> Presence {
+    if head.headers.bytes("transfer-encoding").is_some() {
+        return Presence::Present;
+    }
+    match head.headers.bytes("content-length") {
+        Some(b"0") => Presence::Empty,
+        Some(_) => Presence::Present,
+        None => Presence::Missing,
+    }
+}
+
+/// The type without its parameters.
+pub fn mime_of(head: &Head) -> Result<String, Fault> {
+    let mime = match head.headers.get("content-type") {
+        Some(text) => text.split(';').next().unwrap_or("").trim().to_string(),
+        None => String::new(),
+    };
+    if mime.contains('/') {
+        Ok(mime)
+    } else {
+        Err(Fault::invalid("Request encoding (Content-Type) required but not provided"))
+    }
+}
+
+/// OAuth's requests may not be packed.
+pub fn is_plain(head: &Head) -> bool {
+    match head.headers.get("content-encoding") {
+        Some(coding) => coding.trim().is_empty() || coding.trim().eq_ignore_ascii_case("identity"),
+        None => head.headers.bytes("content-encoding").is_none(),
+    }
+}
+
+/// How the body is packed, in lower case, and with a comma between two headers, which node puts there.
+fn coding_of(head: &Head) -> String {
+    let mut all = Vec::new();
+    for i in 0..head.headers.len() {
+        let (name, value) = head.headers.at(i);
+        if name.eq_ignore_ascii_case(b"content-encoding") {
+            all.push(String::from_utf8_lossy(value).trim().to_ascii_lowercase());
+        }
+    }
+    all.join(", ")
+}
+
+/// How long a body may be, once it is unpacked.
+fn most_of(server: &Server, route: &Route) -> usize {
+    match route.body {
+        Body::None | Body::Unread => 0,
+        Body::Json { most, .. } | Body::Car { most } => most,
+        Body::Any => server.config.blob_limit,
+    }
+}
+
+/// How long it may be as it comes. JSON's own limit is for what it is once unpacked, and what doesn't get shorter is a little longer packed.
+pub fn most_sent(server: &Server, route: &Route, head: &Head) -> usize {
+    let most = most_of(server, route);
+    match route.body {
+        Body::Json { .. } if head.headers.bytes("content-encoding").is_some() => gzip::compressed_bound(most),
+        _ => most,
+    }
+}
+
+/// Undoes the last coding first. None of them may make more than `most` bytes of it, and it stops there, so a short body can't take more
+/// time or memory than a long one.
+fn unpack(codings: &[&str], packed: &[u8], most: usize, too_large: &str) -> Result<Vec<u8>, Fault> {
+    let mut bytes = Vec::new();
+    for (undone, coding) in codings.iter().rev().enumerate() {
+        let from: &[u8] = if undone == 0 { packed } else { &bytes };
+        let result = if *coding == "deflate" { gzip::inflate(from, most) } else { gzip::gunzip(from, most) };
+        bytes = match result {
+            Ok(bytes) => bytes,
+            Err(InflateError::TooLarge) => return Err(Fault::new(413, too_large, "request entity too large")),
+            Err(InflateError::Invalid(problem)) => return Err(Fault::named("Error", problem)),
+        };
+    }
+    Ok(bytes)
+}
+
+/// A packed body is unpacked by a thread that may take its time, and a long one is parsed there, so on the event loop this ends with `Cold`. Bytes are left
+/// unpacked in `sent`. `parsed`: how long the text was that this has parsed, or tried to.
+pub fn read(server: &Server, route: &Route, head: &Head, sent: &mut Sent, reads: Reads, parsed: &mut usize) -> Result<Input, Stop> {
+    let is_long = matches!(sent, Sent::Whole(bytes) if bytes.len() > MOST_ON_LOOP);
+    if route.kind != Kind::Method {
+        if is_long && reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+        return match route.body {
+            Body::None => Ok(Input::Nothing),
+            _ => Ok(Input::Json(oauth::read_body(server, route, head, sent)?)),
+        };
+    }
+    let presence = presence(head);
+    if let Body::Unread = route.body {
+        return Ok(Input::Nothing);
+    }
+    if let Body::None = route.body {
+        let is_empty = match sent {
+            Sent::Whole(bytes) => bytes.is_empty(),
+            Sent::TooLong | Sent::Coming(_) | Sent::Kept(_) => false,
+        };
+        // Only a chunked body can be there and be empty.
+        if presence == Presence::Present && (!is_empty || head.headers.bytes("transfer-encoding").is_none()) {
+            return Err(Fault::invalid("A request body was provided when none was expected").into());
+        }
+        return Ok(Input::Nothing);
+    }
+    if presence == Presence::Missing {
+        return Err(Fault::invalid("A request body is expected but none was provided").into());
+    }
+    let mime = mime_of(head)?;
+    if let Body::Car { .. } = route.body
+        && mime != "application/vnd.ipld.car"
+    {
+        return Err(Fault::invalid(&format!("Wrong request encoding (Content-Type): {}", mime)).into());
+    }
+    let (coding, most) = (coding_of(head), most_of(server, route));
+    if let (Body::Car { .. }, Sent::Coming(_) | Sent::Kept(_)) = (route.body, &*sent) {
+        // It goes into a file as it is, and nobody unpacks that.
+        return if is_plain(head) { Ok(Input::Bytes(mime)) } else { Err(Fault::new(413, BYTES_TOO_LARGE, "request entity too large").into()) };
+    }
+    let Body::Json { items, is_record, .. } = route.body else {
+        let Sent::Whole(bytes) = sent else {
+            return Err(Fault::new(413, BYTES_TOO_LARGE, "request entity too large").into());
+        };
+        let codings: Vec<&str> = if coding.is_empty() { Vec::new() } else { coding.split(',').map(|one| one.trim()).collect() };
+        let codings: Vec<&str> = codings.into_iter().filter(|one| *one != "identity").collect();
+        if codings.len() > MOST_CODINGS || !codings.iter().all(|one| matches!(*one, "gzip" | "x-gzip" | "deflate")) {
+            return Err(Fault::new(415, "UnsupportedMediaType", "unsupported content-encoding").into());
+        }
+        if !codings.is_empty() {
+            if reads == Reads::Cached {
+                return Err(Stop::Cold);
+            }
+            *bytes = unpack(&codings, bytes, most, BYTES_TOO_LARGE)?;
+        }
+        return Ok(Input::Bytes(mime));
+    };
+    if mime != "application/json" {
+        return Err(Fault::invalid(&format!("Wrong request encoding (Content-Type): {}", mime)).into());
+    }
+    let is_packed = match coding.as_str() {
+        "" | "identity" => false,
+        "gzip" | "deflate" => true,
+        other => {
+            let message = format!("unsupported content encoding \"{}\"", other);
+            return Err(Fault::new(415, "UnsupportedMediaTypeError", &message).into());
+        }
+    };
+    let Sent::Whole(bytes) = sent else {
+        return Err(Fault::new(413, JSON_TOO_LARGE, "request entity too large").into());
+    };
+    if (is_long || is_packed) && reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let unpacked;
+    let bytes: &[u8] = if is_packed {
+        unpacked = unpack(&[&coding], bytes, most, JSON_TOO_LARGE)?;
+        &unpacked
+    } else {
+        bytes
+    };
+    *parsed = bytes.len();
+    // No bytes at all are an empty object to the reference.
+    let json = if bytes.is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        match json::parse_body(bytes, &Limits { depth: DEPTH, items }) {
+            Ok(json) => json,
+            Err(message) => return Err(Fault::named("SyntaxError", &message).into()),
+        }
+    };
+    if let Some(depth) = is_record
+        && let Err(error) = json::check(&json, depth)
+    {
+        return Err(Fault::invalid(&error.message(bytes)).into());
+    }
+    match server.lexicons.check_input(route.nsid, json) {
+        Ok(json) => Ok(Input::Json(json)),
+        Err(message) => Err(Fault::invalid(&message).into()),
+    }
+}

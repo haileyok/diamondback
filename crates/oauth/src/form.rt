@@ -1,0 +1,113 @@
+//! Texts with escapes: `application/x-www-form-urlencoded`, and the parts of a URL.
+
+use json::Json;
+
+/// How an escape is read.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Escapes {
+    /// As `URLSearchParams` does: `+` is a space, and a `%` that begins no escape stays what it is.
+    Form,
+    /// As `decodeURIComponent` does: `+` stays, and such a `%` is an error.
+    Strict,
+}
+
+/// `None` if the bytes aren't UTF-8, or by `Strict` a `%` begins no escape.
+pub fn unescape(text: &[u8], escapes: Escapes) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let byte = text[at];
+        at += 1;
+        if byte == b'+' && escapes == Escapes::Form {
+            bytes.push(b' ');
+        } else if byte == b'%' {
+            let escaped = if at + 2 <= text.len() { digits(text[at], text[at + 1]) } else { None };
+            match escaped {
+                Some(escaped) => {
+                    bytes.push(escaped);
+                    at += 2;
+                }
+                None if escapes == Escapes::Form => bytes.push(b'%'),
+                None => return None,
+            }
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// A value for a query or a form, which everybody reads the same way.
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    escaped
+}
+
+fn digits(high: u8, low: u8) -> Option<u8> {
+    Some(digit(high)? * 16 + digit(low)?)
+}
+
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The fields in their order, names that repeat too.
+pub fn fields(text: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut fields = Vec::new();
+    for field in text.split(|byte| *byte == b'&') {
+        if field.is_empty() {
+            continue;
+        }
+        let end = field.iter().position(|byte| *byte == b'=').unwrap_or(field.len());
+        let value = if end < field.len() { &field[end + 1..] } else { &field[..0] };
+        fields.push((unescape(&field[..end], Escapes::Form)?, unescape(value, Escapes::Form)?));
+    }
+    Some(fields)
+}
+
+/// A form as the JSON object that a client could have sent in its place. RFC 6749 has no parameter twice (section 3.1), and to take one of
+/// the two would be a guess that others may make otherwise.
+pub fn read_form(text: &[u8]) -> Result<Json, &'static str> {
+    let Some(fields) = fields(text) else { return Err("Invalid URL-encoded data") };
+    if repeats(fields.iter().map(|field| field.0.as_str())) {
+        return Err("A parameter is there more than once");
+    }
+    Ok(Json::Object(fields.into_iter().map(|(name, value)| (name, Json::Text(value))).collect()))
+}
+
+/// How many members a JSON object was sent with. A reader keeps the last of two with one name and says nothing. `text` is one that was read
+/// without an error, so what is counted are the colons outside of all texts and of all that is deeper.
+pub fn members_sent(text: &[u8]) -> usize {
+    let (mut depth, mut is_text, mut count, mut at) = (0usize, false, 0, 0);
+    while at < text.len() {
+        match text[at] {
+            b'\\' if is_text => at += 1,
+            b'"' => is_text = !is_text,
+            b'{' | b'[' if !is_text => depth += 1,
+            b'}' | b']' if !is_text => depth = depth.saturating_sub(1),
+            b':' if !is_text && depth == 1 => count += 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    count
+}
+
+/// Whether one of these is there twice.
+pub fn repeats<'a, I: Iterator<Item = &'a str>>(texts: I) -> bool {
+    let mut texts: Vec<&str> = texts.collect();
+    texts.sort_unstable();
+    (1..texts.len()).any(|i| texts[i - 1] == texts[i])
+}

@@ -1,0 +1,136 @@
+-- The entries by digest in an account's file. Each says where a block stands whose digest starts with some 8 bytes, and which key it is for. They are in the order of
+-- (prefix, at, page), 102 in a page of 40 bytes each. `write_copy` in table.rt makes these bytes, `read_copies` gives what they were made from and refuses no page that a
+-- writer could make, and `first_copy` finds where those with a prefix begin.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Traits.Cmp use Less
+from Rattle.std.specs.Collections.BTree use Each
+from Rattle.store.specs.Keys use Came, together
+from Rattle.store.specs.Log use little
+from Rattle.store.specs.Table use sheets
+from Rattle.store.specs.Versions use triple_cmp
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, drop, eqb, length, ltb, min, take, ⊤, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.List use map
+
+pub record Copy : Type 0 where
+  pub prefix : ℕ
+  -- Where the block's CID stands. The block of `length` bytes is behind that.
+  pub at : ℕ
+  pub rev : ℕ
+  pub sum : ℕ
+  pub length : ℕ
+  -- A key's place, as in `named` in Keys.antt, or 2^32 - 1 for a node and the commit.
+  pub page : ℕ
+
+abbrev pub copy_bytes : Copy → List ℕ
+copy_bytes it = little 8 it.prefix ++ (little 8 it.at ++ (little 8 it.rev ++ (little 8 it.sum ++ (little 4 it.length ++ little 4 it.page))))
+
+abbrev pub order_of : Copy → ℕ × ℕ × ℕ
+order_of it = (it.prefix, it.at, it.page)
+
+-- The numbers fit into their fields, the block lies among the blocks, and the page is one of the file's.
+pub record Stands (car pages : ℕ) (it : Copy) : Type 0 where
+  pub prefix : it.prefix < 2 ^ 64
+  pub rev : it.rev < 2 ^ 64
+  pub sum : it.sum < 2 ^ 64
+  pub length : it.length < 2 ^ 32
+  pub page : it.page < 2 ^ 32
+  pub at : 256 ≤ it.at
+  pub end : it.at + (36 + it.length) ≤ car
+  pub has_page : (it.page ≡ 0xffff_ffff) ⊎ (it.page / 256 < pages)
+
+-- Each comes after the one before it.
+abbrev pub Follows : Copy → List Copy → Type 0
+Follows _ [] = ⊤
+Follows before (it ∷ rest) = (triple_cmp (order_of before) (order_of it) ≡ Less) × Follows it rest
+
+abbrev pub Rising : List Copy → Type 0
+Rising [] = ⊤
+Rising (it ∷ rest) = Follows it rest
+
+abbrev pub AllStand : (car pages : ℕ) → List Copy → Type 0
+AllStand _ _ [] = ⊤
+AllStand car pages (it ∷ rest) = Stands car pages it × AllStand car pages rest
+
+abbrev pub copies_bytes : List Copy → List ℕ
+copies_bytes them = together (map copy_bytes them)
+
+-- What a page says, if anything.
+pub record Says (car pages : ℕ) (bytes : List ℕ) (them : List Copy) : Type 0 where
+  pub is : bytes ≡ copies_bytes them
+  pub rising : Rising them
+  pub stand : AllStand car pages them
+
+-- How many come before those with this prefix.
+abbrev pub below_prefix : (prefix : ℕ) → List Copy → ℕ
+below_prefix _ [] = 0
+below_prefix prefix (it ∷ rest) = cond (ltb it.prefix prefix) (suc (below_prefix prefix rest)) 0
+
+-- ---- All of a file's
+
+-- 102 of them are in each page, but for the last one.
+abbrev pub copies_page : (page : ℕ) → List Copy → List Copy
+copies_page page them = take 102 (drop (page * 102) them)
+
+-- The file has these entries, and their first page begins at `at`.
+pub record AreAll (car pages count : ℕ) (them : List Copy) : Type 0 where
+  pub rising : Rising them
+  pub stand : AllStand car pages them
+  pub all : length them ≡ count
+
+-- Those at the beginning that have this prefix.
+abbrev pub same_prefix : (prefix : ℕ) → List Copy → List Copy
+same_prefix _ [] = []
+same_prefix prefix (it ∷ rest) = cond (eqb it.prefix prefix) (it ∷ same_prefix prefix rest) []
+
+-- All that have it, wherever they are. `gives-all` in Lemmas/Copies.antt says that the two are the same from `below_prefix` on.
+abbrev pub having : (prefix : ℕ) → List Copy → List Copy
+having _ [] = []
+having prefix (it ∷ rest) = cond (eqb it.prefix prefix) (it ∷ having prefix rest) (having prefix rest)
+
+-- Where a search for a prefix goes on: `from` is 0 for a new one.
+abbrev pub starting : (prefix from : ℕ) → List Copy → ℕ
+starting prefix zero them = below_prefix prefix them
+starting _ (suc from) _ = suc from
+
+-- A page of them that was read, and the place in it of the one with number `count`.
+pub record Starts (them : List Copy) (count page : ℕ) (copies : List Copy) (number : ℕ) : Type 0 where
+  pub there : page < sheets (length them) 102
+  pub is : copies ≡ copies_page page them
+  pub place : page * 102 + number ≡ count
+  pub inside : number ≤ length copies
+
+-- What `digests` found from `start` on: all with this prefix, or some of them and where the others begin.
+abbrev pub GivesSome : (prefix start : ℕ) (found : List Copy) (next : Option ℕ) → List Copy → Type 0
+GivesSome prefix start found None them = same_prefix prefix (drop start them) ≡ found
+GivesSome prefix start found (Some next) them =
+    (same_prefix prefix (drop start them) ≡ found ++ same_prefix prefix (drop next them)) × (next ≡ start + length found) × (0 < length found)
+
+-- What is known while `first` in files.rt looks for the page: the place isn't before page `low`, and not behind the beginning of page `high`, which `after` is.
+pub record Between (prefix : ℕ) (them : List Copy) (low high : ℕ) (after : Option (List Copy)) : Type 0 where
+  pub least : min (low * 102) (length them) ≤ below_prefix prefix them
+  pub most : below_prefix prefix them ≤ high * 102
+  pub kept : elim after [ | None ↦ high ≡ sheets (length them) 102 | Some copies ↦ (high < sheets (length them) 102) × (copies ≡ copies_page high them) ]
+
+-- What is known while `digests` collects: what it found, and with what it goes on, is all from `start` on.
+pub record Going (prefix start : ℕ) (them found : List Copy) (page : ℕ) (copies : List Copy) (next : ℕ) : Type 0 where
+  pub there : page < sheets (length them) 102
+  pub is : copies ≡ copies_page page them
+  pub inside : next ≤ length copies
+  pub place : page * 102 + next ≡ start + length found
+  pub has : same_prefix prefix (drop start them) ≡ found ++ same_prefix prefix (drop (page * 102 + next) them)
+
+mod _ (gave : (at : ℕ) → List ℕ → Type 0) (opened : (at : ℕ) → List ℕ → Option (List ℕ)) where
+  -- As `Rests` in Keys.antt, for an answer that comes from these pages.
+  pub record RestsOn (at : ℕ) (them : List Copy) (Holds : Type 0) : Type 0 where
+    pub read : List (ℕ × List ℕ)
+    pub came : Each (λ it. (it.0 < sheets (length them) 102) × Came gave opened (at + it.0 * 4088) it.1) read
+    pub holds : Each (λ it. it.1 ≡ copies_bytes (copies_page it.0 them)) read → Holds
+
+  -- As `Keeps` and `Answers` there.
+  abbrev pub KeepsThem : (at : ℕ) → List Copy → Type 0
+  KeepsThem at them = (page : ℕ) (bytes : List ℕ) → page < sheets (length them) 102 → Came gave opened (at + page * 4088) bytes → bytes ≡ copies_bytes (copies_page page them)
+
+  -- THE THEOREM for answers from a disk that keeps the pages: they hold.
+  abbrev pub AnswersOn : Type 1
+  AnswersOn = (at : ℕ) (them : List Copy) (Holds : Type 0) → KeepsThem at them → RestsOn at them Holds → Holds

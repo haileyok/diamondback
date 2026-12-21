@@ -1,0 +1,164 @@
+-- What `Chunks` in src/chunks.rt does, as a function of all the bytes at once. `after` follows that file's `after` line by
+-- line, and `run` its `step`, called again and again. It says how the reader works; what a body is, Request.antt says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.http_wire.specs.Bytes use hex_digit, is_token, is_value
+from Rattle.http_wire.specs.Request use AreChunks, Chunk, Ending, IsEnding, write_chunks, write_ending, write_size
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub data State : Type 0 where
+  Size : (value digits : ℕ) → State
+  Extension SizeEnd : (value : ℕ) → State
+  Data : (left : ℕ) → State
+  DataCr DataLf Trailer TrailerName TrailerValue TrailerLf LastLf Done Refused : State
+
+-- `State` as a sum of its variants' fields, in the order that src/chunks.rt has them. The compiler reads a derived `==` from it.
+abbrev pub fields_of : State →
+    (ℕ × (ℕ × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ⊥))))))))))))
+fields_of (Size value digits) = inl (value, (digits, tt))
+fields_of (Extension value) = inr (inl (value, tt))
+fields_of (SizeEnd value) = inr (inr (inl (value, tt)))
+fields_of (Data value) = inr (inr (inr (inl (value, tt))))
+fields_of DataCr = inr (inr (inr (inr (inl tt))))
+fields_of DataLf = inr (inr (inr (inr (inr (inl tt)))))
+fields_of Trailer = inr (inr (inr (inr (inr (inr (inl tt))))))
+fields_of TrailerName = inr (inr (inr (inr (inr (inr (inr (inl tt)))))))
+fields_of TrailerValue = inr (inr (inr (inr (inr (inr (inr (inr (inl tt))))))))
+fields_of TrailerLf = inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt)))))))))
+fields_of LastLf = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt))))))))))
+fields_of Done = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt)))))))))))
+fields_of Refused = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt))))))))))))
+
+-- The state after one byte that isn't data
+unfoldable pub after : State → (byte : ℕ) → State
+after (Size value digits) byte =
+    elim (hex_digit byte) [
+      some digit ↦ cond (ltb digits 8) (Size (value * 16 + digit) (suc digits)) Refused
+    | none ↦
+        cond (eqb digits 0) Refused
+          (cond (eqb byte b'\r') (SizeEnd value) (cond (eqb byte b';') (Extension value) Refused)) ]
+after (Extension value) byte =
+    cond (eqb byte b'\r') (SizeEnd value) (cond (is_value byte) (Extension value) Refused)
+after (SizeEnd value) byte = cond (eqb byte b'\n') (cond (eqb value 0) Trailer (Data value)) Refused
+after DataCr byte = cond (eqb byte b'\r') DataLf Refused
+after DataLf byte = cond (eqb byte b'\n') (Size 0 0) Refused
+after Trailer byte = cond (eqb byte b'\r') LastLf (cond (is_token byte) TrailerName Refused)
+after TrailerName byte = cond (eqb byte b':') TrailerValue (cond (is_token byte) TrailerName Refused)
+after TrailerValue byte = cond (eqb byte b'\r') TrailerLf (cond (is_value byte) TrailerValue Refused)
+after TrailerLf byte = cond (eqb byte b'\n') Trailer Refused
+after LastLf byte = cond (eqb byte b'\n') Done Refused
+after (Data _) _ = Refused
+after Done _ = Refused
+after Refused _ = Refused
+
+-- `step` returns before it counts the byte that ends the body, or that it refuses.
+unfoldable pub spare_after : State → (spare : ℕ) → ℕ
+spare_after Done spare = suc spare
+spare_after Refused spare = suc spare
+spare_after _ spare = spare
+
+-- Where a run got to: the state, what is left of the limit, the data that it found, and the bytes behind the body's end.
+pub record Outcome : Type 0 where
+  pub state : State
+  pub spare : ℕ
+  pub payload : List ℕ
+  pub rest : List ℕ
+
+-- Where one got to that used up its bytes
+abbrev pub reached : State → (spare : ℕ) (payload : List ℕ) → Outcome
+reached state spare payload = record { state = state; spare = spare; payload = payload; rest = [] }
+
+abbrev pub behind : (payload : List ℕ) → Outcome → Outcome
+behind payload it = record it { payload = payload ++ it.payload }
+
+-- A run stops at `Done`, and `Refused` it never leaves. `Data 0` is no state that it comes to.
+unfoldable pub run : (limit : ℕ) → State → (spare : ℕ) → List ℕ → Outcome
+run _ state spare [] = reached state spare []
+run _ Done spare (byte ∷ bytes) = record { state = Done; spare = spare; payload = []; rest = byte ∷ bytes }
+run _ (Data zero) spare (_ ∷ _) = reached Refused spare []
+run limit (Data (suc zero)) _ (byte ∷ bytes) = behind [ byte ] (run limit DataCr limit bytes)
+run limit (Data (suc (suc left))) spare (byte ∷ bytes) = behind [ byte ] (run limit (Data (suc left)) spare bytes)
+run _ _ zero (_ ∷ _) = reached Refused 0 []
+run limit state (suc spare) (byte ∷ bytes) =
+    run limit (after state byte) (spare_after (after state byte) spare) bytes
+
+-- Neither at the end nor in data, so that `step` hands the next byte to `after`
+abbrev pub is_between : State → Bool
+is_between (Data _) = false
+is_between Done = false
+is_between _ = true
+
+-- What holds of every state that a run comes to. It keeps `value * 16 + digit` within 64 bits.
+abbrev pub IsSmall : State → Type 0
+IsSmall (Size value digits) = digits ≤ 8 × value < 16 ^ digits
+IsSmall (Extension value) = value < 16 ^ 8
+IsSmall (SizeEnd value) = value < 16 ^ 8
+IsSmall (Data left) = 0 < left × left < 16 ^ 8
+IsSmall _ = Unit
+
+-- From the start, as `Chunks::new` sets it
+abbrev pub read : (limit : ℕ) → List ℕ → Outcome
+read limit = run limit (Size 0 0) limit
+
+-- ---- In the grammar's words
+
+-- It came to the end of a body with this data, before `rest`.
+abbrev pub EndsWith : (payload rest : List ℕ) → Outcome → Type 0
+EndsWith payload rest it = (it.state ≡ Done) × (it.payload ≡ payload) × (it.rest ≡ rest)
+
+abbrev pub payloads : List Chunk → List ℕ
+payloads [] = []
+payloads (chunk ∷ rest) = chunk.payload ++ payloads rest
+
+-- The limit holds for each stretch of bytes that aren't data: a size line, or all that ends the body, with the CRLF of the
+-- chunk before it. `before` counts the bytes of the first stretch that came already.
+abbrev pub AreWithin : (limit before : ℕ) → List Chunk → Ending → Type 0
+AreWithin limit before [] ending = before + length (write_ending ending) ≤ limit
+AreWithin limit before (chunk ∷ rest) ending =
+    before + length (write_size chunk.size chunk.extension) ≤ limit × AreWithin limit 2 rest ending
+
+-- ---- What the contracts in src/chunks.rt say
+
+-- `Chunks`, by its fields
+pub record Reader : Type 0 where
+  pub state : State
+  pub limit : ℕ
+  pub spare : ℕ
+
+abbrev pub start : (limit : ℕ) → Reader
+start limit = record { state = Size 0 0; limit = limit; spare = limit }
+
+-- Since its start the reader took these bytes, in pieces of any size, and found this payload. The body's end didn't come yet.
+abbrev pub HasRead : (seen payload : List ℕ) → Reader → Type 0
+HasRead seen payload it = (read it.limit seen ≡ reached it.state it.spare payload) × ¬ (it.state ≡ Done)
+
+-- The bytes are one whole body with this payload, and each stretch of it that isn't data is within the limit. By
+-- `one_body` in Lemmas/Pieces.antt no bytes start with two bodies. The limit only refuses: by `same_body`, a larger one
+-- leaves the body what it was.
+abbrev pub IsBody : (limit : ℕ) (bytes payload : List ℕ) → Type 0
+IsBody limit bytes payload =
+    (chunks : List Chunk)
+    × (ending : Ending)
+    × AreChunks chunks
+    × IsEnding ending
+    × AreWithin limit 0 chunks ending
+    × (bytes ≡ write_chunks chunks (write_ending ending))
+    × (payload ≡ payloads chunks)
+
+-- The bytes don't start with a whole body
+abbrev pub HasNoBody : (limit : ℕ) (bytes : List ℕ) → Type 0
+HasNoBody limit bytes = (body payload rest : List ℕ) → IsBody limit body payload → ¬ (bytes ≡ body ++ rest)
+
+-- and won't, whatever comes after them.
+abbrev pub WillHaveNoBody : (limit : ℕ) (bytes : List ℕ) → Type 0
+WillHaveNoBody limit bytes = (more : List ℕ) → HasNoBody limit (bytes ++ more)
+
+-- After the body's end and after a refusal nothing is read any more.
+abbrev pub IsOver : Reader → Type 0
+IsOver it = (it.state ≡ Done) ⊎ (it.state ≡ Refused)

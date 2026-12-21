@@ -1,0 +1,447 @@
+//! Writes an account's base or top from the state that a view has. The view is behind the trait `State`, so that the tests can put
+//! a map there. DESIGN.md, "Base and top", says what belongs into which file.
+//!
+//! What is copied is checked. Every block has the digest that its CID says. For a base, and for a top without one, the tree
+//! has to have just the keys and CIDs of the table by key, in its order. For a top that continues a base, the same holds for the keys in
+//! nodes that the base doesn't have: beneath one that it has everything is there already, and was compared when it was written. Such a top
+//! costs what has changed, and not a walk through the whole repo.
+
+#![dialect(Rust)]
+
+use crate::disk::DiskFile;
+use crate::files::{Kind, RECORD, ROW, Stamp, Writer};
+use crate::node;
+use crate::table::HEADER;
+use crate::types::{Head, ReadError};
+use cbor::Cid;
+use std::io::{self, ErrorKind};
+
+/// An account as it was at one position. Keys have `ROW` or `RECORD` in front.
+pub trait State {
+    /// Where a value stands.
+    type Place;
+    /// A place between two keys.
+    type Cursor;
+
+    fn head(&self) -> Option<Head>;
+
+    /// A cursor before the first key that isn't below `from`.
+    fn cursor(&self, from: Vec<u8>, with_base: bool) -> Self::Cursor;
+
+    /// The next key, and where its value is and the `rev` it has, or `None` if it was deleted. Without the base only what is newer than it. After an
+    /// error the cursor is where it was.
+    fn step(&self, cursor: &mut Self::Cursor) -> Result<Option<(Vec<u8>, Option<(Self::Place, u64)>)>, ReadError>;
+
+    /// After an error, goes on behind the keys that can't be read.
+    fn skip(&self, cursor: &mut Self::Cursor);
+
+    /// Whether a file says that some of its keys are lost.
+    fn has_holes(&self) -> bool;
+
+    /// The newest copy of a node or the commit.
+    fn find_block(&self, cid: &Cid) -> Result<Option<Block>, ReadError>;
+
+    /// A record: the CID that stands there, and its block.
+    fn fetch(&self, place: &Self::Place) -> Result<(Cid, Vec<u8>), ReadError>;
+
+    fn fetch_row(&self, place: &Self::Place) -> Result<Vec<u8>, ReadError>;
+
+    /// The CID that the base has for a record's key.
+    fn in_base(&self, key: &[u8]) -> Result<Option<Cid>, ReadError>;
+}
+
+pub struct Block {
+    pub bytes: Vec<u8>,
+    pub rev: u64,
+    /// Neither the log nor the top has it.
+    pub in_base: bool,
+}
+
+/// Why there is no file. What was written of one has to be removed.
+#[derive(Debug)]
+pub enum Fault {
+    /// The repo's part has passed the limit.
+    TooLarge,
+    /// The disk didn't take the file.
+    Disk(io::Error),
+    /// Something can't be read.
+    Unread,
+    /// What was read isn't a whole repo.
+    Damaged(&'static str),
+}
+
+/// What is in a finished file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The bytes of its CAR.
+    pub repo: u64,
+    /// Whether the base that it continues has a record that isn't in the repo any more.
+    pub is_stale: bool,
+    /// How many values couldn't be read, in a file that was written as it is.
+    pub lost: usize,
+}
+
+impl From<ReadError> for Fault {
+    fn from(_: ReadError) -> Fault {
+        Fault::Unread
+    }
+}
+
+impl From<io::Error> for Fault {
+    fn from(error: io::Error) -> Fault {
+        // The writer says so of keys that aren't in order, or are none.
+        if error.kind() == ErrorKind::InvalidInput {
+            Fault::Damaged("a key that can't be in a file")
+        } else {
+            Fault::Disk(error)
+        }
+    }
+}
+
+const DIFFER: Fault = Fault::Damaged("the tree and the table by key differ");
+
+/// A row that is missing would be missing in silence, so the next top has to say again that some are.
+const HOLED: Fault = Fault::Damaged("keys that were lost earlier");
+
+/// Writes the whole repo, and with `rows` all rows too: a base, or a top that has none.
+pub fn write_whole<S: State, F: DiskFile>(
+    state: &S,
+    file: &F,
+    secret: u64,
+    stamp: Stamp,
+    limit: u64,
+    rows: bool,
+) -> Result<Written, Fault> {
+    if state.has_holes() {
+        return Err(HOLED);
+    }
+    let mut writer = Writer::new(file, secret, stamp)?;
+    let mut leaves: Vec<Cid> = Vec::new();
+    let mut keys = state.cursor(vec![RECORD], true);
+    if let Some(head) = &stamp.head {
+        let commit = find(state, &head.commit)?;
+        writer.block(&head.commit, commit.rev, &commit.bytes)?;
+        within(&writer, limit)?;
+        let mut walk = Walk::new(head.data);
+        while let Some(next) = walk.ahead.pop() {
+            match next {
+                Ahead::Node(cid, depth) => {
+                    let block = find(state, &cid)?;
+                    walk.enter(&block.bytes, depth)?;
+                    writer.block(&cid, block.rev, &block.bytes)?;
+                    within(&writer, limit)?;
+                }
+                Ahead::Leaf(key, cid) => {
+                    // The table's keys are in order, so the tree's are as well.
+                    match next_live(state, &mut keys)? {
+                        Some((other, _, _)) if other[1..] == key => leaves.push(cid),
+                        _ => return Err(DIFFER),
+                    }
+                }
+            }
+        }
+    }
+    if next_live(state, &mut keys)?.is_some() {
+        return Err(DIFFER);
+    }
+
+    // Once more through the same keys, now with the values.
+    let mut keys = state.cursor(vec![RECORD], true);
+    for cid in leaves {
+        let Some((key, place, rev)) = next_live(state, &mut keys)? else { return Err(DIFFER) };
+        let (found, bytes) = state.fetch(&place)?;
+        if found != cid {
+            return Err(DIFFER);
+        }
+        check(&cid, &bytes)?;
+        writer.record(&key, &cid, rev, &bytes)?;
+        within(&writer, limit)?;
+    }
+    let repo = repo_of(&writer);
+    if rows {
+        write_rows(state, &mut writer)?;
+    }
+    writer.finish()?;
+    Ok(Written { repo, is_stale: false, lost: 0 })
+}
+
+/// Writes a top for the base that `stamp` names: what the repo has gained and lost since then, and all rows.
+pub fn write_top<S: State, F: DiskFile>(
+    state: &S,
+    file: &F,
+    secret: u64,
+    stamp: Stamp,
+    limit: u64,
+) -> Result<Written, Fault> {
+    if state.has_holes() {
+        return Err(HOLED);
+    }
+    let mut writer = Writer::new(file, secret, stamp)?;
+    // What the new nodes have, in the order of the keys.
+    let mut leaves: Vec<(Vec<u8>, Cid)> = Vec::new();
+    if let Some(head) = &stamp.head {
+        let commit = find(state, &head.commit)?;
+        // If only the base has it, nothing in the repo has changed since then.
+        if !commit.in_base {
+            writer.block(&head.commit, commit.rev, &commit.bytes)?;
+            within(&writer, limit)?;
+        }
+        let mut walk = Walk::new(head.data);
+        while let Some(next) = walk.ahead.pop() {
+            match next {
+                Ahead::Node(cid, depth) => {
+                    let block = find(state, &cid)?;
+                    if block.in_base {
+                        continue;
+                    }
+                    walk.enter(&block.bytes, depth)?;
+                    writer.block(&cid, block.rev, &block.bytes)?;
+                    within(&writer, limit)?;
+                }
+                Ahead::Leaf(key, cid) => {
+                    let mut inside = vec![RECORD];
+                    inside.extend_from_slice(&key);
+                    if leaves.last().is_some_and(|(last, _)| *last >= inside) {
+                        return Err(Fault::Damaged("a tree whose keys aren't in order"));
+                    }
+                    leaves.push((inside, cid));
+                }
+            }
+        }
+    }
+
+    let mut is_stale = false;
+    let mut leaves = leaves.into_iter().peekable();
+    let mut keys = state.cursor(vec![RECORD], false);
+    while let Some((key, value)) = state.step(&mut keys)? {
+        // Keys of new nodes that haven't changed since the base.
+        while let Some((same, cid)) = leaves.next_if(|(leaf, _)| *leaf < key) {
+            if state.in_base(&same)? != Some(cid) {
+                return Err(DIFFER);
+            }
+        }
+        let leaf = leaves.next_if(|(leaf, _)| *leaf == key);
+        let before = state.in_base(&key)?;
+        let Some((place, rev)) = value else {
+            if leaf.is_some() {
+                return Err(DIFFER);
+            }
+            if before.is_some() {
+                writer.gone(&key);
+                is_stale = true;
+            }
+            continue;
+        };
+        let (cid, bytes) = state.fetch(&place)?;
+        // A record that was written again as it was changes no node. So it may be in one that the base has.
+        if leaf.map(|(_, cid)| cid).or(before) != Some(cid) {
+            return Err(DIFFER);
+        }
+        is_stale |= before.is_some_and(|before| before != cid);
+        check(&cid, &bytes)?;
+        writer.record(&key, &cid, rev, &bytes)?;
+        within(&writer, limit)?;
+    }
+    for (same, cid) in leaves {
+        if state.in_base(&same)? != Some(cid) {
+            return Err(DIFFER);
+        }
+    }
+    let repo = repo_of(&writer);
+    write_rows(state, &mut writer)?;
+    writer.finish()?;
+    Ok(Written { repo, is_stale, lost: 0 })
+}
+
+/// Writes the top of a base that was just written: only rows.
+pub fn write_rows_only<S: State, F: DiskFile>(
+    state: &S,
+    file: &F,
+    secret: u64,
+    stamp: Stamp,
+) -> Result<Written, Fault> {
+    if state.has_holes() {
+        return Err(HOLED);
+    }
+    let mut writer = Writer::new(file, secret, stamp)?;
+    write_rows(state, &mut writer)?;
+    writer.finish()?;
+    Ok(Written { repo: 0, is_stale: false, lost: 0 })
+}
+
+/// Whether some of the keys that the top has can't be read. Then what is written of the account as it is has to have the kind `Holed`.
+pub fn is_holed<S: State>(state: &S) -> bool {
+    if state.has_holes() {
+        return true;
+    }
+    let mut keys = state.cursor(vec![ROW], false);
+    loop {
+        match state.step(&mut keys) {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Writes a top of what the log and the old top still have, for an account in which something is damaged: nothing is compared, and the base isn't
+/// read. Each key is there. If its value can't be read, asking for it will give an error. Of the tree it has the nodes that can still be reached
+/// from the root, as no others are of any use.
+pub fn write_as_is<S: State, F: DiskFile>(state: &S, file: &F, secret: u64, stamp: Stamp) -> Result<Written, Fault> {
+    let mut writer = Writer::new(file, secret, stamp)?;
+    let mut lost = 0;
+    if let Some(head) = &stamp.head {
+        match find(state, &head.commit) {
+            Ok(block) => {
+                if !block.in_base {
+                    writer.block(&head.commit, block.rev, &block.bytes)?;
+                }
+            }
+            Err(_) => lost += 1,
+        }
+        let mut walk = Walk::new(head.data);
+        while let Some(next) = walk.ahead.pop() {
+            let Ahead::Node(cid, depth) = next else { continue };
+            let Ok(block) = find(state, &cid) else {
+                lost += 1;
+                continue;
+            };
+            if block.in_base {
+                continue;
+            }
+            if walk.enter(&block.bytes, depth).is_err() {
+                lost += 1;
+                continue;
+            }
+            writer.block(&cid, block.rev, &block.bytes)?;
+        }
+    }
+    let mut is_stale = false;
+    for first in [RECORD, ROW] {
+        let mut keys = state.cursor(vec![first], false);
+        loop {
+            let (key, value) = match state.step(&mut keys) {
+                Ok(Some((key, value))) if key[0] == first => (key, value),
+                Ok(_) => break,
+                Err(_) if stamp.kind == Kind::Holed => {
+                    state.skip(&mut keys);
+                    continue;
+                }
+                Err(_) => return Err(Fault::Unread),
+            };
+            match value {
+                None => {
+                    if first == RECORD && stamp.base != 0 {
+                        writer.gone(&key);
+                        is_stale = true;
+                    }
+                }
+                Some((place, _)) if first == ROW => match state.fetch_row(&place) {
+                    Ok(value) => writer.row(&key, &value)?,
+                    Err(_) => {
+                        writer.lost(&key, 0)?;
+                        lost += 1;
+                    }
+                },
+                Some((place, rev)) => {
+                    // Nobody asks whether the base has another record there: perhaps it can't say.
+                    is_stale |= stamp.base != 0;
+                    match state.fetch(&place) {
+                        Ok((cid, bytes)) if check(&cid, &bytes).is_ok() => writer.record(&key, &cid, rev, &bytes)?,
+                        _ => {
+                            writer.lost(&key, rev)?;
+                            lost += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    writer.finish()?;
+    Ok(Written { repo: 0, is_stale, lost })
+}
+
+// ---- Parts of these
+
+/// Each layer that a key can lie in, 0 to 128. No path through a tree has more nodes. The keys' order alone wouldn't bound the walk through
+/// one that somebody else made, as nodes without keys can be in it many times.
+const LAYERS: u32 = 129;
+
+/// What lies ahead of a walk through a tree. The next one is the last.
+struct Walk {
+    ahead: Vec<Ahead>,
+}
+
+enum Ahead {
+    /// A node, and how many there are above it.
+    Node(Cid, u32),
+    Leaf(Vec<u8>, Cid),
+}
+
+impl Walk {
+    fn new(root: Cid) -> Walk {
+        Walk { ahead: vec![Ahead::Node(root, 0)] }
+    }
+
+    /// Puts what a node has in front of everything else.
+    fn enter(&mut self, block: &[u8], depth: u32) -> Result<(), Fault> {
+        let node = node::read(block).ok_or(Fault::Damaged("a block that is no node"))?;
+        if depth >= LAYERS {
+            return Err(Fault::Damaged("a tree that is too deep"));
+        }
+        for entry in node.entries.into_iter().rev() {
+            if let Some(right) = entry.right {
+                self.ahead.push(Ahead::Node(right, depth + 1));
+            }
+            self.ahead.push(Ahead::Leaf(entry.key, entry.value));
+        }
+        if let Some(left) = node.left {
+            self.ahead.push(Ahead::Node(left, depth + 1));
+        }
+        Ok(())
+    }
+}
+
+fn check(cid: &Cid, bytes: &[u8]) -> Result<(), Fault> {
+    if Cid::of(cid.codec, bytes) == *cid { Ok(()) } else { Err(Fault::Damaged("a block whose digest is wrong")) }
+}
+
+/// A node or the commit, checked.
+fn find<S: State>(state: &S, cid: &Cid) -> Result<Block, Fault> {
+    let block = state.find_block(cid)?.ok_or(Fault::Damaged("a block that isn't there"))?;
+    check(cid, &block.bytes)?;
+    Ok(block)
+}
+
+/// The next key that has a value.
+fn next_live<S: State>(state: &S, keys: &mut S::Cursor) -> Result<Option<(Vec<u8>, S::Place, u64)>, ReadError> {
+    loop {
+        match state.step(keys)? {
+            Some((key, Some((place, rev)))) => return Ok(Some((key, place, rev))),
+            Some((_, None)) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+fn write_rows<S: State, F: DiskFile>(state: &S, writer: &mut Writer<'_, F>) -> Result<(), Fault> {
+    // No base has any.
+    let mut keys = state.cursor(vec![ROW], false);
+    while let Some((key, value)) = state.step(&mut keys)? {
+        if key[0] != ROW {
+            return Ok(());
+        }
+        if let Some((place, _)) = value {
+            writer.row(&key, &state.fetch_row(&place)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn repo_of<F: DiskFile>(writer: &Writer<'_, F>) -> u64 {
+    writer.end() - HEADER as u64
+}
+
+fn within<F: DiskFile>(writer: &Writer<'_, F>, limit: u64) -> Result<(), Fault> {
+    if repo_of(writer) > limit { Err(Fault::TooLarge) } else { Ok(()) }
+}

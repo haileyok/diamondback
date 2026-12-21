@@ -1,0 +1,892 @@
+-- WebSocket's frames, as src/frames.rt goes through them.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_drop, at_front, at_take, drop_at, take_at
+from Rattle.core.specs.Numbers.Bits use big_endian as big_endian_bits
+from Rattle.http_wire.specs.Frames use
+    HasNoFrame, IsClientFrame, Opcode, WillHaveNoFrame, big_endian, binary, client_frame, close, continuation, is_control,
+    opcode_bits, ping, pong, server_frame, text, unmask, write_length
+from Rattle.http_wire.specs.Bytes use number_from
+from Rattle.http_wire.specs.Lemmas.OneReading use same-length
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use
+    add-mul-div_right, add-mul-mod_self_right, add_comm, div-add-mod', div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-le-mul_right,
+    one-le-pow, pow-add, pow-le-pow_right, zero-add
+from native.List use
+    drop, drop-append_of_le, drop-drop, length-drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-append, length-set,
+    length-take_of_le, replicate, set, take, take-add, take-append_of_le, take_of_length-le, drop_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Masks
+
+-- The first `at` bytes have been turned, and the others are as they were.
+abbrev pub IsTurned : (mask : List ℕ) (offset : ℕ) (before now : List ℕ) (at : ℕ) → Type 0
+IsTurned mask offset before now at =
+    at ≤ length before × (length now ≡ length before) × (now ≡ unmask mask offset (take at before) ++ drop at before)
+
+length-unmask : (mask : List ℕ) (offset : ℕ) (bytes : List ℕ) → length (unmask mask offset bytes) ≡ length bytes
+length-unmask mask offset [] = refl
+length-unmask mask offset (_ ∷ rest) = ap suc (length-unmask mask (suc offset) rest)
+
+unmask-next : (mask : List ℕ) (offset : ℕ) (bytes : List ℕ) (last : ℕ)
+    → unmask mask offset (bytes ++ [ last ])
+      ≡ unmask mask offset bytes ++ [ bit_xor last (get_or mask ((offset + length bytes) % 4) 0) ]
+unmask-next mask offset [] last = ap (λ n. [ bit_xor last (get_or mask (n % 4) 0) ]) {x = offset} {y = offset + 0} omega
+unmask-next mask offset (byte ∷ rest) last =
+    ap (λ it. bit_xor byte (get_or mask (offset % 4) 0) ∷ it)
+      (unmask-next mask (suc offset) rest last
+        ∙ ap (λ n. unmask mask (suc offset) rest ++ [ bit_xor last (get_or mask (n % 4) 0) ])
+            {x = suc offset + length rest} {y = offset + suc (length rest)} omega)
+
+set-behind : (front back : List ℕ) (old new at : ℕ) → at ≡ length front → set (front ++ old ∷ back) at new ≡ front ++ new ∷ back
+set-behind [] back old new at is = ap (λ n. set (old ∷ back) n new) is
+set-behind (x ∷ front) back old new zero is = absurd omega
+set-behind (x ∷ front) back old new (suc at) is = ap (λ it. x ∷ it) (set-behind front back old new at omega)
+
+got : (list : List ℕ) (at x : ℕ) → get_elem? list at ≡ some x → x ≡ get_or list at 0
+got list at x is = grind (at_bound list at is, get_elem?-eq-get_or list 0 {n = at})
+
+pub none-turned : (mask : List ℕ) (offset : ℕ) (before : List ℕ) → IsTurned mask offset before before 0
+none-turned mask offset before = (omega, refl, refl)
+
+pub one-turned : (mask : List ℕ) (offset : ℕ) (before now : List ℕ) (at byte key place : ℕ)
+    → IsTurned mask offset before now at
+    → at < length before
+    → get_elem? now at ≡ some byte
+    → get_elem? mask place ≡ some key
+    → place ≡ (offset + at) % 4
+    → IsTurned mask offset before (set now at (bit_xor byte key)) (at + 1)
+one-turned mask offset before now at byte key place (_, long, is) more there key-is place-is =
+    ( omega
+    , length-set now at (bit_xor byte key) ∙ long
+    , ap (λ it. set it at (bit_xor byte key)) (is ∙ ap (λ it. front ++ it) opened)
+        ∙ set-behind front (drop (suc at) before) byte (bit_xor byte key) at (sym front-length)
+        ∙ (λ i. front ++ bit_xor byte (key-there i) ∷ drop (suc at) before)
+        ∙ sym (append_assoc front [ bit_xor byte (get_or mask ((offset + length (take at before)) % 4) 0) ] (drop (suc at) before))
+        ∙ (λ i. sym (unmask-next mask offset (take at before) byte ∙ refl) i ++ drop (suc at) before)
+        ∙ (λ i. unmask mask offset (sym (take_at before at there-before) i) ++ drop (suc at) before)
+        ∙ ap (λ n. unmask mask offset (take n before) ++ drop n before) {x = suc at} {y = at + 1} omega )
+  where
+    front : List ℕ
+    front = unmask mask offset (take at before)
+    taken : length (take at before) ≡ at
+    taken = length-take_of_le at before omega
+    front-length : length front ≡ at
+    front-length = length-unmask mask offset (take at before) ∙ taken
+    there-before : get_elem? before at ≡ some byte
+    there-before =
+        sym (at_drop before at) ∙ sym (at_back front (drop at before) at 0 (omega front-length))
+          ∙ ap (λ it. get_elem? it at) (sym is) ∙ there
+    opened : drop at before ≡ byte ∷ drop (suc at) before
+    opened = drop_at before at there-before
+    key-there : key ≡ get_or mask ((offset + length (take at before)) % 4) 0
+    key-there =
+        got mask place key key-is ∙ ap (λ n. get_or mask n 0) (place-is ∙ ap (λ n. (offset + n) % 4) (sym taken))
+
+pub all-turned : (mask : List ℕ) (offset : ℕ) (before now : List ℕ) (at : ℕ)
+    → IsTurned mask offset before now at
+    → length before ≤ at
+    → now ≡ unmask mask offset before
+all-turned mask offset before now at (_, _, is) ended =
+    is ∙ (λ i. unmask mask offset (take_of_length-le before ended i) ++ drop_of_length-le before ended i)
+      ∙ append-nil (unmask mask offset before)
+
+-- ---- A server's frame
+
+first-byte : (opcode : Opcode) → bit_or 128 (opcode_bits opcode) ≡ 128 + opcode_bits opcode
+first-byte continuation = refl
+first-byte text = refl
+first-byte binary = refl
+first-byte close = refl
+first-byte ping = refl
+first-byte pong = refl
+
+short-one : (length : ℕ) → length < 126 → write_length 0 length ≡ [ length ]
+short-one length short = grind
+
+middle-one : (length : ℕ) → 126 ≤ length → length < 65536 → write_length 0 length ≡ 126 ∷ big_endian 2 length
+middle-one length long short = grind
+
+long-one : (length : ℕ) → 65536 ≤ length → write_length 0 length ≡ 127 ∷ big_endian 8 length
+long-one length long = grind
+
+abbrev pub IsStart : (opcode : Opcode) (length : ℕ) (head : List ℕ) (count : ℕ) → Type 0
+IsStart opcode length head count = count ≤ 10 × (take count head ≡ server_frame opcode length)
+
+pub short-start : (opcode : Opcode) (length bits : ℕ)
+    → bits ≡ opcode_bits opcode
+    → length < 126
+    → IsStart opcode length (set (set (replicate 10 0) 0 (bit_or 128 bits)) 1 length) 2
+unfolding replicate
+short-start opcode length bits is short =
+    (omega, (λ i. (ap (bit_or 128) is ∙ first-byte opcode) i ∷ sym (short-one length short) i))
+
+pub middle-start : (opcode : Opcode) (length bits high low : ℕ) (long : List ℕ)
+    → bits ≡ opcode_bits opcode
+    → 126 ≤ length
+    → length < 65536
+    → long ≡ big_endian_bits 8 length
+    → get_elem? long 6 ≡ some high
+    → get_elem? long 7 ≡ some low
+    → IsStart opcode length (set (set (set (set (replicate 10 0) 0 (bit_or 128 bits)) 1 126) 2 high) 3 low) 4
+unfolding replicate
+middle-start opcode length bits high low long is least most long-is high-is low-is =
+    ( omega
+    , (λ i. (ap (bit_or 128) is ∙ first-byte opcode) i ∷ 126 ∷ high-there i ∷ low-there i ∷ [])
+        ∙ ap (λ it. (128 + opcode_bits opcode) ∷ it) (sym (middle-one length least most)) )
+  where
+    high-there : high ≡ length / 256 ^ 1 % 256
+    high-there = got long 6 high high-is ∙ ap (λ it. get_or it 6 0) long-is
+    low-there : low ≡ length / 256 ^ 0 % 256
+    low-there = got long 7 low low-is ∙ ap (λ it. get_or it 7 0) long-is
+
+-- `at` of the length's eight bytes are written.
+abbrev pub IsLongStart : (opcode : Opcode) (long head : List ℕ) (at : ℕ) → Type 0
+IsLongStart opcode long head at =
+    at ≤ 8 × (head ≡ (128 + opcode_bits opcode) ∷ 127 ∷ take at long ++ replicate (8 - at) 0)
+
+pub long-start : (opcode : Opcode) (bits : ℕ) (long : List ℕ)
+    → bits ≡ opcode_bits opcode
+    → IsLongStart opcode long (set (set (replicate 10 0) 0 (bit_or 128 bits)) 1 127) 0
+unfolding replicate
+long-start opcode bits long is = (omega, (λ i. (ap (bit_or 128) is ∙ first-byte opcode) i ∷ 127 ∷ replicate 8 0))
+
+pub long-next : (opcode : Opcode) (long head : List ℕ) (at byte : ℕ)
+    → IsLongStart opcode long head at
+    → at < 8
+    → length long ≡ 8
+    → get_elem? long at ≡ some byte
+    → IsLongStart opcode long (set head (at + 2) byte) (at + 1)
+unfolding replicate
+long-next opcode long head at byte (_, is) more whole there =
+    ( omega
+    , (λ i. set (is i) (two i) byte)
+        ∙ ap (λ it. (128 + opcode_bits opcode) ∷ 127 ∷ it)
+            ((λ i. set (take at long ++ replicate (left i) 0) at byte)
+              ∙ set-behind (take at long) (replicate (8 - (at + 1)) 0) 0 byte at (sym (length-take_of_le at long omega))
+              ∙ sym (append_assoc (take at long) [ byte ] (replicate (8 - (at + 1)) 0))
+              ∙ (λ i. (sym (take_at long at there) ∙ ap (λ n. take n long) {x = suc at} {y = at + 1} omega) i
+                  ++ replicate (8 - (at + 1)) 0)) )
+  where
+    two : at + 2 ≡ suc (suc at)
+    two = omega
+    left : 8 - at ≡ suc (8 - (at + 1))
+    left = omega
+
+pub long-end : (opcode : Opcode) (length at : ℕ) (long head : List ℕ)
+    → IsLongStart opcode long head at
+    → 8 ≤ at
+    → 65536 ≤ length
+    → long ≡ big_endian_bits 8 length
+    → IsStart opcode length head 10
+unfolding replicate
+long-end opcode length at long head (most, is) ended least long-is =
+    ( omega
+    , ap (take 10) (is ∙ (λ i. (128 + opcode_bits opcode) ∷ 127 ∷ take (eight i) (long-is i) ++ replicate (8 - eight i) 0))
+        ∙ ap (λ it. (128 + opcode_bits opcode) ∷ it) (sym (long-one length least)) )
+  where
+    eight : at ≡ 8
+    eight = omega
+
+-- ---- A number's bytes
+
+abbrev pub number : List ℕ → ℕ
+number = number_from 256 (λ byte. byte) 0
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes [] = Unit
+AreBytes (byte ∷ rest) = byte < 256 × AreBytes rest
+
+pub are-bytes : (bytes : List ℕ) → ((at byte : ℕ) → get_elem? bytes at ≡ some byte → byte < 256) → AreBytes bytes
+are-bytes [] each = tt
+are-bytes (byte ∷ rest) each = (each 0 byte refl, are-bytes rest (λ at byte is. each (suc at) byte is))
+
+bytes-dropped : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (drop count bytes)
+bytes-dropped zero bytes ok = ok
+bytes-dropped (suc count) [] ok = tt
+bytes-dropped (suc count) (byte ∷ rest) ok = bytes-dropped count rest ok.1
+
+bytes-taken : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (take count bytes)
+bytes-taken zero bytes ok = tt
+bytes-taken (suc count) [] ok = tt
+bytes-taken (suc count) (byte ∷ rest) ok = (ok.0, bytes-taken count rest ok.1)
+
+power-next : (count : ℕ) → 256 ^ suc count ≡ 256 ^ count * 256
+power-next count = omega (pow-add 256 count 1)
+
+number-from : (sum : ℕ) (bytes : List ℕ)
+    → number_from 256 (λ byte. byte) sum bytes ≡ sum * 256 ^ length bytes + number bytes
+number-from sum [] = omega
+number-from sum (byte ∷ rest) =
+    number-from (sum * 256 + byte) rest ∙ omega (power-next (length rest))
+      ∙ ap (λ n. sum * 256 ^ suc (length rest) + n) (sym (number-from (0 * 256 + byte) rest))
+
+pub number-next : (sum : ℕ) (bytes : List ℕ) (last : ℕ)
+    → number_from 256 (λ byte. byte) sum (bytes ++ [ last ]) ≡ number_from 256 (λ byte. byte) sum bytes * 256 + last
+number-next sum [] last = refl
+number-next sum (byte ∷ rest) last = number-next (sum * 256 + byte) rest last
+
+pub number-low : (bytes : List ℕ) → AreBytes bytes → number bytes < 256 ^ length bytes
+number-low [] _ = omega
+number-low (byte ∷ rest) (low, ok) =
+    omega (number-from (0 * 256 + byte) rest, number-low rest ok, power-next (length rest),
+      mul-le-mul_right (256 ^ length rest) low)
+
+big-low : (count high low : ℕ) → big_endian count (high * 256 ^ count + low) ≡ big_endian count low
+big-low zero high low = refl
+big-low (suc count) high low = λ i. digit i ∷ (ap (big_endian count) split ∙ big-low count (high * 256) low) i
+  where
+    split : high * 256 ^ suc count + low ≡ high * 256 * 256 ^ count + low
+    split = omega (power-next count)
+    digit : (high * 256 ^ suc count + low) / 256 ^ count % 256 ≡ low / 256 ^ count % 256
+    digit =
+        ap (λ n. n / 256 ^ count % 256) (split ∙ add_comm (high * 256 * 256 ^ count) low)
+          ∙ ap (λ n. n % 256) (add-mul-div_right low (high * 256) (one-le-pow count 256 omega))
+          ∙ add-mul-mod_self_right (low / 256 ^ count) high 256
+
+pub big-of-number : (bytes : List ℕ) → AreBytes bytes → big_endian (length bytes) (number bytes) ≡ bytes
+big-of-number [] _ = refl
+big-of-number (byte ∷ rest) (low, ok) =
+    λ i. digit i ∷ (ap (big_endian (length rest)) split ∙ big-low (length rest) byte (number rest) ∙ big-of-number rest ok) i
+  where
+    split : number (byte ∷ rest) ≡ byte * 256 ^ length rest + number rest
+    split = number-from (0 * 256 + byte) rest ∙ omega
+    digit : number (byte ∷ rest) / 256 ^ length rest % 256 ≡ byte
+    digit =
+        ap (λ n. n / 256 ^ length rest % 256) (split ∙ add_comm (byte * 256 ^ length rest) (number rest))
+          ∙ ap (λ n. n % 256) (add-mul-div_right (number rest) byte (one-le-pow (length rest) 256 omega)
+            ∙ ap (λ n. n + byte) (div-eq_of_lt (number-low rest ok)) ∙ zero-add byte)
+          ∙ mod-eq_of_lt low
+
+big-length : (count n : ℕ) → length (big_endian count n) ≡ count
+big-length zero n = refl
+big-length (suc count) n = ap suc (big-length count n)
+
+-- The remainder by one more byte
+digit-above : (n p : ℕ) → 0 < p → n / p % 256 * p + n % p ≡ n % (p * 256)
+digit-above n p some' =
+    sym
+      (ap (λ it. it % (p * 256)) whole
+        ∙ add-mul-mod_self_right (n / p % 256 * p + n % p) (n / p / 256) (p * 256)
+        ∙ mod-eq_of_lt less)
+  where
+    whole : n ≡ (n / p % 256 * p + n % p) + n / p / 256 * (p * 256)
+    whole = omega (div-add-mod' n p, ap (λ q. q * p) (sym (div-add-mod' (n / p) 256)))
+    top : n / p % 256 ≤ 255
+    top = omega
+    less : n / p % 256 * p + n % p < p * 256
+    less = omega (mod-lt n some', mul-le-mul_right p top)
+
+pub number-of-big : (count n : ℕ) → number (big_endian count n) ≡ n % 256 ^ count
+number-of-big zero n = omega
+number-of-big (suc count) n =
+    number-from (0 * 256 + n / 256 ^ count % 256) (big_endian count n)
+      ∙ (λ i. (0 * 256 + n / 256 ^ count % 256) * 256 ^ big-length count n i + number-of-big count n i)
+      ∙ omega
+      ∙ digit-above n (256 ^ count) (one-le-pow count 256 omega)
+      ∙ ap (λ p. n % p) (sym (power-next count))
+
+-- ---- A client's frame
+
+-- For a claim about each byte
+checked : (count : ℕ) (test : ℕ → Bool) → Bool
+checked zero test = true
+checked (suc count) test = test count && checked count test
+
+holds : (count : ℕ) (test : ℕ → Bool) (byte : ℕ) → checked count test ≡ true → byte < count → test byte ≡ true
+unfolding checked
+holds zero test byte _ low = absurd omega
+holds (suc count) test byte all low = split (holds count test byte (parts.1)) cases
+  where
+    parts : (test count ≡ true) × (checked count test ≡ true)
+    parts = grind_qf
+    cases : (byte ≡ count) ⊎ (byte < count)
+    cases = omega
+    split : (byte < count → test byte ≡ true) → ((byte ≡ count) ⊎ (byte < count)) → test byte ≡ true
+    split _ (inl is) = ap test is ∙ parts.0
+    split again (inr below) = again below
+
+pub middle_bits : (byte : ℕ) → byte < 256 → bit_and byte 112 ≡ byte / 16 % 8 * 16
+unfolding checked
+middle_bits byte low = (eqb-eq-true_iff _ _).0 (holds 256 (λ byte. eqb (bit_and byte 112) (byte / 16 % 8 * 16)) byte refl low)
+
+pub top_bit : (byte : ℕ) → byte < 256 → bit_and byte 128 ≡ byte / 128 * 128
+unfolding checked
+top_bit byte low = (eqb-eq-true_iff _ _).0 (holds 256 (λ byte. eqb (bit_and byte 128) (byte / 128 * 128)) byte refl low)
+
+pub low_bits : (byte : ℕ) → bit_and byte 127 ≡ byte % 128
+low_bits = bit_and-two-pow-sub-one 7
+
+pub lowest_bits : (byte : ℕ) → bit_and byte 15 ≡ byte % 16
+lowest_bits = bit_and-two-pow-sub-one 4
+
+pub small-opcode : (opcode : Opcode) → opcode_bits opcode ≤ 10
+small-opcode continuation = omega
+small-opcode text = omega
+small-opcode binary = omega
+small-opcode close = omega
+small-opcode ping = omega
+small-opcode pong = omega
+
+-- Its bits say which it is.
+of_bits : ℕ → Opcode
+of_bits bits =
+    cond (eqb bits 0) continuation
+      (cond (eqb bits 1) text (cond (eqb bits 2) binary (cond (eqb bits 8) close (cond (eqb bits 9) ping pong))))
+
+opcode-read : (opcode : Opcode) → of_bits (opcode_bits opcode) ≡ opcode
+unfolding of_bits
+opcode-read continuation = refl
+opcode-read text = refl
+opcode-read binary = refl
+opcode-read close = refl
+opcode-read ping = refl
+opcode-read pong = refl
+
+pub same-opcode : (one other : Opcode) → opcode_bits one ≡ opcode_bits other → one ≡ other
+same-opcode one other same = sym (opcode-read one) ∙ ap of_bits same ∙ opcode-read other
+
+-- What the length says of the second byte, and of how many bytes follow that for it
+abbrev pub IsSized : (size second extra : ℕ) → Type 0
+IsSized size second extra =
+    (size < 126 × (second ≡ 128 + size) × (extra ≡ 0))
+    ⊎ (126 ≤ size × size < 65536 × (second ≡ 254) × (extra ≡ 2))
+    ⊎ (65536 ≤ size × (second ≡ 255) × (extra ≡ 8))
+
+shape : (size : ℕ) → (second extra : ℕ) × IsSized size second extra × (write_length 128 size ≡ second ∷ big_endian extra size)
+shape size = pick cases
+  where
+    cases : (size < 126) ⊎ (126 ≤ size × size < 65536) ⊎ (65536 ≤ size)
+    cases = omega
+    pick : ((size < 126) ⊎ (126 ≤ size × size < 65536) ⊎ (65536 ≤ size))
+        → (second extra : ℕ) × IsSized size second extra × (write_length 128 size ≡ second ∷ big_endian extra size)
+    pick (inl short) = (128 + size, 0, inl (short, refl, refl), grind)
+    pick (inr (inl (long, short))) = (254, 2, inr (inl (long, short, refl, refl)), grind)
+    pick (inr (inr long)) = (255, 8, inr (inr (long, refl, refl)), grind)
+
+short-frame : (size : ℕ) → size < 126 → write_length 128 size ≡ [ 128 + size ]
+short-frame size short = grind
+
+middle-frame : (size : ℕ) → 126 ≤ size → size < 65536 → write_length 128 size ≡ 254 ∷ big_endian 2 size
+middle-frame size long short = grind
+
+long-frame : (size : ℕ) → 65536 ≤ size → write_length 128 size ≡ 255 ∷ big_endian 8 size
+long-frame size long = grind
+
+abbrev pub Opens : (bytes : List ℕ) (first second : ℕ) → Type 0
+Opens bytes first second = (get_elem? bytes 0 ≡ some first) × (get_elem? bytes 1 ≡ some second)
+
+-- What stands in bytes that start with a frame
+abbrev pub Shows : (whole : List ℕ) (first second : ℕ) (is_last : Bool) (opcode : Opcode) (size : ℕ) → Type 0
+Shows whole first second is_last opcode size =
+    (extra : ℕ)
+    × (first ≡ cond is_last 128 0 + opcode_bits opcode)
+    × IsSized size second extra
+    × 6 + extra ≤ length whole
+    × (take extra (drop 2 whole) ≡ big_endian extra size)
+
+some-same : {a b : ℕ} → some a ≡ some b → a ≡ b
+some-same p = cc
+
+shows :
+    (bytes more : List ℕ) (first second : ℕ) (is_last : Bool) (opcode : Opcode) (size : ℕ) (mask rest : List ℕ)
+    → Opens bytes first second
+    → IsClientFrame is_last opcode size mask
+    → bytes ++ more ≡ client_frame is_last opcode size mask ++ rest
+    → Shows (bytes ++ more) first second is_last opcode size
+shows bytes more first second is_last opcode size mask rest (first-is, second-is) (_, _, masked) starts =
+    let (second', extra, sized, written) = shape size in
+    let whole : bytes ++ more ≡ (cond is_last 128 0 + opcode_bits opcode) ∷ second' ∷ big_endian extra size ++ (mask ++ rest) =
+          starts ∙ ap (λ it. (cond is_last 128 0 + opcode_bits opcode) ∷ (it ++ mask) ++ rest) written
+            ∙ ap (λ it. (cond is_last 128 0 + opcode_bits opcode) ∷ second' ∷ it) (append_assoc (big_endian extra size) mask rest)
+    in
+    ( extra
+    , some-same (sym first-is ∙ sym (at_front bytes more 0 (at_bound bytes 0 first-is)) ∙ ap (λ it. get_elem? it 0) whole)
+    , subst (λ second. IsSized size second extra)
+        (sym (some-same (sym second-is ∙ sym (at_front bytes more 1 (at_bound bytes 1 second-is)) ∙ ap (λ it. get_elem? it 1) whole)))
+        sized
+    , omega
+        (ap length whole, length-append (big_endian extra size) (mask ++ rest), length-append mask rest, big-length extra size,
+          masked)
+    , ap (λ it. take extra (drop 2 it)) whole
+        ∙ take-append_of_le extra (big_endian extra size) (mask ++ rest) (omega (big-length extra size))
+        ∙ take_of_length-le (big_endian extra size) (omega (big-length extra size)) )
+
+-- So whoever opens bytes where that can't be has no frame there, whatever comes.
+none-there :
+    (bytes : List ℕ) (first second : ℕ)
+    → Opens bytes first second
+    → ((more : List ℕ) (is_last : Bool) (opcode : Opcode) (size : ℕ)
+        → (is_control opcode ≡ true → (is_last ≡ true) × size ≤ 125)
+        → size < 2 ^ 63
+        → ¬ Shows (bytes ++ more) first second is_last opcode size)
+    → WillHaveNoFrame bytes
+none-there bytes first second opens never more is_last opcode size mask rest ok starts =
+    never more is_last opcode size ok.0 ok.1
+      (shows bytes more first second is_last opcode size mask rest opens ok starts)
+
+first-bits : (is_last : Bool) (opcode : Opcode) (first : ℕ)
+    → first ≡ cond is_last 128 0 + opcode_bits opcode
+    → first < 256 × (first % 16 ≡ opcode_bits opcode) × (first / 16 % 8 ≡ 0) × (first / 128 ≡ cond is_last 1 0)
+first-bits true opcode first is = omega (small-opcode opcode)
+first-bits false opcode first is = omega (small-opcode opcode)
+
+second-bits : (size second extra : ℕ) → IsSized size second extra → 128 ≤ second × second < 256
+second-bits size second extra (inl it) = omega
+second-bits size second extra (inr (inl it)) = omega
+second-bits size second extra (inr (inr it)) = omega
+
+pub no-bits : (bytes : List ℕ) (first second : ℕ)
+    → Opens bytes first second
+    → ¬ (bit_and first 112 ≡ 0) ⊎ (bit_and second 128 ≡ 0)
+    → WillHaveNoFrame bytes
+no-bits bytes first second opens wrong = none-there bytes first second opens (never wrong)
+  where
+    never : (¬ (bit_and first 112 ≡ 0) ⊎ (bit_and second 128 ≡ 0))
+        → (more : List ℕ) (is_last : Bool) (opcode : Opcode) (size : ℕ)
+        → (is_control opcode ≡ true → (is_last ≡ true) × size ≤ 125)
+        → size < 2 ^ 63
+        → ¬ Shows (bytes ++ more) first second is_last opcode size
+    never (inl other) more is_last opcode size _ _ (extra, is, sized, _, _) =
+        let bits = first-bits is_last opcode first is in other (middle_bits first bits.0 ∙ omega bits.2)
+    never (inr plain) more is_last opcode size _ _ (extra, is, sized, _, _) =
+        let bits = second-bits size second extra sized in absurd (omega (bits, top_bit second bits.1, plain))
+
+pub no-opcode : (bytes : List ℕ) (first second : ℕ)
+    → Opens bytes first second
+    → ((opcode : Opcode) → ¬ (opcode_bits opcode ≡ bit_and first 15))
+    → WillHaveNoFrame bytes
+no-opcode bytes first second opens unknown =
+    none-there bytes first second opens (λ more is_last opcode size _ _ (extra, is, sized, _, _).
+      unknown opcode (sym (lowest_bits first ∙ (first-bits is_last opcode first is).1)))
+
+pub no-control : (bytes : List ℕ) (first second : ℕ) (is_last : Bool) (opcode : Opcode) (short : ℕ)
+    → Opens bytes first second
+    → opcode_bits opcode ≡ bit_and first 15
+    → is_last ≡ not (eqb (bit_and first 128) 0)
+    → short ≡ bit_and second 127
+    → is_control opcode ≡ true
+    → (is_last ≡ false) ⊎ (125 < short)
+    → WillHaveNoFrame bytes
+no-control bytes first second is_last opcode short opens opcode-is last-is short-is control wrong =
+    none-there bytes first second opens (λ more is_last' opcode' size control' _ (extra, is, sized, _, _).
+      let bits = first-bits is_last' opcode' first is in
+      let same : opcode' ≡ opcode = same-opcode opcode' opcode (omega (bits, lowest_bits first, opcode-is)) in
+      let short-one = control' (ap is_control same ∙ control) in
+      let last-one : is_last ≡ true =
+            last-is ∙ last-true first (top_bit first bits.0 ∙ ap (λ n. n * 128) (bits.3 ∙ (λ i. cond (short-one.0 i) 1 0))) in
+      elim wrong [
+        | inl not-last ↦ true-or-false (sym last-one ∙ not-last)
+        | inr long ↦ short-second size second extra short sized short-one.1 (short-is ∙ low_bits second) long ])
+  where
+    last-true : (first : ℕ) → bit_and first 128 ≡ 128 → not (eqb (bit_and first 128) 0) ≡ true
+    last-true first is = ap (λ n. not (eqb n 0)) is
+    true-or-false : ¬ (true ≡ false)
+    true-or-false p = cc
+    short-second : (size second extra short : ℕ)
+        → IsSized size second extra → size ≤ 125 → short ≡ second % 128 → ¬ (125 < short)
+    short-second size second extra short (inl it) few is long = omega
+    short-second size second extra short (inr (inl it)) few is long = omega
+    short-second size second extra short (inr (inr it)) few is long = omega
+
+-- What the code makes of the second byte
+abbrev pub HasExtra : (short extra : ℕ) → Type 0
+HasExtra short extra = (short < 126 × (extra ≡ 0)) ⊎ ((short ≡ 126) × (extra ≡ 2)) ⊎ (126 < short × (extra ≡ 8))
+
+same-extra : (size second short extra extra' : ℕ)
+    → IsSized size second extra' → short ≡ bit_and second 127 → HasExtra short extra → extra' ≡ extra
+same-extra size second short extra extra' sized short-is has = by-size sized has
+  where
+    low : short ≡ second % 128
+    low = short-is ∙ low_bits second
+    by-size : IsSized size second extra' → HasExtra short extra → extra' ≡ extra
+    by-size (inl it) (inl has) = omega low
+    by-size (inl it) (inr (inl has)) = omega low
+    by-size (inl it) (inr (inr has)) = omega low
+    by-size (inr (inl it)) (inl has) = omega low
+    by-size (inr (inl it)) (inr (inl has)) = omega low
+    by-size (inr (inl it)) (inr (inr has)) = omega low
+    by-size (inr (inr it)) (inl has) = omega low
+    by-size (inr (inr it)) (inr (inl has)) = omega low
+    by-size (inr (inr it)) (inr (inr has)) = omega low
+
+pub few-extra : (short extra : ℕ) → HasExtra short extra → extra ≤ 8
+few-extra short extra (inl it) = omega
+few-extra short extra (inr (inl it)) = omega
+few-extra short extra (inr (inr it)) = omega
+
+pub not-yet : (bytes : List ℕ) (first second short extra : ℕ)
+    → Opens bytes first second
+    → short ≡ bit_and second 127
+    → HasExtra short extra
+    → length bytes < 2 + extra + 4
+    → length bytes < 14 × HasNoFrame bytes
+not-yet bytes first second short extra opens short-is has few =
+    ( omega (few-extra short extra has, few)
+    , (λ is_last opcode size mask rest ok starts.
+        let (extra', _, sized, enough, _) =
+              shows bytes [] first second is_last opcode size mask rest opens ok (append-nil bytes ∙ starts) in
+        omega (enough, length-append bytes [], few, same-extra size second short extra extra' sized short-is has)) )
+
+pub too-big : (bytes : List ℕ) (first second short extra third : ℕ)
+    → Opens bytes first second
+    → short ≡ bit_and second 127
+    → HasExtra short extra
+    → extra ≡ 8
+    → get_elem? bytes 2 ≡ some third
+    → 128 ≤ third
+    → WillHaveNoFrame bytes
+too-big bytes first second short extra third opens short-is has long third-is big =
+    none-there bytes first second opens (λ more is_last opcode size _ fits (extra', _, sized, _, written).
+      let eight : extra' ≡ 8 = same-extra size second short extra extra' sized short-is has ∙ long in
+      let read : some third ≡ some (size / 256 ^ 7 % 256) =
+            sym third-is ∙ sym (at_front bytes more 2 (at_bound bytes 2 third-is)) ∙ sym (at_drop (bytes ++ more) 2)
+              ∙ sym (at_take (drop 2 (bytes ++ more)) 8 0 omega)
+              ∙ ap (λ it. get_elem? it 0) ((λ i. take (sym eight i) (drop 2 (bytes ++ more))) ∙ written ∙ (λ i. big_endian (eight i) size)) in
+      omega (some-same read, fits, big))
+
+-- ---- The length in its own bytes
+
+-- The bytes from the third up to `at` are read.
+abbrev pub HasCounted : (bytes : List ℕ) (extra at length : ℕ) → Type 0
+HasCounted bytes extra at count =
+    2 ≤ at × at ≤ 2 + extra × (count ≡ number (take (at - 2) (drop 2 bytes))) × count < 256 ^ (at - 2)
+
+pub none-counted : (bytes : List ℕ) (extra : ℕ) → HasCounted bytes extra 2 0
+none-counted bytes extra = (omega, omega, refl, omega)
+
+pub room-for-one : (bytes : List ℕ) (extra at count : ℕ)
+    → HasCounted bytes extra at count → at < 2 + extra → extra ≤ 8 → count * 256 + 256 ≤ 2 ^ 64
+room-for-one bytes extra at count (least, _, _, small) more few =
+    let top : 256 ^ (at - 2) ≤ 256 ^ 7 = pow-le-pow_right omega {j = 7} omega in omega (small, top)
+
+pub one-counted : (bytes : List ℕ) (extra at count byte : ℕ)
+    → HasCounted bytes extra at count
+    → at < 2 + extra
+    → get_elem? bytes at ≡ some byte
+    → byte < 256
+    → HasCounted bytes extra (at + 1) (count * 256 + byte)
+one-counted bytes extra at count byte (least, _, is, small) more there low =
+    ( omega
+    , omega
+    , ap (λ n. n * 256 + byte) is ∙ sym (number-next 0 (take (at - 2) (drop 2 bytes)) byte)
+        ∙ ap number (sym (take_at (drop 2 bytes) (at - 2) found) ∙ ap (λ n. take n (drop 2 bytes)) next)
+    , omega (small, power-next (at - 2), ap (λ n. 256 ^ n) next) )
+  where
+    next : suc (at - 2) ≡ at + 1 - 2
+    next = omega
+    found : get_elem? (drop 2 bytes) (at - 2) ≡ some byte
+    found =
+        sym (at_drop (drop 2 bytes) (at - 2))
+          ∙ ap (λ it. get_elem? it 0) (drop-drop (at - 2) 2 bytes ∙ ap (λ n. drop n bytes) omega)
+          ∙ at_drop bytes at ∙ there
+
+pub all-counted : (bytes : List ℕ) (extra at count : ℕ)
+    → HasCounted bytes extra at count → 2 + extra ≤ at → count ≡ number (take extra (drop 2 bytes))
+all-counted bytes extra at count (_, most, is, _) ended = is ∙ ap (λ n. number (take n (drop 2 bytes))) omega
+
+abbrev pub HasLeast : (extra least : ℕ) → Type 0
+HasLeast extra least = ((extra ≡ 2) × (least ≡ 126)) ⊎ (¬ (extra ≡ 2) × (least ≡ 65536))
+
+pub not-fewest : (bytes : List ℕ) (first second short extra least count : ℕ)
+    → Opens bytes first second
+    → short ≡ bit_and second 127
+    → HasExtra short extra
+    → ¬ (extra ≡ 0)
+    → 2 + extra ≤ length bytes
+    → count ≡ number (take extra (drop 2 bytes))
+    → HasLeast extra least
+    → count < least
+    → WillHaveNoFrame bytes
+not-fewest bytes first second short extra least count opens short-is has some' enough is least-is few =
+    none-there bytes first second opens (λ more is_last opcode size _ fits (extra', _, sized, _, written).
+      let same : extra' ≡ extra = same-extra size second short extra extra' sized short-is has in
+      let read : take extra (drop 2 bytes) ≡ big_endian extra size =
+            sym (take-append_of_le extra (drop 2 bytes) more (omega (length-drop 2 bytes, enough)))
+              ∙ ap (take extra) (sym (drop-append_of_le 2 bytes more omega))
+              ∙ (λ i. take (sym same i) (drop 2 (bytes ++ more))) ∙ written ∙ (λ i. big_endian (same i) size) in
+      let value : count ≡ size % 256 ^ extra = is ∙ ap number read ∙ number-of-big extra size in
+      wrong size second extra' same sized fits value least-is)
+  where
+    wrong : (size second extra' : ℕ) → extra' ≡ extra → IsSized size second extra' → size < 2 ^ 63
+        → count ≡ size % 256 ^ extra → HasLeast extra least → ⊥
+    wrong size second extra' same (inl it) fits value _ = some' omega
+    wrong size second extra' same (inr (inl it)) fits value (inl least-is) =
+        omega (value ∙ (λ i. size % 256 ^ ((sym same ∙ it.3) i)))
+    wrong size second extra' same (inr (inl it)) fits value (inr least-is) = least-is.0 omega
+    wrong size second extra' same (inr (inr it)) fits value (inl least-is) = omega
+    wrong size second extra' same (inr (inr it)) fits value (inr least-is) =
+        omega (value ∙ (λ i. size % 256 ^ ((sym same ∙ it.2) i)))
+
+-- ---- The whole head
+
+-- The length that the parser takes: the short one, or the one in its own bytes
+abbrev pub HasLength : (bytes : List ℕ) (short extra count : ℕ) → Type 0
+HasLength bytes short extra count =
+    ((extra ≡ 0) × (count ≡ short))
+    ⊎ (¬ (extra ≡ 0) × (count ≡ number (take extra (drop 2 bytes)))
+      × ((extra ≡ 2 → 126 ≤ count) × (¬ (extra ≡ 2) → 65536 ≤ count)) × (extra ≡ 8 → count < 2 ^ 63))
+
+pub below-half : (bytes : List ℕ) (third count : ℕ)
+    → AreBytes bytes
+    → 10 ≤ length bytes
+    → get_elem? bytes 2 ≡ some third
+    → third < 128
+    → count ≡ number (take 8 (drop 2 bytes))
+    → count < 2 ^ 63
+below-half bytes third count ok enough third-is low is =
+    let rest : List ℕ = take 7 (drop 3 bytes) in
+    let opened : take 8 (drop 2 bytes) ≡ third ∷ rest = ap (take 8) (drop_at bytes 2 third-is) in
+    let long : length rest ≡ 7 = length-take_of_le 7 (drop 3 bytes) (omega (length-drop 3 bytes, enough)) in
+    let small : number rest < 256 ^ length rest = number-low rest (bytes-taken 7 (drop 3 bytes) (bytes-dropped 3 bytes ok)) in
+    let whole : count ≡ third * 256 ^ 7 + number rest =
+          is ∙ ap number opened ∙ number-from (0 * 256 + third) rest ∙ (λ i. (0 * 256 + third) * 256 ^ long i + number rest) ∙ omega in
+    omega (whole, ap (λ n. 256 ^ n) long, small, low)
+
+four-more : (bytes : List ℕ) (at a b c d : ℕ)
+    → get_elem? bytes at ≡ some a
+    → get_elem? bytes (at + 1) ≡ some b
+    → get_elem? bytes (at + 2) ≡ some c
+    → get_elem? bytes (at + 3) ≡ some d
+    → take 4 (drop at bytes) ≡ [ a, b, c, d ]
+four-more bytes at a b c d a-is b-is c-is d-is =
+    ap (take 4)
+      (drop_at bytes at a-is
+        ∙ ap (λ it. a ∷ it) (one at (at + 1) omega ∙ drop_at bytes (at + 1) b-is
+          ∙ ap (λ it. b ∷ it) (one (at + 1) (at + 2) omega ∙ drop_at bytes (at + 2) c-is
+            ∙ ap (λ it. c ∷ it) (one (at + 2) (at + 3) omega ∙ drop_at bytes (at + 3) d-is))))
+  where
+    one : (n next : ℕ) → suc n ≡ next → drop (suc n) bytes ≡ drop next bytes
+    one n next is = ap (λ n. drop n bytes) is
+
+length-there : (bytes : List ℕ) (second short extra count : ℕ)
+    → AreBytes bytes
+    → 128 ≤ second
+    → second < 256
+    → short ≡ second % 128
+    → HasExtra short extra
+    → 2 + extra ≤ length bytes
+    → HasLength bytes short extra count
+    → count < 2 ^ 63 × (write_length 128 count ≡ second ∷ take extra (drop 2 bytes))
+length-there bytes second short extra count ok high low short-is has enough counted = by-size has counted
+  where
+    read : (n : ℕ) → extra ≡ n → count ≡ number (take extra (drop 2 bytes))
+        → (big_endian n count ≡ take extra (drop 2 bytes)) × count < 256 ^ n
+    read n is value =
+        let own : List ℕ = take extra (drop 2 bytes) in
+        let own-bytes : AreBytes own = bytes-taken extra (drop 2 bytes) (bytes-dropped 2 bytes ok) in
+        let long : length own ≡ n = length-take_of_le extra (drop 2 bytes) (omega (length-drop 2 bytes, enough)) ∙ is in
+        ( (λ i. big_endian (sym long i) (value i)) ∙ big-of-number own own-bytes
+        , omega (number-low own own-bytes, value, ap (λ n. 256 ^ n) long) )
+    none : extra ≡ 0 → take extra (drop 2 bytes) ≡ []
+    none is = ap (λ n. take n (drop 2 bytes)) is
+    by-size : HasExtra short extra → HasLength bytes short extra count
+        → count < 2 ^ 63 × (write_length 128 count ≡ second ∷ take extra (drop 2 bytes))
+    by-size (inl (few, is)) (inl (_, value)) =
+        ( omega (few, value)
+        , short-frame count (omega (few, value)) ∙ (λ i. joined i ∷ sym (none is) i) )
+      where
+        joined : 128 + count ≡ second
+        joined = omega
+    by-size (inl (_, is)) (inr (some', _, _, _)) = absurd (some' is)
+    by-size (inr (inl (_, is))) (inl (none', _)) = absurd omega
+    by-size (inr (inl (is-short, is))) (inr (_, value, least, _)) =
+        let two = read 2 is value in
+        ( omega two.1
+        , middle-frame count (least.0 is) two.1 ∙ (λ i. joined i ∷ two.0 i) )
+      where
+        joined : 254 ≡ second
+        joined = omega
+    by-size (inr (inr (_, is))) (inl (none', _)) = absurd omega
+    by-size (inr (inr (is-short, is))) (inr (_, value, least, half)) =
+        let eight = read 8 is value in
+        ( half is
+        , long-frame count (least.1 (λ two. omega (two, is))) ∙ (λ i. joined i ∷ eight.0 i) )
+      where
+        joined : 255 ≡ second
+        joined = omega
+
+first-made : (first bits : ℕ) (is_last : Bool)
+    → first < 256
+    → bit_and first 112 ≡ 0
+    → bits ≡ bit_and first 15
+    → is_last ≡ not (eqb (bit_and first 128) 0)
+    → first ≡ cond is_last 128 0 + bits
+first-made first bits is_last low middle bits-is last-is = by-top cases
+  where
+    known : (first / 16 % 8 ≡ 0) × (bits ≡ first % 16)
+    known = (omega (middle, middle_bits first low), bits-is ∙ lowest_bits first)
+    cases : (first / 128 ≡ 0) ⊎ (first / 128 ≡ 1)
+    cases = omega
+    last-as : (top : ℕ) → first / 128 ≡ top → is_last ≡ not (eqb (top * 128) 0)
+    last-as top is = last-is ∙ ap (λ n. not (eqb n 0)) (top_bit first low ∙ ap (λ n. n * 128) is)
+    by-top : ((first / 128 ≡ 0) ⊎ (first / 128 ≡ 1)) → first ≡ cond is_last 128 0 + bits
+    by-top (inl is) = plain ∙ (λ i. cond (sym (last-as 0 is) i) 128 0 + bits)
+      where
+        plain : first ≡ 0 + bits
+        plain = omega (known, is)
+    by-top (inr is) = plain ∙ (λ i. cond (sym (last-as 1 is) i) 128 0 + bits)
+      where
+        plain : first ≡ 128 + bits
+        plain = omega (known, is)
+
+pub whole-frame : (bytes : List ℕ) (first second short extra count size a b c d : ℕ) (is_last : Bool) (opcode : Opcode)
+    → Opens bytes first second
+    → AreBytes bytes
+    → bit_and first 112 ≡ 0
+    → ¬ (bit_and second 128 ≡ 0)
+    → opcode_bits opcode ≡ bit_and first 15
+    → is_last ≡ not (eqb (bit_and first 128) 0)
+    → short ≡ bit_and second 127
+    → (is_control opcode ≡ false) ⊎ ((is_last ≡ true) × short ≤ 125)
+    → HasExtra short extra
+    → HasLength bytes short extra count
+    → size ≡ 2 + extra + 4
+    → size ≤ length bytes
+    → get_elem? bytes (size - 4) ≡ some a
+    → get_elem? bytes (size - 3) ≡ some b
+    → get_elem? bytes (size - 2) ≡ some c
+    → get_elem? bytes (size - 1) ≡ some d
+    → 6 ≤ size
+      × size ≤ 14
+      × size ≤ length bytes
+      × IsClientFrame is_last opcode count [ a, b, c, d ]
+      × (take size bytes ≡ client_frame is_last opcode count [ a, b, c, d ])
+whole-frame bytes first second short extra count size a b c d is_last opcode opens ok middle top opcode-is last-is short-is
+    control has counted size-is enough a-is b-is c-is d-is =
+    ( omega
+    , omega (few-extra short extra has, size-is)
+    , enough
+    , (whole-control control has counted, there.0, refl)
+    , ap (λ n. take n bytes) sized ∙ ap (take (suc (suc (extra + 4)))) opened
+        ∙ (λ i. first-is i ∷ second ∷ parts i)
+        ∙ ap (λ it. (cond is_last 128 0 + opcode_bits opcode) ∷ it ++ [ a, b, c, d ]) (sym there.1) )
+  where
+    byte-at : (bytes : List ℕ) (at byte : ℕ) → AreBytes bytes → get_elem? bytes at ≡ some byte → byte < 256
+    byte-at [] at byte _ is = absurd (grind only is)
+    byte-at (x ∷ rest) zero byte ok is = subst (λ n. n < 256) (some-same is) ok.0
+    byte-at (x ∷ rest) (suc at) byte ok is = byte-at rest at byte ok.1 is
+    second-low : second < 256
+    second-low = byte-at bytes 1 second ok opens.1
+    second-high : 128 ≤ second
+    second-high = not-low top (top_bit second second-low)
+      where
+        not-low : {bits : ℕ} → ¬ (bits ≡ 0) → bits ≡ second / 128 * 128 → 128 ≤ second
+        not-low some' is = omega
+    first-is : first ≡ cond is_last 128 0 + opcode_bits opcode
+    first-is = first-made first (opcode_bits opcode) is_last (byte-at bytes 0 first ok opens.0) middle opcode-is last-is
+    whole-control : ((is_control opcode ≡ false) ⊎ ((is_last ≡ true) × short ≤ 125))
+        → HasExtra short extra
+        → HasLength bytes short extra count
+        → is_control opcode ≡ true
+        → (is_last ≡ true) × count ≤ 125
+    whole-control (inl free) _ _ yes' = absurd (true-is-not-false (sym yes' ∙ free))
+      where
+        true-is-not-false : ¬ (true ≡ false)
+        true-is-not-false p = cc
+    whole-control (inr (last, few)) _ (inl (_, value)) _ = (last, omega (few, value))
+    whole-control (inr (last, few)) (inl (_, none')) (inr (some', _, _, _)) _ = absurd (some' none')
+    whole-control (inr (last, few)) (inr (inl it)) (inr _) _ = absurd (omega (few, it))
+    whole-control (inr (last, few)) (inr (inr it)) (inr _) _ = absurd (omega (few, it))
+    sized : size ≡ suc (suc (extra + 4))
+    sized = omega
+    opened : bytes ≡ first ∷ second ∷ drop 2 bytes
+    opened = drop_at bytes 0 opens.0 ∙ ap (λ it. first ∷ it) (drop_at bytes 1 opens.1)
+    at-mask : {at from : ℕ} {byte : ℕ} → at ≡ from → get_elem? bytes at ≡ some byte → get_elem? bytes from ≡ some byte
+    at-mask p is = ap (λ n. get_elem? bytes n) (sym p) ∙ is
+    parts : take (extra + 4) (drop 2 bytes) ≡ take extra (drop 2 bytes) ++ [ a, b, c, d ]
+    parts =
+        take-add extra 4 (drop 2 bytes)
+          ∙ ap (λ it. take extra (drop 2 bytes) ++ take 4 it) (drop-drop extra 2 bytes)
+          ∙ ap (λ it. take extra (drop 2 bytes) ++ it)
+              (four-more bytes (2 + extra) a b c d (at-mask omega a-is) (at-mask omega b-is) (at-mask omega c-is)
+                (at-mask omega d-is))
+    there : count < 2 ^ 63 × (write_length 128 count ≡ second ∷ take extra (drop 2 bytes))
+    there = length-there bytes second short extra count ok second-high second-low (short-is ∙ low_bits second) has omega counted
+
+-- ---- One reading
+
+last-bit : (one other : Bool) → ◌≡◌ {A = ℕ} (cond one 1 0) (cond other 1 0) → one ≡ other
+last-bit true true _ = refl
+last-bit false false _ = refl
+last-bit true false is = absurd omega
+last-bit false true is = absurd omega
+
+opened : (is_last : Bool) (opcode : Opcode) (size : ℕ) (mask rest : List ℕ) (second extra : ℕ)
+    → write_length 128 size ≡ second ∷ big_endian extra size
+    → client_frame is_last opcode size mask ++ rest
+      ≡ (cond is_last 128 0 + opcode_bits opcode) ∷ second ∷ big_endian extra size ++ (mask ++ rest)
+opened is_last opcode size mask rest second extra written =
+    ap (λ it. (cond is_last 128 0 + opcode_bits opcode) ∷ (it ++ mask) ++ rest) written
+      ∙ ap (λ it. (cond is_last 128 0 + opcode_bits opcode) ∷ second ∷ it) (append_assoc (big_endian extra size) mask rest)
+
+-- The second byte says how many bytes the length has, and these say the length.
+same-sized : (size size' second second' extra extra' : ℕ)
+    → IsSized size second extra → IsSized size' second' extra' → second ≡ second' → extra ≡ extra'
+same-sized size size' second second' extra extra' (inl it) (inl it') same = omega
+same-sized size size' second second' extra extra' (inl it) (inr (inl it')) same = absurd omega
+same-sized size size' second second' extra extra' (inl it) (inr (inr it')) same = absurd omega
+same-sized size size' second second' extra extra' (inr (inl it)) (inl it') same = absurd omega
+same-sized size size' second second' extra extra' (inr (inl it)) (inr (inl it')) same = omega
+same-sized size size' second second' extra extra' (inr (inl it)) (inr (inr it')) same = absurd omega
+same-sized size size' second second' extra extra' (inr (inr it)) (inl it') same = absurd omega
+same-sized size size' second second' extra extra' (inr (inr it)) (inr (inl it')) same = absurd omega
+same-sized size size' second second' extra extra' (inr (inr it)) (inr (inr it')) same = omega
+
+fits : (size second extra : ℕ) → IsSized size second extra → size < 2 ^ 63
+    → (size < 126 × (second ≡ 128 + size)) ⊎ (size < 256 ^ extra × 254 ≤ second)
+fits size second extra (inl it) low = inl omega
+fits size second extra (inr (inl it)) low = inr (omega (ap (λ n. 256 ^ n) it.3), omega)
+fits size second extra (inr (inr it)) low = inr (omega (ap (λ n. 256 ^ n) it.2), omega)
+
+same-size : (size size' second extra : ℕ)
+    → IsSized size second extra → IsSized size' second extra
+    → size < 2 ^ 63 → size' < 2 ^ 63
+    → big_endian extra size ≡ big_endian extra size'
+    → size ≡ size'
+same-size size size' second extra sized sized' low low' same =
+    pick (fits size second extra sized low) (fits size' second extra sized' low')
+  where
+    pick : (size < 126 × (second ≡ 128 + size)) ⊎ (size < 256 ^ extra × 254 ≤ second)
+        → (size' < 126 × (second ≡ 128 + size')) ⊎ (size' < 256 ^ extra × 254 ≤ second)
+        → size ≡ size'
+    pick (inl is) (inl is') = omega
+    pick (inr (fit, _)) (inr (fit', _)) =
+        sym (number-of-big extra size ∙ mod-eq_of_lt fit) ∙ ap number same ∙ number-of-big extra size' ∙ mod-eq_of_lt fit'
+    pick (inl is) (inr (_, big)) = absurd omega
+    pick (inr (_, big)) (inl is') = absurd omega
+
+pub one_frame :
+    (is_last is_last' : Bool) (opcode opcode' : Opcode) (size size' : ℕ) (mask mask' rest rest' : List ℕ)
+    → IsClientFrame is_last opcode size mask
+    → IsClientFrame is_last' opcode' size' mask'
+    → client_frame is_last opcode size mask ++ rest ≡ client_frame is_last' opcode' size' mask' ++ rest'
+    → (is_last ≡ is_last') × (opcode ≡ opcode') × (size ≡ size') × (mask ≡ mask') × (rest ≡ rest')
+one_frame is_last is_last' opcode opcode' size size' mask mask' rest rest' ok ok' same =
+    let (second, extra, sized, written) = shape size in
+    let (second', extra', sized', written') = shape size' in
+    let whole : (cond is_last 128 0 + opcode_bits opcode) ∷ second ∷ big_endian extra size ++ (mask ++ rest)
+          ≡ (cond is_last' 128 0 + opcode_bits opcode') ∷ second' ∷ big_endian extra' size' ++ (mask' ++ rest') =
+          sym (opened is_last opcode size mask rest second extra written) ∙ same
+            ∙ opened is_last' opcode' size' mask' rest' second' extra' written'
+    in
+    let firsts : cond is_last 128 0 + opcode_bits opcode ≡ cond is_last' 128 0 + opcode_bits opcode' =
+          ap (λ it. get_or it 0 0) whole in
+    let seconds : second ≡ second' = ap (λ it. get_or it 1 0) whole in
+    let extras : extra ≡ extra' = same-sized size size' second second' extra extra' sized sized' seconds in
+    let bits = first-bits is_last opcode _ refl in
+    let bits' = first-bits is_last' opcode' _ refl in
+    let (sizes, behind) = same-length (big_endian extra size) (big_endian extra' size')
+          (big-length extra size ∙ extras ∙ sym (big-length extra' size')) (ap (drop 2) whole) in
+    let (masks, rests) = same-length mask mask' omega behind in
+    ( last-bit is_last is_last' (sym bits.3 ∙ ap (λ n. n / 128) firsts ∙ bits'.3)
+    , same-opcode opcode opcode' (sym bits.1 ∙ ap (λ n. n % 16) firsts ∙ bits'.1)
+    , same-size size size' second' extra' (subst (λ it. it) (λ i. IsSized size (seconds i) (extras i)) sized) sized' ok.1 ok'.1
+        (ap (λ n. big_endian n size) (sym extras) ∙ sizes)
+    , masks
+    , rests )

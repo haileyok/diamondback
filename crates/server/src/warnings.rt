@@ -1,0 +1,190 @@
+//! Warnings that an account has another address, for whoever reads the mail at the one before. DESIGN.md, "An address that changes without
+//! a code", says why.
+//!
+//! The change comes first, and with it a row of owner 0 that says whom to look at. This job sends what is due, from the rows alone, so a
+//! restart loses nothing. The 72 hours in which nobody gets a code begin when the mail server has the warning, or says that there is no
+//! such mailbox. Until then it is tried again and again. A mail can go out twice, if we don't live to write down that it did.
+
+use crate::clock::{self, DAY, HOUR, MINUTE, SECOND};
+use crate::mail;
+use crate::pay::{self, Free};
+use crate::rows::{self, Account, Readdressed, Warning};
+use crate::turn::{Failure, Fetched, Question, Server, batch};
+use say::say;
+use std::sync::atomic::Ordering;
+use store::{Batch, Reads, SubmitError, Version, View};
+
+/// The longest time between two tries.
+const LONGEST: u64 = 4 * HOUR;
+/// How long the mail server may say no before we give up. An address that was mistyped may never take a mail, and without an end its account
+/// would never get a code again.
+const PATIENCE: u64 = 14 * DAY;
+/// How often `sweep` should run. The owner may be there to read it, so it shouldn't wait for long.
+pub const PAUSE: u64 = 5 * SECOND;
+/// How many rows are read at a time.
+const PAGE: usize = 100;
+/// How often others may come first.
+const TRIES: usize = 8;
+
+/// For the batch by which a warning is due to an account that has been called `handle` so far.
+pub fn owe(account: u32, did: &str, handle: &str, batch: &mut Batch) {
+    batch.meta.push((0, rows::warning_key(account), Some(Warning::new(did, handle).write())));
+}
+
+/// For a batch after which none is due any more. It has to expect the account's row, as whatever makes one due changes that.
+pub fn forget(account: u32, batch: &mut Batch) {
+    batch.meta.push((0, rows::warning_key(account), None));
+}
+
+/// Sends what is due, one after the other. `ask` sends a question and waits for the answer.
+pub fn sweep<A>(server: &Server, now: u64, ask: &A)
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+{
+    // They wait until the server has a sender.
+    if server.config.mail_from.is_none() {
+        return;
+    }
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some(root) = server.store.view(0, Reads::Wait) else { return };
+        let Ok(found) = root.scan_meta(rows::WARNINGS, last.as_deref(), PAGE) else {
+            say!("can't read who has to be warned");
+            return;
+        };
+        for (key, value) in &found {
+            if !look(server, now, (key, value), root.version(), ask) {
+                return;
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return,
+        }
+    }
+}
+
+/// Does what is due about one row, which was read at this version. `false`: the others have to wait.
+fn look<A>(server: &Server, now: u64, found: (&[u8], &[u8]), version: Version, ask: &A) -> bool
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+{
+    let (key, value) = found;
+    let (Some(number), Some(mut row)) = (rows::warned(key), Warning::read(value)) else {
+        say!("the row of a warning can't be read");
+        return true;
+    };
+    if now < row.next {
+        return true;
+    }
+    let Some((_, account)) = read(server, number) else { return goes_on(put(server, key, None, version)) };
+    let (Some(address), Some(change)) = (account.due(), account.readdressed.as_ref()) else {
+        return goes_on(put(server, key, None, version));
+    };
+    // Nobody gets a code while an account is taken down, and no time goes by.
+    if account.takedown.is_some() {
+        if row.refused > 0 {
+            row.refused = 0;
+            return goes_on(put(server, key, Some(&row), version));
+        }
+        return true;
+    }
+    let Some(question) = mail::warning(server, &account, &row.handle, address, now) else { return true };
+    let job = clock::random(8).iter().fold(0, |number: u64, byte: &u8| number << 8 | *byte as u64);
+    if !mail::may_warn(server, address, job, now) {
+        return true;
+    }
+    // The try is written down before the mail goes out. If the store takes nothing, somebody would else get one mail after the other.
+    row.tries += 1;
+    // 1 minute, 2, 4, and so on
+    row.next = now + LONGEST.min(MINUTE << (row.tries - 1).min(10));
+    let version = match put(server, key, Some(&row), version) {
+        Ok(version) => version,
+        Err(error) => return goes_on(Err(error)),
+    };
+
+    let answer = ask(question);
+    // It may have taken long.
+    let now = match &answer {
+        Ok(answer) => now.max(answer.at),
+        Err(_) => now,
+    };
+    let (said, is_there) = match &answer {
+        Ok(answer) if answer.status == 204 => {
+            server.sends_mail.store(true, Ordering::Relaxed);
+            return heard(server, number, change, now);
+        }
+        Err(Failure::NoSuchName) => {
+            say!("{} has another address, and the mail server says that the one before doesn't exist", row.did);
+            return heard(server, number, change, now);
+        }
+        Ok(answer) => (format!("the egress proxy answered {}", answer.status), true),
+        Err(Failure::Refused) => ("the mail server didn't take it".to_string(), true),
+        Err(Failure::Other) => ("nobody knows whether the mail server has it".to_string(), true),
+        // It won't do for the others either.
+        Err(Failure::Unreachable | Failure::Unsent | Failure::NoRoom) => ("the mail server or the egress proxy can't be reached".to_string(), false),
+    };
+    if matches!(answer, Err(Failure::Refused)) {
+        if row.refused > 0 {
+            row.waited += now.saturating_sub(row.refused).min(LONGEST);
+        }
+        row.refused = now;
+        // If it takes no mail at all, it isn't about the address.
+        if row.waited >= PATIENCE && server.sends_mail.load(Ordering::Relaxed) {
+            say!("{} has another address, and the mail server took no warning for the one before in two weeks, so there won't be one", row.did);
+            return heard(server, number, change, now);
+        }
+    } else {
+        row.refused = 0;
+    }
+    if row.said.as_ref() != Some(&said) {
+        say!("{} has another address, and the one before isn't warned yet: {}. It is tried again, and until then the account gets no codes", row.did, said);
+        row.said = Some(said);
+    }
+    goes_on(put(server, key, Some(&row), version)) && is_there
+}
+
+/// If somebody else has changed the row, that is what counts. Otherwise there is a version that has it now.
+fn put(server: &Server, key: &[u8], row: Option<&Warning>, unchanged_since: Version) -> Result<Version, SubmitError> {
+    let mut batch = batch();
+    batch.expect.push((0, key.to_vec(), unchanged_since));
+    batch.meta.push((0, key.to_vec(), row.map(|row: &Warning| row.write())));
+    pay::submit_free(server, Free::Sweep, batch)?;
+    match server.store.view(0, Reads::Wait) {
+        Some(root) => Ok(root.version()),
+        None => Err(SubmitError::Closed),
+    }
+}
+
+/// Whether the store takes anything more.
+fn goes_on(put: Result<Version, SubmitError>) -> bool {
+    matches!(put, Ok(_) | Err(SubmitError::Conflict))
+}
+
+fn read(server: &Server, number: u32) -> Option<(View, Account)> {
+    let view = server.store.view(number, Reads::Wait)?;
+    let account = Account::read(&view.meta(rows::ACCOUNT).ok()??)?;
+    Some((view, account))
+}
+
+/// The time begins, unless this isn't the change any more that the warning was about. `false`: the store takes nothing.
+fn heard(server: &Server, number: u32, change: &Readdressed, now: u64) -> bool {
+    for _ in 0..TRIES {
+        let Some((view, mut account)) = read(server, number) else { return true };
+        if account.readdressed.as_ref() != Some(change) {
+            return true;
+        }
+        account.heard(now);
+        let mut batch = batch();
+        batch.expect.push((number, rows::ACCOUNT.to_vec(), view.version()));
+        batch.meta.push((number, rows::ACCOUNT.to_vec(), Some(account.write())));
+        forget(number, &mut batch);
+        match pay::submit_free(server, Free::Sweep, batch) {
+            Ok(_) => return true,
+            // Something else of the account changed meanwhile.
+            Err(SubmitError::Conflict) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}

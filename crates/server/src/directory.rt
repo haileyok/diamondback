@@ -1,0 +1,284 @@
+//! What the owner of an account changes in the PLC directory: the handle here, and all the rest with an operation that we sign, or that a
+//! client brings. DESIGN.md, "Changing a DID", says what can go wrong between the directory and our own rows.
+//!
+//! These four methods can take somebody's identity for good. So:
+//!
+//! - Nothing is signed or sent without a `plc::Writer`.
+//! - The DID is always that of the session, and the operation that is followed is always the directory's last one for it.
+//! - One request at a time changes the identity of an account (`hold`). The directory refuses the second of two that follow on the same operation,
+//!   so without it one of them would fail for no reason that a client could know.
+//! - Our rows change after the directory, and only if it has the operation.
+
+use crate::account::{self, Found};
+use crate::clock;
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::frames;
+use crate::handle::{self, Allowed, Asker};
+use crate::mail;
+use crate::obj::{raw_response, text_of};
+use crate::plc::{self, Edits, Last, Submission, Update, Writer};
+use crate::rows;
+use crate::status;
+use crate::turn::{Done, Question, Stop, Turn, batch};
+use http::{Body, Response};
+use json::Json;
+use say::say;
+
+/// What the mailed code is for.
+const PURPOSE: &str = "plc";
+
+/// For an account whose DID the PLC directory has, on a server that may write there.
+fn writer_for<'a>(turn: &Turn<'a>, did: &str) -> Result<Writer<'a>, Fault> {
+    if !did.starts_with("did:plc:") {
+        return Err(Fault::invalid(&format!("{} isn't in the PLC directory, so its owner changes its document", did)));
+    }
+    let Some(writer) = Writer::of(&turn.server.config) else {
+        say!("no change of {}: DIAMONDBACK_PLC_WRITES isn't true", did);
+        return Err(Fault::invalid("This server changes no DIDs in the PLC directory"));
+    };
+    Ok(writer)
+}
+
+/// The account that asks, whatever its state: one that is taken down can still leave.
+fn requester(turn: &Turn) -> Result<Found, Stop> {
+    match account::find(turn, turn.who.did().unwrap_or(""))? {
+        Some(found) => Ok(found),
+        None => Err(Fault::new(403, "AccountNotFound", "Account not found").into()),
+    }
+}
+
+/// Until the job ends nobody else changes the identity of this account.
+fn hold(turn: &mut Turn, did: &str) -> Result<(), Fault> {
+    if turn.hold(format!("plc/{}", did).into_bytes()) {
+        Ok(())
+    } else {
+        Err(Fault::invalid("Another request is changing the identity of this account"))
+    }
+}
+
+/// The last operation of a DID.
+fn last_of(turn: &Turn, did: &str, is_again: bool) -> Result<Last, Stop> {
+    let answer = turn.fetch(Last::question(&turn.server.config.plc_url, did, is_again))?;
+    match Last::read(did, plc::body_of(&answer)?) {
+        Some(last) => Ok(last),
+        None => Err(Fault::internal(&format!("the PLC directory's last operation of {} can't be read", did)).into()),
+    }
+}
+
+fn ended() -> Fault {
+    Fault::invalid("Did is tombstoned")
+}
+
+/// Sends an operation. It ends well only if the directory has it. If its answer leaves that open, it is asked what it has now: `is_it` looks at that.
+fn send<F: Fn(&Last) -> bool>(turn: &Turn, did: &str, question: Question, is_it: F) -> Result<(), Stop> {
+    let answer = turn.fetch(question)?;
+    let Err(fault) = plc::body_of(&answer) else { return Ok(()) };
+    if plc::is_unclear(&answer) {
+        // If nobody answers to this either, the client hears of the first failure.
+        let answer = turn.fetch(Last::question(&turn.server.config.plc_url, did, true))?;
+        let last = plc::body_of(&answer).ok().and_then(|body| Last::read(did, body));
+        if last.is_some_and(|last| is_it(&last)) {
+            return Ok(());
+        }
+    }
+    Err(fault.into())
+}
+
+/// com.atproto.identity.updateHandle
+pub fn update_handle(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = turn.who.did().unwrap_or("").to_string();
+    change_handle(turn, &did, Asker::Owner)
+}
+
+/// com.atproto.admin.updateAccountHandle
+pub fn set_handle(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = text_of(turn.input, "did").unwrap_or_default();
+    change_handle(turn, &did, Asker::Operator)
+}
+
+/// The account that is to have another handle.
+fn renamed(turn: &Turn, did: &str, asker: Asker) -> Result<Found, Stop> {
+    if asker != Asker::Operator {
+        return account::usable(turn, did, false);
+    }
+    // As in the reference, the operator hears no more of one that is taken down.
+    match account::find(turn, did)? {
+        Some(found) if found.account.takedown.is_none() => Ok(found),
+        _ => Err(Fault::invalid("Account not found").into()),
+    }
+}
+
+fn change_handle(turn: &mut Turn, did: &str, asker: Asker) -> Result<Done, Stop> {
+    renamed(turn, did, asker)?;
+    // The operator isn't the account. The document is forgotten by this name if the account can't have the handle any more once the directory has it (`Job::once`).
+    *turn.about = did.to_string();
+    let Allowed { handle, is_elsewhere } = handle::check(turn, &text_of(turn.input, "handle").unwrap_or_default(), asker)?;
+    let writer = if did.starts_with("did:plc:") { Some(writer_for(turn, did)?) } else { None };
+    // The directory hears of the new handle before the store does, so from here on nobody else may ask for it, nor for another one for this account.
+    hold(turn, did)?;
+    let key = rows::handle_key(&handle);
+    let taken = || Fault::named("HandleNotAvailable", &format!("Handle already taken: {}", handle));
+    if !turn.hold(key.clone()) {
+        return Err(taken().into());
+    }
+    // Again, as whoever had one of the holds before may have changed something.
+    let found = renamed(turn, did, asker)?;
+    if let Some(row) = turn.root.meta(&key)?
+        && rows::read_owner(&row).map(|owner| owner.0) != Some(found.number)
+    {
+        return Err(taken().into());
+    }
+    if is_elsewhere {
+        handle::leads_to(turn, &handle, did)?;
+    }
+    match writer {
+        Some(writer) => rename(turn, writer, did, &handle)?,
+        None => check_name(turn, did, &handle)?,
+    }
+
+    let mut batch = batch();
+    let mut account = found.account.clone();
+    if account.handle != handle {
+        let version = turn.root.version();
+        let old = rows::handle_key(&account.handle);
+        batch.expect.push((0, key.clone(), version));
+        batch.expect.push((0, old.clone(), version));
+        batch.meta.push((0, old, None));
+        batch.meta.push((0, key, Some(rows::owner_value(found.number, did))));
+        account.handle = handle.clone();
+    }
+    status::put(&found, &account, &mut batch);
+    // Also for the handle that it has already: so whoever missed the last event can have it again.
+    batch.events.push(frames::identity(found.number, did, Some(&handle), &clock::iso(turn.now), turn.now));
+    did::forget(turn.server, did);
+    Ok(Done::write(Response::new(200, Body::Empty), batch))
+}
+
+/// Has the directory say that this is the DID's handle.
+fn rename(turn: &Turn, writer: Writer, did: &str, handle: &str) -> Result<(), Stop> {
+    let last = last_of(turn, did, false)?;
+    if last.handle() == Some(handle) {
+        // An earlier request came so far, and then its answer or our process was lost.
+        return Ok(());
+    }
+    let Some(update) = last.rename(writer, handle) else { return Err(ended().into()) };
+    send(turn, did, update.question(writer), |last: &Last| last.is_update(&update))
+}
+
+/// The document of any other DID is its owner's, who has to have put the handle there.
+fn check_name(turn: &Turn, did: &str, handle: &str) -> Result<(), Stop> {
+    match did::resolve(turn, did, true)? {
+        Resolved::Found(document) if document.handle() == Some(handle) => Ok(()),
+        Resolved::Failed(reason) if did::may_pass(reason) => {
+            Err(Fault::internal(&format!("could not resolve {}: {}", did, reason)).into())
+        }
+        Resolved::Found(_) | Resolved::Missing | Resolved::Failed(_) => {
+            Err(Fault::invalid("DID is not properly configured for handle").into())
+        }
+    }
+}
+
+/// com.atproto.identity.requestPlcOperationSignature
+pub fn request_signature(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? else { return Err(Fault::invalid("account not found").into()) };
+    if found.account.email.is_none() {
+        return Err(Fault::invalid("account does not have an email address").into());
+    }
+    writer_for(turn, &found.did)?;
+    found.trust_mails(turn.now)?;
+    let (handle, name) = (&found.account.handle, &turn.server.config.hostname);
+    let before =
+        format!("To change the identity of your account {} on {}, as when it moves to another server, enter this code in the app:", handle, name);
+    let after = format!("Whoever has it can take your account away from you for good, so give it to nobody. {}", mail::NOT_YOU);
+    let batch = mail::send_code(turn, &found, PURPOSE, "PLC update", &before, &after)?;
+    Ok(Done { batch, ..Done::read(Response::new(200, Body::Empty)) })
+}
+
+/// com.atproto.identity.signPlcOperation
+pub fn sign(turn: &mut Turn) -> Result<Done, Stop> {
+    let code = text_of(turn.input, "token").unwrap_or_default();
+    if code.is_empty() {
+        return Err(Fault::invalid("email confirmation token required to sign PLC operations").into());
+    }
+    let found = requester(turn)?;
+    let writer = writer_for(turn, &found.did)?;
+    let edits = match Edits::read(turn.input) {
+        Ok(edits) => edits,
+        Err(name) => return Err(Fault::invalid(&format!("{} isn't as an operation has it", name)).into()),
+    };
+    // The new address ended all codes from before.
+    found.trust_mails(turn.now)?;
+    mail::check(turn, &found, PURPOSE, &code)?;
+    let last = last_of(turn, &found.did, false)?;
+    let Some(update) = last.edit(writer, edits) else { return Err(ended().into()) };
+
+    // The code goes with this answer, so of many requests that have it one gets a signature. If the directory fails, it can be used again.
+    let mut batch = batch();
+    mail::spend(&found, PURPOSE, &mut batch);
+    // What this gives away lasts. If the session ends right now, with a new password or a takedown, it isn't given.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    let mut answer = b"{\"operation\":".to_vec();
+    update.write(&mut answer);
+    answer.push(b'}');
+    Ok(Done::write(raw_response(answer), batch))
+}
+
+/// com.atproto.identity.submitPlcOperation
+pub fn submit(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = requester(turn)?;
+    let did = found.did.clone();
+    let writer = writer_for(turn, &did)?;
+    let operation = turn.input.get("operation").unwrap_or(&Json::Null);
+    let Some(submission) = Submission::read(&did, operation) else { return Err(Fault::invalid("Invalid operation").into()) };
+    hold(turn, &did)?;
+    // Again, as another request may have changed the handle.
+    let found = requester(turn)?;
+    check(turn, &found, &submission)?;
+    send(turn, &did, submission.question(writer), |last: &Last| last.is_submission(&submission))?;
+
+    let mut batch = batch();
+    // An account that is deleted meanwhile has no more events: the store doesn't take this then. If the session ended meanwhile, `Job::submit` doesn't either.
+    batch.events.push(frames::identity(found.number, &did, None, &clock::iso(turn.now), turn.now));
+    did::forget(turn.server, &did);
+    Ok(Done::write(Response::new(200, Body::Empty), batch))
+}
+
+/// Refuses an operation after which the account wouldn't work here any more, or we couldn't change the DID again. Whoever wants that has to send
+/// it to the directory without us.
+fn check(turn: &Turn, found: &Found, submission: &Submission) -> Result<(), Stop> {
+    let config = &turn.server.config;
+    let refused = |message: &str| -> Result<(), Stop> { Err(Fault::invalid(message).into()) };
+    if !submission.has_rotation_key(&config.rotation_key.public().to_did_key()) {
+        return refused("Rotation keys do not include server's rotation key");
+    }
+    let (kind, endpoint) = submission.service("atproto_pds").unwrap_or(("", ""));
+    if kind != "AtprotoPersonalDataServer" {
+        return refused("Incorrect type on atproto_pds service");
+    }
+    if endpoint != config.url {
+        return refused("Incorrect endpoint on atproto_pds service");
+    }
+    let key_of = |name: &str| submission.method(name).map(|key: &str| key.to_string());
+    if key_of("atproto") != Some(found.signing_key()?.public().to_did_key()) {
+        return refused("Incorrect signing key");
+    }
+    let ours = found.kem_key()?.map(|key| key.public().to_did_key());
+    let wrong = |message: &str| -> Result<(), Stop> { Err(Fault::named("IncorrectKemKey", message).into()) };
+    match key_of("atproto_kem") {
+        // Tools that don't know of this key leave it out. That is wrong only if it was there.
+        None => {
+            let published = status::published_key(turn, &found.did, "atproto_kem")?;
+            if published.is_some() && published == ours {
+                return wrong("Operation would remove the KEM key");
+            }
+        }
+        key if key != ours => return wrong("Incorrect KEM key"),
+        Some(_) => {}
+    }
+    // As in the reference, which finds no handle of an account that is taken down.
+    if found.account.takedown.is_none() && submission.first_name() != Some(format!("at://{}", found.account.handle).as_str()) {
+        return refused("Incorrect handle in alsoKnownAs");
+    }
+    Ok(())
+}

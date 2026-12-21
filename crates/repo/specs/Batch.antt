@@ -1,0 +1,161 @@
+-- What `apply` promises: the commit of a batch of writes, with all that the store and the firehose need of it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.car.specs use file
+from Rattle.cbor.specs.Data use Cid
+from Rattle.curve.specs.Ecdsa use IsSignature
+from Rattle.curve.specs.Keys use Secret, parameters
+from Rattle.mst.specs.Blocks use Block, Has, Holds, blocks, root
+from Rattle.mst.specs.Covering use Op
+from Rattle.mst.specs.Keys use Key, is_key
+from Rattle.mst.specs.Memory use IsNodeOf
+from Rattle.mst.specs.Parts use Store
+from Rattle.mst.specs.Records use AreRecords, Records, find
+from Rattle.mst.specs.Tree use tree
+from Rattle.repo.specs.Commit use Commit, commit_block, commit_cid, signed_digest
+from Rattle.repo.specs.Event use IsSlice
+from Rattle.repo.specs.Writes use Write, create, delete, keys_of, ops, perform_all, update
+-- `batch.rt` names these as this file's.
+pub from Rattle.repo.specs.Writes use cid_written_by, left_at, written_by
+from native.List use get_elem?, length, take
+from std.Bool use false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What it is given and gives. `Types` reads the program's values as these.
+
+-- The commit before, if there is one.
+pub record Head : Type 0 where
+  pub cid : Cid
+  pub rev : List ℕ
+  pub root : Cid
+
+pub record Applied : Type 0 where
+  pub its_cid : Cid
+  pub block : List ℕ
+  pub rev : List ℕ
+  pub root : Cid
+  pub prev : Option Cid
+  pub since : Option (List ℕ)
+  pub prev_root : Option Cid
+  -- For each key that has a record now or had one: the record's block, or that it has none.
+  pub changes : List (Key × Option Block)
+  pub new_nodes : List Block
+  pub its_ops : List Op
+  -- Of the record of each write.
+  pub cids : List (Option Cid)
+  pub car : List ℕ
+
+-- Each names its write by its index.
+pub data Outcome : Type 0 where
+  done : Applied → Outcome
+  bad_key : ℕ → Outcome
+  exists : ℕ → Outcome
+  absent : ℕ → Outcome
+  too_big : Outcome
+  -- The store failed when it was asked for this block.
+  not_given : Cid → Outcome
+  -- What it gave is no tree of a map.
+  no_tree : Outcome
+
+-- ---- What it gives
+
+abbrev pub change_of : Key → (before : Option Cid) → (after : Option Block) → List (Key × Option Block)
+change_of _ none none = []
+change_of key none (some block) = [ (key, some block) ]
+change_of key (some _) after = [ (key, after) ]
+
+abbrev pub changes_for : (writes : List Write) (old : Records) → List Key → List (Key × Option Block)
+changes_for _ _ [] = []
+changes_for writes old (key ∷ rest) = change_of key (find key old) (left_at key none writes) ++ changes_for writes old rest
+
+abbrev pub size_of : List Block → ℕ
+size_of [] = 0
+size_of (it ∷ rest) = length it.1 + size_of rest
+
+-- Of an event's CAR.
+abbrev pub most_in_slice : ℕ
+most_in_slice = 2000000
+
+-- What is there before: nothing, or the commit of a map whose tree the store has.
+abbrev pub IsBefore : Store → Option Head → Records → Type 0
+IsBefore _ none old = old ≡ []
+IsBefore store (some head) old = (head.root ≡ root old) × Holds store (tree old)
+
+abbrev pub commit_of : (did rev : List ℕ) → (root : Cid) → Commit
+commit_of did rev root = record { did = did; rev = rev; root = root }
+
+-- It did all of the writes. `signature` is over the commit without it, as `Commit` says.
+pub record Did (store : Store) (secret : Secret) (did rev : List ℕ) (head : Option Head) (writes : List Write)
+    (old : Records) (it : Applied) : Type 0 where
+  pub new : Records
+  pub signature : List ℕ
+  pub slice : List Block
+
+  pub are_done : perform_all writes old ≡ some new
+  pub are_records : AreRecords new
+
+  pub is_root : it.root ≡ root new
+  pub is_rev : it.rev ≡ rev
+  pub is_signed : IsSignature (parameters secret.curve) secret.bytes (signed_digest (commit_of did rev it.root)) signature
+  pub is_block : it.block ≡ commit_block (commit_of did rev it.root) signature
+  pub is_cid : it.its_cid ≡ commit_cid (commit_of did rev it.root) signature
+
+  pub is_prev : it.prev ≡ elim head [ none ↦ none | some head ↦ some head.cid ]
+  pub is_since : it.since ≡ elim head [ none ↦ none | some head ↦ some head.rev ]
+  pub is_prev_root : it.prev_root ≡ elim head [ none ↦ none | some head ↦ some head.root ]
+
+  pub are_ops : it.its_ops ≡ ops writes old new
+  pub are_changes : it.changes ≡ changes_for writes old (keys_of writes)
+  pub are_cids : it.cids ≡ map cid_written_by writes
+
+  -- The store has the new tree if it adds these.
+  pub is_enough : (one : Block) → Has (blocks (tree new)) one → (store one.0 ≡ some one.1) ⊎ Has it.new_nodes one
+
+  pub is_car : it.car ≡ file [ it.its_cid ] slice
+  pub is_slice : IsSlice slice writes new (it.its_cid, it.block)
+  pub is_small : length it.car ≤ most_in_slice
+
+-- The write at `index` is the first that can't be done, and why.
+pub record Stops (writes : List Write) (old : Records) (index : ℕ) (Why : Write → Records → Type 0) : Type 0 where
+  pub until : Records
+  pub write : Write
+  pub are_done : perform_all (take index writes) old ≡ some until
+  pub is_next : get_elem? writes index ≡ some write
+  pub why : Why write until
+
+abbrev pub HasNoKey : Write → Records → Type 0
+HasNoKey (create key _) _ = is_key key ≡ false
+HasNoKey (update key _) _ = is_key key ≡ false
+HasNoKey (delete _) _ = ⊥
+
+abbrev pub IsThere : Write → Records → Type 0
+IsThere (create key _) records = find key records ≢ none
+IsThere (update _ _) _ = ⊥
+IsThere (delete _) _ = ⊥
+
+abbrev pub IsAbsent : Write → Records → Type 0
+IsAbsent (create _ _) _ = ⊥
+IsAbsent (update key _) records = find key records ≡ none
+IsAbsent (delete _) _ = ⊥
+
+-- What it gives if `old` is there before.
+abbrev pub AppliesTo : (store : Store) (secret : Secret) (did rev : List ℕ) (head : Option Head)
+    (writes : List Write) (old : Records) → Outcome → Type 0
+AppliesTo store secret did rev head writes old outcome =
+  elim outcome [
+      done it ↦ Did store secret did rev head writes old it
+    | bad_key index ↦ Stops writes old index HasNoKey
+    | exists index ↦ Stops writes old index IsThere
+    | absent index ↦ Stops writes old index IsAbsent
+    | too_big ↦ (new : Records) × (perform_all writes old ≡ some new)
+        × (slice : List Block) × (commit : Block) × IsSlice slice writes new commit × most_in_slice < length (file [ commit.0 ] slice)
+    | not_given name ↦ (count : ℕ) × (until : Records) × (perform_all (take count writes) old ≡ some until) × IsNodeOf (tree until) name
+    | no_tree ↦ ⊥ ]
+
+-- THE PROMISE of `apply`. It says nothing if the store's tree at the head isn't a map's.
+abbrev pub Applies : (store : Store) (secret : Secret) (did rev : List ℕ) (head : Option Head) (writes : List Write) → Outcome → Type 0
+Applies store secret did rev head writes outcome =
+  (old : Records) → AreRecords old → IsBefore store head old → AppliesTo store secret did rev head writes old outcome

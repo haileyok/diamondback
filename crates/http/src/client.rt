@@ -1,0 +1,200 @@
+//! The client's side of HTTP/1.1. It runs on the event loops of the server, so a request that a handler passes on stays
+//! on one thread, and connections are kept for the next request.
+
+use std::io;
+use std::mem;
+use std::net::SocketAddr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use crate::event_loop::{self, Idle, refuse_all};
+use crate::headers::Headers;
+use crate::mailbox::{Mailbox, Message, nearest};
+use crate::message::{Body, Response};
+use crate::options::{BUFFER, ServerOptions};
+use crate::places::Places;
+use http_wire::Method;
+
+#[derive(Clone)]
+pub struct ClientOptions {
+    /// How long a connection waits for its next request. Below the proxy's own limit, so that it isn't closed there
+    /// just as a request goes out.
+    pub idle_ms: u64,
+    /// How many connections one loop keeps while they are idle.
+    pub idle_most: usize,
+    pub connect_ms: u64,
+    /// As in `ServerOptions`.
+    pub send_buffer: u32,
+    pub receive_buffer: u32,
+}
+
+impl ClientOptions {
+    pub fn new() -> ClientOptions {
+        ClientOptions { idle_ms: 50_000, idle_most: 256, connect_ms: 5_000, send_buffer: BUFFER, receive_buffer: BUFFER }
+    }
+}
+
+pub struct ClientRequest {
+    pub method: Method,
+    /// Absolute, as `https://api.bsky.app/xrpc/..`. `Host` comes from it.
+    pub url: String,
+    pub headers: Headers,
+    /// With a `Stream`, a `Content-Length` in the headers says how long it is. Otherwise it is chunked.
+    pub body: Body,
+}
+
+#[derive(Clone)]
+pub struct ClientLimits {
+    /// How long the head of the response may take from the start.
+    pub head_ms: u64,
+    /// The longest pause within a body, either way. A response that is gathered may take this long in all, and a second more for
+    /// each 16 KiB.
+    pub pause_ms: u64,
+    /// How long all of it may take, from here to the last byte of the response, whoever is slow: the proxy, the source of the
+    /// request's body, or the reader of the response's. Then it ends with a `Timeout` up to a second later, and so does the body
+    /// if the response's head has been passed on.
+    pub whole_ms: Option<u64>,
+    /// Gather the body, up to this many bytes, and answer with `Body::Bytes`. With `None` the answer comes with its
+    /// head, and its body is a `Body::Stream` unless it is all there already.
+    pub gather: Option<usize>,
+}
+
+impl ClientLimits {
+    pub fn new() -> ClientLimits {
+        ClientLimits { head_ms: 30_000, pause_ms: 30_000, whole_ms: None, gather: None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClientError {
+    /// The URL isn't `http://` or `https://` with a host, or has a space or a control character.
+    Url,
+    /// The proxy can't be reached.
+    Connect,
+    Timeout,
+    /// The connection ended before the response did, or the request's source failed.
+    Broken,
+    /// It wasn't HTTP/1.1 as we read it.
+    Malformed,
+    /// It is longer than `gather`.
+    TooLarge,
+    /// The event loop has ended.
+    Stopped,
+}
+
+pub(crate) type Done = Box<dyn FnOnce(Result<Response, ClientError>) + Send>;
+
+pub(crate) struct Fetch {
+    pub proxy: SocketAddr,
+    pub options: Arc<ClientOptions>,
+    pub request: ClientRequest,
+    pub limits: ClientLimits,
+    pub done: Done,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    proxy: SocketAddr,
+    options: Arc<ClientOptions>,
+    /// The loop that this client started, if it was used where none ran.
+    own: Arc<Mutex<Option<Arc<Mailbox>>>>,
+}
+
+impl Client {
+    pub fn new(proxy: SocketAddr, options: &ClientOptions) -> Client {
+        Client { proxy, options: Arc::new(options.clone()), own: Arc::new(Mutex::new(None)) }
+    }
+
+    /// Calls `done` once, on an event loop's thread, so it must not wait. From a handler, that is the handler's own loop.
+    pub fn send(
+        &self,
+        request: ClientRequest,
+        limits: ClientLimits,
+        done: Box<dyn FnOnce(Result<Response, ClientError>) + Send>,
+    ) {
+        let fetch = Fetch { proxy: self.proxy, options: self.options.clone(), request, limits, done };
+        let mailbox = match nearest() {
+            Some(mailbox) => mailbox,
+            None => match self.own_loop() {
+                Ok(mailbox) => mailbox,
+                Err(_) => return (fetch.done)(Err(ClientError::Stopped)),
+            },
+        };
+        if let Some(Message::Fetch(fetch)) = mailbox.post(Message::Fetch(Box::new(fetch))) {
+            let fetch = *fetch;
+            (fetch.done)(Err(ClientError::Stopped));
+        }
+    }
+
+    fn own_loop(&self) -> io::Result<Arc<Mailbox>> {
+        let mut own = self.own.lock().unwrap();
+        if let Some(mailbox) = &*own {
+            return Ok(mailbox.clone());
+        }
+        let mailbox = Arc::new(Mailbox::new()?);
+        let (there, kept) = (mailbox.clone(), self.own.clone());
+        thread::Builder::new().spawn(move || {
+            if event_loop::run(there.clone(), None, (Arc::new(Places::new(0, Vec::new())), 0), Arc::new(Idle), &ServerOptions::new()).is_err() {
+                // No descriptor was left for it, most likely. The next request tries again.
+                *kept.lock().unwrap() = None;
+                let mut messages = Vec::new();
+                there.close(&mut messages);
+                refuse_all(messages);
+            }
+        })?;
+        *own = Some(mailbox.clone());
+        Ok(mailbox)
+    }
+
+    /// Sends the request and waits. Never call it on an event loop's thread, such as from a handler: that loop would wait
+    /// for itself.
+    pub fn send_and_wait(&self, request: ClientRequest, limits: ClientLimits) -> Result<Response, ClientError> {
+        let answer = Arc::new((Mutex::new(None), Condvar::new()));
+        let there = answer.clone();
+        self.send(request, limits, Box::new(move |result| {
+            *there.0.lock().unwrap() = Some(result);
+            there.1.notify_all();
+        }));
+        let mut slot = answer.0.lock().unwrap();
+        loop {
+            match mem::take(&mut *slot) {
+                Some(result) => return result,
+                None => slot = answer.1.wait(slot).unwrap(),
+            }
+        }
+    }
+}
+
+/// The host and port of an absolute URL, if it may stand in a request line.
+pub(crate) fn host_of(url: &str) -> Option<&str> {
+    if !url.bytes().all(|byte| byte > b' ' && byte < 0x7f && byte != b'#') {
+        return None;
+    }
+    let rest = match url.strip_prefix("https://") {
+        Some(rest) => rest,
+        None => url.strip_prefix("http://")?,
+    };
+    let mut end = rest.len();
+    for (at, byte) in rest.bytes().enumerate() {
+        if byte == b'/' || byte == b'?' {
+            end = at;
+            break;
+        }
+    }
+    let host = &rest[..end];
+    // Someone's name before an `@` would only mislead.
+    if host.is_empty() || !host.bytes().all(http_wire::chars::is_host) { None } else { Some(host) }
+}
+
+pub(crate) fn method_name(method: Method) -> Option<&'static str> {
+    match method {
+        Method::Get => Some("GET"),
+        Method::Head => Some("HEAD"),
+        Method::Post => Some("POST"),
+        Method::Put => Some("PUT"),
+        Method::Delete => Some("DELETE"),
+        Method::Options => Some("OPTIONS"),
+        Method::Patch => Some("PATCH"),
+        Method::Other => None,
+    }
+}

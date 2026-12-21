@@ -1,0 +1,191 @@
+//! What whoever moves an account here asks to see whether everything has come. Importing its records is in import.rt.
+
+use crate::account::{self, Found};
+use crate::blob;
+use crate::fault::Fault;
+use crate::obj::{Obj, number_param, text_param};
+use crate::rows::{self, Blob};
+use crate::status;
+use crate::turn::{Done, Stop, Turn};
+use json::Json;
+use mst::{Step, Walk};
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use store::{Reads, View};
+
+/// These go through all that an account has. So they have threads of their own, and nobody else's reads and uploads wait for them.
+pub const COUNTS: [&str; 2] = ["com.atproto.repo.listMissingBlobs", "com.atproto.server.checkAccountStatus"];
+
+/// How many rows are read at a time.
+pub const PAGE: usize = 500;
+/// How many records and rows an event loop goes through. Over that, the work moves to another thread.
+const MOST_ON_LOOP: usize = 2_000;
+/// No CID's text is longer.
+const LONGEST_CURSOR: usize = 200;
+
+/// The account that asks, whatever its state.
+fn requester(turn: &Turn) -> Result<Found, Stop> {
+    match account::find(turn, turn.who.did().unwrap_or(""))? {
+        Some(found) => Ok(found),
+        None => Err(Fault::named("NotFound", "Repo not found").into()),
+    }
+}
+
+/// A large account takes long, and there are two threads. So each account can only ask for the same thing once at a time: of those that wait the second
+/// is refused while the first is under way, and nobody waits behind all of them.
+fn wait_for_turn(turn: &mut Turn, found: &Found, what: &str) -> Result<(), Stop> {
+    let is_free = turn.reads == Reads::Cached || turn.hold(format!("count {}/{}", what, found.did).into_bytes());
+    if is_free { Ok(()) } else { Err(Fault::busy().into()) }
+}
+
+/// Counts what a run has gone through.
+pub struct Work {
+    reads: Reads,
+    done: usize,
+}
+
+impl Work {
+    pub fn of(turn: &Turn) -> Work {
+        Work { reads: turn.reads, done: 0 }
+    }
+
+    pub fn add(&mut self, count: usize) -> Result<(), Stop> {
+        self.done += count;
+        if self.done > MOST_ON_LOOP && self.reads == Reads::Cached { Err(Stop::Cold) } else { Ok(()) }
+    }
+}
+
+/// com.atproto.server.checkAccountStatus
+pub fn check_status(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = requester(turn)?;
+    // This may end the run, so nothing is counted before it.
+    let is_at_home = status::is_at_home(turn, &found)?;
+    let Some(head) = found.view.head() else { return Err(Fault::named("NotFound", "Repo not found").into()) };
+    wait_for_turn(turn, &found, "status")?;
+    let mut work = Work::of(turn);
+    // The same block may stand in several places. Half of a digest is enough to tell two apart, and a wrong count would only be this account's.
+    let mut blocks: HashSet<u64, RandomState> = HashSet::with_hasher(RandomState::new());
+    let start_of = |digest: &[u8; 32]| u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
+    blocks.insert(start_of(&head.commit.digest));
+    let mut records = 0u64;
+    let mut walk = Walk::new(head.data);
+    let tree = found.view.blocks();
+    while let Some(step) = walk.next(&tree)? {
+        match step {
+            Step::Node { cid, .. } => blocks.insert(start_of(&cid.digest)),
+            Step::Record { value, .. } => {
+                records += 1;
+                blocks.insert(start_of(&value.digest))
+            }
+        };
+        work.add(1)?;
+    }
+    let mut expected = 0;
+    let mut place = Place::start(None);
+    while !place.next(&found.view, &mut work)?.is_empty() {
+        expected += place.named.len() as u64;
+    }
+    let imported = count_blobs(&found.view, &mut work)?;
+    let answer = Obj::new()
+        .flag("activated", found.account.status().is_none())
+        .flag("validDid", is_at_home)
+        .text("repoCommit", &head.commit.to_text())
+        .text("repoRev", &head.rev.to_text())
+        .number("repoBlocks", blocks.len() as u64)
+        .number("indexedRecords", records)
+        .number("privateStateValues", 0)
+        .number("expectedBlobs", expected)
+        .number("importedBlobs", imported);
+    Ok(Done::read(answer.response()))
+}
+
+/// How many blobs there are. One that has only a takedown left is none, unless a record names it: then it is expected, and nobody can bring it.
+fn count_blobs(view: &View, work: &mut Work) -> Result<u64, Stop> {
+    let mut count = 0;
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let found = view.scan_meta(rows::BLOBS, last.as_deref(), PAGE)?;
+        for (key, row) in &found {
+            let is_gone = Blob::read(row).is_some_and(|blob: Blob| blob.is_gone);
+            if let Some(cid) = rows::blob_of(key)
+                && (!is_gone || blob::is_used(view, &cid)?)
+            {
+                count += 1;
+            }
+        }
+        work.add(found.len())?;
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return Ok(count),
+        }
+    }
+}
+
+/// Goes through the blobs that records name, in the order of their CIDs' texts.
+struct Place {
+    /// Where the next page starts.
+    after: Option<Vec<u8>>,
+    is_over: bool,
+    /// The blobs of the last page, each with one record that names it.
+    named: Vec<(String, Vec<u8>)>,
+}
+
+/// A place behind all uses of this blob, and before those of the next.
+fn behind(cid: &[u8]) -> Vec<u8> {
+    let mut key = rows::BLOB_USES.to_vec();
+    key.extend_from_slice(&cid[..cid.len().min(LONGEST_CURSOR)]);
+    key.push(1);
+    key
+}
+
+impl Place {
+    fn start(cursor: Option<&str>) -> Place {
+        Place { after: cursor.map(|cursor: &str| behind(cursor.as_bytes())), is_over: false, named: Vec::new() }
+    }
+
+    /// Reads the next page. It has none only at the end.
+    fn next(&mut self, view: &View, work: &mut Work) -> Result<&[(String, Vec<u8>)], Stop> {
+        self.named.clear();
+        if self.is_over {
+            return Ok(&self.named);
+        }
+        let found = view.scan_meta(rows::BLOB_USES, self.after.as_deref(), PAGE)?;
+        work.add(found.len())?;
+        self.is_over = found.len() < PAGE;
+        for (key, _) in &found {
+            let Some((cid, record)) = rows::use_of(key) else { return Err(Fault::internal("a row about a blob's use can't be read").into()) };
+            if self.named.last().is_none_or(|last| last.0 != cid) {
+                self.named.push((cid, record));
+            }
+        }
+        // So however many records name a blob, their rows end with this page.
+        self.after = self.named.last().map(|last| behind(last.0.as_bytes()));
+        Ok(&self.named)
+    }
+}
+
+/// com.atproto.repo.listMissingBlobs
+pub fn list_missing_blobs(turn: &mut Turn) -> Result<Done, Stop> {
+    let limit = number_param(turn.params, "limit").unwrap_or(500).max(1) as usize;
+    let cursor = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty());
+    let found = requester(turn)?;
+    wait_for_turn(turn, &found, "blobs")?;
+    let mut work = Work::of(turn);
+    let mut place = Place::start(cursor);
+    let mut missing: Vec<(String, Vec<u8>)> = Vec::new();
+    'pages: while !place.next(&found.view, &mut work)?.is_empty() {
+        for (cid, record) in &place.named {
+            if found.view.meta(&rows::blob_key_of(cid))?.is_none() {
+                missing.push((cid.clone(), record.clone()));
+                if missing.len() == limit {
+                    break 'pages;
+                }
+            }
+        }
+    }
+    let item = |of: &(String, Vec<u8>)| {
+        Obj::new().text("cid", &of.0).text("recordUri", &format!("at://{}/{}", found.did, String::from_utf8_lossy(&of.1))).done()
+    };
+    let answer = Obj::new().put("blobs", Json::Array(missing.iter().map(item).collect()));
+    Ok(Done::read(answer.maybe("cursor", missing.last().map(|last| last.0.as_str())).response()))
+}

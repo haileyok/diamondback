@@ -1,0 +1,807 @@
+//! The housekeeper: a thread that makes room. It writes what the log has of an account to the account's files, writes checkpoints, and removes what
+//! nobody needs any more. `policy` says when something is due, `pair` writes the files, and `checkpoints` the checkpoints.
+//!
+//! It never holds up the writers. Whatever takes long (a file, a sync, a checkpoint) asks `Chores` now and then whether the log needs its next segment.
+//!
+//! Nothing that it does has to last. If the disk doesn't take something, what there is of it is removed, and it is tried again later. A crash at any
+//! moment leaves files that nothing names, and `sweep` removes those before the first new file is written.
+
+#![dialect(Rust)]
+
+use crate::batch::Files;
+use crate::checkpoints::{self, Kept};
+use crate::disk::{Disk, DiskFile, OpenError};
+use crate::engine::Shared;
+use crate::files::{Found, Kind, Stamp, Table};
+use crate::losses::Losses;
+use crate::names::{self, AGAIN, FOLDERS, LOG, NEXT, SPARE};
+use crate::pair::{self, Block, Fault, State, Written};
+use crate::policy::{self, Need, Plan, Rules};
+use crate::recovery::write_zeros;
+use crate::types::{Head, ReadError, Reads, SubmitError, Ticket};
+use crate::view::{Merged, Placed, Source, View};
+use cbor::Cid;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, ErrorKind};
+use std::sync::Arc;
+
+/// After the disk didn't take something, it is tried again this much later.
+const SOON: u64 = 5_000;
+
+/// And then after twice as long each time, up to this.
+const LATER: u64 = 60_000;
+
+const HOUR: u64 = 3_600_000;
+
+/// After a new base couldn't be written, the next attempt is this much later.
+const DAY: u64 = 24 * HOUR;
+
+/// How many blocks are read, or accounts written to a checkpoint, between two looks at the chores.
+const OFTEN: u32 = 256;
+
+pub struct Housekeeper<D: Disk> {
+    chores: Chores<D>,
+    rules: Rules,
+    is_swept: bool,
+    /// Folders that surely exist.
+    folders: BTreeSet<String>,
+    /// No account needs anything in the log before this.
+    cleared: u64,
+    /// When it last looked for something to forget, and found nothing.
+    looked_ms: u64,
+    /// Accounts in which something can't be read.
+    faults: BTreeMap<u32, Attempts>,
+    /// Accounts whose base stays for now, and until when.
+    keeps_base: BTreeMap<u32, u64>,
+    /// The disk didn't take a file of this account, so the others are first.
+    last: Option<u32>,
+    /// How often in a row that happened, and when to try again.
+    refusals: u32,
+    files_ms: u64,
+    /// The checkpoints that count, newest first, once it has looked.
+    checkpoints: Option<Vec<Kept>>,
+    checkpoint_ms: u64,
+    /// The end of the last batch that said something, and where the log ended after an empty one followed on it.
+    touched: (u64, u64),
+    /// A segment that the store has forgotten, and whose name may still be there.
+    dropped: Option<String>,
+    /// Events that consumers couldn't read.
+    losses: Losses,
+}
+
+/// What came of an account in which something can't be read.
+#[derive(Clone, Copy)]
+struct Attempts {
+    count: u32,
+    next_ms: u64,
+}
+
+/// An account's new files, until the log names them.
+struct Pair<F> {
+    names: Files,
+    files: Vec<(String, F)>,
+}
+
+/// How a round of files went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Nothing is left that is due.
+    Rest,
+    More,
+    /// The disk doesn't take them, or the log doesn't.
+    Refused,
+}
+
+impl<D: Disk> Housekeeper<D> {
+    pub fn new(shared: Arc<Shared<D>>) -> Housekeeper<D> {
+        let options = shared.options();
+        let rules = Rules {
+            segment_age_ms: options.segment_age_ms,
+            tail_bytes: options.tail_bytes,
+            keep_events_ms: options.keep_events_ms,
+            forget_after_ms: options.forget_after_ms,
+            base_bytes: options.base_bytes,
+            checkpoint_bytes: options.checkpoint_bytes,
+            checkpoint_age_ms: options.checkpoint_age_ms,
+            patience_ms: options.patience_ms,
+        };
+        Housekeeper {
+            chores: Chores::new(shared),
+            rules,
+            is_swept: false,
+            folders: BTreeSet::new(),
+            cleared: 0,
+            looked_ms: 0,
+            faults: BTreeMap::new(),
+            keeps_base: BTreeMap::new(),
+            last: None,
+            refusals: 0,
+            files_ms: 0,
+            checkpoints: None,
+            checkpoint_ms: 0,
+            touched: (0, 0),
+            dropped: None,
+            losses: Losses::new(),
+        }
+    }
+
+    /// Does what is due, and gives how many milliseconds to pause.
+    pub fn round(&mut self) -> u64 {
+        self.chores.look();
+        if !self.is_swept {
+            self.sweep();
+            self.is_swept = true;
+        }
+        let shared = self.chores.shared.clone();
+        if policy::wants_segment(&shared.segments(), shared.now_ms(), &self.rules) {
+            // If there is no next one yet, a later round does it.
+            let _ = shared.roll();
+        }
+        let losses_ms = self.losses.step(&shared, &|| self.chores.look());
+        let outcome = self.write_files();
+        self.write_checkpoint();
+        self.drop_segments();
+        let pause = if outcome == Outcome::More {
+            0
+        } else if self.chores.is_fine() && outcome == Outcome::Rest {
+            shared.options().mark_ms
+        } else {
+            SOON.min(shared.options().mark_ms)
+        };
+        pause.min(losses_ms)
+    }
+
+    /// Removes what a crash left among the accounts' files. It comes before the first new one, as a position that a crash undid is used again.
+    fn sweep(&mut self) {
+        let shared = self.chores.shared.clone();
+        let mut named = BTreeSet::new();
+        for (account, top, base) in shared.named_at_start() {
+            if top != 0 {
+                named.insert(names::top(account, top));
+            }
+            if base != 0 {
+                named.insert(names::base(account, base));
+            }
+        }
+        for number in 0..FOLDERS {
+            if !self.chores.look() {
+                return;
+            }
+            let folder = names::folder_at(number);
+            let there = match shared.disk().list(&folder) {
+                Ok(there) => there,
+                Err(error) => {
+                    // They only take room. A new file replaces one that has its name.
+                    shared.report(&format!("{folder} can't be listed: {error}"));
+                    continue;
+                }
+            };
+            for name in there {
+                let path = format!("{folder}/{name}");
+                if !named.contains(&path) {
+                    let _ = shared.disk().remove(&path);
+                }
+            }
+        }
+    }
+
+    // ---- The accounts' files
+
+    /// Writes the files of up to `Options::round` accounts, and has the log name them.
+    fn write_files(&mut self) -> Outcome {
+        let shared = self.chores.shared.clone();
+        self.remove_retired();
+        let now = shared.now_ms();
+        let event = shared.forget_events(now.saturating_sub(self.rules.keep_events_ms));
+        let segments = shared.segments();
+        let horizon = policy::horizon(&segments, event, now, &self.rules);
+        let tail = shared.figures().tail;
+        let looks = policy::apart(now, self.looked_ms) >= HOUR.min(self.rules.forget_after_ms);
+        if horizon <= self.cleared && tail < self.rules.tail_bytes && !looks {
+            return Outcome::Rest;
+        }
+        if is_ahead(self.files_ms, now, LATER) {
+            return Outcome::Refused;
+        }
+        let mut needs = shared.needs();
+        if needs.iter().all(|need| need.from >= horizon) {
+            self.cleared = self.cleared.max(horizon);
+        }
+        self.faults.retain(|_, attempts| attempts.count > 0);
+        self.keeps_base.retain(|_, until_ms| is_ahead(*until_ms, now, DAY));
+        // What these have to forget stays for now, so it is no reason to write them.
+        let mut kept = BTreeMap::new();
+        needs.retain_mut(|need| {
+            if need.forget != 0 && self.keeps_base.contains_key(&need.account) {
+                kept.insert(need.account, need.forget);
+                need.forget = 0;
+            }
+            let attempts = self.faults.get(&need.account);
+            attempts.is_none_or(|attempts| !is_ahead(attempts.next_ms, now, self.rules.patience_ms.max(SOON)))
+        });
+        let mut due = policy::due(&needs, horizon, tail, now, &self.rules);
+        if due.is_empty() {
+            self.looked_ms = now;
+            return Outcome::Rest;
+        }
+        for need in &mut due {
+            if let Some(forget) = kept.get(&need.account) {
+                need.forget = *forget;
+            }
+        }
+        // Those that share a folder share its sync.
+        let place = |account: u32| (account % FOLDERS, account);
+        due.sort_unstable_by_key(|need| place(need.account));
+        if let Some(last) = self.last.take() {
+            let after = due.partition_point(|need| place(need.account) <= place(last));
+            due.rotate_left(after);
+        }
+        let more = due.len() > shared.options().round;
+        due.truncate(shared.options().round);
+
+        let mut pairs = Vec::new();
+        let mut is_refused = false;
+        for need in &due {
+            if !self.chores.look() {
+                break;
+            }
+            match self.write_account(need, &segments, now) {
+                Ok(pair) => pairs.extend(pair),
+                Err(error) => {
+                    self.chores.trouble(FILES, &error);
+                    self.last = Some(need.account);
+                    is_refused = true;
+                    break;
+                }
+            }
+        }
+        is_refused |= !self.name(pairs);
+        self.remove_retired();
+        if is_refused {
+            // Each attempt leaves its accounts one more map to look into, so there mustn't be too many.
+            self.files_ms = now + (SOON << self.refusals.min(8)).min(LATER);
+            self.refusals += 1;
+            return Outcome::Refused;
+        }
+        self.refusals = 0;
+        self.files_ms = 0;
+        self.chores.is_well(FILES);
+        if more { Outcome::More } else { Outcome::Rest }
+    }
+
+    /// Writes the files of an account, and doesn't wait for the disk to have them. An error is the disk's. Without one there may still be nothing: the
+    /// account is gone, or something in it can't be read and it is tried again later.
+    fn write_account(&mut self, need: &Need, segments: &[(u64, u64)], now: u64) -> io::Result<Option<Pair<D::File>>> {
+        let shared = self.chores.shared.clone();
+        let account = need.account;
+        let Some(view) = shared.begin_files(account) else {
+            self.faults.remove(&account);
+            return Ok(None);
+        };
+        // A new file never has the name of one that counts. It can't come to that, and if it did, the old one would be gone.
+        if [&view.top, &view.base].into_iter().flatten().any(|kept| kept.position >= view.version) {
+            return Ok(None);
+        }
+        let open = |kept| view.table(kept, view.reads).ok();
+        let kind = view.top.as_ref().and_then(open).map(|top| top.stamp().kind);
+        let base = view.base.as_ref().and_then(open);
+        let was_as_is = matches!(kind, Some(Kind::AsIs | Kind::Holed));
+        let has_base = view.base.is_some();
+        // One that can't be opened says so to whoever asks for something in it.
+        let size = view.base.as_ref().map(|_| base.as_ref().map_or(0, |base| base.car_length()));
+        let seen = Seen { view: &view, chores: &self.chores, base, is_holed: kind == Some(Kind::Holed), reads: Cell::new(0) };
+        let work = Work { seen, need, segments, now, rules: &self.rules, folders: RefCell::new(&mut self.folders) };
+
+        let mut plan = policy::plan(size, need.forget, !self.keeps_base.contains_key(&account), now, &self.rules);
+        let fault = loop {
+            match work.write(plan) {
+                Ok(pair) => {
+                    self.faults.remove(&account);
+                    return Ok(Some(pair));
+                }
+                Err(_) if shared.is_closing() => return Ok(None),
+                Err(Fault::TooLarge) => plan = Plan::Base,
+                Err(fault) if plan == Plan::Base && has_base => {
+                    // The old one stays, and a top can still continue it.
+                    let wait = if let Fault::Disk(error) = &fault {
+                        self.chores.trouble(FILES, error);
+                        HOUR
+                    } else {
+                        shared.report(&format!("account {account} can't have a new base: {}", why(&fault)));
+                        DAY
+                    };
+                    self.keeps_base.insert(account, now + wait);
+                    if need.from == u64::MAX {
+                        return Ok(None);
+                    }
+                    plan = Plan::Top(u64::MAX);
+                }
+                Err(Fault::Disk(error)) => return Err(error),
+                Err(fault) => break fault,
+            }
+        };
+
+        // Something in the account can't be read, or doesn't fit together.
+        let is_tight = !self.chores.is_fine() || shared.figures().tail >= self.rules.tail_bytes;
+        let count = self.faults.get(&account).map_or(0, |attempts| attempts.count) + 1;
+        let overdue = policy::overdue_ms(need.from, segments, now, &self.rules);
+        if was_as_is || policy::is_patience_over(count, overdue, is_tight, &self.rules) {
+            match work.write_as_is() {
+                Ok((pair, lost)) => {
+                    if !was_as_is {
+                        shared.report(&format!("account {account} is written as it is, without {lost} blocks or values: {}", why(&fault)));
+                    }
+                    self.faults.remove(&account);
+                    return Ok(Some(pair));
+                }
+                Err(_) if shared.is_closing() => return Ok(None),
+                Err(Fault::Disk(error)) => return Err(error),
+                Err(_) => {}
+            }
+        } else if count == 1 {
+            shared.report(&format!("account {account} is damaged, and the log can't let go of it: {}", why(&fault)));
+        }
+        let next_ms = now + if is_tight { SOON } else { self.rules.patience_ms / 24 };
+        self.faults.insert(account, Attempts { count, next_ms });
+        Ok(None)
+    }
+
+    /// Makes sure that the disk has these files, and has the log name them. Whether that went well for all.
+    fn name(&mut self, pairs: Vec<Pair<D::File>>) -> bool {
+        let shared = self.chores.shared.clone();
+        let mut is_fine = true;
+        let mut synced = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let mut result = Ok(());
+            for (_, file) in &pair.files {
+                self.chores.look();
+                result = result.and_then(|()| file.sync());
+            }
+            match result {
+                Ok(()) => synced.push(pair),
+                Err(error) => {
+                    self.chores.trouble(FILES, &error);
+                    self.last = Some(pair.names.account);
+                    is_fine = false;
+                    self.discard(pair);
+                }
+            }
+        }
+        let folders: BTreeSet<String> = synced.iter().map(|pair| names::folder(pair.names.account)).collect();
+        let mut lost = BTreeSet::new();
+        for folder in folders {
+            self.chores.look();
+            if let Err(error) = shared.disk().sync_folder(&folder) {
+                self.chores.trouble(FILES, &error);
+                is_fine = false;
+                lost.insert(folder);
+            }
+        }
+        let mut last = None;
+        for pair in synced {
+            if lost.contains(&names::folder(pair.names.account)) {
+                self.discard(pair);
+                continue;
+            }
+            let mut result = shared.submit_files(&pair.names);
+            if matches!(result, Err(SubmitError::NotYet) | Err(SubmitError::Full)) && self.chores.look() {
+                // Perhaps the next segment is there now.
+                result = shared.submit_files(&pair.names);
+            }
+            match result {
+                Ok(ticket) => last = Some(ticket),
+                Err(error) => {
+                    // `Conflict`: the account was deleted meanwhile.
+                    is_fine &= error == SubmitError::Conflict;
+                    self.discard(pair);
+                }
+            }
+        }
+        // If the store fails here, nobody knows which files count. The next start does.
+        last.is_none_or(|last| shared.wait(last).is_ok()) && is_fine
+    }
+
+    fn discard(&self, pair: Pair<D::File>) {
+        for (path, file) in pair.files {
+            drop(file);
+            // What stays goes at the next start.
+            let _ = self.chores.shared.disk().remove(&path);
+        }
+    }
+
+    /// Removes the files that were replaced, or whose account was deleted, once nobody reads them any more.
+    fn remove_retired(&self) {
+        let shared = &self.chores.shared;
+        for path in shared.retired() {
+            let _ = shared.disk().remove(&path);
+        }
+    }
+
+    // ---- The index, and the end of old segments
+
+    fn write_checkpoint(&mut self) {
+        let shared = self.chores.shared.clone();
+        let now = shared.now_ms();
+        if is_ahead(self.checkpoint_ms, now, LATER) {
+            return;
+        }
+        match self.try_checkpoint(&shared, now) {
+            Ok(()) => {
+                self.checkpoint_ms = 0;
+                self.chores.is_well(CHECKPOINT);
+            }
+            Err(_) if shared.is_closing() => {}
+            Err(error) => {
+                self.chores.trouble(CHECKPOINT, &error);
+                self.checkpoint_ms = now + LATER;
+            }
+        }
+    }
+
+    fn try_checkpoint(&mut self, shared: &Arc<Shared<D>>, now: u64) -> io::Result<()> {
+        let kept = match self.checkpoints.take() {
+            Some(kept) => kept,
+            None => checkpoints::kept(shared.disk(), shared.secret())?,
+        };
+        let kept = &*self.checkpoints.insert(kept);
+        let figures = shared.figures();
+        let changed = if figures.end == self.touched.1 { self.touched.0 } else { figures.end };
+        if !policy::wants_checkpoint(kept, shared.segments()[0], figures.end, changed, now, &self.rules) {
+            return Ok(());
+        }
+        let mut from = figures.durable;
+        if kept.first().is_some_and(|newest| newest.from >= from) {
+            // It is called by where it starts, so the log has to go on first.
+            let Ok(Ticket(end)) = shared.touch() else { return Ok(()) };
+            self.touched = (changed, end);
+            shared.wait_for(end)?;
+            from = shared.figures().durable;
+        }
+        let is_cut = Cell::new(false);
+        let mut count = 0;
+        let image = |after| {
+            count += 1;
+            if count % OFTEN == 0 && !self.chores.look() {
+                is_cut.set(true);
+            }
+            if is_cut.get() { None } else { shared.image(after) }
+        };
+        // `None` says that these were all. So one that was cut short mustn't count.
+        let durable = |end| if is_cut.get() { Err(io::Error::other("the store is closed")) } else { shared.wait_for(end) };
+        let written = checkpoints::write(shared.disk(), shared.secret(), from, now, image, || shared.outline(), durable, kept)?;
+        self.checkpoints = Some(written);
+        Ok(())
+    }
+
+    /// Removes the segments that nobody needs, from the oldest on. Each has to be gone for sure before the next one goes, as a start doesn't take a log
+    /// with a gap.
+    fn drop_segments(&mut self) {
+        let shared = self.chores.shared.clone();
+        // Two checkpoints are kept, so that one may be damaged. So the log has to go back to the older one.
+        let before = self.checkpoints.as_ref().and_then(|kept| kept.get(1)).map_or(0, |older| older.from);
+        loop {
+            if let Some(path) = &self.dropped {
+                let removed = match shared.disk().remove(path) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+                    _ => shared.disk().sync_folder(LOG),
+                };
+                if let Err(error) = removed {
+                    self.chores.trouble(REMOVAL, &error);
+                    return;
+                }
+                self.dropped = None;
+                self.chores.is_well(REMOVAL);
+            }
+            if !self.chores.look() || shared.segments().get(1).is_none_or(|second| second.0 > self.cleared) {
+                return;
+            }
+            self.dropped = shared.drop_segment(before);
+            if self.dropped.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+/// The housekeeper's thread.
+pub fn run<D: Disk>(shared: Arc<Shared<D>>) {
+    let mut keeper = Housekeeper::new(shared.clone());
+    loop {
+        let pause = keeper.round();
+        if !shared.pause(pause) {
+            return;
+        }
+    }
+}
+
+/// Whether to wait until `then_ms`, which was at most `most` ahead when it was chosen. If it is more, the clock has jumped back since then.
+pub(crate) fn is_ahead(then_ms: u64, now_ms: u64, most: u64) -> bool {
+    then_ms > now_ms && then_ms - now_ms <= most
+}
+
+// ---- What can't wait for the end of a round
+
+const FILES: &str = "an account's files";
+const SEGMENT: &str = "the next segment";
+const MARK: &str = "the log's mark";
+const CHECKPOINT: &str = "a checkpoint";
+const REMOVAL: &str = "the removal of a segment";
+
+/// The next segment, without which nobody can write, and the mark.
+struct Chores<D: Disk> {
+    shared: Arc<Shared<D>>,
+    /// `log/spare` is there. Only a start takes it.
+    has_spare: Cell<bool>,
+    next_ms: Cell<u64>,
+    marked_ms: Cell<u64>,
+    /// What the disk doesn't take at the moment. Each is reported once.
+    troubles: RefCell<BTreeSet<&'static str>>,
+}
+
+impl<D: Disk> Chores<D> {
+    fn new(shared: Arc<Shared<D>>) -> Chores<D> {
+        Chores { shared, has_spare: Cell::new(false), next_ms: Cell::new(0), marked_ms: Cell::new(0), troubles: RefCell::new(BTreeSet::new()) }
+    }
+
+    /// Does what is due of them. False: the store is being closed, so leave everything as it is.
+    fn look(&self) -> bool {
+        if self.shared.is_closing() {
+            return false;
+        }
+        let now = self.shared.now_ms();
+        if self.shared.wants_next() && !is_ahead(self.next_ms.get(), now, SOON) {
+            match self.make_next() {
+                Ok(()) => self.is_well(SEGMENT),
+                Err(error) => {
+                    self.shared.refuse_next();
+                    self.next_ms.set(now + SOON);
+                    self.trouble(SEGMENT, &error);
+                }
+            }
+        }
+        if policy::apart(now, self.marked_ms.get()) >= self.shared.options().mark_ms {
+            self.marked_ms.set(now);
+            match self.shared.sync_mark() {
+                Ok(()) => self.is_well(MARK),
+                Err(error) => self.trouble(MARK, &error),
+            }
+        }
+        true
+    }
+
+    /// Makes the next segment. The spare one comes first: if the disk is full after this, the store can still be started on it.
+    fn make_next(&self) -> io::Result<()> {
+        let disk = self.shared.disk();
+        let length = self.shared.options().segment_bytes;
+        if !self.has_spare.get() {
+            let is_there = match disk.open(SPARE, Reads::Wait) {
+                Ok(file) => file.length()? >= length,
+                Err(OpenError::Missing) => false,
+                Err(OpenError::Cold) => return Err(io::Error::other("an open that may wait doesn't wait")),
+                Err(OpenError::Failed(error)) => return Err(error),
+            };
+            if !is_there {
+                self.make_zeros(AGAIN, length)?;
+                disk.rename(AGAIN, SPARE)?;
+                disk.sync_folder(LOG)?;
+            }
+            self.has_spare.set(true);
+        }
+        self.shared.give_next(self.make_zeros(NEXT, length)?, length);
+        Ok(())
+    }
+
+    /// A file full of zeros, synced.
+    fn make_zeros(&self, name: &str, length: u64) -> io::Result<D::File> {
+        let disk = self.shared.disk();
+        let file = checkpoints::create(disk, name)?;
+        if let Err(error) = write_zeros(&file, 0, length).and_then(|()| file.sync()) {
+            drop(file);
+            // It takes the room that somebody else may need.
+            let _ = disk.remove(name);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    fn trouble(&self, what: &'static str, error: &io::Error) {
+        // Whoever is told may call the store, so nothing is borrowed any more.
+        let is_new = self.troubles.borrow_mut().insert(what);
+        if is_new {
+            self.shared.report(&format!("the disk doesn't take {what}: {error}"));
+        }
+    }
+
+    fn is_well(&self, what: &'static str) {
+        self.troubles.borrow_mut().remove(what);
+    }
+
+    fn is_fine(&self) -> bool {
+        self.troubles.borrow().is_empty()
+    }
+}
+
+// ---- One account
+
+/// A view, as `pair` reads it.
+struct Seen<'a, D: Disk> {
+    view: &'a View<D>,
+    chores: &'a Chores<D>,
+    /// Its base, if there is one that can be opened.
+    base: Option<Arc<Table<D::File>>>,
+    is_holed: bool,
+    reads: Cell<u32>,
+}
+
+impl<D: Disk> Seen<'_, D> {
+    /// A large account takes a while. An error ends it if the store is being closed.
+    fn look(&self) -> Result<(), ReadError> {
+        self.reads.set(self.reads.get().wrapping_add(1));
+        if self.reads.get() % OFTEN == 0 && !self.chores.look() { Err(ReadError::Failed) } else { Ok(()) }
+    }
+}
+
+impl<D: Disk> State for Seen<'_, D> {
+    type Place = Placed;
+    type Cursor = Merged<D>;
+
+    fn head(&self) -> Option<Head> {
+        self.view.head
+    }
+
+    fn cursor(&self, from: Vec<u8>, with_base: bool) -> Merged<D> {
+        self.view.merged(from, false, with_base)
+    }
+
+    fn step(&self, cursor: &mut Merged<D>) -> Result<Option<(Vec<u8>, Option<(Placed, u64)>)>, ReadError> {
+        let next = self.view.step(cursor)?;
+        Ok(next.map(|(key, placed)| (key, placed.map(|placed| (placed, placed.rev)))))
+    }
+
+    fn skip(&self, cursor: &mut Merged<D>) {
+        self.view.skip(cursor);
+    }
+
+    fn has_holes(&self) -> bool {
+        self.is_holed
+    }
+
+    fn find_block(&self, cid: &Cid) -> Result<Option<Block>, ReadError> {
+        self.look()?;
+        let found = self.view.find_block(cid)?;
+        Ok(found.map(|(placed, bytes)| Block { bytes, rev: placed.rev, in_base: placed.source == Source::Base }))
+    }
+
+    fn fetch(&self, place: &Placed) -> Result<(Cid, Vec<u8>), ReadError> {
+        self.look()?;
+        self.view.fetch(place)
+    }
+
+    fn fetch_row(&self, place: &Placed) -> Result<Vec<u8>, ReadError> {
+        self.look()?;
+        self.view.fetch_row(place)
+    }
+
+    fn in_base(&self, key: &[u8]) -> Result<Option<Cid>, ReadError> {
+        if self.view.base.is_none() {
+            return Ok(None);
+        }
+        let base = self.base.as_ref().ok_or(ReadError::Failed)?;
+        match base.find(key, self.view.reads)? {
+            Some(Found::At { at, length, rev, sum }) => Ok(Some(self.view.fetch(&Placed { source: Source::Base, at, length, rev, sum })?.0)),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// An account whose files are being written.
+struct Work<'a, D: Disk> {
+    seen: Seen<'a, D>,
+    need: &'a Need,
+    segments: &'a [(u64, u64)],
+    now: u64,
+    rules: &'a Rules,
+    folders: RefCell<&'a mut BTreeSet<String>>,
+}
+
+impl<D: Disk> Work<'_, D> {
+    fn write(&self, plan: Plan) -> Result<Pair<D::File>, Fault> {
+        let position = self.seen.view.version;
+        let secret = self.seen.view.shared.secret();
+        match plan {
+            Plan::Whole(limit) => {
+                let write = |file: &D::File, stamp| pair::write_whole(&self.seen, file, secret, stamp, limit, true);
+                let (top, _) = self.write_one(Kind::Top, 0, write)?;
+                Ok(self.pair(0, 0, vec![top]))
+            }
+            Plan::Top(limit) => {
+                let write = |file: &D::File, stamp| pair::write_top(&self.seen, file, secret, stamp, limit);
+                let (top, written) = self.write_one(Kind::Top, self.base(), write)?;
+                Ok(self.pair(self.base(), self.forget(written.is_stale), vec![top]))
+            }
+            Plan::Base => {
+                let write = |file: &D::File, stamp| pair::write_whole(&self.seen, file, secret, stamp, u64::MAX, false);
+                let (base, written) = self.write_one(Kind::Base, 0, write)?;
+                if !policy::is_large(written.repo, self.rules) {
+                    // It has become smaller.
+                    self.remove(base);
+                    return self.write(Plan::Whole(u64::MAX));
+                }
+                let write = |file: &D::File, stamp| pair::write_rows_only(&self.seen, file, secret, stamp);
+                match self.write_one(Kind::Top, position, write) {
+                    Ok((top, _)) => Ok(self.pair(position, 0, vec![base, top])),
+                    Err(fault) => {
+                        self.remove(base);
+                        Err(fault)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A top of what can be read, and how many blocks and values couldn't be.
+    fn write_as_is(&self) -> Result<(Pair<D::File>, usize), Fault> {
+        let secret = self.seen.view.shared.secret();
+        let kind = if pair::is_holed(&self.seen) { Kind::Holed } else { Kind::AsIs };
+        let write = |file: &D::File, stamp| pair::write_as_is(&self.seen, file, secret, stamp);
+        let (top, written) = self.write_one(kind, self.base(), write)?;
+        Ok((self.pair(self.base(), self.forget(written.is_stale), vec![top]), written.lost))
+    }
+
+    /// The position of the base that there is, or 0.
+    fn base(&self) -> u64 {
+        self.seen.view.base.as_ref().map_or(0, |kept| kept.position)
+    }
+
+    fn forget(&self, is_stale: bool) -> u64 {
+        policy::forget_ms(self.need.forget, is_stale, self.need.from, self.segments, self.now, self.rules)
+    }
+
+    fn pair(&self, base: u64, forget: u64, files: Vec<(String, D::File)>) -> Pair<D::File> {
+        Pair { names: Files { account: self.need.account, top: self.seen.view.version, base, forget }, files }
+    }
+
+    /// Lets `write` write a new file, which is gone again if that fails. The disk begins with it, but nobody waits.
+    fn write_one(
+        &self,
+        kind: Kind,
+        base: u64,
+        write: impl FnOnce(&D::File, Stamp) -> Result<Written, Fault>,
+    ) -> Result<((String, D::File), Written), Fault> {
+        let view = self.seen.view;
+        let disk = view.shared.disk();
+        let account = self.need.account;
+        let folder = names::folder(account);
+        if !self.folders.borrow().contains(&folder) {
+            disk.make_folder(&folder)?;
+            self.folders.borrow_mut().insert(folder);
+        }
+        let path = if kind == Kind::Base { names::base(account, view.version) } else { names::top(account, view.version) };
+        let file = checkpoints::create(disk, &path)?;
+        match write(&file, Stamp { kind, account, position: view.version, base, head: view.head }) {
+            Ok(written) => {
+                file.begin_sync();
+                Ok(((path, file), written))
+            }
+            Err(fault) => {
+                self.remove((path, file));
+                Err(fault)
+            }
+        }
+    }
+
+    fn remove(&self, (path, file): (String, D::File)) {
+        drop(file);
+        let _ = self.seen.view.shared.disk().remove(&path);
+    }
+}
+
+fn why(fault: &Fault) -> String {
+    match fault {
+        Fault::TooLarge => "it is too large".to_string(),
+        Fault::Disk(error) => format!("the disk doesn't take it: {error}"),
+        Fault::Unread => "something can't be read".to_string(),
+        Fault::Damaged(what) => what.to_string(),
+    }
+}

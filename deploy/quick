@@ -1,0 +1,652 @@
+#!/usr/bin/env bash
+# The server under a name that Cloudflare gives away for as long as a tunnel runs (a quick tunnel, *.trycloudflare.com). `open`
+# comes after docs/PUBLIC.md's list. An instance has a name, data and secrets of its own, and it is over when its
+# tunnel is: nothing is ever carried over to another name.
+#
+#   deploy/quick open [--despite LINES]    refuses unless deploy/check-all has passed on this build. LINES, as 2,3b: these may have failed
+#   deploy/quick open --connected FILE [..]    the same, connected to the network that FILE names, with the lines PLC_URL=, APPVIEW= and CRAWLERS= (settings.example says what they
+#                                          are). docs/PUBLIC.md, section 9, says what comes first. Without this nothing is, whatever the settings say
+#   deploy/quick state                     name, connections, how long
+#   deploy/quick update BUILD              another build's server under the same name, with the same data. BUILD is the folder that deploy/build and
+#                                          deploy/check-all had as DIAMONDBACK_STATE. deploy/check-upgrade comes first. --expect FROM_HASH TO_HASH refuses unless the images are exactly those programs. exchange.sh says how it goes
+#   deploy/quick back                      says what would be lost if that update were taken back; --lose-it goes to the copy from before it (losing what was
+#                                          written since), --keep runs the older build on the data as they are now (losing nothing; only for a pair deploy/check-back
+#                                          has passed, or --keep --untested to go ahead without that)
+#   deploy/quick apps                      the apps that people may sign in to by OAuth. --let any: whichever they name, as with the reference. --stop ADDRESS puts one out at once and for
+#                                          everybody, --let ADDRESS takes that back, and --stop all ends OAuth. The server is away for some seconds. docs/PUBLIC.md, section 10
+#   deploy/quick plc                       which directory of DIDs it goes by, and the DIDs there that have their account here. --write FILE: whoever has an invite code gets one, in
+#                                          https://plc.directory. WHAT IS WRITTEN THERE STAYS FOR GOOD. FILE is a copy of this instance's secrets by deploy/backup-secrets, as whoever loses those loses
+#                                          the DIDs. --stop ends that, and the server goes on reading there. docs/PUBLIC.md, section 11
+#   deploy/quick connect FILE              connects an instance that is open and has a directory (plc) to others: FILE has the two lines APPVIEW= and CRAWLERS= (settings.example says what
+#                                          they are). Whoever is signed in can use Bluesky's app with it, and what they write shows there. --stop takes that back, but not what others know
+#                                          by then. Without a word it says what it is, and how many requests have come. docs/PUBLIC.md, section 12
+#   deploy/quick mend                      brings back whatever of it has ended, with the same names, or the watcher
+#   deploy/quick end [--now]               the tunnel first, then the rest. A connected one's account has to be gone, but for --now. Data and logs stay until:
+#   deploy/quick forget                    deletes all of an instance that has ended. If a directory has DIDs from here it wants --lose-keys-of DID,DID.., all of them, as their keys are gone after that
+#   deploy/first-account                   an account for it
+#   deploy/guard                           beside it, for as long as it runs: ends it if the watcher is gone. Not for a connected one
+#
+# The other scripts work on it too, with these two in the environment:  $(deploy/quick env) deploy/ask GET /xrpc/_health
+export NAME=${NAME:-diamondback-quick}
+. "$(dirname "$0")/common.sh"
+. "$here/exchange.sh"
+instance
+build=$QUICK_BUILD
+# Where others know of an account it is six hours: when it is over nobody can tell them of its end any more, or the DIDs of a directory name an address that is gone, so whoever sits there may wait for the tunnel.
+patience() { echo "${QUICK_PATIENCE:-$([[ -e $STATE/is-connected || -e $STATE/plc ]] && echo 21600 || echo 600)}"; }
+
+# A line that can't be written, as on a full disk, stops nobody.
+log() { echo "$(date -u +%F\ %T) $*" | tee -a "$STATE/log" || true; }
+over() { [[ -e $STATE/over ]]; }
+
+# mine: whether this process watches this instance. After `end`, `forget` and `open` there is another one.
+mine() { [[ $(cat "$STATE/watcher" 2>/dev/null) == $$ ]]; }
+
+# The watcher's look and an end wait for each other. The lock goes with the process that has it. Whoever hangs with it doesn't hold up an end for long.
+alone() { exec 9>"$STATE/lock" && { flock -w 60 9 || log "something hangs, and this goes on without it"; }; }
+
+# It is over only when everything has stopped. If Docker doesn't answer it isn't, and the credentials stay too.
+end() { # why, --now or nothing
+	local one
+	alone
+	stop_update
+	# Before that, as nobody can ask the server afterwards, and once more, for what the proxy's log has got since. Not if it has to be quick. That log stays until `forget`, which asks for it again.
+	[[ ${2:-} == --now ]] || note_dids || log "$unnoted"
+	"$here/stop" ${2:+"$2"} || { log "NOT STOPPED, though $1" && return 1; }
+	note_dids || log "$unnoted"
+	over || { log "over: $1" && echo "$1" >"$STATE/over"; }
+	[[ ! -s $STATE/dids ]] || log "$(dids | wc -l) DIDs of a directory have their keys in $(data_volume) and $NAME-secrets, which stay. Their entries there name this address, and it is gone"
+	# It can't come back under this name.
+	for one in "$NAME"{,-identity}-cloudflared{-door,}; do
+		! exists "$one" || { docker logs "$one" >"$STATE/$one.log" 2>&1 && docker rm "$one" >/dev/null; }
+	done
+	docker volume rm -f "$NAME-tunnel" "$NAME-identity-tunnel" >/dev/null 2>&1 || true
+	rm -f "$STATE"/*credentials.json
+}
+
+# has_ended CONTAINER: whether it has, as the watcher asks. If nobody can say so just now it hasn't: the log has that once, and the next look asks again. Without this the
+# watcher itself would end there, and with it the instance.
+declare -A noted unknown
+has_ended() {
+	local said
+	! said=$( (ended "$1") 2>&1) || return 0
+	[[ -z $said || -n ${unknown[$1]:-} ]] || log "$said"
+	unknown[$1]=$said
+	return 1
+}
+
+# note CONTAINER TEXT: writes TEXT into the log if it has ended, but once only.
+note() {
+	if ! has_ended "$1"; then
+		noted[$1]=
+	elif [[ -z ${noted[$1]:-} ]]; then
+		noted[$1]=1
+		log "$2"
+	fi
+}
+
+# look: one look at all of it. The status is 1 when it is over. While others know of an account here nothing ends it but `patience`. cloudflared comes back by itself after a short cut, with the same name.
+since=$SECONDS looked=0 full= deaf= blind=
+look() {
+	local one size missing=
+	! over || return 1
+	touch "$STATE/looked"
+	if ! timeout 30 docker version >/dev/null 2>&1; then
+		[[ -n $deaf ]] || log "Docker doesn't answer, so nobody knows what runs"
+		deaf=1
+		return 0
+	fi
+	deaf=
+	for one in "$NAME"{,-identity}-cloudflared{,-door} "$NAME-relay"; do
+		if others_know; then
+			note "$one" "$one HAS ENDED, and others know of an account here, so the rest stays: deploy/quick mend. Its last word: $(docker logs --tail 1 "$one" 2>&1 | cut -c1-300)"
+			[[ -z ${noted[$one]:-} ]] || missing=1
+		else
+			! has_ended "$one" || { end "$one has ended: $(docker logs --tail 1 "$one" 2>&1 | cut -c1-300)" && return 1; }
+		fi
+	done
+	if [[ -e $STATE/update ]]; then
+		# These two come and go in an update. `settle` does nothing as long as somebody is at it.
+		setsid "$here/quick" settle </dev/null >/dev/null 2>&1 9>&- &
+	else
+		# Docker starts the server five times and no more. Its data are here, so that is for somebody to look at, and no end.
+		note "$NAME-server" "the server has ended for good: docker logs $NAME-server says why, and docker start $NAME-server starts it"
+		# Nothing starts these two again. A visitor who could end one of them shouldn't end all with it.
+		note "$NAME-egress" "the egress proxy has ended, so the server can ask nobody: deploy/quick mend"
+	fi
+	note "$NAME-identity" "the first account's DID has no document any more: $NAME-identity has ended"
+	# At DATA_LIMIT the server is ended, and again at each start.
+	if [[ -z $full || -e $STATE/plc ]] && ((SECONDS - looked >= 60)); then
+		looked=$SECONDS size=$(data_size) || true
+		if note_dids; then blind=; else [[ -n $blind ]] || log "$unnoted"; blind=1; fi
+		[[ $size =~ ^[0-9]+$ ]] || size=0
+		[[ -n $full ]] || ((size < DATA_LIMIT / 1000000 * 4 / 5)) || { full=1 && log "the data take $size MB, and at $((DATA_LIMIT / 1000000)) MB the server is ended"; }
+	fi
+	if [[ -z $missing && $(connections "$NAME-cloudflared") != 0 ]]; then
+		since=$SECONDS
+	elif ((SECONDS - since >= $(patience))); then
+		! end "no connection with Cloudflare for $(patience) s${missing:+, or a part of it was missing}" || return 1
+	fi
+}
+
+# passed BUILD [--despite LINES]: whether deploy/check-all has passed on what is in there. A line that failed counts as passed only if `deploy/check-all --again`
+# has run it once more on this build, and the last time it did passed.
+passed() {
+	local tag left one word
+	tag=$(cat "$1/tag")
+	[[ $(cat "$1/tag.whole" 2>/dev/null) == "$tag" ]] || die "the last build has stand-ins, a server from elsewhere, or files that aren't committed: deploy/build says"
+	[[ ${2:-} == "" || ${2:-} == --despite && -n ${3:-} ]] || die "after --despite come the lines"
+	[[ $(cat "$1/checks/tag" 2>/dev/null) == "$tag" && -f $1/checks/failed ]] || die "deploy/check-all hasn't run to its end on $tag"
+	left=
+	for one in $(grep -vxF -f <(tr ',' '\n' <<<"${3:-nothing}") "$1/checks/failed" || true); do
+		word=$(awk -v number="$one" -v tag="$tag" '$1 == number && $2 == tag { last = $0 } END { print last }' "$1/checks/again" 2>/dev/null) || true
+		if [[ $(cut -d' ' -f3 <<<"$word") == pass ]]; then say "a line that had failed has passed since: $word"; else left+="${left:+ }$one"; fi
+	done
+	[[ -z $left ]] || die "these lines of docs/PUBLIC.md's list have failed: $left"
+}
+
+# tried_with_others BUILD APPS: what an instance that is connected wants of a build beyond the list, so --despite says nothing about it. deploy/check-connected writes both files.
+tried_with_others() {
+	local tag
+	tag=$(cat "$1/tag")
+	[[ $(cat "$1/connected" 2>/dev/null) == "$tag" ]] || die "nobody has tried $tag with others around it: deploy/check-connected"
+	[[ -z $2 ]] || tried_with_app "$1"
+}
+tried_with_app() { [[ $(cat "$1/apps" 2>/dev/null) == "$(cat "$1/tag")" ]] || die "nobody has tried $(cat "$1/tag") with an app: deploy/check-connected --only apps"; }
+
+tried_with_directory() { [[ $(cat "$1/writes" 2>/dev/null) == "$(cat "$1/tag")" ]] || die "nobody has tried $(cat "$1/tag") with a directory that it writes to: deploy/check-connected --only writes"; }
+
+# connect wants a build that was tried with both at once: people get a DID in a directory, and the AppView and a relay are asked.
+tried_with_both() { [[ $(cat "$1/joins" 2>/dev/null) == "$(cat "$1/tag")" ]] || die "nobody has tried $(cat "$1/tag") with a directory that it writes to and with others at once: deploy/check-connected --only joins"; }
+# joins: whether this instance is one that has both.
+joins() { [[ $CONNECTED == yes && -e $STATE/plc ]]; }
+
+# lacking: a line for each part that doesn't do what it is there for. In an update the server and its proxy come and go.
+lacking() {
+	local one status parts=("$NAME-relay" "$NAME-cloudflared"{,-door})
+	[[ -e $STATE/update ]] || parts+=("$NAME-egress" "$NAME-server")
+	[[ ! -s $STATE/identity.url ]] || parts+=("$NAME-identity"{,-cloudflared{,-door}})
+	for one in "${parts[@]}"; do
+		look_at "$one"
+		case $status in
+		"") echo "$one ISN'T THERE" ;;
+		exited | dead) echo "$one HAS ENDED" ;;
+		*) begun "$one" || echo "$one HASN'T BEGUN" ;;
+		esac
+	done
+	[[ -e $STATE/update ]] || (
+		! door_is_shut || echo "$NAME-cloudflared-door IS SHUT, so nobody gets in"
+		load_settings
+		check_plc
+		! begun "$NAME-egress" || egress_fits || echo "$NAME-egress LETS OUT SOMETHING ELSE than the settings say"
+		! begun "$NAME-server" || apps_fit || echo "$NAME-server HAS OTHER APPS than the settings say"
+		! begun "$NAME-server" || others_fit || echo "$NAME-server HAS ANOTHER APPVIEW, OR OTHER RELAYS, than the settings say: deploy/quick mend"
+		! begun "$NAME-server" || directory_fits || echo "$NAME-server HAS ANOTHER DIRECTORY, OR WRITES THERE, and the settings say something else"
+	) || true
+}
+
+# answers: whether the server does, within a minute.
+answers() {
+	for _ in $(seq 60); do ! ask GET http://127.0.0.1:2583/xrpc/_health >/dev/null 2>&1 || return 0; sleep 0.5; done
+	return 1
+}
+
+# apps_fit: whether the server was told of the apps that the settings name, after check_plc. If not, `apps` was cut off, and `mend` goes on.
+apps_fit() {
+	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep '^DIAMONDBACK_OAUTH' | sort) == "$(printf '%s\n' "${server_others[@]}" | grep '^DIAMONDBACK_OAUTH' | sort)" ]]
+}
+# others_fit: the same for the AppView and the relays. All of these are sorted, as Docker gives the settings of a container in whichever order it likes.
+others_fit() {
+	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep -E '^DIAMONDBACK_(APPVIEW|CRAWLERS)=' | sort) == "$(printf '%s\n' "${server_others[@]}" | grep -E '^DIAMONDBACK_(APPVIEW|CRAWLERS)=' | sort)" ]]
+}
+# directory_fits: the same for the directory, and whether it may write there.
+directory_fits() {
+	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep '^DIAMONDBACK_PLC_' | sort) == "$(printf '%s\n' "DIAMONDBACK_PLC_URL=$PLC_URL" "DIAMONDBACK_PLC_WRITES=$server_writes")" ]]
+}
+# server_again: the server of $TAG once more on the same data, with what the settings say now, after check_plc. If it wouldn't start with them nothing is changed.
+server_again() {
+	remarks=()
+	fit_relay
+	server_settings
+	docker stop --timeout 30 "$NAME-server" >/dev/null 2>&1 || true
+	! exists "$NAME-server" || keep_log "$TAG"
+	docker rm -f "$NAME-server" >/dev/null 2>&1 || true
+	server_run server >/dev/null
+}
+
+# without LIST ONE SEPARATOR: the list without that one.
+without() { tr "$3" '\n' <<<"$1" | grep -vxF -- "$2" | paste -s -d "$3" || true; }
+
+# apps [--stop ADDRESS|all [KEYS] | --let ADDRESS|any [KEYS]]: what is allowed is in the settings first, so whatever happens after that, no server starts with what was allowed before. An
+# app is out as soon as the server has stopped. If this is cut off before that `quick state` says so, and the same command again goes on, or `mend`.
+apps() {
+	local usage="usage: deploy/quick apps [--stop ADDRESS|all [ADDRESS OF ITS KEYS] | --let ADDRESS|any [ADDRESS OF ITS KEYS]]" app=${2:-} its_keys=${3:-} before one as_they_say= listed= refused=
+	[[ -e $STATE/name ]] && ! over || die "there is no instance"
+	load_settings
+	if [[ $# == 0 ]]; then
+		for one in OAUTH_APPS OAUTH_KEYS OAUTH_REFUSED; do echo "$one=${!one}"; done
+		return
+	fi
+	[[ -n $app && $# -le 3 && $app$its_keys != *[![:graph:]]* ]] || die "$usage"
+	only_one || die "an update is under way: deploy/quick state"
+	[[ ! -e $STATE/update ]] || die "an update was cut off, and the watcher takes care of it: deploy/quick state"
+	alone
+	TAG=$(cat "$STATE/tag") before="$OAUTH_APPS $OAUTH_KEYS $OAUTH_REFUSED"
+	! (check_plc && begun "$NAME-server" "$NAME-egress" && apps_fit && egress_fits) || as_they_say=1
+	[[ ,$OAUTH_APPS, != *",$app,"* ]] || listed=1
+	[[ " $OAUTH_REFUSED " != *" $app "* ]] || refused=1
+	case "$1 $app $OAUTH_APPS" in
+	"--stop all "*) OAUTH_APPS= OAUTH_KEYS= ;;
+	"--stop "*" any")
+		[[ -z $its_keys ]] || die "with any app there is no list of keys"
+		[[ -z $refused || -z $as_they_say ]] || die "$app is refused already"
+		[[ -n $refused ]] || OAUTH_REFUSED+=${OAUTH_REFUSED:+ }$app
+		;;
+	"--stop "*)
+		[[ -n $listed || -z $as_they_say ]] || die "$app isn't among them: ${OAUTH_APPS:-there is none}"
+		[[ -z $its_keys || ,$OAUTH_KEYS, == *",$its_keys,"* || -z $as_they_say ]] || die "$its_keys isn't among the addresses of keys: ${OAUTH_KEYS:-there is none}"
+		OAUTH_APPS=$(without "$OAUTH_APPS" "$app" ,) OAUTH_KEYS=$(without "$OAUTH_KEYS" "$its_keys" ,)
+		[[ -n $OAUTH_APPS ]] || OAUTH_KEYS=
+		;;
+	"--let any "*)
+		[[ $OAUTH_APPS != any || -z $as_they_say ]] || die "any app gets in already, but for those that are refused: ${OAUTH_REFUSED:-none}"
+		OAUTH_APPS=any OAUTH_KEYS=
+		;;
+	"--let "*" any")
+		[[ -z $its_keys ]] || die "with any app there is no list of keys"
+		[[ -n $refused || -z $as_they_say ]] || die "any app gets in, and $app isn't refused: ${OAUTH_REFUSED:-none is}"
+		OAUTH_REFUSED=$(without "$OAUTH_REFUSED" "$app" ' ')
+		;;
+	"--let "*)
+		[[ -z $listed || -z $as_they_say ]] || die "$app is among them already"
+		[[ -n $listed ]] || OAUTH_APPS+=${OAUTH_APPS:+,}$app
+		[[ -z $its_keys || ,$OAUTH_KEYS, == *",$its_keys,"* ]] || OAUTH_KEYS+=${OAUTH_KEYS:+,}$its_keys
+		# One that is in both is refused.
+		OAUTH_REFUSED=$(without "$OAUTH_REFUSED" "$app" ' ')
+		;;
+	*) die "$usage" ;;
+	esac
+	[[ $1 != --let ]] || tried_with_app "$(dirname "$(readlink "$STATE/context")")"
+	check_plc
+	# Nothing is written that the server wouldn't start with: it is asked, and says what is wrong with an address.
+	(remarks=() && fit_relay && server_settings) || exit 1
+	if [[ "$OAUTH_APPS $OAUTH_KEYS $OAUTH_REFUSED" != "$before" ]]; then
+		set_for_good apps OAUTH_APPS OAUTH_KEYS OAUTH_REFUSED
+		log "from now on it lets in $(who_gets_in)"
+	fi
+	as_settings
+}
+# set_for_good WHO NAMES: puts what these are now into the settings. What comes last there counts.
+set_for_good() {
+	local one text
+	text=$(cat "$STATE/settings") || die "nobody can read $STATE/settings"
+	text+=$'\n\n'"# deploy/quick $1, $(date -u +%F\ %R) UTC"
+	for one in "${@:2}"; do text+=$'\n'$(printf '%s=%q' "$one" "${!one}"); done
+	printf '%s\n' "$text" | into "$STATE/settings" || die "$STATE/settings can't be written, and is as it was"
+	at settings
+}
+
+# plc [--write FILE | --stop]: as with the apps, the settings change first, and the same command again, or `mend`, goes on from where it was cut off. $STATE/plc is there from the first --write on, and
+# says where the copy of the secrets is. With it the instance is one that others know (common.sh), and `forget` and `back` say which DIDs would lose their keys.
+plc() {
+	local usage="usage: deploy/quick plc [--write FILE | --stop], and FILE is from deploy/backup-secrets" file before
+	[[ -e $STATE/name ]] && ! over || die "there is no instance"
+	load_settings
+	if [[ $# == 0 ]]; then
+		note_dids || die "$unnoted. What is known is in $STATE/dids"
+		echo "PLC_URL=$PLC_URL"
+		echo "PLC_WRITES=$PLC_WRITES"
+		cat "$STATE/dids" 2>/dev/null || true
+		return
+	fi
+	only_one || die "an update is under way: deploy/quick state"
+	[[ ! -e $STATE/update ]] || die "an update was cut off, and the watcher takes care of it: deploy/quick state"
+	case "$1 $#" in
+	"--write 2")
+		[[ $CONNECTED == no || -e $STATE/plc ]] || die "this instance is connected, and the server of such a one never writes to the directory: deploy/first-account --plc does"
+		tried_with_directory "$(dirname "$(readlink "$STATE/context")")"
+		! joins || tried_with_both "$(dirname "$(readlink "$STATE/context")")"
+		file=$(realpath -e -- "$2" 2>/dev/null) || die "there is no file $2: deploy/backup-secrets makes it"
+		[[ $file != "$(realpath "$QUICK_BUILD")"/* ]] || die "$file is in the folder of this build, which goes away one day, and that copy has to stay"
+		"$here/backup-secrets" --compare "$file" || die "without a copy of its secrets nobody here gets a DID: whoever loses them can never change those DIDs again"
+		;;
+	"--stop 1") [[ -e $STATE/plc ]] || die "it has never written to a directory: PLC_URL=$PLC_URL" ;;
+	*) die "$usage" ;;
+	esac
+	# One from before these scripts ends the whole instance after ten minutes without Cloudflare, or as soon as one part of it has ended, whoever has a DID here.
+	own_watcher
+	alone
+	load_settings
+	TAG=$(cat "$STATE/tag") before="$PLC_URL $PLC_WRITES"
+	if [[ $1 == --write ]]; then
+		PLC_URL=$(real_directory) PLC_WRITES=yes
+		echo "$file" | into "$STATE/plc"
+	else
+		# It goes on reading there. The documents of whoever has a DID are nowhere else, also of somebody who gets one at this very moment.
+		PLC_WRITES=no
+	fi
+	check_plc
+	(remarks=() && fit_relay && server_settings) || exit 1
+	if [[ "$PLC_URL $PLC_WRITES" != "$before" ]]; then
+		set_for_good plc PLC_URL PLC_WRITES
+		log "from now on $(who_gets_a_did)"
+	fi
+	as_settings
+	say "$(who_gets_a_did)"
+}
+# connect [FILE | --stop]: like `plc`, with the settings first. $STATE/is-connected is there before them and stays for good, as whoever has heard of the accounts here doesn't forget them by --stop.
+connect() {
+	local usage="usage: deploy/quick connect [FILE | --stop], and FILE has the lines APPVIEW= and CRAWLERS=" lines before one
+	[[ -e $STATE/name ]] && ! over || die "there is no instance"
+	load_settings
+	if [[ $# == 0 ]]; then
+		for one in CONNECTED APPVIEW CRAWLERS; do echo "$one=${!one}"; done
+		requests_so_far
+		asked_lately
+		return
+	fi
+	[[ $# == 1 && -n $1 ]] || die "$usage"
+	only_one || die "an update is under way: deploy/quick state"
+	[[ ! -e $STATE/update ]] || die "an update was cut off, and the watcher takes care of it: deploy/quick state"
+	[[ -e $STATE/plc ]] || die "this is for an instance where people get a DID in a directory: deploy/quick plc --write comes first"
+	case $1 in
+	--stop) [[ -e $STATE/is-connected ]] || die "it has never been connected" ;;
+	-*) die "$usage" ;;
+	*)
+		[[ -f $1 ]] || die "there is no file $1. $usage"
+		lines=$(grep -vE '^[[:space:]]*(#.*)?$' "$1") || true
+		[[ $(grep -cE '^(APPVIEW|CRAWLERS)=[a-z0-9:/.,-]*$' <<<"$lines") == 2 && $(cut -d= -f1 <<<"$lines" | sort | paste -sd' ') == "APPVIEW CRAWLERS" ]] ||
+			die "$1 has to have APPVIEW= and CRAWLERS=, each once and with small letters, and nothing else"
+		[[ $lines =~ =[a-z] ]] || die "$1 names nobody. To take it back: deploy/quick connect --stop"
+		tried_with_both "$(dirname "$(readlink "$STATE/context")")"
+		;;
+	esac
+	own_watcher
+	alone
+	load_settings
+	TAG=$(cat "$STATE/tag") before="$CONNECTED $APPVIEW $CRAWLERS"
+	if [[ $1 == --stop ]]; then
+		CONNECTED=no APPVIEW= CRAWLERS=
+	else
+		CONNECTED=yes APPVIEW=$(sed -n 's/^APPVIEW=//p' <<<"$lines") CRAWLERS=$(sed -n 's/^CRAWLERS=//p' <<<"$lines")
+	fi
+	# Nothing is changed that couldn't be: an address that is none is said here, and what the server doesn't take.
+	(opens_connected=1 && check_plc && remarks=() && fit_relay && server_settings) || exit 1
+	[[ $1 == --stop ]] || touch "$STATE/is-connected"
+	check_plc
+	if [[ "$CONNECTED $APPVIEW $CRAWLERS" != "$before" ]]; then
+		set_for_good connect CONNECTED APPVIEW CRAWLERS
+		log "from now on it $(who_is_asked)"
+	fi
+	as_settings
+	say "it $(who_is_asked)"
+}
+# asked_lately: how often the AppView was asked, as the proxy's log says it each five minutes, and how often that would have been too much. A proxy from before that has no such line.
+# Only lines that begin with the host are the proxy's own words. What failed begins with the method, and after that can come what a host out there has said, a DID of somebody else's too.
+asked_lately() {
+	docker logs --timestamps "$NAME-egress" 2>&1 | awk '
+		function short(line) { return substr(line, 1, 10) " " substr(line, 12, 8) " UTC, " substr(line, index(line, "egress: ") + 8) }
+		function is_there() { if (!($3 in known)) { known[$3]; hosts[++n] = $3 } }
+		/^[^ ]+ egress: [a-z0-9.-]+: [0-9]+ questions since the last such line, / { is_there(); last[$3] = $0 }
+		/^[^ ]+ egress: [a-z0-9.-]+: NO MORE THAN [0-9]+ QUESTIONS GO THERE IN / { is_there(); reached[$3] = $0; lines[$3]++ }
+		END {
+			for (i = 1; i <= n; i++) {
+				if (hosts[i] in last) print short(last[hosts[i]])
+				if (hosts[i] in lines) print "THE CEILING WAS REACHED, and the log has " lines[hosts[i]] " lines of that, for each one in a minute at most (docker logs '"$NAME"'-egress). The last: " short(reached[hosts[i]])
+			}
+		}' || true
+}
+# requests_so_far: how many have come through the tunnel, by what cloudflared counts, whoever they were for. The answers with a 429 are the AppView's or ours, and a 502 is that it can't be reached.
+requests_so_far() {
+	local pid
+	pid=$(docker inspect -f '{{.State.Pid}}' "$NAME-cloudflared" 2>/dev/null) && [[ $pid -gt 1 ]] || { echo "nobody can say how many requests have come" && return; }
+	nsenter --preserve-credentials -U -n -t "$pid" curl -s --max-time 5 http://127.0.0.1:20241/metrics | awk -v now="$(date -u +%T)" '
+		$1 ~ /^cloudflared_tunnel_total_requests/ { all += $2 }
+		$1 ~ /^cloudflared_tunnel_response_by_code.*"429"/ { many += $2 }
+		$1 ~ /^cloudflared_tunnel_response_by_code.*"502"/ { none += $2 }
+		END { printf "%s UTC: %d requests have come through the tunnel since it began, whoever they were for. %d were answered with a 429, and %d with a 502\n", now, all, many, none }' || true
+}
+who_is_asked() {
+	if [[ $CONNECTED == yes ]]; then echo "hands requests of whoever is signed in on to ${APPVIEW:-nobody}, and asks ${CRAWLERS:-nobody} to come and read"; else echo "hands nothing on to an AppView, and asks no relay to come"; fi
+}
+
+# In a rehearsal it is never the real one, though nothing gets out of there.
+real_directory() {
+	[[ -n ${EDGE_STANDIN:-} ]] || { echo https://plc.directory && return; }
+	[[ -x $EDGE_STANDIN/world && $(cat "$EDGE_STANDIN/directory" 2>/dev/null) == https://*.rehearsal.trycloudflare.com ]] || die "there is no directory in this rehearsal"
+	cat "$EDGE_STANDIN/directory"
+}
+who_gets_a_did() {
+	case $PLC_WRITES in
+	yes) echo "whoever signs up here with an invite code gets a DID in $PLC_URL, FOR GOOD" ;;
+	no) echo "nobody gets a DID here, and nothing is written to a directory$([[ $PLC_URL == *.invalid ]] || echo ". It is read: $PLC_URL")" ;;
+	esac
+}
+# directory_state: what `state` says of it.
+directory_state() {
+	local there maybe over says
+	[[ -e $STATE/plc ]] || return 0
+	note_dids || echo "THE LIST OF DIDs MAY BE OLD: $unnoted"
+	# Nobody has one yet, and then there's no list either.
+	there=$(grep -cs ' there$' "$STATE/dids") || there=${there:-0}
+	maybe=$(grep -cs ' maybe$' "$STATE/dids") || maybe=${maybe:-0}
+	# What the settings say hasn't reached the server if whoever has changed them was cut off.
+	says=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | sed -n 's/^DIAMONDBACK_PLC_WRITES=//p') || says=
+	case "$PLC_WRITES $says" in
+	"no true") echo "THE SERVER THAT RUNS STILL WRITES TO $PLC_URL, though the settings say that it is over: deploy/quick plc --stop once more, or deploy/quick mend. Until then whoever signs up gets a DID there, FOR GOOD" ;;
+	"yes false") echo "the server that runs doesn't write to $PLC_URL yet, though the settings say so: deploy/quick mend, or deploy/quick plc --stop" ;;
+	*) who_gets_a_did ;;
+	esac
+	echo "There are $there DIDs from here$([[ $maybe == 0 ]] || echo ", and maybe $maybe more, as nobody has said what became of those") (deploy/quick plc), and a copy of their key in $(cat "$STATE/plc")"
+	over=$(docker logs "$NAME-egress" 2>&1 | grep -c "NO MORE THAN [0-9]* WRITES") || true
+	[[ $over == 0 ]] || echo "$over TIMES SOMETHING WASN'T WRITTEN TO THE DIRECTORY, as there had been too much within an hour (docker logs $NAME-egress)"
+}
+who_gets_in() { [[ -n $OAUTH_APPS ]] && echo "${OAUTH_APPS/#any/any app}${OAUTH_REFUSED:+, but not $OAUTH_REFUSED}" || echo "no app"; }
+
+# home_known: says nothing if the proxy knows which address is this home's, or doesn't say. As long as it isn't, it asks no app that only the rule for any host lets it ask.
+home_known() {
+	[[ $OAUTH_APPS != any ]] || ! docker logs "$NAME-egress" 2>&1 | grep "^egress: this home's own address " | tail -1 | grep -F "isn't known" >/dev/null || echo ". BUT NONE GETS IN NOW: the egress proxy doesn't know this home's own address, which it has to refuse (docker logs $NAME-egress)"
+}
+
+# as_settings: the server and its proxy, as the settings say, after check_plc. The server first, as it is what lets an app in. What is there and right stays as it is.
+as_settings() {
+	if ! exists "$NAME-server" || ! apps_fit || ! directory_fits || ! others_fit; then
+		server_again
+		log "back: $NAME-server, which lets in $(who_gets_in)"
+	elif ! begun "$NAME-server"; then
+		docker start "$NAME-server" >/dev/null
+		log "back: $NAME-server"
+	fi
+	if ! begun "$NAME-egress" || ! egress_fits; then
+		egress_away || die "$unnoted. This command again when that is mended"
+		egress_run
+		log "back: $NAME-egress"
+	fi
+	if ! answers; then
+		docker restart --timeout 5 "$NAME-server" >/dev/null
+		answers || die "the server doesn't answer: docker logs $NAME-server"
+	fi
+	# It says itself what it goes by.
+	[[ -n $OAUTH_APPS ]] || return 0
+	local says="OAuth is on for these apps and for no other: ${OAUTH_APPS//,/ } ("
+	[[ $OAUTH_APPS != any ]] || says="OAuth is on for any app ("
+	docker logs "$NAME-server" 2>&1 | grep -F "$says" >/dev/null || die "the server doesn't say which apps it lets in: docker logs $NAME-server"
+	[[ -z $OAUTH_REFUSED ]] || docker logs "$NAME-server" 2>&1 | grep -F "these apps are refused: $OAUTH_REFUSED (" >/dev/null || die "the server doesn't say which apps it refuses: docker logs $NAME-server"
+}
+
+# watch_it: starts the watcher. A test's has another word, so that whoever looks for a real one's doesn't find it.
+watch_it() {
+	touch "$STATE/looked"
+	setsid "$here/quick" ${EDGE_STANDIN:+test-}watch </dev/null >/dev/null 2>&1 8>&- 9>&- &
+}
+
+case ${1:-} in
+open)
+	network=$'CONNECTED=no\nPLC_URL=https://plc.invalid\nAPPVIEW=\nCRAWLERS=\nOAUTH_APPS=\nOAUTH_KEYS=' connected=
+	if [[ ${2:-} == --connected ]]; then
+		[[ -f ${3:-} ]] || die "--connected wants a file with the lines PLC_URL=, APPVIEW= and CRAWLERS="
+		connected=$(grep -vE '^[[:space:]]*(#.*)?$' "$3") || true
+		for one in OAUTH_APPS OAUTH_KEYS; do grep -q "^$one=" <<<"$connected" || connected+=$'\n'$one=; done
+		[[ $(grep -cE '^(PLC_URL|APPVIEW|CRAWLERS)=[a-z0-9:/.,-]*$|^OAUTH_(APPS|KEYS)=[A-Za-z0-9:/.,_~-]*$' <<<"$connected") == 5 && $(cut -d= -f1 <<<"$connected" | sort | paste -sd' ') == "APPVIEW CRAWLERS OAUTH_APPS OAUTH_KEYS PLC_URL" ]] ||
+			die "$3 has to have PLC_URL=, APPVIEW= and CRAWLERS=, each once and with small letters, OAUTH_APPS= and OAUTH_KEYS= if there are any, and nothing else"
+		network=CONNECTED=yes$'\n'$connected
+		set -- open "${@:4}"
+	fi
+	[[ ! -e $STATE ]] || die "there is an instance already, $(cat "$STATE/name" 2>/dev/null): deploy/quick end, then deploy/quick forget"
+	[[ -z $(docker volume ls -q --filter "name=^$NAME-") ]] || die "there are volumes of $NAME: deploy/quick forget"
+	tag=$(cat "$build/tag")
+	(STATE=$build && load_settings && check_passing)
+	(STATE=$build && load_settings && PLC_WRITES=no && eval "$network" && opens_connected=1 && check_plc)
+	if [[ -z ${EDGE_STANDIN:-} ]]; then
+		passed "$build" "${@:2}"
+		[[ -z $connected ]] || tried_with_others "$build" "$(sed -n 's/^OAUTH_APPS=//p' <<<"$connected")"
+	fi
+	(umask 077 && mkdir -p "$STATE")
+	trap '[[ $? == 0 ]] || end "it didn'"'"'t start"' EXIT
+	ln -s "$build/context" "$STATE/context"
+	[[ -z $connected ]] || touch "$STATE/is-connected"
+	echo "$tag" | tee "$STATE/tag" >"$STATE/tag.whole"
+	name=$(quick_tunnel "$STATE/credentials.json")
+	echo "$name" >"$STATE/name"
+	log "$name is ours, and leads nowhere yet"
+	cat "$build/settings" - >"$STATE/settings" <<-END
+
+		# From here on: deploy/quick, $(date -u +%F\ %R) UTC. No account may be made in the PLC directory, and there are no handles below this name,
+		# since Cloudflare's certificate ends at it.
+		HOSTNAME_PUBLIC=$name
+		HANDLES=
+		# All data have 50 GB: with this it takes 25 accounts to fill them with blobs, and not one. Records have no such limit (docs/PUBLIC.md, section 3).
+		# And Cloudflare lets 200 requests through at a time: one visitor may have 40 under way in each of the two event loops.
+		# Nobody who has no account here can have us ask DNS, a handle's own server or an AppView for what isn't here: they'd see this machine's address, and not the stranger's.
+		SERVER_ENV="\$SERVER_ENV DIAMONDBACK_ACCOUNT_BLOBS=2000000000 DIAMONDBACK_CLIENT_CONNECTIONS=40 DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY=true"
+		PLC_WRITES=no
+		$network
+		TUNNEL_ID=$(jq -r .TunnelID "$STATE/credentials.json")
+		TUNNEL_CREDENTIALS=$STATE/credentials.json
+		TUNNEL_CONNECTIONS=1
+	END
+	"$here/start"
+	"$here/check-walls" >"$STATE/walls" || { grep WRONG "$STATE/walls" && die "a wall is missing"; }
+	"$here/tunnel-up" --check >"$STATE/rules" || { grep WRONG "$STATE/rules" && die "the tunnel's rules are wrong"; }
+	"$here/tunnel-up"
+	for _ in $(seq 60); do
+		[[ $(connections "$NAME-cloudflared") == 0 ]] || break
+		running "$NAME-cloudflared" || break
+		sleep 0.5
+	done
+	[[ $(connections "$NAME-cloudflared") != 0 ]] || { docker logs --tail 5 "$NAME-cloudflared" >&2 && die "cloudflared has no connection"; }
+	watch_it
+	log "open: https://$name"
+	[[ -z $connected ]] || (load_settings && log "connected: it reads $PLC_URL, hands requests on to ${APPVIEW:-nobody}, asks ${CRAWLERS:-nobody} to come, and lets in $(who_gets_in)")
+	;;
+watch | test-watch)
+	# Without it nobody would notice that the tunnel is over, so if it ends itself, for whatever reason, the instance does too. Not while others know its account.
+	trap 'exec 9>&-; ! mine || { ! over && others_know && log "THE WATCHER HAS ENDED, and others know of an account here, so the rest stays: deploy/quick mend"; } || until over || (end "the watcher has ended"); do sleep 5; done' EXIT
+	echo $$ >"$STATE/watcher"
+	load_settings
+	while mine && alone && look; do
+		exec 9>&-
+		sleep 5
+	done
+	;;
+state)
+	[[ -e $STATE ]] || die "there is no instance"
+	over || ! watcher || echo "watched by process $pid: $(tr '\0' ' ' <"/proc/$pid/cmdline" | grep -oE '[^ ]*/deploy/quick' || echo nobody knows which)"
+	over || watcher || echo "NOBODY WATCHES IT: deploy/quick $(others_know && echo mend || echo end)"
+	if over; then echo "$(cat "$STATE/name" 2>/dev/null) is over: $(cat "$STATE/over")"; else
+		lacking
+		echo "https://$(cat "$STATE/name"), $(connections "$NAME-cloudflared") connections with Cloudflare, $(under_way "$NAME-cloudflared") requests under way (each reader of the firehose is one)"
+		(load_settings && [[ $CONNECTED != yes ]] || echo "connected to others: PLC_URL=$PLC_URL APPVIEW=$APPVIEW CRAWLERS=$CRAWLERS${OAUTH_APPS:+ OAUTH_APPS=$OAUTH_APPS}${OAUTH_KEYS:+ OAUTH_KEYS=$OAUTH_KEYS}")
+		(load_settings && [[ $CONNECTED != yes ]] || asked_lately)
+		(load_settings && [[ $CONNECTED == yes || ! -e $STATE/is-connected ]] || echo "others know of the accounts here, but now it $(who_is_asked): deploy/quick connect")
+		(load_settings && [[ -z $OAUTH_APPS ]] || echo "people may sign in by OAuth to $(who_gets_in)$(home_known)")
+		(load_settings && directory_state)
+		[[ ! -e $STATE/identity ]] || echo "https://$(cat "$STATE/identity"), $(connections "$NAME-identity-cloudflared") connections"
+	fi
+	! exists "$NAME-server" || docker inspect -f 'the server: {{.State.Status}}, started again {{.RestartCount}} times of 5, last exit status {{.State.ExitCode}}' "$NAME-server"
+	[[ ! -e $STATE/update ]] || echo "an update is under way, or was cut off, and then it is finished within some seconds: $(cat "$STATE/update")"
+	load_settings
+	! running "$NAME-relay" || echo "data: $(data_size) MB of $((DATA_LIMIT / 1000000)) MB"
+	cat "$STATE/log"
+	;;
+update | settle | back)
+	# `timeout` gives it and all that it starts a process group of their own, which stop_update needs. If the time is over it may kill only the script itself,
+	# and then the watcher's `settle` does the rest.
+	[[ -n ${QUICK_LIMITED:-} ]] || QUICK_LIMITED=1 exec timeout --signal KILL "${QUICK_LIMIT:-300}" "$here/quick" "$@"
+	unset QUICK_LIMITED
+	in_group=1
+	"$@"
+	;;
+apps) apps "${@:2}" ;;
+plc) plc "${@:2}" ;;
+connect) connect "${@:2}" ;;
+mend)
+	# In the order in which `start` and `open` make them, and by what works, not by what has ended: a `mend` that was cut off, or that Docker refused something, goes on here.
+	# Data, secrets and credentials are where they were, so the names stay, as long as Cloudflare knows them.
+	[[ -e $STATE/name ]] && ! over || die "there is no instance"
+	others_know || begun "$NAME-relay" "$NAME-cloudflared"{,-door} || die "nobody else knows of an account here, so it ends as soon as its tunnel or its relay does: deploy/quick open makes a new one"
+	watcher || { watch_it && log "back: the watcher"; }
+	# Its server has stopped for a while, and what it has is being copied. If somebody was cut off there, the watcher goes on.
+	[[ ! -e $STATE/update ]] || die "an update is under way, or was cut off, and then the watcher finishes it within some seconds. This command again after that: deploy/quick state"
+	load_settings
+	check_plc
+	TAG=$(cat "$STATE/tag")
+	# If an update has left it so, or somebody. There is none under way.
+	! door_is_shut || { unlock && log "the door is open again: $NAME-cloudflared-door"; } || die "Docker doesn't open $NAME-cloudflared-door, so nobody gets in"
+	if ! begun "$NAME-relay"; then
+		# The server is in its network, and after this that is a new one. So it stops first: then it is missing too if this is cut off.
+		docker stop --timeout 5 "$NAME-server" >/dev/null
+		docker start "$NAME-relay" >/dev/null
+		log "back: $NAME-relay"
+	fi
+	as_settings
+	if ! begun "$NAME-cloudflared"{,-door}; then
+		"$here/tunnel-up" >/dev/null
+		log "back: $NAME-cloudflared"
+	fi
+	# Last, as an account can be ended without its own name.
+	if [[ -s $STATE/identity.url ]] && ! begun "$NAME-identity"{,-cloudflared{,-door}}; then
+		"$here/first-account" --up
+		log "back: $NAME-identity"
+	fi
+	for _ in $(seq 60); do [[ $(connections "$NAME-cloudflared") == 0 ]] || break; sleep 0.5; done
+	"$here/quick" state
+	[[ -z $(lacking) ]] || die "not all of it is back. This command again, or docs/PUBLIC.md, section 9"
+	;;
+end)
+	[[ -e $STATE ]] || die "there is no instance"
+	# Relays and the AppView hear of an account's end from its server alone. After this one's end nobody can tell them.
+	if [[ ${2:-} != --now && ! -e $STATE/over ]] && lives_for_others; then
+		die "its account would look alive to others for good: deploy/first-account --gone first (with --plc FOLDER, if it has a did:plc), or end --now if there is no time for that"
+	fi
+	if [[ ${2:-} != --now && ! -e $STATE/over ]]; then
+		note_dids || die "$unnoted, so nobody knows whether anybody would lose something by this. Mend that first, or end --now: the data, the keys and the proxy's log stay in any case, and forget asks again"
+		[[ ! -s $STATE/dids ]] || die "$(dids | wc -l) DIDs of a directory say for good that they are at $(cat "$STATE/name"), and once this is over nobody gets that name again: deploy/quick plc has them. Their owners can move first (docs/PUBLIC.md, section 11), or end --now. The data and the keys stay in any case"
+	fi
+	end "${3:-somebody ended it}" "${2:-}"
+	;;
+forget)
+	[[ ! -e $STATE ]] || over || die "it isn't over: deploy/quick end"
+	[[ -e $STATE || -z $(docker volume ls -q --filter "name=^$NAME-secrets$") ]] || die "there are the secrets of $NAME, and $STATE isn't there, so nobody knows whether DIDs of a directory have their keys in them. Somebody has to look, and then it is docker volume rm"
+	note_dids || die "$unnoted, so nobody knows whose keys would be gone. Nothing has been deleted"
+	lost=$(dids)
+	if [[ -n $lost ]] && ! { [[ ${2:-} == --lose-keys-of ]] && are_named "$lost" "${3:-}"; }; then
+		say "these DIDs have their keys here, and $(sed -n 's/^PLC_URL=//p' "$STATE/settings" | tail -1) says for good that they are at $(cat "$STATE/name"):"
+		sed 's/^/  /' "$STATE/dids"
+		say "without $(data_volume) nobody can sign for them or move their data elsewhere, and without $NAME-secrets nobody can change or end them but by the copy in $(cat "$STATE/plc"), or by a recovery key that their owners have"
+		die "nothing has been deleted. deploy/quick forget --lose-keys-of $(list_of "$lost") does it"
+	fi
+	"$here/stop" --remove --quiet
+	for one in data data-2 data-3 secrets in out tunnel identity identity-tunnel; do
+		# A question to the server has a container without a name, for as long as it takes. If whoever asks is killed before that one starts, it stays, and holds the volume.
+		docker ps -aq --filter "volume=$NAME-$one" | xargs -r docker rm -f >/dev/null 2>&1 || true
+		docker volume rm -f "$NAME-$one" >/dev/null 2>&1 || true
+	done
+	for one in egress tunnel identity-tunnel; do docker network rm "$NAME-$one" >/dev/null 2>&1 || true; done
+	left=$(docker volume ls -q --filter "name=^$NAME-") || die "nobody can say whether its data are gone"
+	[[ -z $left ]] || die "these are still there, and the same command tries again: ${left//$'\n'/ }"
+	rm -rf "$STATE"
+	;;
+env) echo "env NAME=$NAME QUICK_BUILD=$QUICK_BUILD DIAMONDBACK_STATE=$DIAMONDBACK_STATE" ;;
+*) die "usage: deploy/quick open | state | update BUILD | back | apps | plc | connect | mend | end | forget | env" ;;
+esac

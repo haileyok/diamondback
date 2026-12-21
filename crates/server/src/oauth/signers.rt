@@ -1,0 +1,50 @@
+//! Apps that show with a key of their own who they are (`private_key_jwt`), beside the key that makes their proofs. What such an app is given is
+//! for nobody who can't sign with that key.
+
+use crate::fault::Fault;
+use crate::oauth::used::Mark;
+use crate::oauth::{clients, refuse};
+use crate::turn::{Stop, Turn};
+use oauth::{Client, Signs, Unsigned, assertion_in, check_assertion};
+
+/// Who signed this request for the app: the thumbprint of its key. `None`: the app doesn't sign, so anybody may have sent this in its name.
+///
+/// Once for all runs of the job, as an assertion counts once. `proof` is the key that made the request's proof, which has been checked: an app
+/// whose proof lacks the nonce sends the same assertion again.
+pub fn check(turn: &mut Turn, client: &Client, proof: &str) -> Result<Option<String>, Stop> {
+    if client.signs == Signs::Never {
+        return Ok(None);
+    }
+    if let Some(signer) = &turn.facts.signer {
+        return Ok(Some(signer.clone()));
+    }
+    let Some(assertion) = assertion_in(turn.input) else {
+        return Err(refuse("invalid_request", "client authentication method \"private_key_jwt\" required a \"client_assertion\""));
+    };
+    let keys = clients::keys(turn, client)?;
+    let signed = match check_assertion(assertion, &client.id, &turn.server.config.url, &keys, turn.now) {
+        Ok(signed) => signed,
+        Err(Unsigned::NoKey) => {
+            clients::look_again(turn, client)?;
+            return Err(invalid("no applicable key found in the JSON Web Key Set"));
+        }
+        Err(Unsigned::Invalid(why)) => return Err(invalid(why)),
+    };
+    if signed.signer == proof {
+        // Whoever stole the key of a sign-in would have the app's too.
+        return Err(refuse("invalid_request", "The DPoP proof must be signed with a different key than the client assertion"));
+    }
+    match turn.server.apps.used_assertions.add(signed.minute, signed.mark, turn.now) {
+        Mark::New => {}
+        // Not `invalid_grant`, as the reference says: an app that hears that forgets the person.
+        Mark::Old => return Err(invalid("jti reused")),
+        Mark::Late => return Err(invalid("\"exp\" claim timestamp check failed")),
+        Mark::Full => return Err(Fault::busy().into()),
+    }
+    turn.facts.signer = Some(signed.signer.clone());
+    Ok(Some(signed.signer))
+}
+
+fn invalid(why: &str) -> Stop {
+    refuse("invalid_client", &format!("Validation of \"client_assertion\" failed: {why}"))
+}

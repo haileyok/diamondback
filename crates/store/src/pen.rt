@@ -1,0 +1,240 @@
+//! What is known to be on the disk, and who may write the log.
+
+#![dialect(Rattle)]
+
+use crate::disk::{Disk, DiskFile};
+use crate::fields::{Fields, put_u64};
+use crate::group;
+use crate::log::Segment;
+use crate::names::{self, LOG, NEXT};
+use crate::recovery::write_again;
+use crate::segment::{HEADER, Header, Mark, write_header};
+use crate::walk::Ended;
+use std::io;
+use std::marker::Model;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+ghost { from Rattle.store.specs.Disk use write_of };
+ghost { from Rattle.store.specs.Fields use Passed, TooShort, number };
+ghost { from Rattle.store.specs.Log use little };
+ghost { from Rattle.store.specs.Sum use checksum };
+ghost { from Rattle.store.specs.Writing use Stands, IsBegun, IsStep, Written, writes };
+ghost { from std.List use map };
+
+/// The log was synced up to this position, once and for all. A number doesn't make one: it comes from a sync that succeeded, or from a text that was
+/// written from one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Synced {
+    at: u64,
+}
+
+/// Clauses see the position.
+impl Model for Synced {
+    ghost Value = { ℕ };
+    ghost Synced = { λ at. at };
+}
+
+impl Synced {
+    /// Nothing is known.
+    #[total]
+    pub fn nothing() -> Synced
+        ensures { result ≡ 0 }
+    {
+        Synced { at: 0 }
+    }
+
+    #[total]
+    pub fn position(&self) -> u64
+        ensures { result ≡ self.now }
+    {
+        self.at
+    }
+
+    /// Both are true, so the one that says more is.
+    #[total]
+    pub fn or(self, other: Synced) -> Synced
+        ensures { result ≡ max self other }
+    {
+        if self.at < other.at { other } else { self }
+    }
+
+    /// Whatever is before it was synced too.
+    #[total]
+    pub fn back_to(self, position: u64) -> Option<Synced>
+        ensures { elim result [ Some it ↦ (it ≡ position) × (position ≤ self) | None ↦ self < position ] }
+    {
+        if self.at < position { None } else { Some(Synced { at: position }) }
+    }
+
+    /// Writes it into a text that gets a sum.
+    #[total]
+    pub fn put(&self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ little 8 self.now }
+    {
+        put_u64(out, self.at);
+    }
+
+    /// Reads what `put` wrote. Only for a text whose sum was right.
+    #[total]
+    pub fn read(fields: &mut Fields<'_>) -> Option<Synced>
+        ensures {
+            elim result [
+              | Some it ↦
+                  (it ≡ number 8 fields.old.at fields.old.bytes.now) × Passed 8 fields.old.at fields.new.at fields.old.bytes.now
+              | None ↦ TooShort 8 fields.old.at fields.old.bytes.now
+            ]
+        }
+        ensures same { fields.new.bytes ≡ fields.old.bytes }
+    {
+        Some(Synced { at: fields.u64()? })
+    }
+}
+
+/// Whoever has it writes the log. There is no copy of it, and each step takes it away and gives it back only after a sync that succeeded. So what was
+/// written is one step after the other, as specs/Writing.antt has them, and at most one of them isn't synced. After an error there is no pen any more.
+#[derive(Drop)]
+pub struct Pen {
+    /// The first page of the file that it writes to.
+    file: Header,
+    /// The next group goes here. Everything before it is synced.
+    at: u64,
+    ghost order: { file.first ≤ at },
+}
+
+impl Pen {
+    /// For a log that a start found, if the store was closed there: then the mark was written after everything was synced.
+    #[total]
+    pub fn left<'a>(ended: Ended<'a>, mark: &Mark) -> Result<Pen, Ended<'a>>
+        ensures {
+            elim result [
+              | Ok pen ↦ (pen.file ≡ ended.file) × (pen.at ≡ ended.end)
+              | Err same ↦ same ≡ ended
+            ]
+        }
+    {
+        if mark.is_clean && mark.synced.position() == ended.end() { Ok(Pen { file: *ended.file(), at: ended.end() }) } else { Err(ended) }
+    }
+
+    /// For any other log that a start found. The cache may show groups that the disk doesn't have, so its last file is written again. `length`: how many bytes
+    /// the new file has room for.
+    pub fn again<D: Disk>(ended: Ended<'_>, disk: &D, length: u64) -> io::Result<(Pen, D::File)>
+        ensures { elim result [ Ok it ↦ (it.0.file ≡ ended.file) × (it.0.at ≡ ended.end) | Err _ ↦ ⊤ ] }
+    {
+        let file = write_again(disk, ended.file(), ended.groups(), length)?;
+        Ok((Pen { file: *ended.file(), at: ended.end() }, file))
+    }
+
+    #[total]
+    pub fn synced(&self) -> Synced
+        ensures { result ≡ self.now.at }
+    {
+        Synced { at: self.at }
+    }
+
+    /// Writes a group behind the others, and syncs it. `start` is where whoever made the batches expects it, and `segment` the file.
+    pub fn write<F: DiskFile>(self, segment: &Segment<F>, start: u64, batches: &[&[u8]]) -> io::Result<Pen>
+        ensures {
+            elim result [
+              | Ok pen ↦
+                  (start ≡ self.at)
+                  × ((it : Written) → Stands it self.file.first self.at
+                    → IsStep (checksum self.file.secret) it (writes (map (λ batch. batch.now) batches.now)) pen.file.first pen.at)
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures same { elim result [ Ok pen ↦ pen.file ≡ self.file | Err _ ↦ ⊤ ] }
+    {
+        if segment.first != self.file.first || start != self.at {
+            return Err(io::Error::other("a group that isn't for the end of the log"));
+        }
+        let Some((offset, bytes, pen)) = self.with(batches) else { return Err(io::Error::other("a group that is too large")) };
+        segment.file.write(offset, &bytes)?;
+        segment.file.sync()?;
+        Ok(pen)
+    }
+
+    /// Where in the file the next group goes if it is this one, its bytes, and the pen that is behind it once they are synced. The assumption about the disk
+    /// speaks of just this write.
+    #[total]
+    fn with(self, batches: &[&[u8]]) -> Option<(u64, Vec<u8>, Pen)>
+        ensures {
+            elim result [
+              | Some to ↦
+                  ((to.0, to.1) ≡ write_of (checksum self.file.secret) self.file.first self.at (map (λ batch. batch.now) batches.now))
+                  × (to.2.file ≡ self.file)
+                  × ((it : Written) → Stands it self.file.first self.at
+                    → IsStep (checksum self.file.secret) it (writes (map (λ batch. batch.now) batches.now)) to.2.file.first to.2.at)
+              | None ↦ ⊤
+            ]
+        }
+    {
+        if !group::fits(batches) {
+            return None;
+        }
+        let bytes = group::encode(&self.file.secret, self.at, batches);
+        let offset = (self.at - self.file.first).checked_add(HEADER as u64)?;
+        let at = self.at.checked_add(bytes.len() as u64)?;
+        Some((offset, bytes, Pen { file: self.file, at }))
+    }
+
+    /// Gives `log/next` its first page and its name: the next group is the first one in it. All that is before it is synced.
+    pub fn begin<D: Disk>(self, disk: &D, segment: &Segment<D::File>) -> io::Result<Pen>
+        ensures {
+            elim result [
+              | Ok pen ↦
+                  (segment.now.first ≡ self.at) × (pen.file.secret ≡ self.file.secret)
+                  × ((it : Written) (tail : List ℕ) → Stands it self.file.first self.at
+                    → IsBegun (checksum self.file.secret) it tail pen.file.first pen.at)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if segment.first != self.at {
+            return Err(io::Error::other("a file that doesn't begin at the end of the log"));
+        }
+        let pen = self.turned(segment.begun_ms).ok_or_else(|| io::Error::other("the log is at its end"))?;
+        segment.file.write(0, &write_header(&pen.file))?;
+        segment.file.sync()?;
+        disk.rename(NEXT, &names::segment(pen.file.first))?;
+        disk.sync_folder(LOG)?;
+        Ok(pen)
+    }
+
+    /// The pen that is at the start of the next file once that is there.
+    #[total]
+    fn turned(self, begun_ms: u64) -> Option<Pen>
+        ensures {
+            elim result [
+              | Some pen ↦
+                  (pen.file.before ≡ self.file.first) × (pen.file.secret ≡ self.file.secret) × (pen.file.origin ≡ self.file.origin)
+                  × ((it : Written) (tail : List ℕ) → Stands it self.file.first self.at
+                    → IsBegun (checksum self.file.secret) it tail pen.file.first pen.at)
+              | None ↦ 2 ^ 62 < self.at
+            ]
+        }
+    {
+        let file = Header::new(self.file.secret, self.at, self.file.first, self.file.origin, begun_ms)?;
+        Some(Pen { file, at: self.at })
+    }
+}
+
+/// How far the log is synced, for everybody to see.
+#[derive(Drop)]
+pub struct Durable {
+    at: AtomicU64,
+}
+
+impl Durable {
+    pub fn new(synced: Synced) -> Durable {
+        Durable { at: AtomicU64::new(synced.at) }
+    }
+
+    pub fn note(&self, synced: Synced) {
+        self.at.store(synced.at, Ordering::Release);
+    }
+
+    /// It is always the end of a group.
+    pub fn synced(&self) -> Synced {
+        Synced { at: self.at.load(Ordering::Acquire) }
+    }
+}

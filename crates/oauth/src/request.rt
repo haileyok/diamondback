@@ -1,0 +1,341 @@
+//! What an app asks a person for (RFC 6749, section 4.1.1), checked, and as the text that carries it to our page and back.
+
+use crate::client::{Client, split_scopes};
+use crate::form::escape;
+use crate::scope::{Scope, is_atproto_did};
+use crate::url::is_same_redirect;
+use encoding::{base64url_decode, base64url_encode};
+use gzip::{Compressor, gunzip};
+use hash::{HmacKey, sha256};
+use json::Json;
+use syntax::is_handle;
+
+/// Why a request is refused: one of OAuth's names, and a sentence for whoever writes the app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub name: &'static str,
+    pub why: String,
+}
+
+impl Refusal {
+    pub fn new(name: &'static str, why: &str) -> Refusal {
+        Refusal { name, why: why.to_string() }
+    }
+
+    fn invalid<T>(why: &str) -> Result<T, Refusal> {
+        Err(Refusal::new("invalid_request", why))
+    }
+}
+
+/// The parameters as they came, as far as we go by them.
+#[derive(Debug, PartialEq)]
+pub struct Params {
+    pub client: String,
+    redirect: Option<String>,
+    scope: Option<String>,
+    state: Option<String>,
+    challenge: Option<String>,
+    method: Option<String>,
+    mode: Mode,
+    hint: Option<String>,
+    is_silent: bool,
+    key: Option<String>,
+}
+
+/// How the answer is put into the redirect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Query,
+    Fragment,
+}
+
+/// A request that we have checked. Whatever happens with it later goes by this, and not by what the app's metadata say then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// 6 bytes of the time when it came, in milliseconds, and 10 of chance.
+    pub id: [u8; 16],
+    /// SHA-256 of the app's `client_id`.
+    pub client: [u8; 32],
+    pub redirect: String,
+    /// What we know of what it asked for, each once.
+    pub scope: String,
+    pub state: Option<String>,
+    pub challenge: String,
+    pub mode: Mode,
+    /// Whom it expects, a handle or a DID.
+    pub hint: Option<String>,
+    /// The thumbprint of the key that made its proof. Nobody else can use the code.
+    pub key: String,
+    /// Whether the app gets refresh tokens.
+    pub refreshes: bool,
+    /// The thumbprint of the app's own key with which it signed, if it has any. Its tokens are for nobody without that key.
+    pub signer: Option<String>,
+    /// Nobody is to be asked anything (`prompt=none`). Since nobody is ever signed in here already, the app hears just that.
+    pub is_silent: bool,
+}
+
+/// How long an app has to send a person here with it.
+pub const LIVES: u64 = 5 * 60_000;
+/// How long that person has to answer. They may have to look for a password, or wait for a mail with a code.
+pub const ANSWERED_WITHIN: u64 = 30 * 60_000;
+/// The longest text that `seal` may make. It goes into a URL together with the app's name, and some proxies take no more than 8 KB.
+pub const LONGEST: usize = 4096;
+/// The longest list of scopes. The longest that we know of a real app has 5,600 bytes, one of 88 scopes that each name a method and a service.
+pub const LONGEST_SCOPE: usize = 8192;
+/// So many kinds of records, types of files and methods may an app name, in however many scopes. A person is to read them.
+pub const MOST_NAMES: usize = 100;
+/// How many of these may be permission sets. We ask up to three servers for each.
+pub const MOST_SETS: usize = 10;
+/// A longer list of scopes is packed. They are much alike, so what has 5,600 bytes takes 1,000.
+const PACKED_FROM: usize = 1024;
+const URN: &str = "urn:ietf:params:oauth:request_uri:req-";
+
+/// The `client_id` of a request of any kind.
+pub fn client_of(sent: &Json) -> Result<String, Refusal> {
+    match sent.get("client_id").and_then(Json::text) {
+        Some(id) if !id.is_empty() => Ok(id.to_string()),
+        _ => Err(Refusal::new("invalid_client", "Client credentials missing: client_id is required")),
+    }
+}
+
+impl Params {
+    pub fn read(sent: &Json) -> Result<Params, Refusal> {
+        let invalid = |why: &str| Refusal::new("invalid_request", &format!("Invalid authorization request: {why}"));
+        let text = |name: &str| match sent.get(name) {
+            None => Ok(None),
+            Some(value) => match value.text() {
+                Some(text) => Ok(Some(text.to_string())),
+                None => Err(invalid(&format!("{name} isn't a text"))),
+            },
+        };
+        let client = client_of(sent)?;
+        match text("response_type")?.as_deref() {
+            Some("code") => {}
+            Some(kind) => return Refusal::invalid(&format!("Invalid response_type \"{kind}\" requested by the client")),
+            None => return Err(invalid("response_type is required")),
+        }
+        // What we would have to do otherwise, and don't.
+        for name in ["claims", "id_token_hint", "nonce", "authorization_details"] {
+            if sent.get(name).is_some() {
+                return Refusal::invalid(&format!("Unsupported \"{name}\" parameter"));
+            }
+        }
+        let mode = match text("response_mode")?.as_deref() {
+            None | Some("query") => Mode::Query,
+            Some("fragment") => Mode::Fragment,
+            Some(_) => return Err(invalid("response_mode is neither query nor fragment")),
+        };
+        let is_silent = match text("prompt")?.as_deref() {
+            Some("none") => true,
+            // Everybody gets the page, whoever they are and whatever they did before.
+            None | Some("login" | "consent" | "select_account") => false,
+            Some("create") => return Refusal::invalid("Unsupported prompt \"create\""),
+            Some(_) => return Err(invalid("prompt isn't one that there is")),
+        };
+        Ok(Params {
+            client,
+            redirect: text("redirect_uri")?,
+            scope: text("scope")?,
+            state: text("state")?,
+            challenge: text("code_challenge")?,
+            method: text("code_challenge_method")?,
+            mode,
+            hint: text("login_hint")?,
+            is_silent,
+            key: text("dpop_jkt")?,
+        })
+    }
+
+    /// Checks them against what the app's metadata say. `key` made the proof, and `signer` the signature if it is an app that signs. `id` begins
+    /// with the time.
+    pub fn check(&self, client: &Client, key: &str, signer: Option<String>, id: [u8; 16]) -> Result<Request, Refusal> {
+        let redirect = match (&self.redirect, client.redirects.as_slice()) {
+            (Some(uri), known) if known.iter().any(|one| is_same_redirect(one, uri)) => uri.clone(),
+            (Some(uri), _) => return Refusal::invalid(&format!("Invalid redirect_uri {uri}")),
+            (None, [only]) => only.clone(),
+            (None, _) => return Refusal::invalid("redirect_uri is required"),
+        };
+        let Some(scope) = &self.scope else { return Err(Refusal::new("invalid_scope", "The \"atproto\" scope is required")) };
+        let Some(asked) = split_scopes(scope).filter(|_| scope.len() <= LONGEST_SCOPE) else {
+            return Refusal::invalid("Invalid authorization request: scope isn't a list of scopes with one space between them, or it is too long");
+        };
+        for scope in &asked {
+            if !client.declares(scope) {
+                return Err(Refusal::new("invalid_scope", &format!("Scope \"{scope}\" is not declared in the client metadata")));
+            }
+        }
+        let scope = known_scopes(&asked)?;
+
+        let challenge = match (&self.challenge, self.method.as_deref()) {
+            (Some(challenge), Some("S256")) => challenge.clone(),
+            // Without a method it is `plain` (RFC 7636, section 4.3).
+            (Some(_), _) => return Refusal::invalid("atproto requires use of \"S256\" code_challenge_method"),
+            (None, Some(_)) => return Refusal::invalid("code_challenge is required when code_challenge_method is provided"),
+            (None, None) => return Refusal::invalid("Use of PKCE is required"),
+        };
+        if self.is_silent && signer.is_none() {
+            return Refusal::invalid("Public clients are not allowed to use silent-sign-on");
+        }
+        let hint = self.hint.as_ref().map(|hint| hint.to_ascii_lowercase());
+        if let Some(hint) = &hint
+            && !is_handle(hint.as_bytes())
+            && !is_atproto_did(hint)
+        {
+            return Refusal::invalid(&format!("Invalid login_hint \"{hint}\""));
+        }
+        if self.key.as_deref().is_some_and(|other| other != key) {
+            return Refusal::invalid("The \"dpop_jkt\" isn't of the key that made the DPoP proof");
+        }
+        Ok(Request {
+            id,
+            client: sha256(client.id.as_bytes()),
+            redirect,
+            scope,
+            state: self.state.clone(),
+            challenge,
+            mode: self.mode,
+            hint,
+            key: key.to_string(),
+            refreshes: client.refreshes,
+            signer,
+            is_silent: self.is_silent,
+        })
+    }
+}
+
+/// What we know of these, each once and in their order.
+fn known_scopes(asked: &[String]) -> Result<String, Refusal> {
+    let mut known: Vec<&str> = Vec::new();
+    let (mut names, mut sets) = (0, 0);
+    for scope in asked {
+        if scope == "openid" {
+            // It would wait for a token that we never send.
+            return Err(Refusal::new("invalid_scope", "OpenID Connect is not compatible with atproto"));
+        }
+        match Scope::read(scope) {
+            Some(read) if !known.contains(&scope.as_str()) => {
+                names += read.names();
+                sets += if let Scope::Include { .. } = read { 1 } else { 0 };
+                if names > MOST_NAMES {
+                    return Err(Refusal::new("invalid_scope", &format!("An app may name {MOST_NAMES} collections, types and methods at most")));
+                }
+                if sets > MOST_SETS {
+                    return Err(Refusal::new("invalid_scope", &format!("An app may name {MOST_SETS} permission sets at most")));
+                }
+                known.push(scope);
+            }
+            _ => {}
+        }
+    }
+    // Every client has declared it, but nobody has to ask for all that it declared.
+    if known.contains(&"atproto") { Ok(known.join(" ")) } else { Err(Refusal::new("invalid_scope", "The \"atproto\" scope is required")) }
+}
+
+const HAS_STATE: u8 = 1;
+const HAS_HINT: u8 = 2;
+const IN_FRAGMENT: u8 = 4;
+const REFRESHES: u8 = 8;
+const IS_SILENT: u8 = 16;
+const IS_PACKED: u8 = 32;
+const HAS_SIGNER: u8 = 64;
+
+impl Request {
+    /// When it came.
+    pub fn made(&self) -> u64 {
+        self.id[..6].iter().fold(0, |time, byte| time * 256 + *byte as u64)
+    }
+
+    /// The `request_uri`: all of it, for anybody to read, and a MAC with which only we can have made it. `None` if it is too long.
+    pub fn seal(&self, key: &HmacKey) -> Option<String> {
+        let mut bytes = self.id.to_vec();
+        bytes.extend_from_slice(&self.client);
+        let mut flags = 0;
+        let is_packed = self.scope.len() > PACKED_FROM;
+        let mut packed = Vec::new();
+        if is_packed {
+            Compressor::new().gzip(self.scope.as_bytes(), &mut packed);
+        }
+        for (is_set, flag) in [
+            (self.state.is_some(), HAS_STATE),
+            (self.hint.is_some(), HAS_HINT),
+            (self.mode == Mode::Fragment, IN_FRAGMENT),
+            (self.refreshes, REFRESHES),
+            (self.is_silent, IS_SILENT),
+            (is_packed, IS_PACKED),
+            (self.signer.is_some(), HAS_SIGNER),
+        ] {
+            if is_set {
+                flags |= flag;
+            }
+        }
+        bytes.push(flags);
+        let scope = if is_packed { packed.as_slice() } else { self.scope.as_bytes() };
+        let texts = [self.redirect.as_bytes(), scope, self.challenge.as_bytes(), self.key.as_bytes()];
+        for text in texts.into_iter().chain(self.state.iter().chain(&self.hint).chain(&self.signer).map(|text| text.as_bytes())) {
+            bytes.extend_from_slice(&u16::try_from(text.len()).ok()?.to_be_bytes());
+            bytes.extend_from_slice(text);
+        }
+        let mac = key.mac(&bytes);
+        bytes.extend_from_slice(&mac);
+        let uri = format!("{URN}{}", base64url_encode(&bytes));
+        if uri.len() > LONGEST { None } else { Some(uri) }
+    }
+
+    /// The request that a `request_uri` is. `None` if we didn't make it, if it is older than it may be by `lives`, or if it is another app's.
+    pub fn open(uri: &str, client: &str, key: &HmacKey, lives: u64, now: u64) -> Option<Request> {
+        let bytes = base64url_decode(uri.strip_prefix(URN).filter(|_| uri.len() <= LONGEST)?)?;
+        let (sealed, mac) = bytes.split_last_chunk::<32>()?;
+        if !is_same(&key.mac(sealed), mac) {
+            return None;
+        }
+        let request = Request::read(sealed)?;
+        if request.client != sha256(client.as_bytes()) || now >= request.made() + lives { None } else { Some(request) }
+    }
+
+    /// Where the browser goes with the answer: to no other place than the one that the app's metadata named when it asked. `issuer` is there
+    /// so that an app which knows several servers takes no answer for another one's (RFC 9207).
+    pub fn back(&self, issuer: &str, answer: &[(&str, &str)]) -> String {
+        let mut url = self.redirect.clone();
+        url.push(match self.mode {
+            Mode::Fragment => '#',
+            Mode::Query if self.redirect.contains('?') => '&',
+            Mode::Query => '?',
+        });
+        let state = self.state.as_deref().map(|state| ("state", state));
+        let all = [("iss", issuer)].into_iter().chain(state).chain(answer.iter().copied());
+        let fields: Vec<String> = all.map(|(name, value)| format!("{}={}", name, escape(value))).collect();
+        url.push_str(&fields.join("&"));
+        url
+    }
+
+    /// What `seal` wrote.
+    fn read(bytes: &[u8]) -> Option<Request> {
+        let (id, rest) = bytes.split_first_chunk::<16>()?;
+        let (client, rest) = rest.split_first_chunk::<32>()?;
+        let (flags, mut rest) = rest.split_first()?;
+        let mut next = || {
+            let (length, after) = rest.split_first_chunk::<2>()?;
+            let (text, after) = after.split_at_checked(u16::from_be_bytes(*length) as usize)?;
+            rest = after;
+            Some(text)
+        };
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
+        let (redirect, scope, challenge, key) = (text(next()?)?, next()?, text(next()?)?, text(next()?)?);
+        let scope = if flags & IS_PACKED != 0 { text(&gunzip(scope, LONGEST_SCOPE).ok()?)? } else { text(scope)? };
+        let state = if flags & HAS_STATE != 0 { Some(text(next()?)?) } else { None };
+        let hint = if flags & HAS_HINT != 0 { Some(text(next()?)?) } else { None };
+        let signer = if flags & HAS_SIGNER != 0 { Some(text(next()?)?) } else { None };
+        let mode = if flags & IN_FRAGMENT != 0 { Mode::Fragment } else { Mode::Query };
+        let (refreshes, is_silent) = (flags & REFRESHES != 0, flags & IS_SILENT != 0);
+        Some(Request { id: *id, client: *client, redirect, scope, state, challenge, mode, hint, key, refreshes, signer, is_silent })
+    }
+}
+
+/// It takes as long whether they differ or not, and wherever.
+fn is_same(one: &[u8; 32], other: &[u8; 32]) -> bool {
+    let mut difference = 0;
+    for i in 0..32 {
+        difference |= one[i] ^ other[i];
+    }
+    difference == 0
+}

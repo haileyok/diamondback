@@ -1,0 +1,294 @@
+//! SHA-256: FIPS 180-4, sections 4.1.2, 4.2.2, 5 and 6.2.
+
+use crate::words::{digest_of, words};
+use std::marker::Model;
+use std::simd::{simd_swizzle, u32x4};
+
+ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened };
+ghost { from std.List use map };
+
+/// Section 5.3.3: the first 32 bits of the fractions of the square roots of the first 8 primes.
+const START: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Section 4.2.2, sixteen rounds to a row and four to a vector: the same of the cube roots of the first 64 primes.
+const K: [[[u32; 4]; 4]; 4] = [
+    [
+        [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5],
+        [0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5],
+        [0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3],
+        [0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174],
+    ],
+    [
+        [0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc],
+        [0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da],
+        [0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7],
+        [0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967],
+    ],
+    [
+        [0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13],
+        [0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85],
+        [0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3],
+        [0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070],
+    ],
+    [
+        [0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5],
+        [0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3],
+        [0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208],
+        [0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2],
+    ],
+];
+
+/// Sixteen words of the schedule.
+type Words = [u32x4; 4];
+
+/// One round. `sum` is the round's constant plus its word of the schedule.
+#[inline(always)]
+fn round(v: [u32; 8], sum: u32) -> [u32; 8]
+    ensures { result ≡ specs.sha256.round v sum }
+{
+    let [a, b, c, d, e, f, g, h] = v;
+    let big_sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch = (e & f) ^ (!e & g);
+    let t1 = h.wrapping_add(big_sigma1).wrapping_add(ch).wrapping_add(sum);
+    let big_sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj = (a & b) ^ (a & c) ^ (b & c);
+    let t2 = big_sigma0.wrapping_add(maj);
+    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+}
+
+#[inline(always)]
+fn four_rounds(v: [u32; 8], k: [u32; 4], w: u32x4) -> [u32; 8]
+    ensures { result ≡ specs.sha256.rounds v k w }
+{
+    let [s0, s1, s2, s3] = (u32x4::from_array(k) + w).to_array();
+    round(round(round(round(v, s0), s1), s2), s3)
+}
+
+#[inline(always)]
+fn sixteen_rounds(v: [u32; 8], k: &[[u32; 4]; 4], w: Words) -> [u32; 8]
+    ensures { result ≡ specs.sha256.rounds v (flattened k.now) (flattened w) }
+{
+    let (&[k0, k1, k2, k3], [w0, w1, w2, w3]) = (k, w);
+    four_rounds(four_rounds(four_rounds(four_rounds(v, k0, w0), k1, w1), k2, w2), k3, w3)
+}
+
+#[inline(always)]
+fn small_sigma0(x: u32x4) -> u32x4
+    ensures { result ≡ map specs.sha256.small_sigma0 x }
+{
+    (x >> 7 | x << 25) ^ (x >> 18 | x << 14) ^ x >> 3
+}
+
+#[inline(always)]
+fn small_sigma1(x: u32x4) -> u32x4
+    ensures { result ≡ map specs.sha256.small_sigma1 x }
+{
+    (x >> 17 | x << 15) ^ (x >> 19 | x << 13) ^ x >> 10
+}
+
+/// The four words of the schedule that follow these sixteen.
+///
+/// Each is the sum of the words 16 and 7 before it, and of what the small sigmas make of those 15 and 2 before it. For the third
+/// and the fourth word, those 2 before are the first and the second, so the sum takes two steps.
+#[inline(always)]
+fn next_four(w: Words) -> u32x4
+    ensures { result ≡ drop 16 (specs.sha256.extend 4 (flattened w)) }
+{
+    let [a, b, c, d] = w;
+    let zero = u32x4::splat(0);
+    let sum = a + small_sigma0(simd_swizzle!(a, b, [1, 2, 3, 4])) + simd_swizzle!(c, d, [1, 2, 3, 4]);
+    let sum = sum + small_sigma1(simd_swizzle!(d, zero, [2, 3, 4, 4]));
+    sum + small_sigma1(simd_swizzle!(sum, zero, [4, 4, 0, 1]))
+}
+
+/// The sixteen words of the schedule that follow these.
+#[inline(always)]
+fn sixteen_more(w: Words) -> Words
+    ensures { flattened result ≡ specs.sha256.sixteen_more (flattened w) }
+{
+    let [a, b, c, d] = w;
+    let e = next_four([a, b, c, d]);
+    let f = next_four([b, c, d, e]);
+    let g = next_four([c, d, e, f]);
+    [e, f, g, next_four([d, e, f, g])]
+}
+
+/// Section 6.2.2: one block, given as its words.
+#[inline]
+pub(crate) fn compress_words(state: &mut [u32; 8], w: [u32; 16])
+    ensures { state.new ≡ specs.sha256.compress state.old w }
+{
+    let [k0, k1, k2, k3] = &K;
+    let [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15] = w;
+    let w = [
+        u32x4::from_array([w0, w1, w2, w3]),
+        u32x4::from_array([w4, w5, w6, w7]),
+        u32x4::from_array([w8, w9, w10, w11]),
+        u32x4::from_array([w12, w13, w14, w15]),
+    ];
+    let v = sixteen_rounds(*state, k0, w);
+    let w = sixteen_more(w);
+    let v = sixteen_rounds(v, k1, w);
+    let w = sixteen_more(w);
+    let v = sixteen_rounds(v, k2, w);
+    let [a, b, c, d, e, f, g, h] = sixteen_rounds(v, k3, sixteen_more(w));
+    let [a0, b0, c0, d0, e0, f0, g0, h0] = *state;
+    *state = [
+        a0.wrapping_add(a), b0.wrapping_add(b), c0.wrapping_add(c), d0.wrapping_add(d),
+        e0.wrapping_add(e), f0.wrapping_add(f), g0.wrapping_add(g), h0.wrapping_add(h),
+    ];
+}
+
+fn compress(state: &mut [u32; 8], block: &[u8; 64])
+    ensures { state.new ≡ specs.sha256.compress state.old (specs.sha256.words block.now) }
+{
+    compress_words(state, words(block));
+}
+
+fn compress_all(state: &mut [u32; 8], blocks: &[[u8; 64]])
+    ensures { state.new ≡ specs.sha256.compress_all state.old blocks.now }
+{
+    for block in blocks {
+        compress(state, block);
+    }
+}
+
+/// Section 5.1.1: ends a message of `count` bytes, of which `rest` follows its last whole block.
+fn pad(state: &mut [u32; 8], rest: &[u8], count: u64)
+    requires { count % 64 ≡ length rest.now }
+    ensures {
+        state.new
+        ≡ specs.sha256.compress_all state.old (specs.sha256.blocks (rest.now ++ specs.sha256.padding count))
+    }
+{
+    let mut block = [0u8; 64];
+    let (front, back) = block.split_at_mut(rest.len());
+    front.copy_from_slice(rest);
+    back[0] = 0x80;
+    if rest.len() >= 56 {
+        compress(state, &block);
+        block = [0u8; 64];
+    }
+    let (_, end) = block.split_at_mut(56);
+    end.copy_from_slice(&count.wrapping_mul(8).to_be_bytes());
+    compress(state, &block);
+}
+
+/// The digest of a message that comes in pieces.
+#[derive(Clone, Drop)]
+pub struct Sha256 {
+    state: [u32; 8],
+    /// The bytes after the last whole block.
+    rest: [u8; 64],
+    /// How many bytes of `rest` count.
+    kept: usize,
+    /// How many bytes came in all. It wraps, as FIPS 180-4 leaves longer messages undefined.
+    length: u64,
+    ghost partial: { kept ≡ length % 64 },
+}
+
+impl Model for Sha256 {
+    ghost Value = { specs.Running };
+    ghost Sha256 = { λ state rest kept length. record { state = state; rest = rest; kept = kept; count = length } };
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256
+        ensures { specs.HasRead result [] }
+    {
+        Sha256 { state: START, rest: [0; 64], kept: 0, length: 0 }
+    }
+
+    /// Goes on from the state after one whole block.
+    pub(crate) fn after(state: &[u32; 8]) -> Sha256
+        ensures {
+            (first : List ℕ) → length first ≡ 64
+            → state.now ≡ specs.sha256.compress_all specs.sha256.start [ first ] → specs.HasRead result first
+        }
+    {
+        Sha256 { state: *state, rest: [0; 64], kept: 0, length: 64 }
+    }
+
+    pub fn update(&mut self, bytes: &[u8])
+        ensures { (before : List ℕ) → specs.HasRead self.old before → specs.HasRead self.new (before ++ bytes.now) }
+    {
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        let mut bytes = bytes;
+        if self.kept > 0 {
+            let room = 64 - self.kept;
+            if bytes.len() < room {
+                let end = self.kept + bytes.len();
+                self.rest[self.kept..end].copy_from_slice(bytes);
+                self.kept = end;
+                return;
+            }
+            let (first, others) = bytes.split_at(room);
+            self.rest[self.kept..].copy_from_slice(first);
+            compress(&mut self.state, &self.rest);
+            bytes = others;
+        }
+        let (blocks, rest) = bytes.as_chunks::<64>();
+        compress_all(&mut self.state, blocks);
+        self.rest[..rest.len()].copy_from_slice(rest);
+        self.kept = rest.len();
+    }
+
+    pub fn finish(self) -> [u8; 32]
+        ensures { (message : List ℕ) → specs.HasRead self message → result ≡ specs.sha256.sha256 message }
+    {
+        let Sha256 { mut state, rest, kept, length } = self;
+        pad(&mut state, &rest[..kept], length);
+        digest_of(&state)
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.sha256.sha256 bytes.now }
+{
+    let mut state = START;
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    compress_all(&mut state, blocks);
+    pad(&mut state, rest, bytes.len() as u64);
+    digest_of(&state)
+}
+
+/// The state after one whole block, for HMAC, whose key is one.
+pub(crate) fn after_block(block: &[u8; 64]) -> [u32; 8]
+    ensures { result ≡ specs.sha256.compress_all specs.sha256.start [ block.now ] }
+{
+    let mut state = START;
+    compress(&mut state, block);
+    state
+}
+
+/// The digest of a message whose first block led to `state`.
+pub(crate) fn resume(state: &[u32; 8], bytes: &[u8]) -> [u8; 32]
+    ensures {
+        (first : List ℕ) → length first ≡ 64
+        → state.now ≡ specs.sha256.compress_all specs.sha256.start [ first ]
+        → result ≡ specs.sha256.sha256 (first ++ bytes.now)
+    }
+{
+    let mut state = *state;
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    compress_all(&mut state, blocks);
+    pad(&mut state, rest, (bytes.len() as u64).wrapping_add(64));
+    digest_of(&state)
+}
+
+/// The same for a message of 32 bytes, which is what HMAC's outer hash and PBKDF2's rounds have: one block, already padded.
+#[inline]
+pub(crate) fn resume_words(state: &[u32; 8], w: [u32; 8]) -> [u32; 8]
+    ensures {
+        (first : List ℕ) → length first ≡ 64
+        → state.now ≡ specs.sha256.compress_all specs.sha256.start [ first ]
+        → specs.sha256.digest_of result ≡ specs.sha256.sha256 (first ++ specs.sha256.digest_of w)
+    }
+{
+    let [w0, w1, w2, w3, w4, w5, w6, w7] = w;
+    let mut state = *state;
+    compress_words(&mut state, [w0, w1, w2, w3, w4, w5, w6, w7, 0x8000_0000, 0, 0, 0, 0, 0, 0, 96 * 8]);
+    state
+}

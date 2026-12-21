@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""What strangers, with or without an account, can make the server hold, and what honest visitors notice meanwhile. It runs check-server's own sandbox (the last
+build in deploy/, with its real limits) and floods it; it is not part of deploy/check-all, as it measures and judges nothing by itself.
+
+    CHECK_PORT=29740 DIAMONDBACK_STATE=STATE_OF_A_BUILD deploy/load-sign-ins
+    ROWS=nobody,small16,nests,few_values SECONDS_EACH=40 ACCOUNTS=16 ..   which rows, how long each, how many accounts write/upload/import besides
+
+A row is a kind of flood (SIGN_INS) and, after a +, what accounts do at the same time (uploads, writes, imports) and whether 4,000 unfinished requests run too.
+Strangers send createSession from many addresses; two honest clients sign in and read with a session throughout. It prints the server's memory, by part of the
+cgroup, and what each got. docs/PUBLIC.md, section 3, has what it found. Nothing leaves the machine."""
+import collections, gzip, http.client, json, os, pathlib, socket, subprocess, sys, threading, time, itertools, types
+sys.dont_write_bytecode = True
+p = pathlib.Path(os.environ.get("TREE", pathlib.Path(__file__).resolve().parent.parent)) / "deploy/check-server"
+text = p.read_text(); assert text.endswith("\nmain()\n")
+cs = types.ModuleType("cs"); cs.__file__ = str(p)
+exec(compile(text[:-len("main()\n")], str(p), "exec"), cs.__dict__)
+SECONDS = int(os.environ.get("SECONDS_EACH", 40))
+ROWS = os.environ.get("ROWS", "nobody,nests,packed,nests60,few_values,small,small60,nests_unfinished").split(",")
+ACCOUNTS = int(os.environ.get("ACCOUNTS", 0))
+SERVER = "diamondback-load" + cs.SUFFIX + "-server"
+numbers = itertools.count(1)
+
+def docker(*a): return subprocess.run(["docker", *a], capture_output=True, text=True)
+def group():
+    pid = docker("inspect", "-f", "{{.State.Pid}}", SERVER).stdout.strip()
+    return pathlib.Path("/sys/fs/cgroup" + pathlib.Path(f"/proc/{pid}/cgroup").read_text().strip()[3:])
+def stat(where):
+    found = dict(line.split() for line in (where / "memory.stat").read_text().splitlines())
+    return {one: int(found[one]) // 1_000_000 for one in ("anon", "file", "kernel", "sock")}
+
+def filled(members, size, most=None, deep=120):
+    """As tools/rig/rows.py: one more member of nested arrays, up to that length, or of `most` arrays at most and then a long text."""
+    head = json.dumps(members)[:-1] + ', "x": ['
+    room, one = size - len(head) - 2, "[" * deep + "0" + "]" * deep
+    many = (room + 1) // (len(one) + 1)
+    if most:
+        many = min(many, most // (deep + 1))
+    body = head + ",".join([one] * many) + "]"
+    if most and size - len(body) > 20:
+        body += ', "y": "' + "a" * (size - len(body) - 10) + '"'
+    return (body + "}").encode()
+
+# visitors, at once each, body, packed
+SIGN_INS = {"nobody": (0, 0, None, 0), "nests": (24, 4, "nests", 0), "packed": (24, 4, "nests", 1), "nests60": (60, 8, "nests", 0), "few_values": (24, 4, "few", 0), "few_packed": (24, 4, "few", 1), "small": (24, 4, "small", 0),
+            "small16": (16, 4, "small", 0), "small12": (12, 4, "small", 0), "small60": (60, 8, "small", 0), "nests_unfinished": (24, 4, "nests", 0), "few_unfinished": (24, 4, "few", 0)}
+
+def flood(client):
+    accounts = []
+    for i in range(ACCOUNTS):
+        one = cs.Client(client.host.split(".", 1)[1])
+        if i < 4: cs.fill(one)
+        else: one.account()
+        accounts.append(one)
+    # Others who sign in: each password is good for 200 sign-ins in an hour, so there are twelve of them.
+    others = [cs.Client(client.host.split(".", 1)[1]) for _ in range(12)]
+    for one in others: one.account()
+    client.account()
+    status, body = client.post("the one that is read")
+    uri = json.loads(body)["uri"] if status == 200 else None
+    with cs.the_sandbox(client, 'SERVER_ENV="$SERVER_ENV DIAMONDBACK_ACCOUNT_BLOBS=2000000000 DIAMONDBACK_CLIENT_CONNECTIONS=40"') as held:
+        where = group()
+        print("limit", (where / "memory.max").read_text().strip(), [e for e in docker("inspect", "-f", "{{json .Config.Env}}", SERVER).stdout.strip().split('"') if "MALLOC" in e], docker("inspect", "-f", "{{.Config.Image}}", SERVER).stdout.strip(), flush=True)
+        def ask(who, method, path, body=None, visitor="203.0.113.5", timeout=60, kind="application/json", more={}, token=False):
+            began = time.monotonic()
+            try:
+                status, answer = who.ask(method, path, body, kind, timeout=timeout, token=token, more={"Test-Visitor": visitor} | more)
+            except (OSError, http.client.HTTPException) as error:
+                status, answer = type(error).__name__, b""
+            return status, answer, time.monotonic() - began
+        for i, one in enumerate([client, *accounts]):
+            one.port = client.port
+            status, answer, _ = ask(one, "POST", "/xrpc/com.atproto.server.createSession", {"identifier": one.handle, "password": one.password}, visitor=f"203.0.200.{i + 1}")
+            assert status == 200, (status, answer[:200])
+            one.token = json.loads(answer)["accessJwt"]
+        cars = {one: ask(one, "GET", f"/xrpc/com.atproto.sync.getRepo?did={one.did}")[1] for one in accounts[:4]}
+        if cars: print("repositories to import:", [len(car) // 1000 for car in cars.values()], "KB", flush=True)
+        blob = gzip.compress(bytes(5_242_000), 6)
+        record = filled({"$type": "org.example.nests"}, 520_000)
+        for row in ROWS:
+            base, _, extra = row.partition("+")
+            visitors, each, shape, packed = SIGN_INS[base]
+            goes, most, parts, answers, seen = [True], [held()], {}, collections.defaultdict(collections.Counter), collections.defaultdict(list)
+            held_conns = []
+            since = time.time()
+            def attack(visitor):
+                while goes[0]:
+                    members = {"identifier": f"nobody{next(numbers)}.{client.host}", "password": "no"}
+                    body = json.dumps(members).encode() if shape == "small" else filled(members, 150 * 1024, 4000 if shape == "few" else None)
+                    status, answer, _ = ask(client, "POST", "/xrpc/com.atproto.server.createSession", gzip.compress(body, 1) if packed else body, visitor=visitor, more={"Content-Encoding": "gzip"} if packed else {})
+                    answers["sign-ins"][status, answer[:60].decode(errors="replace")] += 1
+            def watch():
+                while goes[0]:
+                    try:
+                        most[0] = max(most[0], held())
+                        for one, much in stat(where).items(): parts[one] = max(parts.get(one, 0), much)
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+            def other(what, question, pause):
+                while goes[0]:
+                    status, _, took = question(); seen[what].append((status, took)); time.sleep(pause)
+            def use(what, one, question):
+                while goes[0]:
+                    status, answer, _ = question(); answers[what][status, answer[:60 if status != 200 else 0].decode(errors="replace")] += 1
+            def signs_in(i):
+                one = others[next(numbers) % 12]
+                return ask(client, "POST", "/xrpc/com.atproto.server.createSession", {"identifier": one.handle, "password": one.password}, visitor=visitor(i))
+            visitor = lambda i: f"203.0.{i}.{next(numbers) % 250 + 1}"
+            threads = [threading.Thread(target=attack, args=(f"198.19.{v // 250}.{v % 250 + 1}",)) for v in range(visitors) for _ in range(each)] + [threading.Thread(target=watch)]
+            threads += [threading.Thread(target=other, args=("sign-in", lambda i=i: signs_in(i), 1)) for i in (1, 2)]
+            threads += [threading.Thread(target=other, args=("getSession", lambda: ask(client, "GET", "/xrpc/com.atproto.server.getSession", visitor="203.0.113.5", token=True), 0.5)),
+                        threading.Thread(target=other, args=("getRecord", lambda: ask(client, "GET", f"/xrpc/com.atproto.repo.getRecord?repo={client.did}&collection=app.bsky.feed.post&rkey={uri.rsplit('/', 1)[1]}", visitor="203.0.113.5", token=True), 0.5)),
+                        threading.Thread(target=other, args=("createRecord", lambda: ask(client, "POST", "/xrpc/com.atproto.repo.createRecord", {"repo": client.did, "collection": "app.bsky.feed.post", "record": {"$type": "app.bsky.feed.post", "text": "meanwhile", "createdAt": "2026-01-01T00:00:00.000Z"}}, visitor="203.0.113.5", token=True), 1))]
+            if "uploads" in extra:
+                threads += [threading.Thread(target=use, args=("uploads", one, lambda one=one, i=i: ask(one, "POST", "/xrpc/com.atproto.repo.uploadBlob", gzip.compress(next(numbers).to_bytes(8, "big")) + blob, visitor=f"203.0.201.{i + 1}", kind="application/octet-stream", more={"Content-Encoding": "gzip"}, token=True))) for i, one in enumerate(accounts) for _ in range(int(os.environ.get("AT_ONCE", 40)))]
+            if "writes" in extra:
+                threads += [threading.Thread(target=use, args=("writes", one, lambda one=one, i=i: ask(one, "POST", "/xrpc/com.atproto.repo.createRecord", json.dumps({"repo": one.did, "collection": "org.example.nests"})[:-1].encode() + b', "record": ' + record + b"}", visitor=f"203.0.202.{i + 1}", token=True))) for i, one in enumerate(accounts) for _ in range(int(os.environ.get("AT_ONCE", 40)))]
+            if "imports" in extra:
+                threads += [threading.Thread(target=use, args=("imports", one, lambda one=one, i=i: ask(one, "POST", "/xrpc/com.atproto.repo.importRepo", cars[one], visitor=f"203.0.203.{i + 1}", kind="application/vnd.ipld.car", token=True))) for i, one in enumerate(cars) for _ in range(2)]
+            for t in threads: t.start()
+            if base.endswith("unfinished"):
+                # Hold 4,000 slow-body requests beside the flood, from 4,000 addresses. Report-only: the honest probes above are
+                # the signal, and a strict 200/503 check here would fail under the combined load for reasons that aren't the server's.
+                time.sleep(5)
+                piece = b"f0000\r\n" + b" " * 0xF0000 + b"\r\n"
+                for i in range(4000):
+                    try:
+                        c = socket.create_connection(("127.0.0.1", client.port), timeout=5)
+                        c.sendall(f"POST /xrpc/com.atproto.repo.applyWrites HTTP/1.1\r\nHost: {client.host}\r\nTest-Visitor: 198.18.{i // 250}.{i % 250 + 1}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".encode() + piece)
+                        held_conns.append(c)
+                    except OSError:
+                        break
+            time.sleep(SECONDS)
+            goes[0] = False
+            for t in threads: t.join()
+            for c in held_conns: c.close()
+            print(f"{row}: at most {most[0]} MB {parts}" + (f"; {len(held_conns)} held" if held_conns else ""), flush=True)
+            for what, found in seen.items():
+                times = sorted(took for _, took in found)
+                print(f"      others' {what}: {dict(collections.Counter(status for status, _ in found))}, {times[len(times) // 2]:.2f} s in the middle, {times[-1]:.2f} s at most")
+            for what, found in answers.items(): print(f"      theirs, {what}: {dict(found.most_common(4))}")
+            for line in docker("logs", "--since", f"{int(since)}", SERVER).stderr.splitlines()[-3:]: print("      log:", line[:330])
+            time.sleep(5)
+            print(f"      5 s later {held()} MB {stat(where) if where.exists() else 'the group is gone'}", flush=True)
+
+cs.flood = flood
+sys.argv = [str(p), "--only", "flood"]
+cs.main()

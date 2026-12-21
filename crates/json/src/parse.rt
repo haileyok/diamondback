@@ -1,0 +1,488 @@
+//! `JSON.parse`, as V8 has it.
+
+use crate::error::{JsonError, Syntax};
+use crate::json::Json;
+use crate::members::settle;
+use crate::scan::skip_plain;
+use crate::text::{lossy, without_surrogates};
+use cbor::Limits;
+
+/// What `limits.depth` leaves out: a blob, whose object holds a `$link`'s. Neither is a container in the data model, where the
+/// limit comes from, so they may be inside the deepest one.
+const DEPTH_OF_BLOB: usize = 2;
+
+/// Room for a container's first values. With more, a body of small objects would take many times its size.
+const FEW: usize = 4;
+
+/// The document. U+FFFD replaces bytes that aren't UTF-8, as it does when JavaScript decodes them.
+pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Json, JsonError>
+    ensures { specs.found specs.json_data result ≡ specs.parsed limits.now.depth limits.now.items bytes.now }
+{
+    match std::str::from_utf8(bytes) {
+        Ok(text) => parse_text(text, limits),
+        Err(_) => parse_text(lossy(bytes).as_str(), limits),
+    }
+}
+
+/// The body of a request. The reference's web framework leaves out a byte order mark at its start, reads an empty body as `{}`
+/// and takes only objects and arrays. The error is the message for the client.
+pub fn parse_body(bytes: &[u8], limits: &Limits) -> Result<Json, String>
+    ensures {
+        specs.found specs.json_data result ≡ specs.parsed_body limits.now.depth limits.now.items bytes.now
+    }
+{
+    // Without the mark, since places in messages are counted without it
+    let body = match bytes {
+        [0xef, 0xbb, 0xbf, rest @ ..] => rest,
+        _ => bytes,
+    };
+    if body.len() == 0 {
+        return Ok(Json::Object(Vec::new()));
+    }
+    let mut at = 0;
+    while at < body.len() && is_space(body[at]) {
+        at += 1;
+    }
+    if at < body.len() && body[at] != b'{' && body[at] != b'[' {
+        // A place in what the bytes become. Nothing before it is replaced, so it is the same.
+        return Err(JsonError::Syntax(Syntax::NotContainer, at).message(body));
+    }
+    match parse(body, limits) {
+        Ok(json) => Ok(json),
+        Err(error) => Err(error.message(body)),
+    }
+}
+
+fn parse_text(text: &str, limits: &Limits) -> Result<Json, JsonError>
+    ensures { specs.found specs.json_data result ≡ specs.parsed limits.now.depth limits.now.items text.now }
+{
+    let mut parser = Parser { text, bytes: text.as_bytes(), at: 0, items: limits.items };
+    let value = parser.value(limits.depth.saturating_add(DEPTH_OF_BLOB))?;
+    parser.skip_space();
+    if parser.at < parser.bytes.len() {
+        return Err(parser.error(Syntax::AfterJson));
+    }
+    Ok(value)
+}
+
+#[inline]
+fn is_space(c: u8) -> bool
+    ensures { result ≡ specs.is_space c }
+{
+    c == b' ' || c == b'\n' || c == b'\r' || c == b'\t'
+}
+
+#[derive(Drop)]
+struct Parser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    at: usize,
+    /// How many more values containers may have.
+    items: usize,
+    ghost same: { bytes.now ≡ text.now },
+    ghost within: { at ≤ length bytes.now },
+    ghost is_utf8: { specs.is_utf8 bytes.now ≡ true },
+}
+
+impl<'a> Parser<'a> {
+    #[inline]
+    fn error(&self, kind: Syntax) -> JsonError
+        ensures { result ≡ types.Syntax kind self.now.at }
+    {
+        JsonError::Syntax(kind, self.at)
+    }
+
+    #[inline]
+    fn skip_space(&mut self)
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads { drop self.new.at self.new.bytes.now ≡ specs.after_space (drop self.old.at self.old.bytes.now) }
+    {
+        while self.at < self.bytes.len() && is_space(self.bytes[self.at]) {
+            self.at += 1;
+        }
+    }
+
+    /// The byte at the cursor. At the end it is 0, which no JSON has outside of a text.
+    #[inline]
+    fn peek(&self) -> u8
+        ensures { result ≡ specs.get_or self.now.bytes.now self.now.at 0 }
+    {
+        if self.at < self.bytes.len() { self.bytes[self.at] } else { 0 }
+    }
+
+    /// A value and the space before it. Its containers may be `depth` deep.
+    fn value(&mut self, depth: usize) -> Result<Json, JsonError>
+        ensures kept { self.new.bytes ≡ self.old.bytes }
+        ensures reads {
+            specs.unless_more
+              (specs.with_items self.new.items (specs.gives specs.json_data result (specs.left self.new.bytes.now self.new.at)))
+            ≡ specs.unless_more
+              (specs.limited depth self.old.items (specs.reads_value (specs.left self.old.bytes.now self.old.at)))
+        }
+    {
+        self.skip_space();
+        match self.peek() {
+            b'"' => self.text(),
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            b't' => self.word(b"true", Json::Bool(true)),
+            b'f' => self.word(b"false", Json::Bool(false)),
+            b'n' => self.word(b"null", Json::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err(self.error(Syntax::Unexpected)),
+        }
+    }
+
+    fn word(&mut self, word: &[u8], value: Json) -> Result<Json, JsonError>
+        requires { specs.all specs.is_letter word.now ≡ true }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.gives specs.json_data result (drop self.new.at self.new.bytes.now)
+            ≡ specs.read_word word.now (specs.json_data value) (drop self.old.at self.old.bytes.now)
+        }
+    {
+        let mut i = 0;
+        while i < word.len() {
+            if self.peek() != word[i] {
+                return Err(self.error(Syntax::Unexpected));
+            }
+            self.at += 1;
+            i += 1;
+        }
+        Ok(value)
+    }
+
+    fn skip_digits(&mut self)
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads { drop self.new.at self.new.bytes.now ≡ (specs.span specs.is_digit (drop self.old.at self.old.bytes.now)).1 }
+    {
+        while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_digit() {
+            self.at += 1;
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, JsonError>
+        requires { specs.begins_number (specs.get_or self.old.bytes.now self.old.at 0) ≡ true }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.read_number (drop self.old.at self.old.bytes.now)
+            ≡ specs.number_ends (specs.gives specs.json_data result (drop self.new.at self.new.bytes.now))
+        }
+    {
+        let start = self.at;
+        if self.peek() == b'-' {
+            self.at += 1;
+            if !self.peek().is_ascii_digit() {
+                return Err(self.error(Syntax::AfterMinus));
+            }
+        }
+        if self.peek() == b'0' {
+            self.at += 1;
+            if self.peek().is_ascii_digit() {
+                return Err(self.error(Syntax::Number));
+            }
+        } else {
+            self.skip_digits();
+        }
+        if self.peek() == b'.' {
+            self.at += 1;
+            if !self.peek().is_ascii_digit() {
+                return Err(self.error(Syntax::Fraction));
+            }
+            self.skip_digits();
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            self.at += 1;
+            if self.peek() == b'+' || self.peek() == b'-' {
+                self.at += 1;
+            }
+            if !self.peek().is_ascii_digit() {
+                return Err(self.error(Syntax::Exponent));
+            }
+            self.skip_digits();
+        }
+        Ok(Json::Number(self.taken(start)))
+    }
+
+    /// The source from `start` up to the cursor, which are both at a character's start.
+    #[inline]
+    fn taken(&self, start: usize) -> String
+        requires { start ≤ self.now.at }
+        ensures {
+            specs.IsBoundary self.now.bytes.now start
+            → specs.IsBoundary self.now.bytes.now self.now.at
+            → result ≡ specs.between start self.now.at self.now.bytes.now
+        }
+    {
+        match self.text.get(start..self.at) {
+            Some(text) => String::from(text),
+            None => String::new(),
+        }
+    }
+
+    fn text(&mut self) -> Result<Json, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 34 }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.gives specs.json_data result (specs.left self.new.bytes.now self.new.at)
+            ≡ specs.text_value (specs.reads_text (specs.left self.old.bytes.now (self.old.at + 1)))
+        }
+    {
+        match self.plain_text()? {
+            Some(text) => Ok(Json::Text(text)),
+            None => match String::from_utf8(self.escaped_text()?) {
+                Ok(text) => Ok(Json::Text(text)),
+                // Only half of a pair can be wrong here.
+                Err(error) => Ok(Json::Surrogates(error.into_bytes())),
+            },
+        }
+    }
+
+    fn key(&mut self) -> Result<String, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 34 }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.gives (λ key. key) result (specs.left self.new.bytes.now self.new.at)
+            ≡ specs.text_key (specs.reads_text (specs.left self.old.bytes.now (self.old.at + 1)))
+        }
+    {
+        match self.plain_text()? {
+            Some(text) => Ok(text),
+            None => match String::from_utf8(self.escaped_text()?) {
+                Ok(text) => Ok(text),
+                Err(error) => Ok(without_surrogates(error.into_bytes().as_slice())),
+            },
+        }
+    }
+
+    /// A text without escapes, after which the cursor is behind it. If there are some, it is `None`, and the cursor stays.
+    fn plain_text(&mut self) -> Result<Option<String>, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 34 }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.IsPlain result (self.new.at ≡ self.old.at) (specs.left self.new.bytes.now self.new.at)
+              (specs.reads_text (specs.left self.old.bytes.now (self.old.at + 1)))
+        }
+    {
+        let start = self.at + 1;
+        let end = skip_plain(self.bytes, start, b'"');
+        if end == self.bytes.len() {
+            self.at = end;
+            return Err(self.error(Syntax::UnterminatedText));
+        }
+        if self.bytes[end] == b'\\' {
+            return Ok(None);
+        }
+        self.at = end;
+        if self.bytes[end] != b'"' {
+            return Err(self.error(Syntax::ControlCharacter));
+        }
+        let text = self.taken(start);
+        self.at = end + 1;
+        Ok(Some(text))
+    }
+
+    /// The text at the cursor, in WTF-8.
+    fn escaped_text(&mut self) -> Result<Vec<u8>, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 34 }
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.gives (λ text. text) result (specs.left self.new.bytes.now self.new.at)
+            ≡ specs.text_bytes (specs.reads_text (specs.left self.old.bytes.now (self.old.at + 1)))
+        }
+    {
+        let mut text = Vec::new();
+        // The high half that the text ends with, if it does
+        let mut high = 0u16;
+        self.at += 1;
+        while self.at < self.bytes.len() {
+            let c = self.bytes[self.at];
+            if c == b'"' {
+                self.at += 1;
+                return Ok(text);
+            }
+            if c < b' ' {
+                return Err(self.error(Syntax::ControlCharacter));
+            }
+            if c != b'\\' {
+                let end = skip_plain(self.bytes, self.at, b'"');
+                text.extend_from_slice(self.bytes.split_at(end).0.split_at(self.at).1);
+                self.at = end;
+                high = 0;
+                continue;
+            }
+            self.at += 1;
+            let escaped = self.peek();
+            if escaped != b'u' {
+                let character = match escaped {
+                    b'"' | b'\\' | b'/' => escaped,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    _ => {
+                        // V8 has other words for a character above U+00FF, whose first byte is at least 0xc4.
+                        let is_other = self.at == self.bytes.len() || escaped >= 0xc4;
+                        return Err(self.error(if is_other { Syntax::Unexpected } else { Syntax::EscapedCharacter }));
+                    }
+                };
+                self.at += 1;
+                text.push(character);
+                high = 0;
+                continue;
+            }
+            self.at += 1;
+            let unit = self.unit()?;
+            if high != 0 && unit >= 0xdc00 && unit < 0xe000 {
+                // The two halves make a character of four bytes, in place of the first one's three.
+                text.truncate(text.len() - 3);
+                let code = 0x1_0000 + (high - 0xd800) as u32 * 0x400 + (unit - 0xdc00) as u32;
+                text.push(0xf0 | (code >> 18) as u8);
+                text.push(0x80 | (code >> 12 & 0x3f) as u8);
+                text.push(0x80 | (code >> 6 & 0x3f) as u8);
+                text.push(0x80 | (code & 0x3f) as u8);
+                high = 0;
+                continue;
+            }
+            push_unit(unit, &mut text);
+            high = if unit >= 0xd800 && unit < 0xdc00 { unit } else { 0 };
+        }
+        Err(self.error(Syntax::UnterminatedText))
+    }
+
+    /// Four hexadecimal digits.
+    fn unit(&mut self) -> Result<u16, JsonError>
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.items ≡ self.old.items) }
+        ensures reads {
+            specs.gives (λ unit. unit) result (drop self.new.at self.new.bytes.now)
+            ≡ specs.unit (drop self.old.at self.old.bytes.now)
+        }
+    {
+        let mut unit = 0u16;
+        let mut left = 4;
+        while left > 0 {
+            let c = self.peek();
+            let digit = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err(self.error(Syntax::UnicodeEscape)),
+            };
+            unit = unit % 0x1000 * 16 + digit as u16;
+            self.at += 1;
+            left -= 1;
+        }
+        Ok(unit)
+    }
+
+    /// Takes a value off what is left of the limit.
+    fn count(&mut self) -> Result<(), JsonError>
+        ensures kept { (self.new.bytes ≡ self.old.bytes) × (self.new.at ≡ self.old.at) }
+        ensures reads { elim result [ Ok _ ↦ self.old.items ≡ 1 + self.new.items | Err _ ↦ self.old.items ≡ 0 ] }
+    {
+        if self.items == 0 {
+            return Err(JsonError::TooMany);
+        }
+        self.items -= 1;
+        Ok(())
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Json, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 91 }
+        ensures kept { self.new.bytes ≡ self.old.bytes }
+        ensures reads {
+            specs.unless_more
+              (specs.with_items self.new.items (specs.gives specs.json_data result (specs.left self.new.bytes.now self.new.at)))
+            ≡ specs.unless_more
+              (specs.limited depth self.old.items (specs.reads_value (specs.left self.old.bytes.now self.old.at)))
+        }
+    {
+        if depth == 0 {
+            return Err(JsonError::TooDeep);
+        }
+        self.at += 1;
+        self.skip_space();
+        if self.peek() == b']' {
+            self.at += 1;
+            return Ok(Json::Array(Vec::new()));
+        }
+        let mut values = Vec::with_capacity(FEW);
+        loop {
+            self.count()?;
+            values.push(self.value(depth - 1)?);
+            self.skip_space();
+            match self.peek() {
+                b',' => self.at += 1,
+                b']' => {
+                    self.at += 1;
+                    return Ok(Json::Array(values));
+                }
+                _ => return Err(self.error(Syntax::CommaOrBracket)),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Json, JsonError>
+        requires { specs.get_or self.old.bytes.now self.old.at 0 ≡ 123 }
+        ensures kept { self.new.bytes ≡ self.old.bytes }
+        ensures reads {
+            specs.unless_more
+              (specs.with_items self.new.items (specs.gives specs.json_data result (specs.left self.new.bytes.now self.new.at)))
+            ≡ specs.unless_more
+              (specs.limited depth self.old.items (specs.reads_value (specs.left self.old.bytes.now self.old.at)))
+        }
+    {
+        if depth == 0 {
+            return Err(JsonError::TooDeep);
+        }
+        self.at += 1;
+        self.skip_space();
+        if self.peek() == b'}' {
+            self.at += 1;
+            return Ok(Json::Object(Vec::new()));
+        }
+        let mut members = Vec::with_capacity(FEW);
+        let mut missing = Syntax::PropertyName;
+        loop {
+            self.count()?;
+            self.skip_space();
+            if self.peek() != b'"' {
+                return Err(self.error(missing));
+            }
+            missing = Syntax::QuotedPropertyName;
+            let key = self.key()?;
+            self.skip_space();
+            if self.peek() != b':' {
+                return Err(self.error(Syntax::Colon));
+            }
+            self.at += 1;
+            members.push((key, self.value(depth - 1)?));
+            self.skip_space();
+            match self.peek() {
+                b',' => self.at += 1,
+                b'}' => {
+                    self.at += 1;
+                    return Ok(Json::Object(settle(members)));
+                }
+                _ => return Err(self.error(Syntax::CommaOrBrace)),
+            }
+        }
+    }
+}
+
+/// A character of up to three bytes, or half of a pair in the same form.
+fn push_unit(unit: u16, text: &mut Vec<u8>)
+    ensures { text.new ≡ text.old ++ specs.encoded unit }
+{
+    if unit < 0x80 {
+        text.push(unit as u8);
+    } else if unit < 0x800 {
+        text.push(0xc0 | (unit / 64) as u8);
+        text.push(0x80 | (unit % 64) as u8);
+    } else {
+        text.push(0xe0 | (unit / 4096) as u8);
+        text.push(0x80 | (unit / 64 % 64) as u8);
+        text.push(0x80 | (unit % 64) as u8);
+    }
+}

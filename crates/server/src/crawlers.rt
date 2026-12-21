@@ -1,0 +1,138 @@
+//! Asks relays to read our firehose, with com.atproto.sync.requestCrawl, as the reference does (crawlers.ts).
+//!
+//! A relay that has been asked stays connected, and has each event from the firehose. But one that couldn't reach us for a while gives us up, and we don't
+//! hear of that. So all are asked again when something happens, but not often.
+
+use crate::config::Config;
+use crate::obj::Obj;
+use crate::turn::Question;
+use http::{Body, ClientError, Response};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The shortest time between two rounds of requests.
+const PAUSE: Duration = Duration::from_secs(20 * 60);
+
+/// A relay may look at us before it answers. This is far less than `PAUSE`, so nobody has two requests at once.
+const PATIENCE: u64 = 30_000;
+
+pub struct Crawlers {
+    relays: Vec<String>,
+    body: Vec<u8>,
+    /// When they were asked last. A new process has asked nobody.
+    last: Mutex<Option<Instant>>,
+}
+
+impl Crawlers {
+    pub fn new(config: &Config) -> Crawlers {
+        let mut body = Vec::new();
+        json::write(&Obj::new().text("hostname", &config.hostname).done(), &mut body);
+        Crawlers { relays: config.crawlers.clone(), body, last: Mutex::new(None) }
+    }
+
+    /// There is an event that relays may have. Gives what goes out now, all at once, and to whom each goes. That is nothing if they were asked lately, and nobody
+    /// comes back to this event then: the next one that comes late enough has them asked.
+    pub fn told(&self, now: Instant) -> Vec<(String, Question)> {
+        let mut last = self.last.lock().unwrap();
+        if last.is_some_and(|last: Instant| now.saturating_duration_since(last) <= PAUSE) {
+            return Vec::new();
+        }
+        *last = Some(now);
+        self.relays.iter().map(|relay| (relay.clone(), self.question(relay))).collect()
+    }
+
+    fn question(&self, relay: &str) -> Question {
+        Question {
+            is_post: true,
+            url: format!("{}/xrpc/com.atproto.sync.requestCrawl", relay),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: self.body.clone(),
+            most: 64 * 1024,
+            redirects: 0,
+            timeout_ms: PATIENCE,
+        }
+    }
+}
+
+/// Why a relay won't come, for whoever reads the log. `None`: it has taken the request.
+pub fn refusal(result: Result<Response, ClientError>) -> Option<String> {
+    let response = match result {
+        Ok(response) => response,
+        Err(ClientError::Connect) => return Some("the egress proxy can't be reached".to_string()),
+        Err(error) => return Some(format!("no answer came ({:?})", error)),
+    };
+    // The proxy takes this out of others' answers.
+    if let Some(name) = response.headers.get("egress-error") {
+        return Some(format!("the egress proxy says {}", name));
+    }
+    if response.status >= 200 && response.status < 300 {
+        return None;
+    }
+    let said = match response.body {
+        Body::Bytes(bytes) => bytes,
+        _ => Vec::new(),
+    };
+    Some(format!("it answered {}: {:?}", response.status, String::from_utf8_lossy(&said[..said.len().min(300)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::Headers;
+
+    fn relays(names: &[&str]) -> Crawlers {
+        Crawlers { relays: names.iter().map(|name| name.to_string()).collect(), body: b"{}".to_vec(), last: Mutex::new(None) }
+    }
+
+    #[test]
+    fn nobody_is_asked_twice_in_20_minutes() {
+        let relays = relays(&["https://relay.test", "https://two.test:8443"]);
+        let start = Instant::now();
+        let count = |seconds: u64, more: u64| relays.told(start + Duration::from_secs(seconds) + Duration::from_millis(more)).len();
+        assert_eq!([count(0, 0), count(0, 0), count(600, 0), count(1199, 999), count(1200, 0)], [2, 0, 0, 0, 0]);
+        // What came in between puts nothing off.
+        assert_eq!([count(1200, 1), count(1200, 1), count(2400, 0), count(2400, 2)], [2, 0, 0, 2]);
+        // Hours without an event, and then many
+        assert_eq!([count(90_000, 0), count(90_000, 1), count(91_200, 0), count(91_201, 0)], [2, 0, 0, 2]);
+        // Two threads may have looked at the clock in another order than they come here.
+        assert_eq!(count(80_000, 0), 0);
+    }
+
+    #[test]
+    fn what_a_relay_is_asked() {
+        let asked = relays(&["https://relay.test", "https://two.test:8443"]).told(Instant::now());
+        let question = |url: &str| Question {
+            is_post: true,
+            url: url.to_string(),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: b"{}".to_vec(),
+            most: 65_536,
+            redirects: 0,
+            timeout_ms: 30_000,
+        };
+        let expected = [
+            ("https://relay.test".to_string(), question("https://relay.test/xrpc/com.atproto.sync.requestCrawl")),
+            ("https://two.test:8443".to_string(), question("https://two.test:8443/xrpc/com.atproto.sync.requestCrawl")),
+        ];
+        assert_eq!(asked, expected);
+    }
+
+    #[test]
+    fn why_a_relay_does_not_come() {
+        let answer = |status: u16, body: &str| Ok(Response::new(status, if body.is_empty() { Body::Empty } else { Body::Bytes(body.as_bytes().to_vec()) }));
+        assert_eq!([refusal(answer(200, "")), refusal(answer(200, "{}")), refusal(answer(204, "")), refusal(answer(299, ""))], [None, None, None, None]);
+        let text = |result: Result<Response, ClientError>| refusal(result).unwrap();
+        assert_eq!(text(answer(199, "")), "it answered 199: \"\"");
+        assert_eq!(text(answer(301, "elsewhere")), "it answered 301: \"elsewhere\"");
+        assert_eq!(text(answer(400, "{\"error\":\"HostBanned\"}\n")), "it answered 400: \"{\\\"error\\\":\\\"HostBanned\\\"}\\n\"");
+        // A page of an error, and a character that is cut
+        assert_eq!(text(answer(502, &"\u{e9}".repeat(5000))), format!("it answered 502: \"{}\"", "\u{e9}".repeat(150)));
+        assert_eq!(text(answer(502, &format!("a{}", "\u{e9}".repeat(5000)))), format!("it answered 502: \"a{}\u{fffd}\"", "\u{e9}".repeat(149)));
+        assert_eq!(text(Err(ClientError::Connect)), "the egress proxy can't be reached");
+        assert_eq!(text(Err(ClientError::Timeout)), "no answer came (Timeout)");
+        assert_eq!(text(Err(ClientError::TooLarge)), "no answer came (TooLarge)");
+        let mut headers = Headers::new();
+        headers.add("Egress-Error", "forbidden-address");
+        assert_eq!(text(Ok(Response { status: 502, headers, body: Body::Bytes(b"10.0.0.1 is not a public address".to_vec()) })), "the egress proxy says forbidden-address");
+    }
+}

@@ -1,0 +1,137 @@
+//! From JSON straight to the CBOR that is stored, with no value between them.
+
+use crate::error::JsonError;
+use crate::json::Json;
+use crate::number::integer;
+use crate::special::{Special, special};
+use crate::text::without_surrogates;
+use crate::to_value::to_value;
+use std::cmp::Ordering;
+
+/// Appends `cbor::encode` of what `to_value` gives, or gives its error and appends nothing.
+///
+/// Like `to_value`, this isn't `check`, and a record that a client writes goes through that first.
+pub fn to_cbor(json: &Json, out: &mut Vec<u8>) -> Result<(), JsonError>
+    ensures {
+        specs.is_sound (specs.json_data json.now) ≡ true
+        → specs.Stores (specs.converted (specs.json_data json.now)) out.old out.new (specs.is_ok result)
+    }
+{
+    let start = out.len();
+    let mut places = Vec::new();
+    if write(json, &mut places, out) {
+        return Ok(());
+    }
+    out.truncate(start);
+    // Only this has the words for it. After `check` nothing is wrong, so it needn't be fast.
+    match to_value(json) {
+        Err(error) => Err(error),
+        Ok(value) => {
+            cbor::encode(&value, out);
+            Ok(())
+        }
+    }
+}
+
+/// `places` is a stack that all maps share, so that sorting their keys allocates once. False if the data model doesn't have this.
+fn write(json: &Json, places: &mut Vec<usize>, out: &mut Vec<u8>) -> bool
+    ensures places { places.new ≡ places.old }
+    ensures keeps { specs.Appends out.old out.new }
+    ensures value {
+        specs.is_sound (specs.json_data json.now) ≡ true
+        → specs.Tries (specs.converted (specs.json_data json.now)) out.old out.new result
+    }
+{
+    match json {
+        Json::Null => cbor::write_null(out),
+        Json::Bool(it) => cbor::write_bool(*it, out),
+        Json::Number(number) => {
+            let Some(n) = integer(number.as_str()) else { return false };
+            cbor::write_int(n, out);
+        }
+        Json::Text(text) => cbor::write_text(text.as_str(), out),
+        Json::Surrogates(text) => cbor::write_text(without_surrogates(text.as_slice()).as_str(), out),
+        Json::Array(values) => {
+            cbor::write_array(values.len(), out);
+            'values: for value in values.as_slice() {
+                if !write(value, places, out) {
+                    return false;
+                }
+            }
+        }
+        Json::Object(members) => {
+            let members = members.as_slice();
+            match special(members) {
+                Special::Link(cid) => cbor::write_link(&cid, out),
+                Special::Bytes(bytes) => cbor::write_bytes(bytes.as_slice(), out),
+                Special::Wrong(_) => return false,
+                Special::Blob | Special::Plain => return write_map(members, places, out),
+            }
+        }
+    }
+    true
+}
+
+/// The members in the order that CBOR has, which is by length first.
+fn write_map(members: &[(String, Json)], places: &mut Vec<usize>, out: &mut Vec<u8>) -> bool
+    ensures places { places.new ≡ places.old }
+    ensures keeps { specs.Appends out.old out.new }
+    ensures value {
+        specs.are_sound_members (specs.members_data members.now) ≡ true
+        → specs.Tries (specs.as_map (specs.converted_members (specs.members_data members.now))) out.old out.new result
+    }
+{
+    let start = places.len();
+    push_sorted(members, places);
+    cbor::write_map(members.len(), out);
+    let mut is_fine = true;
+    let mut i = 0;
+    'entries: while is_fine && i < members.len() {
+        let (key, value) = &members[places[start + i]];
+        if i > 0 && members[places[start + i - 1]].0 == *key {
+            // `parse` leaves no key twice. A document that was made otherwise may have one.
+            is_fine = false;
+        } else {
+            cbor::write_text(key.as_str(), out);
+            is_fine = write(value, places, out);
+        }
+        i += 1;
+    }
+    places.truncate(start);
+    is_fine
+}
+
+/// Adds the places of all members, by their keys' order.
+fn push_sorted(members: &[(String, Json)], places: &mut Vec<usize>)
+    ensures {
+        (sorted : List ℕ)
+        × (places.new ≡ places.old ++ sorted)
+        × specs.SortedPlaces (specs.pairs (specs.members_data members.now)) sorted
+    }
+{
+    let start = places.len();
+    let mut i = 0;
+    'places: while i < members.len() {
+        places.push(i);
+        i += 1;
+    }
+    places.as_mut_slice().split_at_mut(start).1.sort_unstable_by(
+        |one: &usize, other: &usize| -> Ordering
+            requires { one.now < length members.now × other.now < length members.now }
+            ensures {
+                result
+                ≡ specs.key_order (specs.member_at (specs.pairs (specs.members_data members.now)) one.now).0
+                    (specs.member_at (specs.pairs (specs.members_data members.now)) other.now).0
+            }
+        { order(&members[*one].0, &members[*other].0) },
+    );
+}
+
+fn order(one: &String, other: &String) -> Ordering
+    ensures { result ≡ specs.key_order one.now other.now }
+{
+    match one.len().cmp(&other.len()) {
+        Ordering::Equal => one.as_str().cmp(other.as_str()),
+        unequal => unequal,
+    }
+}

@@ -1,0 +1,333 @@
+//! A group: the batches that are written and synced together, as bytes, and what is left of a log of them after a crash.
+//! `specs/Log.antt` defines both, and `specs/Crash.antt` says what `recover` promises.
+
+#![dialect(Rattle)]
+
+use std::marker::Model;
+
+use crate::pen::Synced;
+use crate::sum::{Secret, Sum, restarted};
+
+ghost { use Rattle.store.specs.Log as twin };
+ghost { from Rattle.store.specs.Lemmas.Reading use batches_in, exact, sizes_at, sum_in, zeros };
+ghost { from Rattle.store.specs.Lemmas.Tails use AreEnds, ArePagePowers };
+ghost { from Rattle.store.specs.Lemmas.Walking use behind_at };
+ghost { from Rattle.store.specs.Sum use checksum };
+ghost { from std.List use map };
+ghost { from std.Option use map as option_map };
+
+/// Groups start and end at multiples of this, so that no write touches a page with synced bytes.
+pub const PAGE: usize = 4096;
+
+/// What stands before the first batch: magic number, count of batches, position, length of the batches, sum.
+pub const HEAD: usize = 32;
+
+/// What stands before each batch: its length.
+pub const LENGTH: usize = 4;
+
+/// The most that the batches of a group may take, with their lengths. `read` takes no larger one, so that it needn't sum up what only
+/// looks like one, and so nobody may write one.
+pub const LARGEST: usize = 33 << 20;
+
+/// "DBG1"
+const MAGIC: u32 = 0x3147_4244;
+
+/// The size on disk of a group whose batches take this many bytes, with their lengths.
+#[total]
+pub fn size_of(batches: usize) -> usize
+    requires { batches < 2 ^ 48 }
+    ensures { result ≡ twin.page * twin.pages (32 + batches) }
+{
+    (HEAD + batches).div_ceil(PAGE) * PAGE
+}
+
+/// Whether these may be a group: whether they take no more than `LARGEST`.
+#[total]
+pub fn fits(batches: &[&[u8]]) -> bool
+    ensures { (result ≡ true) ↔ (length (twin.join (map (λ it. it.now) batches.now)) ≤ twin.largest) }
+{
+    let mut room = LARGEST;
+    'fits: for batch in batches {
+        if room < LENGTH || room - LENGTH < batch.len() {
+            return false;
+        }
+        room -= LENGTH + batch.len();
+    }
+    true
+}
+
+/// A group as it is written at `position`.
+#[total]
+pub fn encode(secret: &Secret, position: u64, batches: &[&[u8]]) -> Vec<u8>
+    requires { length (twin.join (map (λ it. it.now) batches.now)) ≤ twin.largest }
+    ensures { result ≡ twin.encode (checksum secret.now) position (map (λ it. it.now) batches.now) }
+{
+    let mut length = 0;
+    'sizes: for batch in batches {
+        length += LENGTH + batch.len();
+    }
+    let size = size_of(length);
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    out.extend_from_slice(&(batches.len() as u32).to_le_bytes());
+    out.extend_from_slice(&position.to_le_bytes());
+    out.extend_from_slice(&(length as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    'batches: for batch in batches {
+        out.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+        out.extend_from_slice(batch);
+    }
+    out.resize(size, 0);
+    let sum = sum_of(secret, &out);
+    out[24..HEAD].copy_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// The sum of a whole group: everything but the sum's own place.
+#[total]
+fn sum_of(secret: &Secret, group: &[u8]) -> u64
+    requires { 32 ≤ length group.now }
+    requires whole { length group.now % 4 ≡ 0 }
+    ensures { result ≡ checksum secret.now (take 24 group.now ++ drop 32 group.now) }
+{
+    let mut sum = Sum::new(secret);
+    sum.add(&group[..24]);
+    sum.add(&group[HEAD..]);
+    sum.finish()
+}
+
+#[total]
+fn u32_at(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ twin.value (take 4 (drop at bytes.now)) }
+{
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[total]
+fn u64_at(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ twin.value (take 8 (drop at bytes.now)) }
+{
+    u32_at(bytes, at) as u64 | (u32_at(bytes, at + 4) as u64) << 32
+}
+
+/// What a header at the start of `bytes` says that the batches take, and the group's size, if a group that belongs at `position` may start there.
+/// Its sum and its batches haven't been looked at.
+#[total]
+fn header(position: u64, bytes: &[u8]) -> Option<(usize, usize)>
+    ensures { result ≡ sizes_at position bytes.now }
+{
+    // Almost every page that isn't a group's start fails the first one of these.
+    if bytes.len() < PAGE || u32_at(bytes, 0) != MAGIC || u64_at(bytes, 8) != position {
+        return None;
+    }
+    let taken = u64_at(bytes, 16);
+    if taken > LARGEST as u64 {
+        return None;
+    }
+    let taken = taken as usize;
+    let size = size_of(taken);
+    if size > bytes.len() { None } else { Some((taken, size)) }
+}
+
+/// The batches of a group, if they take just these bytes and nothing but zeros is behind them.
+#[total]
+fn batches_of(group: &[u8], taken: usize) -> Option<Vec<&[u8]>>
+    requires { 32 + taken ≤ length group.now }
+    ensures { option_map (map (λ it. it.now)) result ≡ batches_in taken group.now }
+{
+    let batches = split(&group[HEAD..HEAD + taken], u32_at(group, 4))?;
+    if is_zero(&group[HEAD + taken..]) { Some(batches) } else { None }
+}
+
+/// The group that stands at the start of `bytes`, if a whole one that belongs at `position` does: its batches, and its size.
+#[total]
+pub fn read<'a>(secret: &Secret, position: u64, bytes: &'a [u8]) -> Option<(Vec<&'a [u8]>, usize)>
+    ensures {
+        option_map (λ it. (map (λ batch. batch.now) it.0, drop it.1 bytes.now)) result
+            ≡ twin.read (checksum secret.now) position bytes.now
+    }
+    ensures size {
+        elim result [
+          | Some it ↦
+              (it.1 ≡ length (twin.encode (checksum secret.now) position (map (λ batch. batch.now) it.0)))
+              × (0 < it.1) × (it.1 ≤ length bytes.now)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let (taken, size) = header(position, bytes)?;
+    let group = &bytes[..size];
+    if sum_of(secret, group) != u64_at(bytes, 24) {
+        return None;
+    }
+    Some((batches_of(group, taken)?, size))
+}
+
+/// `count` batches, each behind its length, if that is just what `bytes` are.
+#[total]
+fn split(bytes: &[u8], count: u32) -> Option<Vec<&[u8]>>
+    ensures { option_map (map (λ batch. batch.now)) result ≡ exact count bytes.now }
+{
+    let mut batches = Vec::new();
+    let mut at = 0;
+    let mut left = count;
+    'batches: while left > 0 {
+        if bytes.len() - at < LENGTH {
+            return None;
+        }
+        let length = u32_at(bytes, at) as usize;
+        at += LENGTH;
+        if bytes.len() - at < length {
+            return None;
+        }
+        batches.push(&bytes[at..at + length]);
+        at += length;
+        left -= 1;
+    }
+    if at < bytes.len() { None } else { Some(batches) }
+}
+
+#[total]
+fn is_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ zeros bytes.now }
+{
+    'zeros: for &byte in bytes {
+        if byte != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// What a file of the log has after a crash.
+pub enum Recovery<'a> {
+    /// The groups, each as the list of its batches, and the position behind them.
+    Fine { groups: Vec<Vec<&'a [u8]>>, end: u64 },
+    /// What was synced at this position isn't there any more.
+    Damaged { at: u64 },
+}
+
+/// Clauses see the bytes that the slices have.
+impl<'a> Model for Recovery<'a> {
+    ghost Value = { twin.Recovery };
+    ghost Fine = { λ groups end. twin.fine (map (map (λ batch. batch.now)) groups) end };
+    ghost Damaged = { twin.damaged };
+}
+
+/// Reads a file of the log whose bytes start at `position`. The log is known to have been synced up to `floor`: with less than that
+/// it is damaged, and so it is if a whole group follows on one that isn't.
+#[total]
+pub fn recover<'a>(secret: &Secret, floor: Synced, position: u64, bytes: &'a [u8]) -> Recovery<'a>
+    requires { position + length bytes.now < 2 ^ 64 }
+    ensures { result ≡ twin.recover (checksum secret.now) floor position bytes.now }
+{
+    recover_to(secret, floor.position(), position, bytes)
+}
+
+/// The same, with a number that needn't be known from a sync.
+#[total]
+fn recover_to<'a>(secret: &Secret, floor: u64, position: u64, bytes: &'a [u8]) -> Recovery<'a>
+    requires { position + length bytes.now < 2 ^ 64 }
+    ensures { result ≡ twin.recover (checksum secret.now) floor position bytes.now }
+{
+    let mut groups = Vec::new();
+    let mut at = 0;
+    'groups: while let Some((batches, size)) = read(secret, position + at as u64, &bytes[at..]) {
+        groups.push(batches);
+        at += size;
+    }
+    let end = position + at as u64;
+    if end < floor || is_group_behind(secret, position, bytes, at) {
+        return Recovery::Damaged { at: end };
+    }
+    Recovery::Fine { groups, end }
+}
+
+/// Whether a whole group stands at a later page than the one at `at`.
+#[total]
+fn is_group_behind(secret: &Secret, position: u64, bytes: &[u8], at: usize) -> bool
+    requires { position + length bytes.now < 2 ^ 64 }
+    requires inside { at ≤ length bytes.now }
+    ensures { result ≡ behind_at (checksum secret.now) position bytes.now at }
+{
+    let mut tail = Tail::new(secret, &bytes[at..]);
+    let mut page = at;
+    'pages: while bytes.len() - page > PAGE {
+        page += PAGE;
+        let here = &bytes[page..];
+        if let Some((taken, size)) = header(position + page as u64, here)
+            && tail.sum_of((page - at) / PAGE, size / PAGE) == u64_at(here, 24)
+            && batches_of(&here[..size], taken).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// What is behind the last whole group. A user can fill it with pages that each look like the start of a long group, so it is summed only once, and no
+/// further than somebody asks.
+#[derive(Drop)]
+struct Tail<'a> {
+    secret: &'a Secret,
+    bytes: &'a [u8],
+    /// The sums of the first 0, 1, 2 and so on of its pages.
+    ends: Vec<u64>,
+    /// What the zeros behind the head of a group of 1, 2, 3 and so on pages make of 1.
+    powers: Vec<u64>,
+    ghost right: { (AreEnds secret.now bytes.now ends) × ArePagePowers secret.now powers },
+}
+
+impl<'a> Tail<'a> {
+    #[total]
+    fn new(secret: &'a Secret, bytes: &'a [u8]) -> Tail<'a>
+        ensures { (result.secret.now ≡ secret.now) × (result.bytes.now ≡ bytes.now) }
+    {
+        let mut power = Sum::resumed(secret, 1);
+        power.add(&[0; PAGE - HEAD]);
+        Tail { secret, bytes, ends: vec![0], powers: vec![power.finish()] }
+    }
+
+    /// What `sum_of` gives for the group that takes these pages.
+    #[total]
+    fn sum_of(&mut self, page: usize, pages: usize) -> u64
+        requires { (0 < pages) × (twin.page * (page + pages) ≤ length self.old.bytes.now) }
+        ensures { result ≡ sum_in (checksum self.old.secret.now) (twin.page * pages) (drop (twin.page * page) self.old.bytes.now) }
+        ensures same { (self.new.secret.now ≡ self.old.secret.now) × (self.new.bytes.now ≡ self.old.bytes.now) }
+    {
+        'ends: while self.ends.len() <= page + pages {
+            let last = self.ends.len() - 1;
+            let mut sum = Sum::resumed(self.secret, self.ends[last]);
+            sum.add(&self.bytes[last * PAGE..(last + 1) * PAGE]);
+            self.ends.push(sum.finish());
+        }
+        'powers: while self.powers.len() < pages {
+            let mut power = Sum::resumed(self.secret, self.powers[self.powers.len() - 1]);
+            power.add(&[0; PAGE]);
+            self.powers.push(power.finish());
+        }
+        // The group's own sum isn't summed, so the text behind the head goes on from another state than it did here.
+        let group = &self.bytes[page * PAGE..];
+        let mut was = Sum::resumed(self.secret, self.ends[page]);
+        was.add(&group[..HEAD]);
+        let mut wanted = Sum::new(self.secret);
+        wanted.add(&group[..24]);
+        restarted(self.ends[page + pages], was.finish(), wanted.finish(), self.powers[pages - 1])
+    }
+}
+
+/// The same for a file behind which another one begins, at `next`: the groups have to end just there. That one was begun when all of this one was synced.
+#[total]
+pub fn recover_finished<'a>(secret: &Secret, next: u64, position: u64, bytes: &'a [u8]) -> Recovery<'a>
+    requires { position + length bytes.now < 2 ^ 64 }
+    ensures { result ≡ twin.finished next (twin.recover (checksum secret.now) next position bytes.now) }
+{
+    match recover_to(secret, next, position, bytes) {
+        Recovery::Fine { groups, end } => {
+            if end == next { Recovery::Fine { groups, end } } else { Recovery::Damaged { at: end } }
+        }
+        Recovery::Damaged { at } => Recovery::Damaged { at },
+    }
+}

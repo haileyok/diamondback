@@ -1,0 +1,92 @@
+//! The nodes in an account's file stand in the order in which a walk from the root meets them. So whoever has found one there needn't look for the next
+//! ones by their digests, which takes a page of digests and two reads for each.
+
+#![dialect(Rust)]
+
+use crate::disk::Disk;
+use crate::table::{HEADER, PIECE};
+use crate::types::{ReadError, Reads};
+use crate::view::{Placed, Source, View};
+use cbor::Cid;
+use encoding::varint_decode;
+
+const CID: usize = 36;
+
+/// The most bytes that a block's length takes.
+const LENGTH: usize = 10;
+
+pub(crate) struct Stream {
+    source: Source,
+    /// Pieces of the file's CAR, which were checked, and where the first one stands.
+    pieces: Vec<u8>,
+    from: u64,
+    /// Where the next block's length stands.
+    at: u64,
+    /// Where the CAR ends.
+    end: u64,
+}
+
+impl Stream {
+    pub fn new<D: Disk>(view: &View<D>, source: Source, reads: Reads) -> Result<Stream, ReadError> {
+        let end = HEADER as u64 + view.table(view.kept_of(source)?, reads)?.car_length();
+        Ok(Stream { source, pieces: Vec::new(), from: 0, at: end, end })
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// How many bytes it keeps.
+    pub fn held(&self) -> usize {
+        self.pieces.capacity()
+    }
+
+    /// Goes on behind this block.
+    pub fn go_behind(&mut self, placed: &Placed) {
+        self.at = placed.at + CID as u64 + placed.length as u64;
+    }
+
+    /// The block with this CID if it comes next, or behind one that the repo doesn't have any more. That it's damaged may be said of others near it.
+    pub fn next<D: Disk>(&mut self, view: &View<D>, cid: &Cid, reads: Reads) -> Result<Option<Vec<u8>>, ReadError> {
+        let mut at = self.at;
+        for _ in 0..2 {
+            if at >= self.end {
+                break;
+            }
+            let (size, used) = varint_decode(self.part(view, at, LENGTH, reads)?).ok_or(ReadError::Failed)?;
+            let start = at + used as u64;
+            if size < CID as u64 || size > self.end - start {
+                return Err(ReadError::Failed);
+            }
+            if self.part(view, start, CID, reads)? == cid.to_bytes() {
+                let block = self.part(view, start, size as usize, reads)?[CID..].to_vec();
+                self.at = start + size;
+                return Ok(Some(block));
+            }
+            at = start + size;
+        }
+        Ok(None)
+    }
+
+    /// The bytes from `at` on, `length` of them, or up to the CAR's end.
+    fn part<D: Disk>(&mut self, view: &View<D>, at: u64, length: usize, reads: Reads) -> Result<&[u8], ReadError> {
+        let end = self.end.min(at + length as u64);
+        let piece = (at - HEADER as u64) / PIECE as u64;
+        let begin = HEADER as u64 + piece * PIECE as u64;
+        while at < self.from || end > self.from + self.pieces.len() as u64 {
+            let there = self.from + self.pieces.len() as u64;
+            let goes_on = self.from <= at && at < there;
+            let next = if goes_on { (there - HEADER as u64) / PIECE as u64 } else { piece };
+            let room = if goes_on { (end - there) as usize } else { 1 };
+            let more = view.table(view.kept_of(self.source)?, reads)?.pieces(next, room, reads)?;
+            if more.is_empty() {
+                return Err(ReadError::Failed);
+            }
+            // What is in front of this piece isn't needed any more.
+            self.pieces.drain(..if goes_on { (begin - self.from) as usize } else { self.pieces.len() });
+            self.pieces.extend_from_slice(&more);
+            self.from = begin;
+        }
+        Ok(&self.pieces[(at - self.from) as usize..(end - self.from) as usize])
+    }
+}

@@ -1,0 +1,333 @@
+//! What the log has of one account that isn't in its files: a map for each time that files were begun since, the oldest first. The index writes into the newest one. A view asks all of
+//! them, the newest first, and is told what there was when it was made, whatever was written since.
+
+#![dialect(Rattle)]
+
+use crate::batch::{Block, KeyChange};
+use crate::shared::{Own, Shown};
+use crate::tail::{Copy, Entry, Map};
+use std::mem;
+
+ghost { from Rattle.store.specs.Accounts use code };
+ghost { from Rattle.store.specs.Replay use All };
+ghost { from Rattle.store.specs.Shared use moment, told };
+ghost { from Rattle.store.specs.Versions use all_from };
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+ghost { from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp };
+ghost { from Rattle.std.specs.Collections.KeyRanges use below, not_below };
+ghost { from std.List use reverse as reversed };
+ghost { from Rattle.store.specs.Types use Begins, CommitInAll, IsLast, Kept, LeftEach, LeftNone, LeftOne, MayShow, MayWrite, RowInAll, SaysTheSame, UpTo, copies_in, entries_in, entry_data, image_copies, image_keys, in_state, maps_of, maps_then, oldest_from, option_map, written_in };
+
+/// The index's ends. An account of which the log has nothing has no map.
+#[derive(Drop)]
+pub struct Tail {
+    maps: Vec<Own>,
+}
+
+/// A view's ends, for the states up to `version`.
+#[derive(Drop)]
+pub struct TailAt {
+    maps: Vec<Shown>,
+    version: u64,
+    ghost told: { All (λ shown. version ≤ moment shown.part.first.part.of.part) maps },
+}
+
+impl Tail {
+    pub fn new() -> Tail
+        ensures { result.maps ≡ [] }
+    {
+        Tail { maps: Vec::new() }
+    }
+
+    /// Of what a checkpoint has.
+    pub fn of(map: Map) -> Tail
+        ensures is { maps_of result.maps ≡ map ∷ [] }
+        ensures may { MayShow 0 result.maps }
+    {
+        let mut maps = Vec::with_capacity(1);
+        maps.push(Own::new(map));
+        Tail { maps }
+    }
+
+    /// The oldest position in the log that is needed, or `u64::MAX`.
+    pub fn from(&self) -> u64
+        ensures { result ≡ oldest_from (maps_of self.now.maps) }
+    {
+        oldest(&self.maps)
+    }
+
+    /// The memory that all maps take.
+    pub fn size(&self) -> usize {
+        let mut size = 0usize;
+        'maps: for map in &self.maps {
+            size = size.saturating_add(map.size());
+        }
+        size
+    }
+
+    /// Whether the log says nothing of the account.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true ↔ (self.now.maps ≡ []) }
+    {
+        self.maps.is_empty()
+    }
+
+    /// Makes sure that there is a map to write into.
+    fn open(&mut self)
+        ensures some { 1 ≤ length self.new.maps }
+        ensures may { (start : ℕ) → MayWrite start self.old.maps → MayWrite start self.new.maps }
+        ensures same { SaysTheSame (maps_of self.old.maps) (maps_of self.new.maps) }
+        ensures upto { (start end : ℕ) → UpTo start end (maps_of self.old.maps) → UpTo start end (maps_of self.new.maps) }
+    {
+        if self.maps.is_empty() {
+            self.maps.push(Own::new(Map::new()));
+        }
+    }
+
+    /// Puts a commit into the newest map. The answer is by how many bytes that has grown.
+    pub fn commit(&mut self, start: u64, end: u64, rev: u64, changes: Vec<KeyChange>, blocks: Vec<Block>) -> usize
+        requires { MayWrite start self.old.maps × (start < end) }
+        ensures may { MayWrite start self.new.maps }
+        ensures does { CommitInAll start end rev changes blocks (maps_of self.old.maps) (maps_of self.new.maps) }
+    {
+        self.open();
+        let [_front @ .., newest] = self.maps.as_mut_slice() else { return 0 };
+        let before = newest.size();
+        newest.commit(start, end, rev, changes, blocks);
+        newest.size().saturating_sub(before)
+    }
+
+    /// The same for a row.
+    pub fn row(&mut self, start: u64, end: u64, key: &[u8], at: u32, length: u32, sum: u64) -> usize
+        requires { MayWrite start self.old.maps × (start < end) }
+        ensures may { MayWrite start self.new.maps }
+        ensures does { RowInAll start end key.now at length sum (maps_of self.old.maps) (maps_of self.new.maps) }
+    {
+        self.open();
+        let [_front @ .., newest] = self.maps.as_mut_slice() else { return 0 };
+        let before = newest.size();
+        newest.row(start, end, key, at, length, sum);
+        newest.size().saturating_sub(before)
+    }
+
+    /// For a view of the state `now`, that of the last batch.
+    pub fn show(&mut self, now: u64) -> TailAt
+        requires { MayShow now self.old.maps }
+        ensures may { MayShow now self.new.maps }
+        ensures version { result.version ≡ now }
+        ensures same { maps_of self.new.maps ≡ maps_of self.old.maps }
+        ensures shows { maps_then result.maps ≡ maps_of self.old.maps }
+    {
+        let mut maps = Vec::with_capacity(self.maps.len());
+        show_all(&mut self.maps, now, &mut maps);
+        TailAt { maps, version: now }
+    }
+
+    /// Lets later batches write into a new map, so that the others stay as they are.
+    pub fn freeze(&mut self)
+        ensures may { (now : ℕ) → MayShow now self.old.maps → MayShow now self.new.maps }
+        ensures same { SaysTheSame (maps_of self.old.maps) (maps_of self.new.maps) }
+    {
+        let [_front @ .., newest] = self.maps.as_mut_slice() else { return };
+        if newest.read(|map| ensures { result ≡ true ↔ (map.now.keys ≡ []) × (map.now.copies ≡ []) } { map.is_empty() }) {
+            return;
+        }
+        self.maps.push(Own::new(Map::new()));
+    }
+
+    /// Files have everything up to `top` from now on. Whoever has a view keeps all that it had.
+    pub fn forget(&mut self, top: u64)
+        ensures may { (start : ℕ) → MayWrite start self.old.maps → MayWrite start self.new.maps }
+        ensures leaves { All Begins (maps_of self.old.maps) → LeftEach top (maps_of self.old.maps) (maps_of self.new.maps) }
+    {
+        let maps = mem::replace(&mut self.maps, Vec::new());
+        let mut left = Vec::with_capacity(maps.len());
+        'maps: for own in maps {
+            if let Some(own) = left_of(own, top) {
+                left.push(own);
+            }
+        }
+        self.maps = left;
+    }
+
+    /// Whether a batch that ends behind `version` wrote `key`.
+    pub fn is_written_since(&mut self, key: &[u8], version: u64) -> bool
+        ensures same { self.new ≡ self.old }
+        ensures stays {
+            result ≡ false → (later : ℕ) → version ≤ later
+            → entries_in (maps_of self.old.maps) later (code key.now) ≡ entries_in (maps_of self.old.maps) version (code key.now)
+        }
+    {
+        is_written_since(&mut self.maps, key, version)
+    }
+
+    /// What a checkpoint keeps of them, the oldest map first: the newest entry of each key with its stamp, and all copies.
+    pub fn image(&mut self) -> (Vec<(Vec<u8>, u64, Entry)>, Vec<(u64, Copy)>)
+        ensures same { self.new ≡ self.old }
+        ensures keys { result.0 ≡ all_from image_keys (maps_of self.old.maps) }
+        ensures copies { result.1 ≡ all_from image_copies (maps_of self.old.maps) }
+        ensures kept { All Kept (maps_of self.old.maps) }
+    {
+        let (mut keys, mut copies) = (Vec::new(), Vec::new());
+        take_image(&mut self.maps, &mut keys, &mut copies);
+        (keys, copies)
+    }
+}
+
+/// Adds a reader's end of each. There are few of them, one for each time that files were begun and aren't done.
+fn show_all(owns: &mut [Own], now: u64, out: &mut Vec<Shown>)
+    requires { MayShow now owns.old }
+    ensures may { MayShow now owns.new }
+    ensures same { maps_of owns.new ≡ maps_of owns.old }
+    ensures shows {
+        (more : _) × (out.new ≡ out.old ++ more) × (maps_then more ≡ maps_of owns.old)
+        × All (λ shown. now ≤ moment shown.part.first.part.of.part) more
+    }
+{
+    if let [own, rest @ ..] = owns {
+        out.push(own.show(now));
+        show_all(rest, now, out);
+    }
+}
+
+fn oldest(owns: &[Own]) -> u64
+    ensures { result ≡ oldest_from (maps_of owns.now) }
+{
+    let [own, rest @ ..] = owns else { return u64::MAX };
+    own.from().min(oldest(rest))
+}
+
+/// What is left of one map.
+fn left_of(mut own: Own, top: u64) -> Option<Own>
+    ensures may {
+        (start : ℕ) → (told own.part.of.part ≤ start) × (moment own.part.of.part ≤ start + 1)
+        → elim result [ Some it ↦ (told it.part.of.part ≤ start) × (moment it.part.of.part ≤ start + 1) | None ↦ ⊤ ]
+    }
+    ensures leaves { Begins own.now.1 → elim result [ Some it ↦ LeftOne top own.now.1 it.now.1 | None ↦ LeftNone top own.now.1 ] }
+{
+    if own.last() <= top {
+        return None;
+    }
+    if own.from() >= top {
+        return Some(own);
+    }
+    // Only after a start, where one map has all. Views may have it, so it stays as it is, and what is left of it is another one.
+    let mut rest = own.read(|map| ensures { result ≡ map.now } { map.clone() });
+    rest.forget(top);
+    if rest.is_empty() { None } else { Some(Own::new(rest)) }
+}
+
+fn is_written_since(owns: &mut [Own], key: &[u8], version: u64) -> bool
+    ensures same { owns.new ≡ owns.old }
+    ensures stays {
+        result ≡ false → (later : ℕ) → version ≤ later
+        → entries_in (maps_of owns.old) later (code key.now) ≡ entries_in (maps_of owns.old) version (code key.now)
+    }
+{
+    let [own, rest @ ..] = owns else { return false };
+    let stamp = own.read(move |map| ensures { result ≡ written_in map.now (code key.now) } { map.last_written(key) });
+    let is_later = match stamp {
+        Some(stamp) => stamp > version,
+        None => false,
+    };
+    is_later || is_written_since(rest, key, version)
+}
+
+fn take_image(owns: &mut [Own], keys: &mut Vec<(Vec<u8>, u64, Entry)>, copies: &mut Vec<(u64, Copy)>)
+    ensures same { owns.new ≡ owns.old }
+    ensures keys { keys.new ≡ keys.old ++ all_from image_keys (maps_of owns.old) }
+    ensures copies { copies.new ≡ copies.old ++ all_from image_copies (maps_of owns.old) }
+    ensures kept { All Kept (maps_of owns.old) }
+{
+    let [own, rest @ ..] = owns else { return };
+    let (mut its_keys, mut its_copies) = own.read(|map|
+        ensures { (result.0 ≡ image_keys map.now) × (result.1 ≡ image_copies map.now) }
+    {
+        (map.newest(), map.copies())
+    });
+    keys.append(&mut its_keys);
+    copies.append(&mut its_copies);
+    take_image(rest, keys, copies);
+}
+
+impl TailAt {
+    /// What `key` had in the state of this view, if the log says anything of it.
+    pub fn get(&self, key: &[u8]) -> Option<Entry>
+        ensures { option_map entry_data result ≡ entries_in (maps_then self.now.maps) self.now.version (code key.now) }
+    {
+        newest(&self.maps, key, self.version)
+    }
+
+    /// How many maps there are. The last one is the newest.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length (maps_then self.now.maps) }
+    {
+        self.maps.len()
+    }
+
+    /// As `Map::last_copy` has it, of one of them.
+    pub fn last_copy(&self, which: usize, prefix: u64, before: Option<(u64, u64)>) -> Option<Copy>
+        ensures { (map : _) → HasAt (maps_then self.now.maps) which map → IsLast map prefix before self.now.version result }
+    {
+        self.maps.get(which)?.last_copy(prefix, before, self.version)
+    }
+
+    /// As `Map::take_from` has it, of one of them.
+    pub fn take_from(&self, which: usize, from: &[u8], reverse: bool, count: usize, out: &mut Vec<(Vec<u8>, Entry)>)
+        ensures up {
+            (map : _) → HasAt (maps_then self.now.maps) which map
+            → reverse ≡ false
+            → out.new ≡ out.old ++ take (count - length out.old) (in_state self.now.version (not_below (list_cmp nat_cmp from.now) map.keys))
+        }
+        ensures down {
+            (map : _) → HasAt (maps_then self.now.maps) which map
+            → reverse ≡ true
+            → out.new ≡ out.old ++ take (count - length out.old) (reversed (in_state self.now.version (below (list_cmp nat_cmp from.now) map.keys)))
+        }
+    {
+        if let Some(map) = self.maps.get(which) {
+            map.take_from(from, reverse, self.version, count, out);
+        }
+    }
+
+    /// Every block that the maps have, also of later batches.
+    pub fn copies(&self) -> Vec<(u64, Copy)> {
+        let mut all = Vec::new();
+        'maps: for map in &self.maps {
+            all.append(&mut map.ask(|map| ensures { ⊤ } { map.copies() }));
+        }
+        all
+    }
+
+    /// The same for another view.
+    pub fn again(&self) -> TailAt
+        ensures { (result.version ≡ self.now.version) × (maps_then result.maps ≡ maps_then self.now.maps) }
+    {
+        let mut maps = Vec::with_capacity(self.maps.len());
+        again_all(&self.maps, &mut maps);
+        TailAt { maps, version: self.version }
+    }
+}
+
+fn again_all(maps: &[Shown], out: &mut Vec<Shown>)
+    ensures {
+        (more : _) × (out.new ≡ out.old ++ more) × (maps_then more ≡ maps_then maps.now)
+        × ((version : ℕ) → All (λ shown. version ≤ moment shown.part.first.part.of.part) maps.now → All (λ shown. version ≤ moment shown.part.first.part.of.part) more)
+    }
+{
+    let [map, rest @ ..] = maps else { return };
+    out.push(map.again());
+    again_all(rest, out);
+}
+
+/// What the last of them says that says anything.
+fn newest(maps: &[Shown], key: &[u8], version: u64) -> Option<Entry>
+    requires { All (λ shown. version ≤ moment shown.part.first.part.of.part) maps.now }
+    ensures { option_map entry_data result ≡ entries_in (maps_then maps.now) version (code key.now) }
+{
+    let [front @ .., last] = maps else { return None };
+    match last.get(key, version) {
+        Some(entry) => Some(entry),
+        None => newest(front, key, version),
+    }
+}

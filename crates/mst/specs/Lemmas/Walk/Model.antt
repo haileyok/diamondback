@@ -1,0 +1,250 @@
+-- The functions of `src/walk.rt`, on `Walker` and `Frame`. Each is written as the code is, with the same tests in the same order.
+--
+-- `none` stands for a panic. What the functions of `read.rt` gave is an argument, of which only their clauses are used.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌
+from Rattle.cbor.specs.Data use Cid, Codec, DagCbor, Raw
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.mst.specs.Blocks use block
+from Rattle.mst.specs.Covering use Op
+from Rattle.mst.specs.Edits use top
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Memory use
+    Child, Children, Empty, IsNode, Open, Outcome, Passed, Stored, child_then, done, no_children, no_key, no_tree, not_given, row_of
+from Rattle.mst.specs.Node use IsDecoded, are_at, is_bare, no_child
+from Rattle.mst.specs.Parts use Store
+from Rattle.mst.specs.Records use Records
+from Rattle.mst.specs.Tree use Tree, node
+from Rattle.mst.specs.Walk use Frame, Step, Walker, a_node, a_record, most_in_node
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- The last frame of a path
+
+abbrev pub Last : Type 0
+Last = Option (List Frame × Frame)
+
+abbrev pub with_first : Frame → Last → Last
+with_first it none = some ([], it)
+with_first it (some last) = some (it ∷ last.0, last.1)
+
+abbrev pub last_of : List Frame → Last
+last_of [] = none
+last_of (it ∷ rest) = with_first it (last_of rest)
+
+abbrev pub stepped : Frame → Frame
+stepped it = record it { next = suc it.next }
+
+abbrev pub at_path : Walker → List Frame → Walker
+at_path it path = record it { path = path }
+
+-- ---- `ahead`
+
+pub data Ahead : Type 0 where
+  Node : Cid → ℕ → Ahead
+  Record : Ahead
+  End : Ahead
+
+abbrev pub child_number : Children → ℕ → Option Child
+child_number no_children _ = none
+child_number (child_then it _) zero = some it
+child_number (child_then _ rest) (suc index) = child_number rest index
+
+-- What one turn of the loop does: it goes on with another walker, or it has found what comes next.
+pub data Turn : Type 0 where
+  again : Walker → Turn
+  found : Ahead → Turn
+  panic : Turn
+
+abbrev pub turn_at_child : Walker → (front : List Frame) → (it : Frame) → Option Child → Turn
+turn_at_child walker front it none = panic
+turn_at_child walker front it (some Empty) = again (at_path walker (front ++ [ stepped it ]))
+turn_at_child walker front it (some (Stored name)) = found (Node name (it.layer - 1))
+turn_at_child walker front it (some (Open _ _ _)) = panic
+turn_at_child walker front it (some (Passed _ _ _ _ _)) = panic
+
+abbrev pub turn_in : Walker → Last → Turn
+turn_in walker none = found End
+turn_in walker (some last) =
+    let it = last.1 in
+    cond (eqb (it.next % 2) 1)
+      (cond (ltb (it.next / 2) (length it.items)) (found Record) (again (at_path walker last.0)))
+      (turn_at_child walker last.0 it (child_number it.children (it.next / 2)))
+
+abbrev pub turn_from : Walker → Option Cid → Turn
+turn_from walker (some name) = found (Node name 255)
+turn_from walker none = turn_in walker (last_of walker.path)
+
+abbrev pub turn : Walker → Turn
+turn walker = turn_from walker walker.root
+
+-- The loop, for at most so many turns.
+abbrev pub ahead : (turns : ℕ) → Walker → Option (Walker × Ahead)
+ahead zero _ = none
+ahead (suc turns) walker = elim (turn walker) [ again next ↦ ahead turns next | found it ↦ some (walker, it) | panic ↦ none ]
+
+-- ---- `pass`, `enter` and `record`
+
+abbrev pub pass_in : Last → List Frame
+pass_in none = []
+pass_in (some last) = last.0 ++ [ stepped last.1 ]
+
+abbrev pub pass : Walker → Walker
+pass walker = record walker { root = none; path = pass_in (last_of walker.path) }
+
+-- What `enter` does with a node that is right there.
+abbrev pub gone_into : Walker → Frame → Walker
+gone_into walker it = at_path (pass walker) ((pass walker).path ++ [ it ])
+
+abbrev pub is_dag_cbor : Codec → Bool
+is_dag_cbor DagCbor = true
+is_dag_cbor Raw = false
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
+abbrev pub most_layers : ℕ
+most_layers = 129
+
+abbrev pub is_right : (strict is_root : Bool) (layer : ℕ) → Records → Children → Bool
+is_right strict is_root layer items children =
+    cond (is_bare items children) is_root
+      (not strict || not (is_bare items children) && (ltb 0 layer || no_child children) && are_at layer is_root items)
+
+abbrev pub entered : (strict is_root : Bool) (layer : ℕ) (its_bytes : List ℕ)
+    → Walker → Option (Records × Children) → Walker × Outcome (List ℕ)
+entered strict is_root layer its_bytes walker none = (walker, no_tree)
+entered strict is_root layer its_bytes walker (some it) =
+    cond (leb most_layers (length walker.path) || not (is_right strict is_root layer it.0 it.1))
+      (walker, no_tree)
+      (gone_into walker (record { items = it.0; children = it.1; next = 0; layer = layer }), done its_bytes)
+
+-- The root's codec, and the size: such a block isn't decoded.
+abbrev pub is_refused : Cid → List ℕ → Bool
+is_refused name its_bytes = not (is_dag_cbor name.codec) || ltb most_in_node (length its_bytes)
+
+-- What the calls in `enter` gave. Where one wasn't made, it may be anything.
+pub record Got : Type 0 where
+  pub fetched : Option (List ℕ)
+  pub parsed : Option (Records × Children)
+  pub root_layer : ℕ
+
+-- The clauses of `fetch`, of `parse` and of `root_layer`, for the calls that were made. `holds` says which bytes a name can give.
+pub record Keeps (holds : Cid → List ℕ → Type 0) (is_root : Bool) (name : Cid) (got : Got) : Type 0 where
+  pub gives : (its_bytes : List ℕ) → got.fetched ≡ some its_bytes → holds name its_bytes
+  pub decodes : (its_bytes : List ℕ) → got.fetched ≡ some its_bytes → is_refused name its_bytes ≡ false → IsDecoded its_bytes got.parsed
+  pub finds_layer : (items : Records) (kids : List Tree)
+      → is_root ≡ true
+      → got.fetched ≡ some (block (row_of items kids))
+      → is_refused name (block (row_of items kids)) ≡ false
+      → IsNode items kids
+      → got.root_layer ≡ top (node (row_of items kids))
+
+abbrev pub enter_with : Got → (is_root strict : Bool) → Walker → Cid → (layer : ℕ) → Option (List ℕ) → Walker × Outcome (List ℕ)
+enter_with got is_root strict walker name layer none = (walker, not_given name)
+enter_with got is_root strict walker name layer (some its_bytes) =
+    cond (is_refused name its_bytes)
+      (walker, no_tree)
+      (entered strict is_root (cond is_root got.root_layer layer) its_bytes walker got.parsed)
+
+abbrev pub enter : Got → Walker → Cid → (layer : ℕ) → Walker × Outcome (List ℕ)
+enter got walker name layer = enter_with got (is_some walker.root) walker.strict walker name layer got.fetched
+
+-- What `enter` does with blocks of which `holds` is so. This is its clause.
+abbrev pub EntersBy : (holds : Cid → List ℕ → Type 0) → Walker → Cid → (layer : ℕ) → Walker × Outcome (List ℕ) → Type 0
+EntersBy holds walker name layer it = (got : Got) × Keeps holds (is_some walker.root) name got × (enter got walker name layer ≡ it)
+
+-- And with a store.
+abbrev pub HasThere : Store → Cid → List ℕ → Type 0
+HasThere store name its_bytes = store name ≡ some its_bytes
+
+abbrev pub Enters : Store → Walker → Cid → (layer : ℕ) → Walker × Outcome (List ℕ) → Type 0
+Enters store = EntersBy (HasThere store)
+
+-- `mem::take` leaves an empty key in the frame.
+abbrev pub without_key : Frame → (value : Cid) → Frame
+without_key it value = record it { items = set it.items (it.next / 2) ([], value); next = suc it.next }
+
+abbrev pub record_of : Walker → (front : List Frame) → (it : Frame) → Option (Key × Cid) → Option (Walker × Outcome (Key × Cid))
+record_of walker front it none = none
+record_of walker front it (some one) = elim (compare walker.before one.0) [
+    Less ↦ some (record walker { path = front ++ [ without_key it one.1 ]; before = one.0 }, done one)
+  | Equal ↦ some (walker, no_tree)
+  | Greater ↦ some (walker, no_tree) ]
+
+abbrev pub record_in : Walker → Last → Option (Walker × Outcome (Key × Cid))
+record_in walker none = some (walker, no_tree)
+record_in walker (some last) = record_of walker last.0 last.1 (get_elem? last.1.items (last.1.next / 2))
+
+abbrev pub record_next : Walker → Option (Walker × Outcome (Key × Cid))
+record_next walker = record_in walker (last_of walker.path)
+
+-- ---- `compare_next`
+
+abbrev pub keys_compared : (one other : Option (Key × Cid)) → Option Ordering
+keys_compared none _ = none
+keys_compared (some _) none = none
+keys_compared (some one) (some other) = some (compare one.0 other.0)
+
+abbrev pub compare_in : (one other : Last) → Option Ordering
+compare_in none _ = some Equal
+compare_in (some _) none = some Equal
+compare_in (some one) (some other) =
+    keys_compared (get_elem? one.1.items (one.1.next / 2)) (get_elem? other.1.items (other.1.next / 2))
+
+abbrev pub compare_next : (one other : Walker) → Option Ordering
+compare_next one other = compare_in (last_of one.path) (last_of other.path)
+
+-- ---- `next`
+
+abbrev pub outcome_map : {A B : Type 0} → (A → B) → Outcome A → Outcome B
+outcome_map f (done it) = done (f it)
+outcome_map _ no_key = no_key
+outcome_map _ (not_given name) = not_given name
+outcome_map _ no_tree = no_tree
+
+-- ---- `removed` and `added`
+
+abbrev pub removed_op : Key × Cid → Op
+removed_op one = record { key = one.0; prev = some one.1; cid = none }
+
+abbrev pub added_op : Key × Cid → Op
+added_op one = record { key = one.0; prev = none; cid = some one.1 }
+
+abbrev pub with_op : (Key × Cid → Op) → Option (Walker × Outcome (Key × Cid)) → Option (Walker × Outcome Op)
+with_op as_op none = none
+with_op as_op (some it) = some (it.0, outcome_map as_op it.1)
+
+abbrev pub removed : Walker → Option (Walker × Outcome Op)
+removed walker = with_op removed_op (record_next walker)
+
+abbrev pub added : Walker → Option (Walker × Outcome Op)
+added walker = with_op added_op (record_next walker)
+
+-- ---- The step that `next` gives
+
+abbrev pub gives_step : {A : Type 0} → (A → Step) → Walker × Outcome A → Walker × Outcome (Option Step)
+gives_step as_step it = (it.0, outcome_map (λ one. some (as_step one)) it.1)
+
+abbrev pub NextWithBy : (holds : Cid → List ℕ → Type 0) → Walker → Ahead → Walker × Outcome (Option Step) → Type 0
+NextWithBy holds walker (Node name layer) it =
+    (its : Walker × Outcome (List ℕ)) × EntersBy holds walker name layer its × (gives_step (λ its_bytes. a_node (name, its_bytes)) its ≡ it)
+NextWithBy holds walker Record it =
+    (its : Walker × Outcome (Key × Cid)) × (record_next walker ≡ some its) × (gives_step (λ one. a_record one.0 one.1) its ≡ it)
+NextWithBy holds walker End it = (walker, done none) ≡ it
+
+abbrev pub NextWith : Store → Walker → Ahead → Walker × Outcome (Option Step) → Type 0
+NextWith store = NextWithBy (HasThere store)
+
+-- What `next` does with blocks of which `holds` is so. `turns` are those of the loop of `ahead`.
+abbrev pub NextsBy : (holds : Cid → List ℕ → Type 0) → Walker → Walker × Outcome (Option Step) → Type 0
+NextsBy holds walker it =
+    (turns : ℕ) × (there : Walker × Ahead) × (ahead turns walker ≡ some there) × NextWithBy holds there.0 there.1 it
+
+abbrev pub Nexts : Store → Walker → Walker × Outcome (Option Step) → Type 0
+Nexts store = NextsBy (HasThere store)

@@ -1,0 +1,360 @@
+-- The fences: a page's first key, where the page stands and how long it is. For `Fences` in table.rt, and for what leads from its contracts to `find` in Keys.antt.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_ordering, flipped, less_of_at_most, less_then_at_most, text_total
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, reversed, text_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, pick
+from Rattle.std.specs.Collections.KeyRanges use below, tie_as
+from Rattle.store.specs.Keys use Entry, Fence, Fenced, InOrder, Leads, Place, Short, Sized, Some_in, by_first, entries, entry, entry_front, fence, fence_bytes, fences, fences_end, first_key, is_key, numbers, page, starting_before, together
+from Rattle.store.specs.Lemmas.Keys use all-not-empty, apart, drop-of-take, each-behind, length-entry, numbers-apart, small-key
+from Rattle.store.specs.Lemmas.Lists use length-little
+from Rattle.store.specs.Log use little
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, take, true, ⊤, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, get_elem?, length-append, take_left
+from std.List use append-nil, append_assoc, map, map-append
+from std.Option use map as option_map
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+-- ---- Reading one
+
+-- The next fence that these bytes hold, if any does.
+pub record Ahead (at : ℕ) (before bytes : List ℕ) (end : ℕ) (left : List Fence) : Type 0 where
+  pub it : Fence
+  pub more : List Fence
+  pub split : left ≡ it ∷ more
+  pub at_is : it.at ≡ at
+  pub comes : text_cmp before it.first ≡ Less
+  pub is_key : is_key it.first ≡ true
+  pub short : it.length ≤ 4096
+  pub long : 32 + length it.first ≤ it.length
+  pub rest : List ℕ
+  pub is : bytes ≡ fence_bytes it.length it.first ++ rest
+  pub goes_on : Fenced (at + (it.length + 8)) it.first rest end more
+  -- The whole page is before the end.
+  pub room : at + (it.length + 8) ≤ end
+
+fenced-end : (at : ℕ) (before bytes : List ℕ) (end : ℕ) (them : List Fence) → Fenced at before bytes end them → at ≤ end
+fenced-end at before bytes end [] is = omega is.1
+fenced-end at before bytes end (it ∷ more) is = omega (fenced-end (at + (it.length + 8)) it.first is.5.0 end more is.5.2)
+
+pub ahead : (at : ℕ) (before bytes : List ℕ) (end : ℕ) (left : List Fence) → Fenced at before bytes end left → 0 < length bytes → Ahead at before bytes end left
+ahead at before bytes end [] is some = absurd (omega (some, ap length is.0))
+ahead at before bytes end (it ∷ more) is some = record {
+    it = it; more = more; split = refl; at_is = is.0; comes = is.1; is_key = is.2; short = is.3; long = is.4; rest = is.5.0; is = is.5.1; goes_on = is.5.2;
+    room = fenced-end (at + (it.length + 8)) it.first is.5.0 end more is.5.2;
+  }
+
+-- What the first four bytes say,
+pub same-numbers : {at : ℕ} {before bytes : List ℕ} {end : ℕ} {left : List Fence} (that : Ahead at before bytes end left) (n m : ℕ) (behind : List ℕ)
+    → n < 256 ^ 2 → m < 256 ^ 2
+    → bytes ≡ little 2 n ++ little 2 m ++ behind
+    → (length that.it.first ≡ n) × (that.it.length ≡ m) × (that.it.first ++ that.rest ≡ behind)
+same-numbers that n m behind n_small m_small is =
+    let long = small-key that.it.first that.is_key in
+    let one = numbers-apart 2 (length that.it.first) n _ _ (omega long) n_small
+      (sym (that.is ∙ append_assoc (little 2 (length that.it.first)) (little 2 that.it.length ++ that.it.first) that.rest) ∙ is) in
+    let two = numbers-apart 2 that.it.length m _ _ (omega that.short) m_small
+      (sym (append_assoc (little 2 that.it.length) that.it.first that.rest) ∙ one.1) in
+    (one.0, two.0, two.1)
+
+-- and the rest once the key is taken.
+pub same-fence : {at : ℕ} {before bytes : List ℕ} {end : ℕ} {left : List Fence} (that : Ahead at before bytes end left) (count : ℕ) (key behind : List ℕ)
+    → length key < 256 ^ 2 → count < 256 ^ 2
+    → bytes ≡ fence_bytes count key ++ behind
+    → (that.it ≡ record { at = at; length = count; first = key }) × (that.rest ≡ behind)
+same-fence {at} that count key behind key_small count_small is =
+    let both = same-numbers that (length key) count (key ++ behind) key_small count_small
+      (is ∙ sym (append_assoc (little 2 (length key)) (little 2 count ++ key) behind) ∙ ap (λ x. little 2 (length key) ++ x) (sym (append_assoc (little 2 count) key behind))) in
+    let parts = apart that.it.first key that.rest behind both.0 both.2 in
+    ((λ i. record { at = that.at_is i; length = both.1 i; first = parts.0 i }), parts.1)
+
+-- ---- Reading all
+
+-- A reader is between two fences. What is left may be read as any fences, and then all may be read as those behind the ones that are done, but as nothing else.
+pub record Walked (rows : ℕ) (bytes : List ℕ) (end : ℕ) (done : List Fence) (at : ℕ) (before rest : List ℕ) : Type 0 where
+  pub on : (left : List Fence) → Fenced at before rest end left → Fenced rows [] bytes end (done ++ left)
+  pub back : (them : List Fence) → Fenced rows [] bytes end them → (left : List Fence) × (them ≡ done ++ left) × Fenced at before rest end left
+
+pub walked-new : (rows : ℕ) (bytes : List ℕ) (end : ℕ) → Walked rows bytes end [] rows [] bytes
+walked-new rows bytes end = record { on = λ left is. is; back = λ them is. (them, refl, is) }
+
+pub walked-next : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    → Walked rows bytes end done at before rest
+    → (count : ℕ) (key behind : List ℕ)
+    → rest ≡ fence_bytes count key ++ behind
+    → text_cmp before key ≡ Less → is_key key ≡ true → count ≤ 4096 → 32 + length key ≤ count
+    → Walked rows bytes end (done ++ record { at = at; length = count; first = key } ∷ []) (at + (count + 8)) key behind
+walked-next {rows} {bytes} {end} {done} {at} {before} {rest} walked count key behind is comes good short long = record {
+    on = λ left fenced.
+      subst (Fenced rows [] bytes end) (sym (append_assoc done (it ∷ []) left)) (walked.on (it ∷ left) (refl, comes, good, short, long, (behind, is, fenced)));
+    back = λ them fenced.
+      let found = walked.back them fenced in
+      let that = ahead at before rest end found.0 found.2 (omega (ap length is, length-append (fence_bytes count key) behind)) in
+      let same = same-fence that count key behind (omega (small-key key good)) (omega short) is in
+      ( that.more
+      , found.1 ∙ ap (λ x. done ++ x) that.split ∙ ap (λ x. done ++ x ∷ that.more) same.0 ∙ sym (append_assoc done (it ∷ []) that.more)
+      , subst (λ (x : Fence). Fenced (at + (x.length + 8)) x.first behind end that.more) same.0
+          (subst (λ x. Fenced (at + (that.it.length + 8)) that.it.first x end that.more) same.1 that.goes_on) );
+  }
+  where
+    it : Fence
+    it = record { at = at; length = count; first = key }
+
+-- Bytes that are fences have one more, if there are any left.
+pub walked-ahead : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    (walked : Walked rows bytes end done at before rest) (them : List Fence) (fenced : Fenced rows [] bytes end them)
+    → 0 < length rest → Ahead at before rest end (walked.back them fenced).0
+walked-ahead {end = end} {at = at} {before = before} {rest = rest} walked them fenced some = let found = walked.back them fenced in ahead at before rest end found.0 found.2 some
+
+-- At the end they are what was read.
+pub walked-end : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    (walked : Walked rows bytes end done at before rest) → rest ≡ [] → at ≡ end → Fenced rows [] bytes end done
+walked-end {rows} {bytes} {end} {done} walked none same = subst (Fenced rows [] bytes end) (append-nil done) (walked.on [] (none, same))
+
+pub walked-all : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    (walked : Walked rows bytes end done at before rest) (them : List Fence) → Fenced rows [] bytes end them → rest ≡ [] → (at ≡ end) × (them ≡ done)
+walked-all {end = end} {done} {at} {before} {rest} walked them fenced none = go (walked.back them fenced)
+  where
+    go : (left : List Fence) × (them ≡ done ++ left) × Fenced at before rest end left → (at ≡ end) × (them ≡ done)
+    go ([], split, is) = (is.1, split ∙ append-nil done)
+    go (it ∷ more, split, is) = absurd (omega (ap length (sym none ∙ is.5.1), length-append (fence_bytes it.length it.first) is.5.0))
+
+-- ---- Their order
+
+abbrev Behind : List ℕ → List Fence → Type 0
+Behind before them = Each (λ (it : List ℕ × ℕ). text_cmp before it.0 ≡ Less) (by_first them)
+
+fenced-behind : (at : ℕ) (before bytes : List ℕ) (end : ℕ) (them : List Fence) → Fenced at before bytes end them → Behind before them × Ascends text_cmp (by_first them)
+fenced-behind at before bytes end [] _ = (_, _)
+fenced-behind at before bytes end (it ∷ more) is =
+    let rest = fenced-behind (at + (it.length + 8)) it.first is.5.0 end more is.5.2 in
+    ((is.1, go more rest.0), (rest.0, rest.1))
+  where
+    go : (them : List Fence) → Behind it.first them → Behind before them
+    go [] _ = _
+    go (one ∷ them) each = (text_total.trans before it.first one.first is.1 each.0, go them each.1)
+
+pub in-turn : {at : ℕ} {before bytes : List ℕ} {end : ℕ} {them : List Fence} → Fenced at before bytes end them → Ascends text_cmp (by_first them)
+in-turn {at} {before} {bytes} {end} {them} fenced = (fenced-behind at before bytes end them fenced).1
+
+-- ---- How many start before a key
+
+abbrev pub side : Bool → Ordering → Ordering
+side or_there r = pick r Less (cond or_there Greater Less) Greater
+
+pub starting-one : (key : List ℕ) (or_there : Bool) (it : Fence) (rest : List Fence)
+    → starting_before key or_there (it ∷ rest) ≡ pick (side or_there (text_cmp key it.first)) 0 0 (suc (starting_before key or_there rest))
+starting-one key or_there it rest = go (side or_there (text_cmp key it.first)) _
+  where
+    go : {A : Type 0} {it : A} (r : Ordering) (others : List A) → length (pick r [] [] (it ∷ others)) ≡ pick r 0 0 (suc (length others))
+    go Less _ = refl
+    go Equal _ = refl
+    go Greater _ = refl
+
+behind-at : (before : List ℕ) (them : List Fence) (number : ℕ) (it : Fence) → Each (λ (x : List ℕ × ℕ). text_cmp before x.0 ≡ Less) (by_first them)
+    → get_elem? them number ≡ Some it → text_cmp before it.first ≡ Less
+behind-at before [] number it _ there = absurd (grind there)
+behind-at before (one ∷ rest) zero it each there = ap (λ (x : Fence). text_cmp before x.first) (same-one there) ∙ each.0
+  where
+    same-one : Some one ≡ Some it → it ≡ one
+    same-one is = grind is
+behind-at before (_ ∷ rest) (suc number) it each there = behind-at before rest number it each.1 there
+
+-- What the search in `starting_before` asks of a page's first key.
+abbrev pub is_before : Bool → Ordering → Bool
+is_before or_there r = pick r true or_there false
+
+-- Whether a page starts before the key says on which side of the count it is.
+pub counted : (key : List ℕ) (or_there : Bool) (them : List Fence) (number : ℕ) (it : Fence)
+    → Ascends text_cmp (by_first them)
+    → get_elem? them number ≡ Some it
+    → (is_before or_there (text_cmp it.first key) ≡ true → number < starting_before key or_there them)
+      × (is_before or_there (text_cmp it.first key) ≡ false → starting_before key or_there them ≤ number)
+counted key or_there [] number it _ there = absurd (grind there)
+counted key or_there (one ∷ rest) zero it _ there = by_ordering (text_cmp key it.first) (at Less) (at Equal) (at Greater)
+  where
+    same : one ≡ it
+    same = grind there
+
+    count : ℕ
+    count = starting_before key or_there rest
+
+    whole : ℕ
+    whole = starting_before key or_there (one ∷ rest)
+
+    all : {r : Ordering} → text_cmp key it.first ≡ r → whole ≡ pick (side or_there r) 0 0 (suc count)
+    all is = starting-one key or_there one rest ∙ ap (λ r. pick (side or_there r) 0 0 (suc count)) (ap (λ (x : Fence). text_cmp key x.first) same ∙ is)
+
+    sorted : (tied : Bool) (r : Ordering) → whole ≡ pick (side tied r) 0 0 (suc count)
+        → (is_before tied (reversed r) ≡ true → 0 < whole) × (is_before tied (reversed r) ≡ false → whole ≤ 0)
+    sorted tied Less is = ((λ is_so. absurd (grind only is_so)), λ _. omega is)
+    sorted true Equal is = ((λ _. omega is), λ not_so. absurd (grind only not_so))
+    sorted false Equal is = ((λ is_so. absurd (grind only is_so)), λ _. omega is)
+    sorted tied Greater is = ((λ _. omega is), λ not_so. absurd (grind only not_so))
+
+    at : (r : Ordering) → text_cmp key it.first ≡ r
+        → (is_before or_there (text_cmp it.first key) ≡ true → 0 < whole) × (is_before or_there (text_cmp it.first key) ≡ false → whole ≤ 0)
+    at r is =
+        subst (λ x. (is_before or_there x ≡ true → 0 < whole) × (is_before or_there x ≡ false → whole ≤ 0)) (sym (flipped text_total {x = key} {y = it.first} is))
+          (sorted or_there r (all is))
+counted key or_there (one ∷ rest) (suc number) it ascends there =
+    let others = counted key or_there rest number it ascends.1 there in
+    by_ordering (text_cmp key one.first)
+      (λ is. ((λ is_so. absurd (no (λ after. absurd (grind only (after, is))) is_so)), above others.1))
+      (λ is. ((λ is_so. absurd (no (λ after. absurd (grind only (after, is))) is_so)), above others.1))
+      (λ is. ((λ is_so. omega (starting-one key or_there one rest ∙ ap (λ r. pick (side or_there r) 0 0 (suc count)) is, others.0 is_so)), above others.1))
+  where
+    count : ℕ
+    count = starting_before key or_there rest
+
+    -- One that comes after a first key that isn't before `key` isn't either.
+    no : text_cmp key one.first ≢ Greater → is_before or_there (text_cmp it.first key) ≡ true → ⊥
+    no is is_so =
+        let less_it : text_cmp key it.first ≡ Less = less_of_at_most text_total key one.first it.first is (behind-at one.first rest number it ascends.0 there) in
+        grind only (is_so, ap (is_before or_there) (flipped text_total {x = key} {y = it.first} less_it))
+
+    more : (r : Ordering) → pick r 0 0 (suc count) ≤ suc count
+    more Less = omega
+    more Equal = omega
+    more Greater = omega
+
+    above : (is_before or_there (text_cmp it.first key) ≡ false → count ≤ number) → is_before or_there (text_cmp it.first key) ≡ false → starting_before key or_there (one ∷ rest) ≤ suc number
+    above others not_so = omega (starting-one key or_there one rest, more (side or_there (text_cmp key one.first)), others not_so)
+
+-- ---- What a writer made
+
+-- The same bytes are no other fences.
+only : (at : ℕ) (before bytes : List ℕ) (end : ℕ) (one other : List Fence) → Fenced at before bytes end one → Fenced at before bytes end other → other ≡ one
+only at before bytes end [] [] _ _ = refl
+only at before bytes end [] (it ∷ more) none some = absurd (omega (ap length (sym none.0 ∙ some.5.1), length-append (fence_bytes it.length it.first) some.5.0))
+only at before bytes end (it ∷ more) [] some none = absurd (omega (ap length (sym none.0 ∙ some.5.1), length-append (fence_bytes it.length it.first) some.5.0))
+only at before bytes end (it ∷ more) (one ∷ others) is given =
+    let that = ahead at before bytes end (one ∷ others) given (omega (ap length is.5.1, length-append (fence_bytes it.length it.first) is.5.0)) in
+    let same = same-fence that it.length it.first is.5.0 (omega (small-key it.first is.2)) (omega is.3) is.5.1 in
+    let whole : that.it ≡ it = same.0 ∙ ap (λ at. record { at = at; length = it.length; first = it.first }) (sym is.0) in
+    that.split ∙ ap₂ {B = List Fence} (λ x xs. x ∷ xs) whole
+      (only (at + (it.length + 8)) it.first is.5.0 end more that.more is.5.2
+        (subst (λ (x : Fence). Fenced (at + (x.length + 8)) x.first is.5.0 end that.more) whole
+          (subst (λ x. Fenced (at + (that.it.length + 8)) that.it.first x end that.more) same.1 that.goes_on)))
+
+made : (at : ℕ) (before : List ℕ) (pages : List (List Entry)) → Ascends text_cmp (together pages) → Each Some_in pages → Each Sized (together pages) → Each Short pages
+    → Each (λ (x : Entry). text_cmp before x.0 ≡ Less) (together pages)
+    → Fenced at before (together (map fence pages)) (fences_end at pages) (fences at pages)
+made at before [] _ _ _ _ _ = (refl, refl)
+made at before ([] ∷ rest) _ some _ _ _ = absurd (omega some.0)
+made at before ((it ∷ more) ∷ rest) ascends some sized short behind =
+    ( refl
+    , behind.0
+    , sized.0.0
+    , short.0
+    , omega (length-append (entry [] it) (entries it.0 more), length-entry [] it)
+    , ( together (map fence rest)
+      , refl
+      , made (at + (length (page (it ∷ more)) + 8)) it.0 rest (order more ascends.1) some.1 (each-behind Sized more (together rest) sized.1) short.1
+          (each-behind (λ (x : Entry). text_cmp it.0 x.0 ≡ Less) more (together rest) ascends.0) ) )
+  where
+    order : (a : List Entry) → Ascends text_cmp (a ++ together rest) → Ascends text_cmp (together rest)
+    order [] is = is
+    order (_ ∷ a) is = order a is.1
+
+pub leads : Leads
+leads at pages good sized short =
+    let is = made at [] pages good.ascends good.some sized short (all-not-empty (together pages) sized) in
+    (is, λ them others. only at [] (together (map fence pages)) (fences_end at pages) (fences at pages) them is others)
+
+-- ---- For `starting_before` and `page` in table.rt
+
+pub starting-few : (key : List ℕ) (or_there : Bool) (them : List Fence) → starting_before key or_there them ≤ length them
+starting-few key or_there [] = omega
+starting-few key or_there (it ∷ rest) = go (side or_there (text_cmp key it.first)) (starting-one key or_there it rest) (starting-few key or_there rest)
+  where
+    go : (r : Ordering) → starting_before key or_there (it ∷ rest) ≡ pick r 0 0 (suc (starting_before key or_there rest))
+        → starting_before key or_there rest ≤ length rest → starting_before key or_there (it ∷ rest) ≤ suc (length rest)
+    go Less is _ = omega is
+    go Equal is _ = omega is
+    go Greater is few = omega (is, few)
+
+pub nth-map : {A B : Type 0} (f : A → B) (them : List A) (number : ℕ) → get_elem? (map f them) number ≡ option_map f (get_elem? them number)
+nth-map f [] _ = refl
+nth-map f (_ ∷ _) zero = refl
+nth-map f (_ ∷ rest) (suc number) = nth-map f rest number
+
+-- ---- For `write_fence`: how a page begins
+
+abbrev middle : Place → List ℕ
+middle place = little 4 place.length ++ (little 8 place.at ++ (little 8 place.rev ++ little 8 place.sum))
+
+page-begins : (it : Entry) (more : List Entry)
+    → page (it ∷ more) ≡ little 2 0 ++ (little 2 (length it.0) ++ (middle (numbers it.1) ++ (it.0 ++ entries it.0 more)))
+page-begins it more =
+    append_assoc (entry_front 0 (length it.0 - 0) (numbers it.1)) it.0 (entries it.0 more)
+    ∙ ap (λ n. entry_front 0 n (numbers it.1) ++ (it.0 ++ entries it.0 more)) {y = length it.0} omega
+
+-- What a reader of its first key has taken, up to where the bytes may have ended.
+pub first-of : {n length_of : ℕ} {after_one after_two skipped after_three : List ℕ} (it : Entry) (more : List Entry) (bytes : List ℕ)
+    → Sized it
+    → bytes ≡ page (it ∷ more)
+    → bytes ≡ little 2 n ++ after_one → n < 256 ^ 2
+    → after_one ≡ little 2 length_of ++ after_two → length_of < 256 ^ 2
+    → after_two ≡ skipped ++ after_three → length skipped ≡ 28
+    → (length_of ≡ length it.0) × (after_three ≡ it.0 ++ entries it.0 more)
+first-of {n} {length_of} {after_one} {after_two} {skipped} {after_three} it more bytes sized is one n_small two small three long =
+    let key = small-key it.0 sized.0 in
+    let first = numbers-apart 2 n 0 after_one _ n_small omega (sym one ∙ is ∙ page-begins it more) in
+    let second = numbers-apart 2 length_of (length it.0) after_two _ small (omega key) (sym two ∙ first.1) in
+    let third = apart skipped (middle (numbers it.1)) after_three _ (omega (long, middle-long (numbers it.1))) (sym three ∙ second.1) in
+    (second.0, third.1)
+  where
+    middle-long : (place : Place) → length (middle place) ≡ 28
+    middle-long place =
+        omega (length-append (little 4 place.length) (little 8 place.at ++ (little 8 place.rev ++ little 8 place.sum)), length-append (little 8 place.at) (little 8 place.rev ++ little 8 place.sum),
+          length-append (little 8 place.rev) (little 8 place.sum), length-little 4 place.length, length-little 8 place.at, length-little 8 place.rev, length-little 8 place.sum)
+
+-- ---- For `read`: one fence, taken in three parts
+
+pub took-fence : {rest after_one after_two behind key : List ℕ} (long count : ℕ)
+    → rest ≡ little 2 long ++ after_one → after_one ≡ little 2 count ++ after_two → after_two ≡ key ++ behind → length key ≡ long
+    → rest ≡ fence_bytes count key ++ behind
+took-fence {behind = behind} {key = key} long count one two three same =
+    one ∙ ap (λ x. little 2 long ++ x) (two ∙ ap (λ x. little 2 count ++ x) three)
+    ∙ ap (λ n. little 2 n ++ (little 2 count ++ (key ++ behind))) (sym same)
+
+-- What bytes that are fences say of the next one, if that is this one.
+pub fits-one : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    → Walked rows bytes end done at before rest
+    → (them : List Fence) → Fenced rows [] bytes end them
+    → (count : ℕ) (key behind : List ℕ) → length key < 256 ^ 2 → count < 256 ^ 2 → rest ≡ fence_bytes count key ++ behind
+    → (text_cmp before key ≡ Less) × (is_key key ≡ true) × (count ≤ 4096) × (32 + length key ≤ count) × (at + (count + 8) ≤ end)
+fits-one {end = end} {at = at} {before} walked them fenced count key behind key_small count_small is =
+    let that = walked-ahead walked them fenced (omega (ap length is, length-append (fence_bytes count key) behind)) in
+    let same = same-fence that count key behind key_small count_small is in
+    subst (λ (it : Fence). (text_cmp before it.first ≡ Less) × (is_key it.first ≡ true) × (it.length ≤ 4096) × (32 + length it.first ≤ it.length) × (at + (it.length + 8) ≤ end))
+      same.0 (that.comes, that.is_key, that.short, that.long, that.room)
+
+-- Each fence has at least the two lengths, and as many bytes as they say.
+pub long-enough : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    → Walked rows bytes end done at before rest → (them : List Fence) → Fenced rows [] bytes end them → 0 < length rest → 4 ≤ length rest
+long-enough walked them fenced some =
+    let that = walked-ahead walked them fenced some in
+    omega (ap length that.is, length-append (fence_bytes that.it.length that.it.first) that.rest)
+
+pub key-enough : {rows : ℕ} {bytes : List ℕ} {end : ℕ} {done : List Fence} {at : ℕ} {before rest : List ℕ}
+    → Walked rows bytes end done at before rest → (them : List Fence) → Fenced rows [] bytes end them
+    → {after_one after_two : List ℕ} (long count : ℕ) → long < 256 ^ 2 → count < 256 ^ 2
+    → rest ≡ little 2 long ++ after_one → after_one ≡ little 2 count ++ after_two
+    → long ≤ length after_two
+key-enough walked them fenced {after_two = after_two} long count long_small count_small one two =
+    let whole = one ∙ ap (λ x. little 2 long ++ x) two in
+    let that = walked-ahead walked them fenced (omega (ap length whole)) in
+    let same = same-numbers that long count after_two long_small count_small whole in
+    omega (same.0, ap length same.2, length-append that.it.first that.rest)
+
+-- Where `read` finds the key again in all of the bytes.
+pub cut-there : (bytes front key behind : List ℕ) (start : ℕ) → bytes ≡ front ++ (key ++ behind) → start ≡ length front
+    → drop start (take (start + length key) bytes) ≡ key
+cut-there bytes front key behind start is start_is =
+    drop-of-take start (length key) (start + length key) bytes refl
+    ∙ ap₂ (λ n x. take (length key) (drop n x)) start_is is
+    ∙ ap (take (length key)) (drop_left front (key ++ behind))
+    ∙ take_left key behind

@@ -1,0 +1,134 @@
+//! HMAC-SHA-256 (RFC 2104) and PBKDF2 over it (RFC 8018, section 5.2).
+
+use crate::sha256::{Sha256, after_block, resume, resume_words, sha256};
+use crate::words::digest_of;
+use std::marker::Model;
+
+/// A key, as the states of the inner and the outer hash after the block that depends only on it. Making one takes two
+/// blocks of SHA-256, or more if the key is longer than 64 bytes, and saves two on each message.
+///
+/// Whoever has it can sign as well as with the key itself. So it is as secret, and has no `Debug` and no `Clone`.
+#[derive(Drop)]
+pub struct HmacKey {
+    inner: [u32; 8],
+    outer: [u32; 8],
+}
+
+impl Model for HmacKey {
+    ghost Value = { specs.Keyed };
+    ghost HmacKey = { λ inner outer. record { inner = inner; outer = outer } };
+}
+
+/// The key's block, xored with `pad` in each byte.
+#[inline(always)]
+fn padded(key: &[u8; 64], pad: u8) -> [u8; 64]
+    ensures { result ≡ specs.hmac.xor_each pad key.now }
+{
+    let mut block = *key;
+    for byte in &mut block {
+        *byte ^= pad;
+    }
+    block
+}
+
+impl HmacKey {
+    pub fn new(key: &[u8]) -> HmacKey
+        ensures { specs.IsKeyed result key.now }
+    {
+        let mut block = [0u8; 64];
+        if key.len() > 64 {
+            block[..32].copy_from_slice(&sha256(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        HmacKey { inner: after_block(&padded(&block, 0x36)), outer: after_block(&padded(&block, 0x5c)) }
+    }
+
+    pub fn mac(&self, message: &[u8]) -> [u8; 32]
+        ensures { (key : List ℕ) → specs.IsKeyed self.now key → result ≡ specs.hmac.hmac key message.now }
+    {
+        resume(&self.outer, &resume(&self.inner, message))
+    }
+
+    /// The same for a message that is 32 bytes, as words, with the answer in words too.
+    #[inline]
+    fn mac_words(&self, message: [u32; 8]) -> [u32; 8]
+        ensures {
+            (key : List ℕ) → specs.IsKeyed self.now key
+            → specs.sha256.digest_of result ≡ specs.hmac.hmac key (specs.sha256.digest_of message)
+        }
+    {
+        resume_words(&self.outer, resume_words(&self.inner, message))
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hmac.hmac key.now message.now }
+{
+    HmacKey::new(key).mac(message)
+}
+
+/// The words of a digest.
+fn words_of(digest: [u8; 32]) -> [u32; 8]
+    ensures { specs.sha256.digest_of result ≡ digest }
+{
+    let [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
+        e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3,
+    ] = digest;
+    [
+        u32::from_be_bytes([a0, a1, a2, a3]),
+        u32::from_be_bytes([b0, b1, b2, b3]),
+        u32::from_be_bytes([c0, c1, c2, c3]),
+        u32::from_be_bytes([d0, d1, d2, d3]),
+        u32::from_be_bytes([e0, e1, e2, e3]),
+        u32::from_be_bytes([f0, f1, f2, f3]),
+        u32::from_be_bytes([g0, g1, g2, g3]),
+        u32::from_be_bytes([h0, h1, h2, h3]),
+    ]
+}
+
+#[inline(always)]
+fn xor(a: [u32; 8], b: [u32; 8]) -> [u32; 8]
+    ensures { specs.sha256.digest_of result ≡ specs.hmac.xor (specs.sha256.digest_of a) (specs.sha256.digest_of b) }
+{
+    let ([a0, a1, a2, a3, a4, a5, a6, a7], [b0, b1, b2, b3, b4, b5, b6, b7]) = (a, b);
+    [a0 ^ b0, a1 ^ b1, a2 ^ b2, a3 ^ b3, a4 ^ b4, a5 ^ b5, a6 ^ b6, a7 ^ b7]
+}
+
+/// Block `index` of the output, which counts from 1. `salted` has read the salt, below the inner key.
+fn pbkdf2_block(key: &HmacKey, salted: &Sha256, rounds: u32, index: u32) -> [u8; 32]
+    ensures {
+        (password salt : List ℕ) → specs.IsKeyed key.now password → specs.HasSalt salted.now password salt
+        → result ≡ specs.hmac.pbkdf2_block password salt rounds index
+    }
+{
+    let mut inner = salted.clone();
+    inner.update(&index.to_be_bytes());
+    let mut last = words_of(resume(&key.outer, &inner.finish()));
+    let mut sum = last;
+    let mut round = 1;
+    while round < rounds {
+        last = key.mac_words(last);
+        sum = xor(sum, last);
+        round += 1;
+    }
+    digest_of(&sum)
+}
+
+/// Fills `out`, which plays the part of the RFC's `dkLen`. No rounds count as one. The RFC stops at 2 ^ 37 bytes, and past
+/// that the counter wraps.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8])
+    ensures { out.new ≡ specs.hmac.pbkdf2 password.now salt.now rounds (length out.old) }
+{
+    let key = HmacKey::new(password);
+    let mut salted = Sha256::after(&key.inner);
+    salted.update(salt);
+
+    let mut index = 1u32;
+    for piece in out.chunks_mut(32) {
+        let block = pbkdf2_block(&key, &salted, rounds, index);
+        piece.copy_from_slice(&block[..piece.len()]);
+        index = index.wrapping_add(1);
+    }
+}

@@ -1,0 +1,432 @@
+//! From lexicon documents to schemas, as the reference's package lex-builder compiles them.
+
+use crate::formats::Format;
+use crate::issue::text_value;
+use crate::schema::{KeyRule, Method, Property, Schema, Schemas, TextRules, order};
+use cbor::Limits;
+use json::{Json, integer, parse};
+use std::cmp::Ordering;
+
+/// How deep arrays and objects can be in each other in a definition.
+const MOST_NESTED: usize = 16;
+
+/// The schemas of some lists of documents, or what is wrong with them.
+pub fn load(lists: &[&str]) -> Result<Schemas, String>
+    ensures { elim result [ Ok schemas ↦ specs.schema.are_sound (specs.schemas_data schemas) ≡ true | Err _ ↦ ⊤ ] }
+{
+    let documents = documents(lists)?;
+    let mut schemas = places(documents.as_slice())?;
+    read_documents(&mut schemas, documents.as_slice())?;
+    schemas.methods.sort_unstable_by(|one, other| order(one.0.as_str(), other.0.as_str()));
+    are_apart(schemas.methods.as_slice())?;
+    Ok(schemas)
+}
+
+fn documents(lists: &[&str]) -> Result<Vec<Json>, String> {
+    let limits = Limits { depth: 64, items: 1 << 20 };
+    let mut documents = Vec::new();
+    for list in lists {
+        match parse(list.as_bytes(), &limits) {
+            Ok(Json::Array(more)) => documents.extend(more),
+            Ok(_) => return Err(String::from("expected a list of documents")),
+            Err(error) => return Err(error.message(list.as_bytes())),
+        }
+    }
+    Ok(documents)
+}
+
+/// A place for each definition, before any is read, since they refer to each other in any order.
+fn places(documents: &[Json]) -> Result<Schemas, String>
+    ensures {
+        elim result [
+          | Ok schemas ↦ (specs.parts.are_loaded (specs.schemas_data schemas) ≡ true) × (specs.schema.is_in_order schemas.names ≡ true)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut schemas = Schemas { all: Vec::new(), names: Vec::new(), methods: Vec::new() };
+    for document in documents {
+        let id = text_of(document, "id")?;
+        let definitions = match definitions(document) {
+            Ok(definitions) => definitions,
+            Err(message) => return Err(in_document(id, message)),
+        };
+        for (name, _) in definitions {
+            schemas.names.push((full_name(id, name.as_str()), schemas.all.len()));
+            schemas.all.push(Schema::Never);
+        }
+    }
+    schemas.names.sort_unstable_by(|one, other| order(one.0.as_str(), other.0.as_str()));
+    are_apart(schemas.names.as_slice())?;
+    Ok(schemas)
+}
+
+/// Reads each definition to its place. They come in the same order as in `places`.
+fn read_documents(schemas: &mut Schemas, documents: &[Json]) -> Result<(), String>
+    ensures { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+{
+    let mut place = 0;
+    for document in documents {
+        let id = text_of(document, "id")?;
+        for (name, definition) in definitions(document)? {
+            let schema = match read_definition(schemas, id, name.as_str(), definition) {
+                Ok(schema) => schema,
+                Err(message) => return Err(in_document(id, message)),
+            };
+            if place < schemas.all.len() {
+                schemas.all[place] = schema;
+                place += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An error if a name is there twice. They are sorted.
+fn are_apart<A>(them: &[(String, A)]) -> Result<(), String>
+    ensures { elim result [ Ok _ ↦ specs.schema.is_in_order them.now ≡ true | Err _ ↦ ⊤ ] }
+{
+    let mut i = 1;
+    while i < them.len() {
+        let Ordering::Less = order(them[i - 1].0.as_str(), them[i].0.as_str()) else {
+            return Err(about("two definitions of ", them[i].0.as_str()));
+        };
+        i += 1;
+    }
+    Ok(())
+}
+
+fn definitions(document: &Json) -> Result<&[(String, Json)], String> {
+    match document.get("defs") {
+        Some(Json::Object(definitions)) => Ok(definitions.as_slice()),
+        _ => Err(String::from("no defs")),
+    }
+}
+
+fn text_of<'a>(json: &'a Json, key: &str) -> Result<&'a str, String> {
+    match json.get(key) {
+        Some(Json::Text(text)) => Ok(text.as_str()),
+        _ => Err(about("no text for ", key)),
+    }
+}
+
+fn in_document(id: &str, message: String) -> String {
+    let mut whole = String::from(id);
+    whole.push_str(": ");
+    whole.push_str(message.as_str());
+    whole
+}
+
+fn about(words: &str, name: &str) -> String {
+    let mut message = String::from(words);
+    message.push_str(name);
+    message
+}
+
+fn full_name(id: &str, name: &str) -> String {
+    let mut full = String::from(id);
+    if name != "main" {
+        full.push('#');
+        full.push_str(name);
+    }
+    full
+}
+
+/// What the document `id` defines under a name. Unlike the schemas inside it, this can be a record, a method or a token.
+fn read_definition(schemas: &mut Schemas, id: &str, name: &str, definition: &Json) -> Result<Schema, String>
+    ensures loads { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+    ensures sound { elim result [ Ok schema ↦ specs.schema.is_sound_schema (specs.schema_data schema) ≡ true | Err _ ↦ ⊤ ] }
+{
+    let full = full_name(id, name);
+    match text_of(definition, "type")? {
+        "object" => Ok(Schema::Object { name: Some(full), properties: read_properties(schemas, id, definition, MOST_NESTED)? }),
+        "token" => Ok(Schema::Token(full)),
+        "record" => {
+            let Some(object) = definition.get("record") else { return Err(about("no record in ", full.as_str())) };
+            let key = match definition.get("key") {
+                None => KeyRule::Any,
+                Some(_) => key_rule(text_of(definition, "key")?)?,
+            };
+            Ok(Schema::Record { key, name: full, object: contained(schemas, id, object, MOST_NESTED)? })
+        }
+        "query" | "procedure" | "subscription" => {
+            let method = read_method(schemas, id, definition)?;
+            add_method(schemas, full, method);
+            Ok(Schema::Never)
+        }
+        _ => read_schema(schemas, id, definition, MOST_NESTED),
+    }
+}
+
+fn read_method(schemas: &mut Schemas, id: &str, definition: &Json) -> Result<Method, String>
+    ensures loads { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+    ensures distinct { elim result [ Ok it ↦ specs.schema.are_distinct (specs.method_data it).parameters ≡ true | Err _ ↦ ⊤ ] }
+{
+    let parameters = match definition.get("parameters") {
+        Some(parameters) => read_properties(schemas, id, parameters, MOST_NESTED)?,
+        None => Vec::new(),
+    };
+    let Some(input) = definition.get("input") else { return Ok(Method { parameters, input: None }) };
+    let Some(schema) = input.get("schema") else { return Ok(Method { parameters, input: None }) };
+    let input = contained(schemas, id, schema, MOST_NESTED)?;
+    Ok(Method { parameters, input: Some(input) })
+}
+
+fn add_method(schemas: &mut Schemas, name: String, method: Method)
+    requires { specs.schema.are_distinct (specs.method_data method).parameters ≡ true }
+    ensures { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+{
+    schemas.methods.push((name, method));
+}
+
+/// The place of a schema that is inside another. A reference is the place of what it refers to.
+fn contained(schemas: &mut Schemas, id: &str, json: &Json, depth: usize) -> Result<usize, String>
+    ensures { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+{
+    if text_of(json, "type")? == "ref" {
+        return referred(schemas, id, text_of(json, "ref")?);
+    }
+    let schema = read_schema(schemas, id, json, depth)?;
+    Ok(add(schemas, schema))
+}
+
+fn add(schemas: &mut Schemas, schema: Schema) -> usize
+    requires { specs.schema.is_sound_schema (specs.schema_data schema) ≡ true }
+    ensures { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+{
+    schemas.all.push(schema);
+    schemas.all.len() - 1
+}
+
+fn referred(schemas: &Schemas, id: &str, reference: &str) -> Result<usize, String> {
+    let full = resolved(id, reference);
+    match schemas.find(full.as_str()) {
+        Some(place) => Ok(place),
+        None => Err(about("no definition of ", full.as_str())),
+    }
+}
+
+/// "#name" is in the same document, and "#main" is what a document is named after.
+fn resolved(id: &str, reference: &str) -> String {
+    match reference.split_once('#') {
+        Some(("", name)) => full_name(id, name),
+        Some((id, name)) => full_name(id, name),
+        None => String::from(reference),
+    }
+}
+
+fn read_schema(schemas: &mut Schemas, id: &str, json: &Json, depth: usize) -> Result<Schema, String>
+    ensures loads { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+    ensures sound { elim result [ Ok schema ↦ specs.schema.is_sound_schema (specs.schema_data schema) ≡ true | Err _ ↦ ⊤ ] }
+{
+    if depth == 0 {
+        return Err(String::from("a definition is nested too deeply"));
+    }
+    let schema = match text_of(json, "type")? {
+        "string" => match one_of(json)? {
+            Some(schema) => schema,
+            None => Schema::Text(text_rules(json)?),
+        },
+        "integer" => match one_of(json)? {
+            Some(schema) => schema,
+            None => Schema::Integer { minimum: number(json, "minimum")?, maximum: number(json, "maximum")? },
+        },
+        "boolean" => match one_of(json)? {
+            Some(schema) => schema,
+            None => Schema::Boolean,
+        },
+        "bytes" => Schema::Bytes { minimum: size(json, "minLength")?, maximum: size(json, "maxLength")? },
+        "cid-link" => Schema::Link,
+        "blob" => Schema::Blob { accept: texts(json, "accept")?, max_size: number(json, "maxSize")? },
+        "unknown" => Schema::Unknown,
+        "array" => {
+            let Some(items) = json.get("items") else { return Err(String::from("an array without items")) };
+            Schema::Array {
+                items: contained(schemas, id, items, depth - 1)?,
+                minimum: size(json, "minLength")?,
+                maximum: size(json, "maxLength")?,
+            }
+        }
+        "object" => Schema::Object { name: None, properties: read_properties(schemas, id, json, depth - 1)? },
+        "union" => read_union(schemas, id, json)?,
+        other => return Err(about("unknown type ", other)),
+    };
+    match json.get("default") {
+        Some(value) => {
+            let value = literal(value)?;
+            Ok(Schema::Default(value, add(schemas, schema)))
+        }
+        None => Ok(schema),
+    }
+}
+
+fn read_union(schemas: &Schemas, id: &str, json: &Json) -> Result<Schema, String>
+    ensures { elim result [ Ok schema ↦ specs.schema.is_sound_schema (specs.schema_data schema) ≡ true | Err _ ↦ ⊤ ] }
+{
+    let is_closed = match json.get("closed") {
+        Some(Json::Bool(is_closed)) => *is_closed,
+        _ => false,
+    };
+    let Some(references) = texts(json, "refs")? else { return Err(String::from("a union without refs")) };
+    if references.len() == 0 && is_closed {
+        return Ok(Schema::Never);
+    }
+    let mut choices = Vec::new();
+    for reference in references.as_slice() {
+        let schema = referred(schemas, id, reference.as_str())?;
+        choices.push((resolved(id, reference.as_str()), schema));
+    }
+    Ok(Schema::Union { choices, is_closed })
+}
+
+fn read_properties(schemas: &mut Schemas, id: &str, json: &Json, depth: usize) -> Result<Vec<Property>, String>
+    ensures loads { specs.parts.Loads (specs.schemas_data schemas.old) (specs.schemas_data schemas.new) }
+    ensures distinct { elim result [ Ok them ↦ specs.schema.are_distinct (specs.properties_data them) ≡ true | Err _ ↦ ⊤ ] }
+{
+    let mut properties = Vec::new();
+    let Some(Json::Object(members)) = json.get("properties") else { return Ok(properties) };
+    let required = texts(json, "required")?.unwrap_or_default();
+    let nullable = texts(json, "nullable")?.unwrap_or_default();
+    for (name, schema) in members.as_slice() {
+        // `parse` leaves no key twice. `check` relies on it, so this doesn't take it from there.
+        if is_property(properties.as_slice(), name.as_str()) {
+            return Err(about("two properties called ", name.as_str()));
+        }
+        let schema = contained(schemas, id, schema, depth)?;
+        properties.push(Property {
+            name: name.clone(),
+            schema,
+            is_required: has(required.as_slice(), name.as_str()),
+            is_nullable: has(nullable.as_slice(), name.as_str()),
+        });
+    }
+    Ok(properties)
+}
+
+fn is_property(properties: &[Property], name: &str) -> bool
+    ensures { result ≡ specs.any (λ it. specs.is_same it.name name.now) (specs.properties_data properties.now) }
+{
+    let mut i = 0;
+    while i < properties.len() {
+        if properties[i].name.as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn has(texts: &[String], text: &str) -> bool
+    ensures { result ≡ specs.any (specs.is_same text.now) texts.now }
+{
+    let mut i = 0;
+    while i < texts.len() {
+        if texts[i].as_str() == text {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `const` and `enum`, which make every other constraint of a text or number needless. A `const` that isn't in the `enum` too
+/// leaves no value.
+fn one_of(json: &Json) -> Result<Option<Schema>, String>
+    ensures { elim result [ Ok (Some schema) ↦ specs.schema.is_sound_schema (specs.schema_data schema) ≡ true | Ok None ↦ ⊤ | Err _ ↦ ⊤ ] }
+{
+    let values = match json.get("enum") {
+        Some(Json::Array(values)) => Some(values),
+        _ => None,
+    };
+    if let Some(value) = json.get("const") {
+        if let Some(values) = values
+            && !values.contains(value)
+        {
+            return Ok(Some(Schema::Never));
+        }
+        return Ok(Some(Schema::OneOf(vec![literal(value)?])));
+    }
+    let Some(values) = values else { return Ok(None) };
+    if values.len() == 0 {
+        return Ok(Some(Schema::Never));
+    }
+    let mut them = Vec::with_capacity(values.len());
+    for value in values.as_slice() {
+        them.push(literal(value)?);
+    }
+    Ok(Some(Schema::OneOf(them)))
+}
+
+/// A value that a schema names. Lexicons have only these kinds there.
+fn literal(value: &Json) -> Result<Json, String>
+    ensures {
+        elim result [ Ok it ↦ (specs.json_data it ≡ specs.json_data value.now) × (specs.is_quotable (specs.json_data it) ≡ true) | Err _ ↦ ⊤ ]
+    }
+{
+    match value {
+        Json::Text(text) => Ok(text_value(text.as_str())),
+        Json::Number(text) => Ok(Json::Number(text.clone())),
+        Json::Bool(it) => Ok(Json::Bool(*it)),
+        _ => Err(String::from("a value that is no text, number or boolean")),
+    }
+}
+
+fn text_rules(json: &Json) -> Result<TextRules, String> {
+    let format = match json.get("format") {
+        None => None,
+        Some(_) => {
+            let name = text_of(json, "format")?;
+            let Some(format) = Format::named(name) else { return Err(about("unknown format ", name)) };
+            Some(format)
+        }
+    };
+    Ok(TextRules {
+        min_length: size(json, "minLength")?,
+        max_length: size(json, "maxLength")?,
+        min_graphemes: size(json, "minGraphemes")?,
+        max_graphemes: size(json, "maxGraphemes")?,
+        format,
+    })
+}
+
+fn key_rule(text: &str) -> Result<KeyRule, String> {
+    match text {
+        "any" => Ok(KeyRule::Any),
+        "tid" => Ok(KeyRule::Tid),
+        "nsid" => Ok(KeyRule::Nsid),
+        _ => match text.strip_prefix("literal:") {
+            Some(literal) => Ok(KeyRule::Literal(String::from(literal))),
+            None => Err(about("unknown kind of record key ", text)),
+        },
+    }
+}
+
+fn number(json: &Json, key: &str) -> Result<Option<i64>, String> {
+    match json.get(key) {
+        None => Ok(None),
+        Some(Json::Number(text)) => match integer(text.as_str()) {
+            Some(value) => Ok(Some(value)),
+            None => Err(about("no integer for ", key)),
+        },
+        Some(_) => Err(about("no integer for ", key)),
+    }
+}
+
+fn size(json: &Json, key: &str) -> Result<Option<usize>, String> {
+    let Some(value) = number(json, key)? else { return Ok(None) };
+    if value < 0 {
+        return Err(about("a negative ", key));
+    }
+    Ok(Some(value as usize))
+}
+
+fn texts(json: &Json, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(list) = json.get(key) else { return Ok(None) };
+    let Json::Array(items) = list else { return Err(about("no list for ", key)) };
+    let mut texts = Vec::new();
+    for item in items.as_slice() {
+        let Json::Text(text) = item else { return Err(about("no texts for ", key)) };
+        texts.push(text.clone());
+    }
+    Ok(Some(texts))
+}

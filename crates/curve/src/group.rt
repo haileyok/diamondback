@@ -1,0 +1,305 @@
+//! What the two curves share: multiples of points.
+
+use crate::limbs::{Limbs, add, mask, select};
+use crate::modulus::Modulus;
+use std::hint::black_box;
+
+ghost { from native.List use get_elem? };
+
+/// A point that isn't at infinity, with its coordinates as its curve's field keeps them.
+#[derive(Clone, Copy)]
+pub struct Affine {
+    pub(crate) x: Limbs,
+    pub(crate) y: Limbs,
+}
+
+/// A curve's group. Its order is an odd prime, and no operation branches on the points, except where that is said.
+pub(crate) trait Group: Copy {
+    ghost curve: { specs.Curve };
+    ghost point: { Self → specs.Point };
+    ghost at: { types.group-Affine → specs.Point };
+    /// Its coordinates are below p, and it is on the curve.
+    ghost IsKept: { types.group-Affine → Type 0 };
+
+    /// This isn't a constant, since a trait's constant can't have a type with an invariant.
+    fn order() -> Modulus
+        ensures { specs.value result.limbs ≡ curve.n };
+
+    /// Row i has 1 to 8 times 256 ^ i times the base point.
+    fn row(index: usize) -> &'static [Affine; 8]
+        requires { index < 32 }
+        ensures { specs.IsRow curve at IsKept (specs.multiple curve (256 ^ index) curve.base) result.now };
+
+    fn zero() -> Self
+        ensures { point result ≡ specs.infinity };
+
+    fn from_affine(affine: &Affine) -> Self
+        requires { IsKept affine.now }
+        ensures { point result ≡ at affine.now };
+
+    fn double(self) -> Self
+        ensures { point result ≡ specs.add curve (point self) (point self) };
+
+    fn add(self, other: &Self) -> Self
+        ensures { point result ≡ specs.add curve (point self) (point other.now) };
+
+    fn add_affine(self, other: &Affine) -> Self
+        requires { IsKept other.now }
+        ensures { point result ≡ specs.add curve (point self) (at other.now) };
+
+    /// The opposite point where the mask is all ones, and the same one where it is 0.
+    fn negate_affine(mask: u64, affine: &Affine) -> Affine
+        requires mask { (mask ≡ 0) ⊎ (mask ≡ 2 ^ 64 - 1) }
+        requires point { IsKept affine.now }
+        ensures kept { IsKept result }
+        ensures sign { at result ≡ cond (eqb mask 0) (at affine.now) (specs.negate curve (at affine.now)) };
+
+    fn negate(self) -> Self
+        ensures { point result ≡ specs.negate curve (point self) };
+
+    fn select(mask: u64, chosen: &Self, other: &Self) -> Self
+        requires { (mask ≡ 0) ⊎ (mask ≡ 2 ^ 64 - 1) }
+        ensures { result ≡ cond (eqb mask 0) other.now chosen.now };
+
+    /// This branches on whether the point is at infinity.
+    fn to_affine(self) -> Option<Affine>
+        ensures { elim result [ Some affine ↦ IsKept affine × (at affine ≡ point self) | None ↦ point self ≡ specs.infinity ] };
+
+    /// Whether the point has this x-coordinate. For public points. `verify` needs the range.
+    fn has_x(self, x: Limbs) -> bool
+        ensures range {
+            elim (point self) [ specs.at found _ ↦ (found < 2 * curve.n) × (found < 2 ^ 256) | specs.infinity ↦ ⊤ ]
+        }
+        ensures value { elim (point self) [ specs.at found _ ↦ result ≡ eqb found (specs.value x) | specs.infinity ↦ result ≡ false ] };
+
+    fn x_of(affine: &Affine) -> Limbs
+        requires { IsKept affine.now }
+        ensures { (y : ℕ) × (at affine.now ≡ specs.at (specs.value result) y) };
+
+    fn has_odd_y(affine: &Affine) -> bool
+        requires { IsKept affine.now }
+        ensures { (x : ℕ) × (y : ℕ) × (at affine.now ≡ specs.at x y) × (result ≡ eqb (y % 2) 1) };
+
+    /// The point with these coordinates, if it is on the curve. For public points.
+    fn check(x: Limbs, y: Limbs) -> Option<Affine>
+        ensures {
+            elim result [
+              | Some affine ↦ IsKept affine × (at affine ≡ specs.at (specs.value x) (specs.value y))
+              | None ↦ ¬ specs.IsOnCurve curve (specs.at (specs.value x) (specs.value y))
+            ]
+        };
+
+    /// The point with this x-coordinate whose y is odd, or even, if the curve has one. For public points.
+    fn lift(x: Limbs, is_odd: bool) -> Option<Affine>
+        ensures {
+            elim result [
+              | Some affine ↦ IsKept affine
+                  × (y : ℕ) × (at affine ≡ specs.at (specs.value x) y) × (eqb (y % 2) 1 ≡ is_odd)
+              | None ↦ (y : ℕ) → ¬ specs.IsOnCurve curve (specs.at (specs.value x) y)
+            ]
+        };
+}
+
+/// 8 * 16 ^ i, summed over all 64 digits but the highest.
+const OFFSET: Limbs = [0x8888_8888_8888_8888, 0x8888_8888_8888_8888, 0x8888_8888_8888_8888, 0x0888_8888_8888_8888];
+
+/// A number as digits from -8 to 8 in base 16. It keeps the sum with `OFFSET`, whose digits are 8 more, except for the highest.
+#[derive(Clone, Copy)]
+struct Digits {
+    raised: Limbs,
+    ghost top: { specs.value raised < 9 * 16 ^ 63 },
+}
+
+/// The number, or the group's order less the number, whichever is below half of it. All ones if it is the second.
+#[inline]
+fn halved(k: Limbs, order: &Modulus) -> (u64, Limbs)
+    requires { specs.value k < specs.value order.now.limbs }
+    ensures small { specs.value result.1 ≤ specs.value order.now.limbs / 2 }
+    ensures way {
+        ((result.0 ≡ 0) × (result.1 ≡ k))
+        ⊎ ((result.0 ≡ 2 ^ 64 - 1) × (specs.value result.1 + specs.value k ≡ specs.value order.now.limbs))
+    }
+{
+    let negative = black_box(mask(order.is_high(k)));
+    (negative, select(negative, order.negate(k), k))
+}
+
+impl Digits {
+    #[inline]
+    fn of(k: Limbs) -> Digits
+        requires { specs.value k < 2 ^ 255 }
+        ensures { specs.value result.raised ≡ specs.value k + specs.raise }
+    {
+        Digits { raised: add(k, OFFSET).0 }
+    }
+
+    /// The digit's size, and all ones if it is negative.
+    #[inline(always)]
+    fn at(&self, index: usize) -> (u64, u64)
+        requires { index < 64 }
+        ensures { specs.IsDigit (specs.value self.now.raised) index result }
+    {
+        let digit = self.raised[index / 16] >> (4 * (index % 16)) & 15;
+        let digit = digit.wrapping_sub(if index == 63 { 0 } else { 8 });
+        let negative = 0u64.wrapping_sub(digit >> 63);
+        ((digit ^ negative).wrapping_sub(negative), negative)
+    }
+}
+
+/// All ones if the two small numbers are equal, and otherwise 0.
+#[inline(always)]
+fn equal_mask(a: u64, b: u64) -> u64
+    requires { (a < 2 ^ 32) × (b < 2 ^ 32) }
+    ensures { result ≡ cond (eqb a b) (2 ^ 64 - 1) 0 }
+{
+    black_box(0u64.wrapping_sub((a ^ b).wrapping_sub(1) >> 63))
+}
+
+/// Entry `size` of a row, counting from 1. It reads the whole row, so its addresses say nothing of `size`.
+#[inline(always)]
+fn look_up(row: &[Affine; 8], size: u64) -> Affine
+    requires { (1 ≤ size) × (size ≤ 8) }
+    ensures { get_elem? row.now (size - 1) ≡ Some result }
+{
+    let mut found = Affine { x: [0; 4], y: [0; 4] };
+    let mut index = 1;
+    for entry in row {
+        let here = equal_mask(index, size);
+        let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (found.x, found.y);
+        let ([c0, c1, c2, c3], [d0, d1, d2, d3]) = (entry.x, entry.y);
+        found = Affine {
+            x: [a0 | c0 & here, a1 | c1 & here, a2 | c2 & here, a3 | c3 & here],
+            y: [b0 | d0 & here, b1 | d1 & here, b2 | d2 & here, b3 | d3 & here],
+        };
+        index += 1;
+    }
+    found
+}
+
+/// Adds the digit's multiple of the point that the row is of.
+#[inline]
+fn add_digit<G: Group>(sum: G, row: &[Affine; 8], digit: (u64, u64)) -> G
+    requires digit { (digit.0 ≤ 8) × ((digit.1 ≡ 0) ⊎ (digit.1 ≡ 2 ^ 64 - 1)) }
+    requires row { (base : specs.Point) × specs.IsRow G-Group.curve G-Group.at G-Group.IsKept base row.now }
+    // Not a ghost parameter, since a call's can't depend on what a loop has counted.
+    ensures {
+        (base : specs.Point)
+        → specs.IsRow G-Group.curve G-Group.at G-Group.IsKept base row.now
+        → G-Group.point result ≡ specs.add G-Group.curve (G-Group.point sum) (specs.signed_multiple G-Group.curve digit base)
+    }
+{
+    let (size, negative) = digit;
+    // Where the digit is 0 this takes the first entry, and the sum with it gets thrown away.
+    let is_zero = equal_mask(size, 0);
+    let entry = G::negate_affine(negative, &look_up(row, size | is_zero & 1));
+    G::select(is_zero, &sum, &sum.add_affine(&entry))
+}
+
+/// `k` times the base point, up to its sign: the odd digits first, then four doublings, and the even ones. Neither the
+/// branches nor the addresses depend on `k`.
+///
+/// All ones come with it if the point has the opposite sign.
+fn multiply_base_unsigned<G: Group>(k: Limbs) -> (G, u64)
+    requires { specs.value k < G-Group.curve.n }
+    ensures value {
+        specs.multiple G-Group.curve (specs.value k) G-Group.curve.base
+        ≡ cond (eqb result.1 0) (G-Group.point result.0) (specs.negate G-Group.curve (G-Group.point result.0))
+    }
+    ensures mask { (result.1 ≡ 0) ⊎ (result.1 ≡ 2 ^ 64 - 1) }
+{
+    let (negative, k) = halved(k, &G::order());
+    let digits = Digits::of(k);
+    let mut sum = G::zero();
+    let mut row = 0;
+    while row < 32 {
+        sum = add_digit(sum, G::row(row), digits.at(2 * row + 1));
+        row += 1;
+    }
+    sum = sum.double().double().double().double();
+    row = 0;
+    while row < 32 {
+        sum = add_digit(sum, G::row(row), digits.at(2 * row));
+        row += 1;
+    }
+    (sum, negative)
+}
+
+/// The x-coordinate of `k` times the base point, for a secret `k` that isn't 0. The sign doesn't matter to it.
+pub(crate) fn base_x<G: Group>(k: Limbs) -> Option<Limbs>
+    requires { specs.value k < G-Group.curve.n }
+    ensures {
+        elim result [
+          | Some x ↦ (y : ℕ) × (specs.multiple G-Group.curve (specs.value k) G-Group.curve.base ≡ specs.at (specs.value x) y)
+          | None ↦ specs.multiple G-Group.curve (specs.value k) G-Group.curve.base ≡ specs.infinity
+        ]
+    }
+{
+    let (point, _) = multiply_base_unsigned::<G>(k);
+    Some(G::x_of(&point.to_affine()?))
+}
+
+/// `k` times the base point, for a secret `k`.
+pub(crate) fn multiply_base<G: Group>(k: Limbs) -> Option<Affine>
+    requires { specs.value k < G-Group.curve.n }
+    ensures {
+        elim result [
+          | Some affine ↦ G-Group.IsKept affine × (G-Group.at affine ≡ specs.multiple G-Group.curve (specs.value k) G-Group.curve.base)
+          | None ↦ specs.multiple G-Group.curve (specs.value k) G-Group.curve.base ≡ specs.infinity
+        ]
+    }
+{
+    let (point, negative) = multiply_base_unsigned::<G>(k);
+    Some(G::negate_affine(negative, &point.to_affine()?))
+}
+
+/// `a` times the base point plus `b` times `other`. For public numbers: this branches on them.
+pub(crate) fn multiply_both<G: Group>(a: Limbs, b: Limbs, other: &Affine) -> G
+    requires a { specs.value a < G-Group.curve.n }
+    requires b { specs.value b < G-Group.curve.n }
+    requires other { G-Group.IsKept other.now }
+    ensures {
+        G-Group.point result
+        ≡ specs.add G-Group.curve (specs.multiple G-Group.curve (specs.value a) G-Group.curve.base)
+            (specs.multiple G-Group.curve (specs.value b) (G-Group.at other.now))
+    }
+{
+    let (flip, b) = halved(b, &G::order());
+    let other = G::negate_affine(flip, other);
+    let mut multiples = [G::from_affine(&other); 8];
+    let mut i = 1;
+    while i < 8 {
+        multiples[i] = multiples[i - 1].add_affine(&other);
+        i += 1;
+    }
+
+    let digits = Digits::of(b);
+    let mut sum = G::zero();
+    let mut at = 64;
+    while at > 0 {
+        at -= 1;
+        sum = sum.double().double().double().double();
+        let (size, negative) = digits.at(at);
+        if size != 0 {
+            let multiple = multiples[size as usize - 1];
+            sum = sum.add(&if negative != 0 { multiple.negate() } else { multiple });
+        }
+    }
+
+    let (flip, a) = halved(a, &G::order());
+    let digits = Digits::of(a);
+    let mut base = G::zero();
+    let mut at = 64;
+    while at > 0 {
+        at -= 1;
+        // The odd digits come first, from 63 down to 1, and then the even ones.
+        let index = if at >= 32 { 2 * at - 63 } else { 2 * at };
+        if at == 31 {
+            base = base.double().double().double().double();
+        }
+        let (size, negative) = digits.at(index);
+        if size != 0 {
+            base = base.add_affine(&G::negate_affine(negative ^ flip, &G::row(index / 2)[size as usize - 1]));
+        }
+    }
+    sum.add(&base)
+}

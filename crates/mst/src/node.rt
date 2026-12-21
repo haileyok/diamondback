@@ -1,0 +1,436 @@
+//! One node, and the bytes of its block.
+//!
+//! The block is `{"e": [{"k", "p", "t", "v"}, ..], "l"}` in canonical DAG-CBOR. `l` is the node before the first key.
+//! Each entry has `p`, how many bytes its key shares with the key before it, `k`, the rest of the key, `v`, the key's
+//! value, and `t`, the node between it and the next key. `l` and `t` are null where there is no key to hold.
+
+use crate::key::{MAX_KEY, append, compare, shared};
+use cbor::{Cid, Codec, write_array, write_bytes, write_int, write_link, write_map, write_null, write_text};
+use core::cmp::Ordering;
+
+ghost { from Rattle.mst.specs.Keys use Key };
+ghost { from Rattle.mst.specs.Parts use Store };
+ghost { from Rattle.mst.specs.Records use Records };
+ghost { from Rattle.mst.specs.Tree use Tree };
+
+#[derive(Drop)]
+pub struct Item {
+    pub key: Vec<u8>,
+    pub value: Cid,
+}
+
+#[derive(Drop)]
+pub struct Node {
+    /// In the order of their keys.
+    pub items: Vec<Item>,
+    /// One more than there are items: `children[i]` holds the keys between those of `items[i - 1]` and `items[i]`.
+    pub children: Vec<Child>,
+    /// The block that it was read from, unless it changed since then.
+    pub read: Option<Block>,
+}
+
+/// A node that an edit only goes through, to one of its children. It has keys, and what it holds is what its block says,
+/// but for that child. So nobody copies its keys, and its new block is the old one with another link.
+#[derive(Drop)]
+pub struct Passed {
+    /// The block that it was read from.
+    pub bytes: Vec<u8>,
+    /// That block's CID, unless the child changed since then.
+    pub cid: Option<Cid>,
+    /// Which child it is.
+    pub index: usize,
+    /// Where its link is in `bytes`.
+    pub at: usize,
+    pub child: Child,
+}
+
+#[derive(Drop)]
+pub enum Child {
+    /// No key lies there.
+    Empty,
+    /// A node that isn't in memory.
+    Stored(Cid),
+    Open(Box<Node>),
+    Passed(Box<Passed>),
+}
+
+#[derive(Drop)]
+pub struct Block {
+    pub cid: Cid,
+    pub bytes: Vec<u8>,
+}
+
+impl Child {
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ specs.is_empty (specs.child_data self.now) }
+    {
+        match self {
+            Child::Empty => true,
+            Child::Stored(_) => false,
+            Child::Open(_) => false,
+            Child::Passed(_) => false,
+        }
+    }
+}
+
+impl Node {
+    /// Whether it holds no key and has no node below it.
+    pub fn is_bare(&self) -> bool
+        ensures { result ≡ specs.is_bare (specs.node_items self.now) (specs.node_children self.now) }
+    {
+        self.items.is_empty() && no_child(&self.children)
+    }
+}
+
+pub fn no_child(children: &[Child]) -> bool
+    ensures { result ≡ specs.no_child (specs.children_data children.now) }
+{
+    for child in children {
+        if !child.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A node with one key and nothing below it.
+pub fn alone(item: Item) -> Child
+    ensures {
+        (store : Store) → specs.Shows (specs.IsHeld store) (specs.child_data result) (specs.alone item.key (specs.cid_data item.value))
+    }
+    ensures whole { (key : Key) → specs.IsOpenTo key (specs.child_data result) }
+    ensures within { (layer : ℕ) → specs.IsWithin layer (specs.child_data result) }
+    ensures does { specs.child_data result ≡ specs.one_item (specs.item_data item) }
+{
+    let mut items = Vec::new();
+    items.push(item);
+    let mut children = Vec::new();
+    children.push(Child::Empty);
+    children.push(Child::Empty);
+    Child::Open(Box::new(Node { items, children, read: None }))
+}
+
+/// The fewest bytes that an entry takes, with an empty key and no child.
+const LEAST_ENTRY: usize = 53;
+
+const NULL: u8 = 0xf6;
+
+/// How many bytes a link takes.
+const LINK: usize = 41;
+
+// ---- Reading. Each function takes what it reads from the front of the bytes, and gives it with those that follow. An edit
+// reads some forty entries, and is measurably faster if the functions for one are inlined.
+
+const UNSIGNED: u8 = 0;
+const BYTES: u8 = 2;
+const ARRAY: u8 = 4;
+
+/// The number in a head of type `major`. It has to be as short as it can be.
+#[inline(always)]
+fn read_head(bytes: &[u8], major: u8) -> Option<(usize, &[u8])>
+    ensures { specs.Reads (λ n. n < 2 ^ 64) (specs.head major) bytes.now (specs.optional (specs.with_rest (λ n. n)) result) }
+{
+    let (&first, bytes) = bytes.split_first()?;
+    if first >> 5 != major {
+        return None;
+    }
+    let short = first & 31;
+    if short < 24 {
+        return Some((short as usize, bytes));
+    }
+    let (n, least, rest) = match (short, bytes) {
+        (24, [a, rest @ ..]) => (*a as u64, 24, rest),
+        (25, [a, b, rest @ ..]) => (u16::from_be_bytes([*a, *b]) as u64, 1 << 8, rest),
+        (26, [a, b, c, d, rest @ ..]) => (u32::from_be_bytes([*a, *b, *c, *d]) as u64, 1 << 16, rest),
+        (27, [a, b, c, d, e, f, g, h, rest @ ..]) => (u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]), 1 << 32, rest),
+        _ => return None,
+    };
+    if n < least {
+        return None;
+    }
+    Some((n as usize, rest))
+}
+
+#[inline(always)]
+fn read_link(bytes: &[u8]) -> Option<(Cid, &[u8])>
+    ensures { specs.Reads specs.IsCid specs.cid_link bytes.now (specs.optional (specs.with_rest specs.cid_data) result) }
+{
+    let [0xd8, 0x2a, 0x58, 0x25, 0, bytes @ ..] = bytes else { return None };
+    let (cid, rest) = bytes.split_first_chunk::<36>()?;
+    Some((Cid::from_bytes(cid)?, rest))
+}
+
+/// A node's own CID says that it is DAG-CBOR.
+#[inline(always)]
+fn read_child(bytes: &[u8]) -> Option<(Child, &[u8])>
+    ensures { specs.Reads specs.IsLink specs.link_bytes bytes.now (specs.optional (specs.with_rest specs.child_shown) result) }
+    ensures shown { (it : _) → result ≡ Some it → specs.IsShown (specs.child_data it.0) }
+{
+    if let [NULL, rest @ ..] = bytes {
+        return Some((Child::Empty, rest));
+    }
+    let (cid, rest) = read_link(bytes)?;
+    match cid.codec {
+        Codec::DagCbor => Some((Child::Stored(cid), rest)),
+        Codec::Raw => None,
+    }
+}
+
+/// How many entries a node has.
+fn read_start(bytes: &[u8]) -> Option<(usize, &[u8])>
+    ensures {
+        elim result [
+          | Some it ↦ (bytes.now ≡ specs.block_start it.0 ++ it.1.now) × it.0 * types.node-LEAST_ENTRY ≤ length it.1.now
+          | None ↦ (count : ℕ) (rest : List ℕ) → bytes.now ≡ specs.block_start count ++ rest → length rest < count * types.node-LEAST_ENTRY
+        ]
+    }
+{
+    let [0xa2, 0x61, b'e', bytes @ ..] = bytes else { return None };
+    let (count, rest) = read_head(bytes, ARRAY)?;
+    // Whoever sent the block chose the count, so it mustn't choose how much is allocated.
+    if count > rest.len() / LEAST_ENTRY {
+        return None;
+    }
+    Some((count, rest))
+}
+
+#[derive(Drop)]
+struct Entry<'a> {
+    /// The key is this many bytes of the one before it, and then `rest`.
+    prefix: usize,
+    rest: &'a [u8],
+    value: Cid,
+    /// The child after the key.
+    child: Child,
+    /// How many bytes there are from that child's link on.
+    left: usize,
+}
+
+/// `before` is the key before this one, or empty.
+#[inline(always)]
+fn read_entry<'a>(bytes: &'a [u8], before: &[u8]) -> Option<(Entry<'a>, &'a [u8])>
+    ensures {
+        specs.Reads (specs.IsEntry before.now) (specs.entry_bytes before.now) bytes.now
+          (specs.optional (specs.with_rest (specs.entry_data before.now)) result)
+    }
+    ensures left {
+        (entry : _) (after : _) → result ≡ Some (entry, after)
+          → entry.prefix ≤ length before.now
+            × specs.IsShown (specs.child_data entry.child)
+            × (drop (length bytes.now - entry.left) bytes.now
+                ≡ specs.link_bytes (specs.child_shown entry.child) ++ specs.value_bytes (specs.cid_data entry.value) ++ after.now)
+    }
+{
+    let [0xa4, 0x61, b'k', bytes @ ..] = bytes else { return None };
+    let (len, bytes) = read_head(bytes, BYTES)?;
+    if len > bytes.len() {
+        return None;
+    }
+    let (rest, bytes) = bytes.split_at(len);
+    let [0x61, b'p', bytes @ ..] = bytes else { return None };
+    let (prefix, bytes) = read_head(bytes, UNSIGNED)?;
+    if !follows(before, prefix, rest) {
+        return None;
+    }
+    let [0x61, b't', bytes @ ..] = bytes else { return None };
+    let left = bytes.len();
+    let (child, bytes) = read_child(bytes)?;
+    let [0x61, b'v', bytes @ ..] = bytes else { return None };
+    let (value, after) = read_link(bytes)?;
+    Some((Entry { prefix, rest, value, child, left }, after))
+}
+
+/// What follows the entries: the child before them.
+fn read_end(bytes: &[u8]) -> Option<Child>
+    ensures { specs.ReadsAll specs.IsLink specs.block_end bytes.now (specs.optional specs.child_shown result) }
+    ensures shown { (it : _) → result ≡ Some it → specs.IsShown (specs.child_data it) }
+{
+    let [0x61, b'l', bytes @ ..] = bytes else { return None };
+    let (child, after) = read_child(bytes)?;
+    if !after.is_empty() {
+        return None;
+    }
+    Some(child)
+}
+
+/// Whether the first `prefix` bytes of `before` and then `rest` make a key that comes after `before`, shares just those
+/// bytes with it, and isn't too long. The first byte that differs settles both the order and the prefix.
+fn follows(before: &[u8], prefix: usize, rest: &[u8]) -> bool
+    ensures {
+        (result ≡ true)
+          ↔ (prefix ≤ length before.now
+              × (specs.shared before.now (take prefix before.now ++ rest.now) ≡ prefix)
+              × specs.IsNext before.now (take prefix before.now ++ rest.now))
+    }
+{
+    if prefix > before.len() || prefix > MAX_KEY || rest.len() > MAX_KEY - prefix || rest.is_empty() {
+        return false;
+    }
+    prefix == before.len() || before[prefix] < rest[0]
+}
+
+// ---- Nodes
+
+/// A child that is in memory has to be written first, since its block's CID is its link.
+fn write_child(child: &Child, out: &mut Vec<u8>)
+    requires { specs.IsShown (specs.child_data child.now) }
+    ensures { out.new ≡ out.old ++ specs.link_bytes (specs.child_shown child.now) }
+{
+    match child {
+        Child::Empty => write_null(out),
+        Child::Stored(cid) => write_link(cid, out),
+        Child::Open(_) => unreachable!(),
+        Child::Passed(_) => unreachable!(),
+    }
+}
+
+/// The bytes of the node's block. Its children have to be written.
+pub fn encode(items: &[Item], children: &[Child]) -> Vec<u8>
+    requires fits { length children.now ≡ length items.now + 1 }
+    requires shown { (it : _) → specs.Has children.now it → specs.IsShown (specs.child_data it) }
+    ensures { result ≡ specs.block (specs.row_of (specs.items_data items.now) (specs.kids_shown children.now)) }
+{
+    let mut out = Vec::with_capacity(items.len().saturating_mul(112).saturating_add(64));
+    write_map(2, &mut out);
+    write_text("e", &mut out);
+    write_array(items.len(), &mut out);
+    let mut i = 0;
+    let mut before: &[u8] = &[];
+    while i < items.len() {
+        let key: &[u8] = &items[i].key;
+        let prefix = shared(before, key);
+        write_map(4, &mut out);
+        write_text("k", &mut out);
+        write_bytes(&key[prefix..], &mut out);
+        write_text("p", &mut out);
+        write_int(prefix as i64, &mut out);
+        write_text("t", &mut out);
+        write_child(&children[i + 1], &mut out);
+        write_text("v", &mut out);
+        write_link(&items[i].value, &mut out);
+        before = key;
+        i += 1;
+    }
+    write_text("l", &mut out);
+    write_child(&children[0], &mut out);
+    out
+}
+
+/// A node's block with the link at `at` changed to that of `child`, which has to be written.
+pub fn relink(mut bytes: Vec<u8>, at: usize, child: &Child) -> Vec<u8>
+    requires shown { specs.IsShown (specs.child_data child.now) }
+    requires there { specs.HasLinkAt bytes at }
+    ensures {
+        (items : Records) (kids : List Tree) (index : ℕ)
+          → specs.IsNode items kids
+          → specs.IsLinkAt items kids index at
+          → bytes ≡ specs.block (specs.row_of items kids)
+          → result ≡ specs.block (specs.row_of items (specs.set kids index (specs.child_shown child.now)))
+    }
+    ensures does { result ≡ specs.relink bytes at (specs.child_shown child.now) }
+{
+    let end = if bytes[at] == NULL { at + 1 } else { at + LINK };
+    if let Child::Stored(cid) = child
+        && bytes[at] != NULL
+    {
+        bytes[end - 36..end].copy_from_slice(&cid.to_bytes());
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(LINK));
+    append(&mut out, &bytes[..at]);
+    write_child(child, &mut out);
+    append(&mut out, &bytes[end..]);
+    out
+}
+
+/// The items and children of the node whose block `bytes` is. It accepts only what `encode` writes, so a node has one
+/// block, and the keys are in order.
+pub fn decode(bytes: &[u8]) -> Option<(Vec<Item>, Vec<Child>)>
+    ensures { specs.IsDecoded bytes.now (specs.optional (λ it. (specs.items_data it.0, specs.children_data it.1)) result) }
+{
+    let (count, mut bytes) = read_start(bytes)?;
+    // An edit adds at most one of each.
+    let mut items: Vec<Item> = Vec::with_capacity(count + 1);
+    let mut children = Vec::with_capacity(count + 2);
+    children.push(Child::Empty);
+    while items.len() < count {
+        let before: &[u8] = match items.last() {
+            Some(item) => &item.key,
+            None => &[],
+        };
+        let (entry, after) = read_entry(bytes, before)?;
+        let mut key = Vec::with_capacity(entry.prefix + entry.rest.len());
+        append(&mut key, &before[..entry.prefix]);
+        append(&mut key, entry.rest);
+        items.push(Item { key, value: entry.value });
+        children.push(entry.child);
+        bytes = after;
+    }
+    children[0] = read_end(bytes)?;
+    Some((items, children))
+}
+
+/// Where a key belongs in a node.
+#[derive(Drop)]
+pub struct Place {
+    /// How many of the node's keys come before it.
+    pub index: usize,
+    /// The child between those and the others, and where its link is.
+    pub child: Child,
+    pub at: usize,
+    /// Whether the node has keys, but not this one.
+    pub is_between: bool,
+}
+
+/// The place of `key` in the node whose block `bytes` is. It accepts just what `decode` does, and copies no key but the last
+/// that it saw.
+pub fn locate(bytes: &[u8], key: &[u8]) -> Option<Place>
+    ensures {
+        elim result [
+          | Some it ↦ specs.IsPlace key.now bytes.now it.index it.at (specs.child_shown it.child) it.is_between × specs.IsShown (specs.child_data it.child)
+          | None ↦ specs.IsDecoded bytes.now None
+        ]
+    }
+{
+    let (count, mut left) = read_start(bytes)?;
+    let mut place = Place { index: 0, child: Child::Empty, at: 0, is_between: count > 0 };
+    let mut last = Vec::with_capacity(64);
+    let mut i = 0;
+    while i < count {
+        let (entry, after) = read_entry(left, &last)?;
+        last.truncate(entry.prefix);
+        append(&mut last, entry.rest);
+        left = after;
+        i += 1;
+        match compare(&last, key) {
+            Ordering::Less => {
+                place.index = i;
+                place.child = entry.child;
+                place.at = bytes.len() - entry.left;
+            }
+            Ordering::Equal => place.is_between = false,
+            Ordering::Greater => {}
+        }
+    }
+    let first = read_end(left)?;
+    if place.index == 0 {
+        place.child = first;
+        place.at = bytes.len() - left.len() + 2;
+    }
+    Some(place)
+}
+
+/// The first key of a node, if its block is one and it has any.
+pub fn first_key(bytes: &[u8]) -> Option<&[u8]>
+    ensures {
+        (items : Records) (kids : List Tree) → specs.IsNode items kids → bytes.now ≡ specs.block (specs.row_of items kids)
+          → specs.optional (λ key. key.now) result ≡ specs.first_key items
+    }
+{
+    let (count, bytes) = read_start(bytes)?;
+    if count == 0 {
+        return None;
+    }
+    let (entry, _) = read_entry(bytes, &[])?;
+    Some(entry.rest)
+}

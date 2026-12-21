@@ -1,0 +1,205 @@
+//! What the housekeeper decides by: which accounts' files are due and what they get, and when a segment or a checkpoint is. Only numbers go in,
+//! so that a test can let years pass. DESIGN.md, "Base and top", has the reasons.
+//!
+//! A clock may be wrong for a while and jump back. So a time that is ahead of now says nothing, and whoever waits for one compares how far apart
+//! they are.
+
+#![dialect(Rattle)]
+
+/// How much there is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Figures {
+    pub durable: u64,
+    /// The end of what was applied.
+    pub end: u64,
+    /// The memory of all maps.
+    pub tail: usize,
+}
+
+/// An account with something in the log, or something to forget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub account: u32,
+    /// The oldest position in the log that it needs, or `u64::MAX`.
+    pub from: u64,
+    pub size: usize,
+    pub forget: u64,
+}
+
+/// A checkpoint that counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub from: u64,
+    pub length: u64,
+    /// When it was begun, or 0 if it doesn't say so.
+    pub time_ms: u64,
+}
+
+/// What the owner chose. `Options` says what each of them is.
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub segment_age_ms: u64,
+    pub tail_bytes: usize,
+    pub keep_events_ms: u64,
+    pub forget_after_ms: u64,
+    pub base_bytes: u64,
+    pub checkpoint_bytes: u64,
+    pub checkpoint_age_ms: u64,
+    pub patience_ms: u64,
+}
+
+/// What an account gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// A top that has everything. If the repo's part of it passes this many bytes, the account gets a base after all.
+    Whole(u64),
+    /// A top for the base that it has, with a limit of the same kind.
+    Top(u64),
+    /// A new base, and a top with the rows.
+    Base,
+}
+
+/// How often a file is tried before an account is written as it is.
+const TRIES: u32 = 3;
+
+#[total]
+pub fn apart(now_ms: u64, then_ms: u64) -> u64 {
+    if now_ms >= then_ms { now_ms - then_ms } else { then_ms - now_ms }
+}
+
+/// Whether the newest segment has lasted long enough. `segments`: where each begins and when that was, oldest first.
+#[total]
+pub fn wants_segment(segments: &[(u64, u64)], now_ms: u64, rules: &Rules) -> bool {
+    segments.last().is_some_and(|newest| apart(now_ms, newest.1) >= rules.segment_age_ms)
+}
+
+/// Everything in the log before this position is to go. These are the segments that were closed longer ago than events are kept, and have none that
+/// is kept. `event`: the position of the oldest one that is.
+#[total]
+pub fn horizon(segments: &[(u64, u64)], event: Option<u64>, now_ms: u64, rules: &Rules) -> u64 {
+    // A segment was closed when the next one was begun, and surely before any later one was.
+    let mut closed = u64::MAX;
+    'from_the_newest: for &(first, begun_ms) in segments.iter().skip(1).rev() {
+        closed = closed.min(begun_ms);
+        if closed.saturating_add(rules.keep_events_ms) <= now_ms && event.is_none_or(|event| event >= first) {
+            return first;
+        }
+    }
+    0
+}
+
+/// The accounts whose files are to be written now: those that need something before the horizon, those with a removed record that was in the base
+/// for long enough, and if the memory is at its limit also the ones that take the most of it, until half of it is free.
+///
+/// Nobody else, as later is better: until then most nodes of an account's tree that are in the log have been replaced, and one file
+/// is enough for all its commits.
+#[total]
+pub fn due(needs: &[Need], horizon: u64, tail: usize, now_ms: u64, rules: &Rules) -> Vec<Need> {
+    let mut due = Vec::new();
+    let mut others = Vec::new();
+    let mut left = tail;
+    'needs: for need in needs {
+        if need.from < horizon || is_over(need.forget, now_ms, rules) {
+            left = left.saturating_sub(need.size);
+            due.push(*need);
+        } else if need.size > 0 {
+            others.push(*need);
+        }
+    }
+    if tail >= rules.tail_bytes {
+        others.sort_unstable_by_key(|need| usize::MAX - need.size);
+        'others: for need in others {
+            if left <= rules.tail_bytes / 2 {
+                break;
+            }
+            left = left.saturating_sub(need.size);
+            due.push(need);
+        }
+    }
+    due
+}
+
+/// Whether a record that was removed at `forget` has been in the base for long enough. If that is ahead, nobody knows when it was.
+#[total]
+fn is_over(forget: u64, now_ms: u64, rules: &Rules) -> bool {
+    forget != 0 && (forget > now_ms || now_ms - forget >= rules.forget_after_ms)
+}
+
+/// What an account gets, first of all. `base`: the size of the CAR in the one that it has. `can_renew`: whether a new base may be tried.
+#[total]
+pub fn plan(base: Option<u64>, forget: u64, can_renew: bool, now_ms: u64, rules: &Rules) -> Plan {
+    match base {
+        None => Plan::Whole(rules.base_bytes),
+        Some(_) if !can_renew => Plan::Top(u64::MAX),
+        Some(_) if is_over(forget, now_ms, rules) => Plan::Base,
+        Some(base) => Plan::Top(base / 8),
+    }
+}
+
+/// Whether a new base is worth a file of its own.
+#[total]
+pub fn is_large(repo: u64, rules: &Rules) -> bool {
+    repo > rules.base_bytes
+}
+
+/// When the first record was removed that is still in the base, as the next `files` batch says it. `before`: what the last one said. `from`: the
+/// oldest position in the log that the account needed. Nobody notes when each record is removed, so this may be too early by as
+/// long as a segment lasts.
+#[total]
+pub fn forget_ms(before: u64, is_stale: bool, from: u64, segments: &[(u64, u64)], now_ms: u64, rules: &Rules) -> u64 {
+    if !is_stale {
+        return 0;
+    }
+    if before != 0 {
+        return before;
+    }
+    let mut begun = now_ms;
+    let mut closed = now_ms;
+    'from_the_newest: for &(first, begun_ms) in segments.iter().rev() {
+        begun = begun_ms;
+        if first <= from {
+            break;
+        }
+        closed = closed.min(begun_ms);
+    }
+    // One that is older than others get has been empty for long. It was closed soon after somebody wrote into it.
+    begun.max(closed.saturating_sub(rules.segment_age_ms)).min(closed).max(1)
+}
+
+/// Since when an account that needs `from` keeps a segment that would be gone without it.
+#[total]
+pub fn overdue_ms(from: u64, segments: &[(u64, u64)], now_ms: u64, rules: &Rules) -> u64 {
+    let mut closed = u64::MAX;
+    'segments: for &(first, begun_ms) in segments {
+        if first > from {
+            closed = closed.min(begun_ms);
+        }
+    }
+    now_ms.saturating_sub(closed.saturating_add(rules.keep_events_ms))
+}
+
+/// Whether an account in which something can't be read is to be written as it is. Until then its owner may put a file back. `tries`: how often its
+/// files were tried. `is_tight`: the disk or the memory is full, so nobody can wait for that.
+#[total]
+pub fn is_patience_over(tries: u32, overdue_ms: u64, is_tight: bool, rules: &Rules) -> bool {
+    tries >= TRIES && (is_tight || overdue_ms >= rules.patience_ms)
+}
+
+/// Whether to write a checkpoint. `kept`: those that there are, newest first. `oldest`: the first segment, as in `segments`. `end`: that of the log.
+/// `changed`: the end of the last batch that said something.
+///
+/// The two that are kept are replaced until both have seen the last change, so that keys which were deleted leave the disk. Then a quiet store comes
+/// to rest.
+#[total]
+pub fn wants_checkpoint(kept: &[Kept], oldest: (u64, u64), end: u64, changed: u64, now_ms: u64, rules: &Rules) -> bool {
+    let Some(newest) = kept.first() else {
+        let is_much = end.saturating_sub(oldest.0) >= rules.checkpoint_bytes;
+        return changed > oldest.0 && (is_much || apart(now_ms, oldest.1) >= rules.checkpoint_age_ms);
+    };
+    let much = rules.checkpoint_bytes.max(newest.length.saturating_mul(4));
+    if end.saturating_sub(newest.from) >= much {
+        return true;
+    }
+    let have_all = kept.get(1).is_some_and(|older| older.from >= changed);
+    !have_all && apart(now_ms, newest.time_ms) >= rules.checkpoint_age_ms
+}

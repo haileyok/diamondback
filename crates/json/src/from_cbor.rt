@@ -1,0 +1,371 @@
+//! From stored CBOR straight to JSON's text, with no value between them.
+
+use crate::members::array_index;
+use crate::number::write_float;
+use crate::scan::is_simple;
+use crate::text::write_text;
+use crate::write::{write_bytes, write_link};
+use cbor::{Cid, CborError};
+use std::cmp::Ordering;
+
+/// How deep containers may be in containers. The reference takes records whose containers are 256 deep in the record itself.
+const DEPTH: usize = 260;
+
+/// Appends the JSON that the reference sends for a record with these bytes. After an error, what it appended is of no use.
+///
+/// Besides what `cbor::decode` takes, it takes finite floats of 64 bits: a repo that was made elsewhere may have some, and the
+/// reference stores and sends them.
+pub fn cbor_to_json(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), CborError>
+    ensures { specs.Transcribed bytes.now out.old out.new (specs.is_ok result) }
+{
+    let end = value(bytes, 0, DEPTH, out)?;
+    if end < bytes.len() {
+        return Err(CborError::Trailing);
+    }
+    Ok(())
+}
+
+/// What an item starts with: its kind, its number, and where the rest is.
+#[derive(Clone, Copy)]
+struct Head {
+    kind: u8,
+    number: u64,
+    after: usize,
+}
+
+#[inline]
+fn head(bytes: &[u8], at: usize) -> Result<Head, CborError>
+    requires { at ≤ length bytes.now }
+    ensures bounds { elim result [ Ok head ↦ (at < head.after) × (head.after ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value {
+        elim result [
+          | Ok head ↦ specs.HeadIs (drop at bytes.now) head.kind head.number (drop head.after bytes.now)
+          | Err _ ↦ specs.HasNoHead (drop at bytes.now)
+        ]
+    }
+{
+    if at == bytes.len() {
+        return Err(CborError::Ended);
+    }
+    let first = bytes[at];
+    let low = first % 32;
+    if low < 24 {
+        return Ok(Head { kind: first / 32, number: low as u64, after: at + 1 });
+    }
+    long_head(bytes, at)
+}
+
+/// The same for a number that takes bytes of its own, 1, 2, 4 or 8 of them.
+fn long_head(bytes: &[u8], at: usize) -> Result<Head, CborError>
+    requires { at < length bytes.now × 24 ≤ specs.get_or bytes.now at 0 % 32 }
+    ensures bounds { elim result [ Ok head ↦ (at < head.after) × (head.after ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value {
+        elim result [
+          | Ok head ↦ specs.HeadIs (drop at bytes.now) head.kind head.number (drop head.after bytes.now)
+          | Err _ ↦ specs.HasNoHead (drop at bytes.now)
+        ]
+    }
+{
+    let first = bytes[at];
+    let (count, least) = match first % 32 {
+        24 => (1, 24),
+        25 => (2, 1 << 8),
+        26 => (4, 1 << 16),
+        27 => (8, 1 << 32),
+        _ => return Err(CborError::Unsupported),
+    };
+    if bytes.len() - at <= count {
+        return Err(CborError::Ended);
+    }
+    let mut number = 0u64;
+    let mut i = 1;
+    'bytes: while i <= count {
+        number = number * 256 + bytes[at + i] as u64;
+        i += 1;
+    }
+    // A float's bits aren't a number, so they may start with zeros.
+    if number < least && first / 32 != 7 {
+        return Err(CborError::NotShortest);
+    }
+    Ok(Head { kind: first / 32, number, after: at + 1 + count })
+}
+
+/// Where the bytes end that an item has after its head.
+#[inline]
+fn content(bytes: &[u8], head: Head) -> Result<usize, CborError>
+    requires { head.after ≤ length bytes.now }
+    ensures {
+        elim result [
+          | Ok end ↦ (end ≡ head.after + head.number) × (end ≤ length bytes.now)
+          | Err _ ↦ length bytes.now < head.after + head.number
+        ]
+    }
+{
+    if head.number > (bytes.len() - head.after) as u64 {
+        return Err(CborError::Ended);
+    }
+    Ok(head.after + head.number as usize)
+}
+
+#[inline]
+fn slice(bytes: &[u8], start: usize, end: usize) -> &[u8]
+    requires { start ≤ end × end ≤ length bytes.now }
+    ensures { result.now ≡ specs.between start end bytes.now }
+{
+    bytes.split_at(end).0.split_at(start).1
+}
+
+/// Writes the value at `at` and gives the place after it. Its containers may be `depth` deep.
+fn value(bytes: &[u8], at: usize, depth: usize, out: &mut Vec<u8>) -> Result<usize, CborError>
+    requires { at ≤ length bytes.now }
+    ensures bounds { elim result [ Ok end ↦ (at < end) × (end ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value { specs.Sends depth (drop at bytes.now) out.old out.new (specs.found (λ end. drop end bytes.now) result) }
+{
+    let head = head(bytes, at)?;
+    match head.kind {
+        0 => {
+            if head.number > i64::MAX as u64 {
+                return Err(CborError::TooLarge);
+            }
+            write_number(head.number, out);
+            Ok(head.after)
+        }
+        1 => {
+            if head.number > i64::MAX as u64 {
+                return Err(CborError::TooLarge);
+            }
+            out.push(b'-');
+            write_number(head.number + 1, out);
+            Ok(head.after)
+        }
+        2 => {
+            let end = content(bytes, head)?;
+            write_bytes(slice(bytes, head.after, end), out);
+            Ok(end)
+        }
+        3 => {
+            let end = content(bytes, head)?;
+            write_checked(bytes, head.after, end, out)?;
+            Ok(end)
+        }
+        4 => array(bytes, head, depth, out),
+        5 => map(bytes, head, depth, out),
+        6 => link(bytes, head, out),
+        _ => simple(bytes, at, head, out),
+    }
+}
+
+/// The digits of a number, of which 64 bits have 20 at most.
+fn write_number(number: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.of_natural number }
+{
+    let mut digits = [b'0'; 20];
+    let mut at = 20;
+    let mut left = number;
+    'digits: while at > 0 && (at == 20 || left > 0) {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    out.extend_from_slice(digits.split_at(at).1);
+}
+
+/// A text that has to be UTF-8. Most are ASCII with nothing to escape, and one look at them is enough.
+#[inline]
+fn write_checked(bytes: &[u8], start: usize, end: usize, out: &mut Vec<u8>) -> Result<(), CborError>
+    requires { start ≤ end × end ≤ length bytes.now }
+    ensures { specs.SendsText (specs.between start end bytes.now) out.old out.new (specs.is_ok result) }
+{
+    let text = slice(bytes, start, end);
+    if is_simple(bytes, start, end) {
+        out.push(b'"');
+        out.extend_from_slice(text);
+        out.push(b'"');
+        return Ok(());
+    }
+    match std::str::from_utf8(text) {
+        Ok(_) => {
+            write_text(text, out);
+            Ok(())
+        }
+        Err(_) => Err(CborError::NotText),
+    }
+}
+
+fn array(bytes: &[u8], head: Head, depth: usize, out: &mut Vec<u8>) -> Result<usize, CborError>
+    requires { head.after ≤ length bytes.now }
+    ensures bounds { elim result [ Ok end ↦ (head.after ≤ end) × (end ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value {
+        specs.SendsArray depth head.number (drop head.after bytes.now) out.old out.new
+          (specs.found (λ end. drop end bytes.now) result)
+    }
+{
+    if depth == 0 {
+        return Err(CborError::TooDeep);
+    }
+    out.push(b'[');
+    let mut at = head.after;
+    let mut left = head.number;
+    'values: while left > 0 {
+        at = value(bytes, at, depth - 1, out)?;
+        left -= 1;
+        if left > 0 {
+            out.push(b',');
+        }
+    }
+    out.push(b']');
+    Ok(at)
+}
+
+/// Where a key's text starts and ends.
+#[inline]
+fn key(bytes: &[u8], at: usize) -> Result<(usize, usize), CborError>
+    requires { at ≤ length bytes.now }
+    ensures bounds {
+        elim result [ Ok key ↦ (at < key.0) × (key.0 ≤ key.1) × (key.1 ≤ length bytes.now) | Err _ ↦ ⊤ ]
+    }
+    ensures value {
+        specs.ReadsKey (drop at bytes.now)
+          (specs.found (λ key. (specs.between key.0 key.1 bytes.now, drop key.1 bytes.now)) result)
+    }
+{
+    let head = head(bytes, at)?;
+    if head.kind != 3 {
+        return Err(CborError::KeyOrder);
+    }
+    Ok((head.after, content(bytes, head)?))
+}
+
+/// `cbor::key_follows`, for keys that are only bytes so far.
+#[inline]
+fn follows(previous: &[u8], key: &[u8]) -> bool
+    ensures { result ≡ true ↔ specs.Precedes previous.now key.now }
+{
+    previous.len() < key.len() || (previous.len() == key.len() && previous.cmp(key) == Ordering::Less)
+}
+
+/// Each entry is written with a comma behind it, and the last comma is taken off at the end.
+fn map(bytes: &[u8], head: Head, depth: usize, out: &mut Vec<u8>) -> Result<usize, CborError>
+    requires { head.after ≤ length bytes.now }
+    ensures bounds { elim result [ Ok end ↦ (head.after ≤ end) × (end ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value {
+        specs.SendsMap depth head.number (drop head.after bytes.now) out.old out.new
+          (specs.found (λ end. drop end bytes.now) result)
+    }
+{
+    if depth == 0 {
+        return Err(CborError::TooDeep);
+    }
+    out.push(b'{');
+    if head.number == 0 {
+        out.push(b'}');
+        return Ok(head.after);
+    }
+    let start = out.len();
+    let mut at = head.after;
+    let mut left = head.number;
+    let mut previous = slice(bytes, 0, 0);
+    // Where the entries are in `out` whose key is an array index. JavaScript has them first, and in this order.
+    let mut indices: Vec<(usize, usize)> = Vec::new();
+    let mut is_moved = false;
+    'entries: while left > 0 {
+        let (from, to) = key(bytes, at)?;
+        let name = slice(bytes, from, to);
+        if left < head.number && !follows(previous, name) {
+            return Err(CborError::KeyOrder);
+        }
+        let entry = out.len();
+        write_checked(bytes, from, to, out)?;
+        out.push(b':');
+        at = value(bytes, to, depth - 1, out)?;
+        out.push(b',');
+        if name.len() > 0 && name[0].is_ascii_digit() && array_index(name).is_some() {
+            is_moved |= entry > start && indices.len() as u64 != head.number - left;
+            indices.push((entry, out.len()));
+        }
+        previous = name;
+        left -= 1;
+    }
+    if is_moved {
+        put_first(start, indices.as_slice(), out);
+    }
+    out.pop();
+    out.push(b'}');
+    Ok(at)
+}
+
+/// Moves these parts of `out`, which are in order, to its place `start`. All that follows them keeps its order.
+///
+/// Writing the entries again in another order would take time that is exponential in the depth.
+fn put_first(start: usize, parts: &[(usize, usize)], out: &mut Vec<u8>)
+    requires { specs.AreParts start (length out.old) parts.now }
+    ensures { out.new ≡ specs.put_first start parts.now out.old }
+{
+    let mut moved = Vec::with_capacity(out.len() - start);
+    'taken: for &(from, to) in parts {
+        moved.extend_from_slice(slice(out.as_slice(), from, to));
+    }
+    let mut kept = start;
+    'left: for &(from, to) in parts {
+        moved.extend_from_slice(slice(out.as_slice(), kept, from));
+        kept = to;
+    }
+    moved.extend_from_slice(slice(out.as_slice(), kept, out.len()));
+    out.truncate(start);
+    out.extend_from_slice(moved.as_slice());
+}
+
+/// Tag 42 with the 37 bytes of a CID after a zero.
+fn link(bytes: &[u8], head: Head, out: &mut Vec<u8>) -> Result<usize, CborError>
+    requires { head.after ≤ length bytes.now }
+    ensures bounds { elim result [ Ok end ↦ (head.after < end) × (end ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+    ensures value {
+        specs.SendsLink head.number (drop head.after bytes.now) out.old out.new (specs.found (λ end. drop end bytes.now) result)
+    }
+{
+    if head.number != 42 {
+        return Err(CborError::Unsupported);
+    }
+    let start = head.after;
+    if bytes.len() - start < 39 {
+        return Err(CborError::Ended);
+    }
+    if bytes[start] != 0x58 || bytes[start + 1] != 37 || bytes[start + 2] != 0 {
+        return Err(CborError::NotLink);
+    }
+    match Cid::from_bytes(slice(bytes, start + 3, start + 39)) {
+        Some(cid) => {
+            write_link(&cid, out);
+            Ok(start + 39)
+        }
+        None => Err(CborError::NotLink),
+    }
+}
+
+/// `false`, `true`, `null` and floats.
+fn simple(bytes: &[u8], at: usize, head: Head, out: &mut Vec<u8>) -> Result<usize, CborError>
+    requires {
+        at < length bytes.now × at < head.after
+        × specs.HeadIs (drop at bytes.now) 7 head.number (drop head.after bytes.now)
+    }
+    ensures bounds { elim result [ Ok end ↦ end ≡ head.after | Err _ ↦ ⊤ ] }
+    ensures value {
+        (depth : ℕ) → specs.Sends depth (drop at bytes.now) out.old out.new (specs.found (λ end. drop end bytes.now) result)
+    }
+{
+    match bytes[at] {
+        0xf4 => out.extend_from_slice(b"false"),
+        0xf5 => out.extend_from_slice(b"true"),
+        0xf6 => out.extend_from_slice(b"null"),
+        0xfb => {
+            let float = f64::from_bits(head.number);
+            // Neither has a place in JSON.
+            if !float.is_finite() {
+                return Err(CborError::Unsupported);
+            }
+            write_float(float, out);
+        }
+        _ => return Err(CborError::Unsupported),
+    }
+    Ok(head.after)
+}

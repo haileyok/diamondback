@@ -1,0 +1,595 @@
+//! Repositories as CAR files, and what others need to follow them.
+
+use crate::account;
+use crate::answer;
+use crate::fault::Fault;
+use crate::lanes::{Lane, Slot};
+use crate::obj::{Obj, number_param, param, text_param, texts};
+use crate::refusals::Why;
+use crate::rows;
+use crate::turn::{Done, Stop, Turn};
+use cbor::Cid;
+use http::{Body, Next, Response, Source, Waker};
+use json::Json;
+use mst::{BlockError, Tree};
+use say::say;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::sync::{Arc, Mutex};
+use store::{Export, ReadError, Reads, View, ViewBlocks};
+use syntax::Tid;
+
+/// A CAR file up to about this size is made before its answer starts, and a longer one while the client reads it.
+const WHOLE: usize = 256 * 1024;
+
+/// The least to make of a longer one at once, however little room the socket has.
+const LEAST: usize = 32 * 1024;
+
+/// The parameter that all methods about one repository have, and that their lexicons require.
+fn did_of<'a>(turn: &Turn<'a>) -> &'a str {
+    let params: &'a [(String, Json)] = turn.params;
+    text_param(params, "did").unwrap_or("")
+}
+
+fn no_repo(did: &str) -> Stop {
+    Fault::invalid(&format!("Could not find repo for DID: {}", did)).into()
+}
+
+/// A block that has to be there.
+fn block(view: &View, cid: &Cid) -> Result<Vec<u8>, Stop> {
+    match view.block(cid)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(Fault::internal(&format!("a repository lacks its block {}", cid.to_text())).into()),
+    }
+}
+
+// ---- CAR files
+
+fn car_answer(body: Body) -> Done {
+    let mut response = Response::new(200, body);
+    response.headers.add("Content-Type", "application/vnd.ipld.car");
+    answer::keep_as_is(&mut response);
+    Done::read(response)
+}
+
+/// Where the blocks of a CAR file come from, piece by piece.
+enum Blocks {
+    Export(Export),
+    /// These blocks of a View that may wait for the disk. `stream` takes no other.
+    Listed { view: View, cids: Vec<Cid>, at: usize },
+}
+
+impl Blocks {
+    fn next(&mut self, room: usize, reads: Reads) -> Result<Option<Vec<u8>>, ReadError> {
+        match self {
+            Blocks::Export(export) => export.next(room, reads),
+            Blocks::Listed { view, cids, at } => {
+                let Some(cid) = cids.get(*at) else { return Ok(None) };
+                if reads == Reads::Cached {
+                    return Err(ReadError::Cold);
+                }
+                let mut out = Vec::new();
+                let Some(bytes) = view.block(cid)? else {
+                    say!("a repository lacks its block {}", cid.to_text());
+                    return Err(ReadError::Failed);
+                };
+                car::write_block(cid, &bytes, &mut out);
+                *at += 1;
+                Ok(Some(out))
+            }
+        }
+    }
+
+    /// About how many bytes it keeps between two pieces. For an export that grows with the repository.
+    fn held(&self) -> usize {
+        match self {
+            Blocks::Export(export) => export.held(),
+            Blocks::Listed { cids, .. } => cids.capacity() * size_of::<Cid>(),
+        }
+    }
+}
+
+/// The rest of a CAR file whose answer has started. It goes to a disk thread and back when something isn't in memory.
+struct Rest {
+    blocks: Blocks,
+    /// Goes along, so that a client that leaves gives it back only once nobody reads for it any more.
+    slot: Slot,
+}
+
+type Piece = Result<Option<Vec<u8>>, ReadError>;
+
+struct Download {
+    disk: Lane,
+    waker: Option<Waker>,
+    first: Option<Vec<u8>>,
+    rest: Option<Rest>,
+    /// Where a disk thread puts the rest and what it read.
+    reading: Option<Arc<Mutex<Option<(Rest, Piece)>>>>,
+    /// About how many bytes that thread has: what it reads, and what the rest kept when it went there.
+    away: usize,
+}
+
+/// `Cold` on an event loop if a View goes along: that one may not wait on the disk thread either. What it read a moment ago the kernel can refuse by then, as it
+/// does while memory is short, and nobody is left who would ask again. An export hears each time whether it may wait.
+fn stream(turn: &Turn, first: Vec<u8>, blocks: Blocks) -> Result<Done, Stop> {
+    if turn.reads == Reads::Cached && matches!(blocks, Blocks::Listed { .. }) {
+        return Err(Stop::Cold);
+    }
+    let Some(slot) = turn.server.streams.take(turn.client) else {
+        turn.server.refusals.add(Why::Streams);
+        return Err(Fault::busy().into());
+    };
+    let rest = Some(Rest { blocks, slot });
+    let download = Download { disk: turn.server.disk.clone(), waker: None, first: Some(first), rest, reading: None, away: 0 };
+    Ok(car_answer(Body::Stream(Box::new(download))))
+}
+
+impl Download {
+    fn give(&mut self, rest: Rest, piece: Piece) -> Next {
+        match piece {
+            Ok(Some(bytes)) => {
+                self.rest = Some(rest);
+                Next::Data(Arc::new(bytes))
+            }
+            Ok(None) => Next::End,
+            Err(error) => {
+                // The first would be a mistake of ours, and says nothing about the data.
+                let why = match error {
+                    ReadError::Cold => "a read that may wait was cold",
+                    ReadError::Failed => "a read failed",
+                };
+                say!("a repository's CAR breaks off: {}", why);
+                Next::Fail
+            }
+        }
+    }
+}
+
+impl Source for Download {
+    fn start(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        if let Some(first) = self.first.take() {
+            return Next::Data(Arc::new(first));
+        }
+        if let Some(place) = self.reading.take() {
+            let found = place.lock().unwrap().take();
+            return match found {
+                Some((rest, piece)) => self.give(rest, piece),
+                None => {
+                    self.reading = Some(place);
+                    Next::Wait
+                }
+            };
+        }
+        let Some(mut rest) = self.rest.take() else { return Next::End };
+        let room = room.clamp(LEAST, WHOLE);
+        let piece = rest.blocks.next(room, Reads::Cached);
+        if piece != Err(ReadError::Cold) {
+            return self.give(rest, piece);
+        }
+        let Some(waker) = self.waker.clone() else { return Next::Fail };
+        let place = Arc::new(Mutex::new(None));
+        self.reading = Some(place.clone());
+        self.away = room + rest.blocks.held();
+        let client = rest.slot.client();
+        let work = move || {
+            let piece = rest.blocks.next(room, Reads::Wait);
+            *place.lock().unwrap() = Some((rest, piece));
+            waker.wake();
+        };
+        self.disk.go_on(client, None, Box::new(work));
+        Next::Wait
+    }
+
+    fn held(&self) -> usize {
+        let first = match &self.first {
+            Some(first) => first.len(),
+            None => 0,
+        };
+        let rest = match &self.rest {
+            Some(rest) => rest.blocks.held(),
+            None => 0,
+        };
+        first + rest + if self.reading.is_some() { self.away } else { 0 }
+    }
+}
+
+/// The nodes on a path. An event loop reads no more of them than a small CAR file has.
+struct Path<'a> {
+    nodes: ViewBlocks<'a>,
+    reads: Reads,
+    size: Cell<usize>,
+}
+
+// Nothing is promised, as in signup.rt.
+impl mst::Blocks for Path<'_> {
+    ghost holds = { λ _ _ _. ⊤ };
+    ghost fails = { λ _ _ _. ⊤ };
+
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        let bytes = self.nodes.get(cid)?;
+        self.size.set(self.size.get() + bytes.len());
+        if self.reads == Reads::Cached && self.size.get() > WHOLE { Err(BlockError::Cold) } else { Ok(bytes) }
+    }
+}
+
+/// The repository, or what is in it since a rev.
+fn export(turn: &Turn, since: Option<Tid>) -> Result<Done, Stop> {
+    let did = did_of(turn);
+    let found = account::available(turn, did)?;
+    if found.view.head().is_none() {
+        return Err(no_repo(did));
+    }
+    let mut export = found.view.export(since);
+    let mut first = Vec::new();
+    while first.len() < WHOLE {
+        match export.next(WHOLE - first.len(), turn.reads)? {
+            Some(more) => first.extend_from_slice(&more),
+            None => return Ok(car_answer(Body::Bytes(first))),
+        }
+    }
+    stream(turn, first, Blocks::Export(export))
+}
+
+// ---- Lists
+
+/// How many blocks one getBlocks may name. Each is looked for before the answer starts, however slowly the client reads, so
+/// there has to be an end. Of the public clients that we found
+/// (2026-12-18) hydrant asks for the most at once, 100. Others have 20 or 50.
+const MOST_BLOCKS: usize = 100;
+
+/// How many rows a listBlobs reads, and how many of them on an event loop.
+const MOST_ROWS: usize = 20_000;
+const MOST_ROWS_AT_ONCE: usize = 1000;
+/// How many uses of a blob are compared with `since`.
+const MOST_OLD_USES: usize = 10_000;
+/// How many repositories an event loop lists at once.
+const MOST_REPOS_AT_ONCE: usize = 100;
+/// About how many bytes a repository takes in a list, besides its DID.
+const REPO_SIZE: usize = 160;
+/// How many accounts without a repository a listRepos passes by.
+const MOST_WITHOUT_REPO: usize = 1000;
+
+/// The lexicon has made it a number from 1 to 1,000.
+fn limit_of(turn: &Turn) -> usize {
+    number_param(turn.params, "limit").unwrap_or(500).clamp(1, 1000) as usize
+}
+
+/// A key after all uses of this blob and of those before it, and before those of the next one. No CID has more than 59
+/// bytes, so what a cursor has beyond them decides nothing.
+fn after_blob(cid: &str) -> Vec<u8> {
+    let bytes = cid.as_bytes();
+    let mut key = rows::BLOB_USES.to_vec();
+    key.extend_from_slice(&bytes[..bytes.len().min(59)]);
+    key.push(1);
+    key
+}
+
+/// The time and the DID in a cursor of listRepos. The time is read as `parseInt` does, and has to be one of a `Date`.
+pub fn read_cursor(cursor: &str) -> Option<(i64, &str)> {
+    let (time, did) = cursor.split_once("::")?;
+    if time.is_empty() || did.is_empty() || did.contains("::") {
+        return None;
+    }
+    let time = time.trim_start();
+    let (sign, digits) = match time.as_bytes().first() {
+        Some(b'-') => (-1, &time[1..]),
+        Some(b'+') => (1, &time[1..]),
+        _ => (1, time),
+    };
+    let mut number: i64 = 0;
+    let mut count = 0;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        number = (number * 10 + (byte - b'0') as i64).min(LAST_TIME + 1);
+        count += 1;
+    }
+    if count == 0 || number > LAST_TIME { None } else { Some((sign * number, did)) }
+}
+
+/// The last time that a JavaScript `Date` can have
+const LAST_TIME: i64 = 8_640_000_000_000_000;
+
+/// How long it may take from when an account gets its number to when it is there, in milliseconds. So one with a lower
+/// number can be younger by as much.
+const OUT_OF_ORDER: i64 = 120_000;
+
+/// The account after whose number the list goes on. Numbers grow with time, as the reference's order does.
+fn place_of(turn: &Turn, time: i64, did: &str) -> Result<Option<u32>, Stop> {
+    if let Some(found) = account::find(turn, did)?
+        && found.account.created as i64 == time
+    {
+        return Ok(Some(found.number));
+    }
+    // That one is gone. So it goes on after the last one that surely came before it, and some may come twice.
+    let is_before = |number: u32| -> Result<Option<u32>, Stop> {
+        let mut after = number;
+        loop {
+            let Some((next, did)) = turn.server.store.accounts_after(Some(after), 1).pop() else { return Ok(None) };
+            if let Some(found) = account::find(turn, &did)? {
+                let is_before = (found.account.created as i64) < time - OUT_OF_ORDER;
+                return Ok(if is_before { Some(next) } else { None });
+            }
+            after = next;
+        }
+    };
+    let Some(mut low) = is_before(0)? else { return Ok(None) };
+    let mut step: u32 = 1;
+    // `low` was before it, and what comes after `high` isn't.
+    let mut high = loop {
+        let at = low.saturating_add(step);
+        match is_before(at)? {
+            Some(next) => low = next,
+            None => break at,
+        }
+        step = step.saturating_mul(2);
+    };
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match is_before(middle)? {
+            Some(next) => low = next,
+            None => high = middle,
+        }
+    }
+    Ok(Some(low))
+}
+
+/// com.atproto.sync.getBlocks
+pub fn get_blocks(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::available(turn, did_of(turn))?;
+    let params: &[(String, Json)] = turn.params;
+    let Some(Json::Array(asked)) = param(params, "cids") else { return Err(Fault::invalid("no cids").into()) };
+    let mut seen: HashSet<&str, RandomState> = HashSet::with_hasher(RandomState::new());
+    let mut missing: Vec<&str> = Vec::new();
+    let mut first = Vec::new();
+    // Those that are too much to have in memory together
+    let mut rest = Vec::new();
+    car::write_header_of(&[], &mut first);
+    for text in asked {
+        let Json::Text(text) = text else { continue };
+        if !seen.insert(text) {
+            continue;
+        }
+        if seen.len() > MOST_BLOCKS {
+            return Err(Fault::invalid(&format!("at most {} cids per request", MOST_BLOCKS)).into());
+        }
+        // The lexicon knows more kinds of CIDs than there are in repositories.
+        let Some(cid) = Cid::from_text(text) else {
+            missing.push(text);
+            continue;
+        };
+        if !rest.is_empty() {
+            if found.view.has_block(&cid)? { rest.push(cid) } else { missing.push(text) }
+            continue;
+        }
+        match found.view.block(&cid)? {
+            None => missing.push(text),
+            Some(bytes) if first.len() + bytes.len() > WHOLE => {
+                if turn.reads == Reads::Cached {
+                    return Err(Stop::Cold);
+                }
+                rest.push(cid);
+            }
+            Some(bytes) => car::write_block(&cid, &bytes, &mut first),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Fault::invalid(&format!("Could not find cids: {}", missing.join(","))).into());
+    }
+    if rest.is_empty() {
+        return Ok(car_answer(Body::Bytes(first)));
+    }
+    stream(turn, first, Blocks::Listed { view: found.view, cids: rest, at: 0 })
+}
+
+/// com.atproto.sync.getCheckout
+pub fn get_checkout(turn: &mut Turn) -> Result<Done, Stop> {
+    export(turn, None)
+}
+
+/// com.atproto.sync.getHead
+pub fn get_head(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = did_of(turn);
+    let found = account::available(turn, did)?;
+    match found.view.head() {
+        Some(head) => Ok(Done::read(Obj::new().text("root", &head.commit.to_text()).response())),
+        None => Err(Fault::named("HeadNotFound", &format!("Could not find root for DID: {}", did)).into()),
+    }
+}
+
+/// com.atproto.sync.getLatestCommit
+pub fn get_latest_commit(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = did_of(turn);
+    let found = account::available(turn, did)?;
+    match found.view.head() {
+        Some(head) => {
+            let answer = Obj::new().text("cid", &head.commit.to_text()).text("rev", &head.rev.to_text());
+            Ok(Done::read(answer.response()))
+        }
+        None => Err(Fault::named("RepoNotFound", &format!("Could not find root for DID: {}", did)).into()),
+    }
+}
+
+/// com.atproto.sync.getRecord
+pub fn get_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = did_of(turn);
+    let found = account::available(turn, did)?;
+    let Some(head) = found.view.head() else { return Err(no_repo(did)) };
+    let collection = text_param(turn.params, "collection").unwrap_or("");
+    let rkey = text_param(turn.params, "rkey").unwrap_or("");
+    let key = format!("{}/{}", collection, rkey);
+    let mut out = Vec::new();
+    car::write_header(&head.commit, &mut out);
+    car::write_block(&head.commit, &block(&found.view, &head.commit)?, &mut out);
+    let path = Path { nodes: found.view.blocks(), reads: turn.reads, size: Cell::new(0) };
+    let mut blocks = Vec::new();
+    Tree::open(head.data).proof(&path, key.as_bytes(), &mut blocks)?;
+    // Without it the nodes prove that there is no such record.
+    if let Some(record) = found.view.record(key.as_bytes())? {
+        blocks.push((record.cid, record.bytes));
+    }
+    // Each node can have some 2 MB, as much as a commit may bring, and whoever writes a repository can make one on every
+    // layer. So a slow client gets them one by one.
+    if blocks.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > WHOLE {
+        let cids = blocks.iter().map(|(cid, _)| *cid).collect();
+        return stream(turn, out, Blocks::Listed { view: found.view, cids, at: 0 });
+    }
+    for (cid, bytes) in &blocks {
+        car::write_block(cid, bytes, &mut out);
+    }
+    Ok(car_answer(Body::Bytes(out)))
+}
+
+/// com.atproto.sync.getRepo
+pub fn get_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    let since = match text_param(turn.params, "since") {
+        Some(text) => Tid::parse(text),
+        None => None,
+    };
+    export(turn, since)
+}
+
+/// com.atproto.sync.getRepoStatus
+pub fn get_repo_status(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = did_of(turn);
+    let Some(found) = account::find(turn, did)? else {
+        return Err(Fault::named("RepoNotFound", &format!("Could not find repo for DID: {}", did)).into());
+    };
+    let status = found.account.status();
+    let rev = match (status, found.view.head()) {
+        (None, Some(head)) => Some(head.rev.to_text()),
+        _ => None,
+    };
+    let answer = Obj::new()
+        .text("did", &found.did)
+        .flag("active", status.is_none())
+        .maybe("status", status)
+        .maybe("rev", rev.as_deref());
+    Ok(Done::read(answer.response()))
+}
+
+/// com.atproto.sync.listBlobs
+pub fn list_blobs(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::available(turn, did_of(turn))?;
+    let limit = limit_of(turn);
+    let since = match text_param(turn.params, "since") {
+        Some(text) => Tid::parse(text),
+        None => None,
+    };
+    let mut cids: Vec<String> = Vec::new();
+    // Each blob that is behind us, whether it is in the answer or not
+    let mut passed = None;
+    let mut after = match text_param(turn.params, "cursor") {
+        Some(cursor) if !cursor.is_empty() => Some(after_blob(cursor)),
+        _ => None,
+    };
+    // The blob whose uses are read, and how many of them were too old so far
+    let mut blob = String::new();
+    let mut old = 0;
+    let mut rows = 0;
+    'pages: while cids.len() < limit && rows < MOST_ROWS {
+        if rows >= MOST_ROWS_AT_ONCE && turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+        // Most are too old for a `since`, and mostly there is one row for each blob otherwise.
+        let size = if since.is_some() { 500 } else { (limit - cids.len()).clamp(20, 500) };
+        let page = found.view.scan_meta(rows::BLOB_USES, after.as_deref(), size)?;
+        if page.is_empty() {
+            break;
+        }
+        rows += page.len();
+        for (key, rev) in page {
+            let cid = rows::blob_of_use(&key);
+            after = Some(key);
+            let Some(cid) = cid else { continue };
+            if cid != blob {
+                if cids.len() == limit {
+                    break 'pages;
+                }
+                if !blob.is_empty() {
+                    passed = Some(blob);
+                }
+                blob = cid;
+                old = 0;
+            } else if cids.last() == Some(&blob) {
+                continue;
+            }
+            let is_new = match (since, rows::read_rev(&rev)) {
+                (Some(since), Some(rev)) => rev > since,
+                _ => true,
+            };
+            old += 1;
+            // If one has so many uses, that is less than to read them all: whoever asks has it already, or gets it again.
+            if is_new || old > MOST_OLD_USES {
+                cids.push(blob.clone());
+            }
+        }
+        if cids.last() == Some(&blob) {
+            // On to the next blob, however many more uses this one has.
+            after = Some(after_blob(&blob));
+        }
+    }
+    let cursor = if rows >= MOST_ROWS && cids.len() < limit { passed.max(cids.last().cloned()) } else { cids.last().cloned() };
+    let answer = Obj::new().maybe("cursor", cursor.as_deref()).put("cids", texts(&cids));
+    Ok(Done::read(answer.response()))
+}
+
+/// com.atproto.sync.listRepos
+pub fn list_repos(turn: &mut Turn) -> Result<Done, Stop> {
+    let limit = limit_of(turn);
+    if limit > MOST_REPOS_AT_ONCE && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let mut after = match text_param(turn.params, "cursor") {
+        Some(cursor) if !cursor.is_empty() => match read_cursor(cursor) {
+            Some((time, did)) => place_of(turn, time, did)?,
+            None => return Err(Fault::invalid("Malformed cursor").into()),
+        },
+        _ => None,
+    };
+    let mut repos = Vec::new();
+    let mut last = None;
+    let mut passed = None;
+    let mut seen = 0;
+    // With DIDs of 2 KB each, a page ends early.
+    let mut size = 0;
+    while repos.len() < limit && size < WHOLE && seen < limit + MOST_WITHOUT_REPO {
+        let accounts = turn.server.store.accounts_after(after, (limit - repos.len()).max(50));
+        if accounts.is_empty() {
+            passed = None;
+            break;
+        }
+        for (number, did) in accounts {
+            if repos.len() == limit || size >= WHOLE {
+                break;
+            }
+            after = Some(number);
+            seen += 1;
+            // It may have been deleted since.
+            let Some(found) = account::find(turn, &did)? else { continue };
+            let cursor = format!("{}::{}", found.account.created, did);
+            passed = Some(cursor.clone());
+            // One without a commit has no repository yet.
+            let Some(head) = found.view.head() else { continue };
+            last = Some(cursor);
+            let status = found.account.status();
+            let repo = Obj::new()
+                .text("did", &did)
+                .text("head", &head.commit.to_text())
+                .text("rev", &head.rev.to_text())
+                .flag("active", status.is_none())
+                .maybe("status", status);
+            repos.push(repo.done());
+            size += did.len() + REPO_SIZE;
+        }
+    }
+    let cursor = if repos.len() < limit && passed.is_some() { passed } else { last };
+    let answer = Obj::new().maybe("cursor", cursor.as_deref()).put("repos", Json::Array(repos));
+    Ok(Done::read(answer.response()))
+}

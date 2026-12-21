@@ -1,0 +1,338 @@
+//! What accounts have allowed apps: a row for each, for as long as the app may act for them, and what is remembered of its beginning. OAUTH.md
+//! has the rows, under "What is stored".
+
+use crate::account::Found;
+use crate::clock::{DAY, HOUR};
+use crate::config::Config;
+use crate::oauth::authorize::CODE_LIVES;
+use crate::pay::{self, Free};
+use crate::rows::{self, Account, Allowed, Grant, InUse, NO_GRANT, Pending, Spent};
+use crate::turn::{Done, Server, Stop, Turn, batch};
+use http::Response;
+use oauth::ANSWERED_WITHIN;
+use say::say;
+use store::{Batch, Reads, SubmitError, Version, View};
+
+/// How long an access token is good. The profile asks for less than 30 minutes, for servers that can't end one before (OAUTH.md, "Differences").
+const ACCESS_LIVES: u64 = HOUR;
+/// How long an app may go on that can't sign, however often it refreshes. Then the person is asked again.
+const LASTS: u64 = 14 * DAY;
+/// One that signs may go on until it hasn't come for the first of these, and for the other at most. As in the reference.
+const UNUSED: u64 = YEAR / 4;
+const LASTS_SIGNED: u64 = 2 * YEAR;
+const YEAR: u64 = 365 * DAY + 6 * HOUR;
+/// So much longer it is written down that somebody uses such an app. That is written once a week then, and not at each refresh.
+const NOTED: u64 = 7 * DAY;
+/// How many an account may have. The one goes then that was used the longest time ago.
+const MOST: usize = 200;
+/// How long a second use of a code still ends what the first one got, and its challenge can't be used again. A row is looked at by the time of
+/// its request, and that may be answered later, and the code be used later still.
+const REMEMBERED: u64 = DAY + ANSWERED_WITHIN + CODE_LIVES;
+/// How many rows `sweep` takes at once.
+const PAGE: usize = 100;
+
+/// Until when an access token is good that is made now, for a grant that began at `created`.
+pub fn token_ends(created: u64, now: u64, signs: bool) -> u64 {
+    (now + ACCESS_LIVES).min(ends(created, now, signs))
+}
+
+/// When a grant is over that was used last at `refreshed`.
+fn ends(created: u64, refreshed: u64, signs: bool) -> u64 {
+    if signs { (refreshed + UNUSED).min(created + LASTS_SIGNED) } else { created + LASTS }
+}
+
+/// Its day, if it isn't used again.
+pub fn ends_unused(grant: &Grant) -> u64 {
+    ends(grant.created, grant.refreshed, grant.signer.is_some())
+}
+
+fn is_living(grant: &Grant, account: &Account, now: u64) -> bool {
+    account.still_has(grant.epoch) && !is_over(grant, now)
+}
+
+fn is_over(grant: &Grant, now: u64) -> bool {
+    now >= ends_unused(grant)
+}
+
+/// Whether the time of a grant is over that has this row. The row may stay for long after that, until the account lets in another app.
+pub fn has_run_out(row: &[u8], now: u64) -> bool {
+    Grant::read(row).is_none_or(|grant| is_over(&grant, now))
+}
+
+/// A grant that is good, as it is at one moment.
+pub struct Held {
+    pub account: u32,
+    pub id: [u8; 8],
+    pub grant: Grant,
+    version: Version,
+}
+
+/// The grant that a token of ours names, if there still is one and its app may act by it. Whether it is for whoever has the token is another question.
+pub fn find(turn: &Turn, account: u32, id: [u8; 8]) -> Result<Option<Held>, Stop> {
+    match turn.view(account) {
+        Some(view) => find_in(&turn.server.config, &view, account, id, turn.now),
+        None => Ok(None),
+    }
+}
+
+pub fn find_in(config: &Config, view: &View, account: u32, id: [u8; 8], now: u64) -> Result<Option<Held>, Stop> {
+    Ok(find_any_in(view, account, id, now)?.filter(|held| config.lets_in(&held.grant.client)))
+}
+
+/// The same, also if this server lets the app in no more. For whoever ends it, or has asked about the app: it would be good again if the settings named the app again.
+pub fn find_any(turn: &Turn, account: u32, id: [u8; 8]) -> Result<Option<Held>, Stop> {
+    match turn.view(account) {
+        Some(view) => find_any_in(&view, account, id, turn.now),
+        None => Ok(None),
+    }
+}
+
+pub fn find_any_in(view: &View, account: u32, id: [u8; 8], now: u64) -> Result<Option<Held>, Stop> {
+    let (Some(owner), Some(row)) = (view.meta(rows::ACCOUNT)?, view.meta(&rows::grant_key(&id))?) else { return Ok(None) };
+    Ok(match (Account::read(&owner), Grant::read(&row)) {
+        (Some(owner), Some(grant)) if is_living(&grant, &owner, now) => Some(Held { account, id, grant, version: view.version() }),
+        _ => None,
+    })
+}
+
+impl Held {
+    /// The request is this app's. What it writes counts only if neither the grant nor the account has changed until then.
+    pub fn signs_in(&self, turn: &mut Turn) {
+        *turn.session = Some((self.account, self.version));
+        *turn.grant = Some(rows::grant_key(&self.id));
+    }
+
+    /// Goes on with `next` in its place. Of two that do this at once only one does.
+    pub fn replace(&self, turn: &Turn, next: &Grant) -> Result<Batch, Stop> {
+        let mut batch = self.write(Some(next.write()));
+        note_use(turn, next, &mut batch)?;
+        Ok(batch)
+    }
+
+    /// How a request ends that ends this. From then on neither of its tokens is good for anything, nor one that it had made for a service here, and what the app has put up goes
+    /// if no record names it.
+    pub fn end(&self, response: Response) -> Done {
+        Done { ended: Some(self.account), ..Done::write(response, self.write(None)) }
+    }
+
+    fn write(&self, row: Option<Vec<u8>>) -> Batch {
+        let mut batch = batch();
+        let key = rows::grant_key(&self.id);
+        // The account may go, or get another password, at this moment.
+        batch.expect.push((self.account, rows::ACCOUNT.to_vec(), self.version));
+        batch.expect.push((self.account, key.clone(), self.version));
+        batch.meta.push((self.account, key, row));
+        batch
+    }
+}
+
+/// All that an account has allowed and that is still good, what was used last first.
+pub fn living(view: &View, account: &Account, now: u64) -> Result<Vec<([u8; 8], Grant)>, Stop> {
+    let mut living = Vec::new();
+    for (key, row) in view.scan_meta(rows::GRANTS, None, 2 * MOST)? {
+        if let (Some(id), Some(grant)) = (rows::grant_of(&key), Grant::read(&row))
+            && is_living(&grant, account, now)
+        {
+            living.push((id, grant));
+        }
+    }
+    living.sort_by_key(|(_, grant)| std::cmp::Reverse(grant.refreshed));
+    Ok(living)
+}
+
+/// An app that was let in and hasn't come for that yet. Until it does it can act for nobody, but it still can come.
+pub struct Coming {
+    pub request: [u8; 16],
+    pub client: String,
+    pub scope: String,
+}
+
+/// What has become of a request.
+pub enum Fate {
+    Waits(Allowed),
+    /// The app has come for it and got this grant, or nothing (`NO_GRANT`). If the account has no such grant, it was somebody else's request, or that has ended too.
+    Used([u8; 8]),
+    /// Nothing that this account could still end by it.
+    Over,
+}
+
+/// Of one that this account may have allowed. Anybody can know the number of a request, as it stands in the address of our page.
+pub fn fate(turn: &Turn, request: &[u8; 16], number: u32, account: &Account) -> Result<Fate, Stop> {
+    let Some(row) = turn.root.meta(&rows::allowed_key(request))? else { return Ok(Fate::Over) };
+    if let Some(spent) = Spent::read(&row) {
+        return Ok(Fate::Used(spent.grant));
+    }
+    let waits = |allowed: &Allowed| allowed.account == number && account.still_has(allowed.epoch) && turn.now < allowed.at + CODE_LIVES;
+    Ok(Allowed::read(&row).filter(waits).map_or(Fate::Over, Fate::Waits))
+}
+
+/// All that an account has allowed and that no app has come for yet, what was asked for last first.
+pub fn coming(turn: &Turn, view: &View, number: u32, account: &Account) -> Result<Vec<Coming>, Stop> {
+    let mut coming = Vec::new();
+    for (key, row) in view.scan_meta(rows::PENDING, None, 2 * MOST)? {
+        let (Some(request), Some(pending)) = (rows::pending_of(&key), Pending::read(&row)) else { continue };
+        // Most of the rows that nobody came for are old, and it takes no look at the other one to see that.
+        if !is_past(&key, turn.now)
+            && let Fate::Waits(allowed) = fate(turn, &request, number, account)?
+        {
+            coming.push(Coming { request, client: pending.client, scope: allowed.scope });
+        }
+    }
+    coming.reverse();
+    Ok(coming)
+}
+
+/// Whether nobody can come any more for what was allowed by this request, whenever that was.
+fn is_past(key: &[u8], now: u64) -> bool {
+    rows::asked_at(key).is_none_or(|at| now >= at.saturating_add(ANSWERED_WITHIN + CODE_LIVES))
+}
+
+/// Notes at the account that this app may come, and forgets those that didn't. `batch` is the one of `session::sign_in`, which is only written if the account and its password are as they
+/// were: whoever is taken down, or gets another password, at this moment lets in nobody.
+pub fn expect(found: &Found, request: &[u8; 16], client: &str, now: u64, batch: &mut Batch) -> Result<(), Stop> {
+    for (key, _) in found.view.scan_meta(rows::PENDING, None, 2 * MOST)? {
+        if is_past(&key, now) {
+            batch.meta.push((found.number, key, None));
+        }
+    }
+    batch.meta.push((found.number, rows::pending_key(request), Some(Pending { client: client.to_string() }.write())));
+    Ok(())
+}
+
+/// How a request ends that keeps an app from coming for what it was allowed. `view`: the account's, by which that was still so.
+pub fn turn_away(turn: &Turn, view: &View, request: &[u8; 16], allowed: &Allowed, response: Response) -> Done {
+    let mut batch = batch();
+    // If the app comes at this moment, only one of the two is written, and the other looks again.
+    batch.expect.push((allowed.account, rows::ACCOUNT.to_vec(), view.version()));
+    let spent = Spent { did: allowed.did.clone(), challenge: allowed.challenge.clone(), grant: NO_GRANT };
+    use_up(turn, request, &spent, allowed.account, &mut batch);
+    Done::write(response, batch)
+}
+
+/// From then on the code of this request is good for nothing, and neither is its challenge.
+fn use_up(turn: &Turn, request: &[u8; 16], spent: &Spent, account: u32, batch: &mut Batch) {
+    let (asked, challenge) = (rows::allowed_key(request), rows::challenge_key(&spent.challenge));
+    // Of two that come with one code, or with one challenge, only one is the first.
+    batch.expect.push((0, asked.clone(), turn.root.version()));
+    batch.expect.push((0, challenge.clone(), turn.root.version()));
+    batch.meta.push((0, asked, Some(spent.write())));
+    batch.meta.push((0, challenge, Some(Vec::new())));
+    batch.meta.push((account, rows::pending_key(request), None));
+}
+
+/// Puts the beginning of a grant into the batch, with what is remembered of it. `request` has the row that says what was allowed.
+pub fn begin(turn: &Turn, request: &[u8; 16], allowed: &Allowed, found: &Found, id: [u8; 8], grant: &Grant) -> Result<Batch, Stop> {
+    let mut batch = batch();
+    let spent = Spent { did: found.did.clone(), challenge: allowed.challenge.clone(), grant: id };
+    use_up(turn, request, &spent, found.number, &mut batch);
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    note_use(turn, grant, &mut batch)?;
+    make_room(found, turn.now, &mut batch)?;
+    batch.meta.push((found.number, rows::grant_key(&id), Some(grant.write())));
+    Ok(batch)
+}
+
+/// Writes down that somebody here may be using this app for as long as the grant can go on from here, so that strangers can't make us forget it
+/// (`clients::ask`). It took an account's password to get so far.
+fn note_use(turn: &Turn, grant: &Grant, batch: &mut Batch) -> Result<(), Stop> {
+    if !grant.client.starts_with("https://") {
+        return Ok(());
+    }
+    let key = rows::app_key(&grant.client);
+    let until = ends_unused(grant);
+    let noted = turn.root.meta(&key)?.and_then(|row| InUse::read(&row)).map_or(0, |app| app.until);
+    if noted < until {
+        // Each use of one that signs moves its end, which needn't be written each time.
+        let until = if grant.signer.is_some() { until + NOTED } else { until };
+        batch.meta.push((0, key, Some(InUse { until }.write())));
+    }
+    Ok(())
+}
+
+/// Removes an account's grants that have ended, and others if there would be too many.
+fn make_room(found: &Found, now: u64, batch: &mut Batch) -> Result<(), Stop> {
+    let mut living = Vec::new();
+    for (key, row) in found.view.scan_meta(rows::GRANTS, None, 2 * MOST)? {
+        match Grant::read(&row) {
+            Some(grant) if is_living(&grant, &found.account, now) => living.push((grant.refreshed, key)),
+            _ => batch.meta.push((found.number, key, None)),
+        }
+    }
+    living.sort();
+    let surplus = (living.len() + 1).saturating_sub(MOST);
+    batch.meta.extend(living.into_iter().take(surplus).map(|(_, key)| (found.number, key, None)));
+    Ok(())
+}
+
+/// Forgets what was allowed a day ago and longer, whether an app came for it or not, and the apps that nobody here can be using any more. Only
+/// for a thread that may take long.
+pub fn sweep(server: &Server, now: u64) {
+    if sweep_allowed(server, now) {
+        sweep_apps(server, now);
+    }
+}
+
+fn sweep_allowed(server: &Server, now: u64) -> bool {
+    loop {
+        let Some((_, found)) = page(server, rows::ALLOWED, None) else { return false };
+        let mut batch = batch();
+        // They are in the order of their times.
+        let old = found.iter().take_while(|(key, _)| rows::asked_at(key).is_none_or(|at| now >= at.saturating_add(REMEMBERED)));
+        for (key, row) in old {
+            if let Some(spent) = Spent::read(row) {
+                batch.meta.push((0, rows::challenge_key(&spent.challenge), None));
+            }
+            batch.meta.push((0, key.clone(), None));
+        }
+        if batch.meta.is_empty() {
+            return true;
+        }
+        // Nobody writes these rows any more, so the batch expects nothing.
+        if !write(server, batch) {
+            return false;
+        }
+    }
+}
+
+fn sweep_apps(server: &Server, now: u64) {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some((root, found)) = page(server, rows::APPS, last.as_deref()) else { return };
+        let Some((key, _)) = found.last() else { return };
+        last = Some(key.clone());
+        let mut batch = batch();
+        for (key, row) in found {
+            if InUse::read(&row).is_none_or(|app| now >= app.until) {
+                // Somebody may allow it again at this moment.
+                batch.expect.push((0, key.clone(), root.version()));
+                batch.meta.push((0, key, None));
+            }
+        }
+        if !batch.meta.is_empty() && !write(server, batch) {
+            return;
+        }
+    }
+}
+
+fn page(server: &Server, prefix: &[u8], after: Option<&[u8]>) -> Option<(View, Vec<(Vec<u8>, Vec<u8>)>)> {
+    let root = server.store.view(0, Reads::Wait)?;
+    match root.scan_meta(prefix, after, PAGE) {
+        Ok(found) => Some((root, found)),
+        Err(_) => {
+            say!("can't read what apps were allowed");
+            None
+        }
+    }
+}
+
+/// Whether it is written. If not, it will be the next time.
+fn write(server: &Server, batch: Batch) -> bool {
+    match pay::submit_free(server, Free::Sweep, batch) {
+        Ok(_) => true,
+        Err(SubmitError::Malformed) => {
+            say!("the store refused the end of what apps were allowed");
+            false
+        }
+        Err(_) => false,
+    }
+}

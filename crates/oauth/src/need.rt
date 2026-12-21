@@ -1,0 +1,142 @@
+//! What a request needs of an app's permissions, and whether they have it.
+
+use crate::scope::{Part, Scope};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Create,
+    Update,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Need<'a> {
+    Write { action: Action, collection: &'a str },
+    /// A file of this type.
+    Blob { mime: &'a str },
+    /// A request that goes on to a service (a DID and a name, `did:web:api.example.com#appview`), or a token for one.
+    Rpc { method: &'a str, service: &'a str },
+    Account { part: Part, manages: bool },
+    /// All of the identity, or the handle alone.
+    Identity { is_all: bool },
+}
+
+impl Need<'_> {
+    /// The scope that allows this and no more, as the reference spells it.
+    pub fn scope(&self) -> String {
+        match self {
+            Need::Write { action, collection } => {
+                let action = match action {
+                    Action::Create => "create",
+                    Action::Update => "update",
+                    Action::Delete => "delete",
+                };
+                format!("repo:{}?action={}", first(collection), action)
+            }
+            Need::Blob { mime } => format!("blob:{}", first(&mime.to_lowercase())),
+            Need::Rpc { method, service } => format!("rpc:{}?aud={}", first(method), value(service)),
+            Need::Account { part, manages } => {
+                let part = match part {
+                    Part::Email => "email",
+                    Part::Repo => "repo",
+                    Part::Status => "status",
+                };
+                format!("account:{}{}", part, if *manages { "?action=manage" } else { "" })
+            }
+            Need::Identity { is_all } => format!("identity:{}", if *is_all { "*" } else { "handle" }),
+        }
+    }
+}
+
+/// What `encodeURIComponent` leaves as it is, and what the reference then puts back.
+fn first(text: &str) -> String {
+    escaped(text, b"-_.!~*'():/+,@%")
+}
+
+/// The same after `URLSearchParams`, but for a space, which would be a plus there. No DID and no name of a service has one.
+pub fn value(text: &str) -> String {
+    escaped(text, b"-_.*:/+,@%")
+}
+
+fn escaped(text: &str, plain: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || plain.contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// All that an app may do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Permissions(Vec<Scope>);
+
+impl Permissions {
+    /// A scope that we don't know allows nothing.
+    pub fn read(scope: &str) -> Permissions {
+        Permissions(scope.split(' ').filter_map(Scope::read).collect())
+    }
+
+    pub fn allow(&self, need: &Need) -> bool {
+        self.0.iter().any(|scope| allows(scope, need))
+    }
+
+    /// Whether there is any record that it may write or delete.
+    pub fn allow_writes(&self) -> bool {
+        self.0.iter().any(|scope| matches!(scope, Scope::Generic | Scope::Repo { .. }))
+    }
+}
+
+fn allows(scope: &Scope, need: &Need) -> bool {
+    match (scope, need) {
+        // The three from before there were finer ones.
+        (Scope::Generic, Need::Write { .. } | Need::Blob { .. }) => true,
+        (Scope::Generic, Need::Rpc { method, .. }) => !is_chat(method),
+        (Scope::Chat, Need::Rpc { method, .. }) => is_chat(method),
+        (Scope::Email, Need::Account { part, manages }) => *part == Part::Email && !manages,
+
+        (Scope::Repo { collections, creates, updates, deletes }, Need::Write { action, collection }) => {
+            let may = match action {
+                Action::Create => *creates,
+                Action::Update => *updates,
+                Action::Delete => *deletes,
+            };
+            may && has(collections, collection)
+        }
+        (Scope::Blob { types }, Need::Blob { mime }) => {
+            let mime = mime.to_lowercase();
+            is_mime(&mime) && types.iter().any(|kind| is_of(&mime, kind))
+        }
+        (Scope::Rpc { methods, service }, Need::Rpc { method, service: asked }) => (service == "*" || service == asked) && has(methods, method),
+        (Scope::Account { part, manages }, Need::Account { part: asked, manages: has_to }) => part == asked && (*manages || !has_to),
+        (Scope::Identity { is_all }, Need::Identity { is_all: asked }) => *is_all || !asked,
+        _ => false,
+    }
+}
+
+/// Whatever its letters: the first parts of a method's name are a domain, so a service may take `Chat.Bsky.convo.getLog` for the same.
+fn is_chat(method: &str) -> bool {
+    method.to_ascii_lowercase().starts_with("chat.bsky.")
+}
+
+fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|one| one == "*" || one == name)
+}
+
+/// One type, and not many of them. Whatever says that it is an `image/*` isn't known to be an image.
+fn is_mime(text: &str) -> bool {
+    let is_part = |part: &str| !part.is_empty() && !part.contains(['/', ' ', '*']);
+    text.split_once('/').is_some_and(|(kind, rest)| is_part(kind) && is_part(rest))
+}
+
+/// `kind` is `image/png`, `image/*` or `*/*`.
+fn is_of(mime: &str, kind: &str) -> bool {
+    match kind.strip_suffix('*') {
+        Some("*/") => true,
+        Some(start) => mime.starts_with(start),
+        None => mime == kind,
+    }
+}

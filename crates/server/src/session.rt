@@ -1,0 +1,331 @@
+//! Signing in, and staying so.
+
+use crate::account::{self, Found};
+use crate::apps;
+use crate::auth::{Who, revoked};
+use crate::clock::HOUR;
+use crate::fault::Fault;
+use crate::mail;
+use crate::networks;
+use crate::obj::{Obj, flag_of, text_of};
+use crate::pay::Payer;
+use crate::rows::{self, AppPassword, Session};
+use crate::tokens::{self, Scope};
+use crate::turn::{Done, Stop, Turn, batch};
+use http::{Body, Response};
+use oauth::{Need, Part};
+use store::Batch;
+use syntax::is_at_identifier;
+
+/// No password was ever longer, in UTF-16 units.
+pub const LONGEST: usize = 512;
+/// How long a refresh token can be used again after its first use, for a client that didn't get the answer.
+const GRACE: u64 = 2 * HOUR;
+/// How many of an account's sessions one request looks at to find those that ran out. A request makes one session, so this many are
+/// enough: once one in four has run out, as many go as come. A program that signs in for each run leaves hundreds of them, and to
+/// read 200 each time cost more than the rest of a refresh.
+const TIDIED: usize = 4;
+/// What a password is compared with if there is nothing to compare it with.
+const NOBODYS: &str = "00000000000000000000000000000000:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+fn refused() -> Fault {
+    Fault::unauthorized("Invalid identifier or password")
+}
+
+/// The scope of a session that was made with an app password, or with the account's own.
+fn scope_of(app: Option<&AppPassword>) -> Scope {
+    match app {
+        Some(app) if app.is_privileged => Scope::AppPassPrivileged,
+        Some(_) => Scope::AppPass,
+        None => Scope::Access,
+    }
+}
+
+/// What somebody signs in with.
+pub struct Login<'a> {
+    /// A handle, a DID or an address.
+    pub identifier: &'a str,
+    pub password: &'a str,
+    /// From a mail. An empty one counts as none.
+    pub code: Option<&'a str>,
+    /// The DID of the account whose code this was, if it was right a moment ago and is used up by now. That account needs no other one for the same
+    /// thing once more. Whoever says so has to know it from a row.
+    pub had_code: Option<&'a str>,
+}
+
+/// The password is right.
+pub enum Entry {
+    /// And the code too, if the account wants one. `app`: it was this app password. `batch` uses the code up, and expects that
+    /// neither the account nor the password changes meanwhile. Whoever lets somebody in has to write it.
+    Open { found: Found, app: Option<(String, AppPassword)>, batch: Batch },
+    /// The account wants a code. It is in a mail to the address that `hint` half shows. `batch` has to be written,
+    /// whatever the answer is. There is none if the mail went out a moment ago.
+    Code { hint: String, batch: Option<Batch> },
+}
+
+/// What the code from a mail is for, wherever somebody signs in.
+const FACTOR: &str = "factor";
+
+/// Looks at a password, and at the code if the account wants one. For every way to sign in.
+pub fn sign_in(turn: &mut Turn, login: &Login) -> Result<Entry, Stop> {
+    let identifier = login.identifier.to_lowercase();
+    let password = login.password;
+    if json::utf16_len(password.as_bytes()) > LONGEST {
+        return Err(Fault::unauthorized("Password too long. Consider resetting your password.").into());
+    }
+    let found = if identifier.contains('@') {
+        account::find_by_email(turn, &identifier)?
+    } else if is_at_identifier(identifier.as_bytes()) {
+        account::find(turn, &identifier)?
+    } else {
+        None
+    };
+    if let Some(found) = &found {
+        *turn.about = found.did.clone();
+    }
+
+    let (stored, app) = match &found {
+        // An app password isn't enough to get at an account that is taken down, so there it's as good as a wrong one.
+        Some(found) if found.account.takedown.is_some() => (found.view.meta(rows::PASSWORD)?, None),
+        Some(found) => (found.view.meta(rows::PASSWORD)?, apps::find(turn.server, found, password)?),
+        None => (None, None),
+    };
+    if let (Some(found), Some(stored)) = (&found, &stored)
+        && networks::is_known(turn, found, stored)?
+    {
+        *turn.trusted = Some(found.did.clone());
+    }
+    // Whoever is refused has waited for the same hash, whether or not there is such an account, or the time it takes and the answers of a busy server would tell. An app password
+    // needs none, so programs get in however many wrong passwords others send.
+    let is_owner = match (&app, &stored) {
+        (Some(_), _) => false,
+        (None, Some(stored)) => turn.check_password(password, &String::from_utf8_lossy(stored))?,
+        (None, None) => {
+            turn.check_password(password, NOBODYS)?;
+            false
+        }
+    };
+    let Some(found) = found.filter(|_| is_owner || app.is_some()) else {
+        turn.server.limits.count_wrong(turn.client, turn.now);
+        return Err(refused().into());
+    };
+
+    *turn.payer = Some(Payer::of_password(&found, app.as_ref().map(|app| app.1.mark())));
+    // Only now: who doesn't know the password must not use up the guesses that there are at a code, nor cause a mail. An app password
+    // needs no code, so none is looked at. Otherwise whoever has one could use up the guesses, and the owner's own password would do no
+    // more.
+    let mut batch = batch();
+    let code = login.code.unwrap_or("");
+    let needs_code = is_owner && login.had_code != Some(found.did.as_str());
+    if needs_code && !code.is_empty() {
+        mail::check(turn, &found, FACTOR, code)?;
+        mail::spend(&found, FACTOR, &mut batch);
+    } else if let Some(email) = &found.account.email
+        && found.account.wants_code
+        && needs_code
+    {
+        let hint = half_shown(email);
+        return Ok(Entry::Code { hint, batch: mail_code(turn, &found)? });
+    }
+    // A takedown or a new password ends all sessions, so none may start while that happens.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.expect.push((found.number, rows::PASSWORD.to_vec(), found.version()));
+    if let Some((name, _)) = &app {
+        // It may be revoked too.
+        batch.expect.push((found.number, apps::key(name), found.version()));
+    }
+    if let Some(stored) = stored
+        && is_owner
+        && found.account.takedown.is_none()
+    {
+        networks::keep(turn, &found, &stored, &mut batch)?;
+    }
+    Ok(Entry::Open { found, app, batch })
+}
+
+fn mail_code(turn: &mut Turn, found: &Found) -> Result<Option<Batch>, Stop> {
+    let (handle, name) = (&found.account.handle, &turn.server.config.hostname);
+    let before = format!("Somebody is signing in to your account {} on {}, with its password. If that is you, enter this code:", handle, name);
+    mail::send_code(turn, found, FACTOR, "sign-in", &before, "If it isn't you, give it to nobody, and change your password.")
+}
+
+/// An address as `a***e@e***m`.
+fn half_shown(email: &str) -> String {
+    let ends = |text: &str| match (text.chars().next(), text.chars().next_back()) {
+        (Some(first), Some(last)) => format!("{}***{}", first, last),
+        _ => "***".to_string(),
+    };
+    match email.split_once('@') {
+        Some((local, domain)) => format!("{}@{}", ends(local), ends(domain)),
+        None => ends(email),
+    }
+}
+
+/// com.atproto.server.createSession
+pub fn create(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let (identifier, password, code) = (input("identifier"), input("password"), input("authFactorToken"));
+    let login = Login { identifier: &identifier, password: &password, code: Some(code.as_str()), had_code: None };
+    let (found, app, mut batch) = match sign_in(turn, &login)? {
+        Entry::Open { found, app, batch } => (found, app, batch),
+        Entry::Code { batch, .. } => {
+            let fault = Fault::denied("AuthFactorTokenRequired", "A sign in code has been sent to your email address");
+            let mut done = Done::read(fault.response());
+            done.batch = batch;
+            return Ok(done);
+        }
+    };
+    let is_down = found.account.takedown.is_some();
+    if is_down && flag_of(turn.input, "allowTakendown") != Some(true) {
+        return Err(account::taken_down().into());
+    }
+
+    let scope = if is_down { Scope::Takendown } else { scope_of(app.as_ref().map(|app| &app.1)) };
+    let jti = tokens::new_id(turn);
+    let mark = match &app {
+        Some((_, app)) => Some(apps::mark(&found, app, &mut batch)?),
+        None => None,
+    };
+    let pair = tokens::make(turn, &found.did, scope, &jti, found.account.epoch, mark.as_deref());
+    let answer = Obj::new().text("accessJwt", &pair.access).text("refreshJwt", &pair.refresh);
+    let response = found.describe(turn, answer, true)?.response();
+    if is_down {
+        // Its refresh token leads nowhere. But a code is used up.
+        return Ok(if batch.meta.is_empty() { Done::read(response) } else { Done::write(response, batch) });
+    }
+    let key = rows::session_key(&jti);
+    tidy(&found, &key, turn.now, &mut batch)?;
+    let app = match (app, mark) {
+        (Some((name, _)), Some(mark)) => Some((name, mark)),
+        _ => None,
+    };
+    let session = Session { expires: pair.expires, epoch: found.account.epoch, app, next: None, first: None };
+    batch.meta.push((found.number, key, Some(session.write())));
+    Ok(Done::write(response, batch))
+}
+
+/// Removes sessions that ran out or were ended. It looks at those that come after `key` and then at the first ones. New keys are random, so
+/// in time it finds all of them, however many there are.
+fn tidy(found: &Found, key: &[u8], now: u64, batch: &mut Batch) -> Result<(), Stop> {
+    let mut seen = found.view.scan_meta(rows::SESSIONS, Some(key), TIDIED)?;
+    if seen.len() < TIDIED {
+        let first = found.view.scan_meta(rows::SESSIONS, None, TIDIED - seen.len())?;
+        seen.extend(first.into_iter().filter(|row| row.0.as_slice() < key));
+    }
+    for (old, value) in seen {
+        if let Some(session) = Session::read(&value)
+            && (session.expires <= now || !found.account.still_has(session.epoch))
+        {
+            batch.meta.push((found.number, old, None));
+        }
+    }
+    Ok(())
+}
+
+fn not_found(did: &str) -> Fault {
+    Fault::invalid(&format!("Could not find user info for account: {}", did))
+}
+
+/// com.atproto.server.getSession
+pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = turn.who.did().unwrap_or("").to_string();
+    match account::find(turn, &did)? {
+        Some(found) if found.account.takedown.is_none() => {
+            let has_address = turn.who.ask(&Need::Account { part: Part::Email, manages: false }).is_ok();
+            Ok(Done::read(found.describe(turn, Obj::new(), has_address)?.response()))
+        }
+        _ => Err(not_found(&did).into()),
+    }
+}
+
+/// com.atproto.server.refreshSession
+pub fn refresh(turn: &mut Turn) -> Result<Done, Stop> {
+    let Who::Refresher { did, jti } = &turn.who else { return Err(Fault::internal("refreshSession without a token").into()) };
+    let (did, jti) = (did.clone(), jti.clone());
+    let Some(found) = account::find(turn, &did)? else { return Err(not_found(&did).into()) };
+    if found.account.takedown.is_some() {
+        return Err(account::taken_down().into());
+    }
+    let key = rows::session_key(&jti);
+    let session = match found.view.meta(&key)? {
+        Some(row) => Session::read(&row),
+        None => return Err(revoked().into()),
+    };
+    let Some(session) = session else { return Err(Fault::internal("a session's row can't be read").into()) };
+    let expires = session.expires.min(turn.now + GRACE);
+    if expires <= turn.now || !found.account.still_has(session.epoch) {
+        return Err(revoked().into());
+    }
+    let app = match &session.app {
+        Some((name, mark)) => {
+            let row = found.view.meta(&apps::key(name))?;
+            match row.and_then(|row| AppPassword::read(&row)) {
+                Some(app) if app.mark() == *mark => Some(app),
+                // It was revoked, and its sessions with it, also if another one has its name by now.
+                Some(_) | None => return Err(revoked().into()),
+            }
+        }
+        None => None,
+    };
+    *turn.payer = Some(Payer::of_session(&found, &jti, &session));
+    // Whoever uses a token twice gets the same successor, so a lost answer doesn't end the session.
+    let next = match &session.next {
+        Some(next) => next.clone(),
+        None => tokens::new_id(turn),
+    };
+    let mut batch = batch();
+    let mark = match &app {
+        Some(app) => Some(apps::mark(&found, app, &mut batch)?),
+        None => None,
+    };
+    let pair = tokens::make(turn, &did, scope_of(app.as_ref()), &next, found.account.epoch, mark.as_deref());
+    let answer = Obj::new().text("accessJwt", &pair.access).text("refreshJwt", &pair.refresh);
+    let response = found.describe(turn, answer, true)?.response();
+
+    tidy(&found, &key, turn.now, &mut batch)?;
+    if let Some((name, _)) = &session.app {
+        batch.expect.push((found.number, apps::key(name), found.version()));
+    }
+    let next_key = rows::session_key(&next);
+    if found.view.meta(&next_key)?.is_none() {
+        let first = Some(session.first.clone().unwrap_or(jti));
+        let next = Session { expires: pair.expires, epoch: session.epoch, app: session.app.clone(), next: None, first };
+        batch.meta.push((found.number, next_key, Some(next.write())));
+    }
+    let used = Session { expires, epoch: session.epoch, app: session.app.clone(), next: Some(next), first: session.first.clone() };
+    batch.meta.push((found.number, key.clone(), Some(used.write())));
+    if session.app.is_none() {
+        networks::stay(turn, &found, &mut batch)?;
+    }
+    // Of two uses at once, one finds the other's successor.
+    batch.expect.push((found.number, key, found.version()));
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    found.write(turn, response, batch)
+}
+
+/// com.atproto.server.deleteSession
+pub fn delete(turn: &mut Turn) -> Result<Done, Stop> {
+    let Who::Refresher { did, jti } = &turn.who else { return Err(Fault::internal("deleteSession without a token").into()) };
+    let response = Response::new(200, Body::Empty);
+    let Some(found) = account::find(turn, did)? else { return Ok(Done::read(response)) };
+    let key = rows::session_key(jti);
+    let Some(row) = found.view.meta(&key)? else { return Ok(Done::read(response)) };
+    if let Some(session) = Session::read(&row) {
+        *turn.payer = Some(Payer::of_session(&found, jti, &session));
+    }
+    let mut batch = batch();
+    batch.meta.push((found.number, key, None));
+    Ok(Done::write(response, batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_of_an_address() {
+        for (email, shown) in [("alice@example.com", "a***e@e***m"), ("a@b.zz", "a***a@b***z"), ("\u{e9}lan@example.com", "\u{e9}***n@e***m"), ("", "***")] {
+            assert_eq!(half_shown(email), shown);
+        }
+    }
+}

@@ -1,0 +1,144 @@
+//! Keys that somebody asks for before there is an account: whoever moves here can put them into the DID's document first.
+//!
+//! Anybody may ask, without a session, and each time a secret goes to the disk. So there are at most `MOST` of them, and the next one takes the place of the
+//! oldest. That is kinder than to refuse: whoever fills the table keeps nobody out, as long as an account comes soon after its keys.
+//!
+//! An account
+//! that brings its DID gets the keys that were reserved for that, and they are gone in the same batch. So no two accounts have the same key. One that was
+//! reserved for no DID goes to nobody, even if a document names it: anybody can put somebody else's public key into theirs, and would have its secret
+//! work for them.
+//!
+//! In owner 0: `d/s/<digest>` and `d/k/<digest>` are the signing and the KEM keys, by the DID that they are for, or else by the key itself. `d/t/<when>/s/<digest>`
+//! is a note, in the order in which they came, and `d/` counts the notes. A key that has been used leaves its note, until its turn comes.
+
+use crate::fault::Fault;
+use crate::obj::{Obj, text_of};
+use crate::rows::{self, Reserved};
+use crate::turn::{Done, Stop, Turn, batch};
+use curve::{Curve, PublicKey, SecretKey};
+use store::Batch;
+
+/// How many are kept. Each takes some 200 bytes with its note.
+const MOST: u64 = 10_000;
+/// How many of the oldest go at once, if the limit was higher before.
+const MOST_AT_ONCE: usize = 100;
+
+/// What a key is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Signing,
+    Kem,
+}
+
+impl Use {
+    fn letter(self) -> char {
+        match self {
+            Use::Signing => 's',
+            Use::Kem => 'k',
+        }
+    }
+
+    fn curve(self) -> Curve {
+        match self {
+            Use::Signing => Curve::K256,
+            Use::Kem => Curve::P256,
+        }
+    }
+
+    fn draw(self) -> &'static str {
+        match self {
+            Use::Signing => "the signing key",
+            Use::Kem => "the KEM key",
+        }
+    }
+}
+
+/// The same new key in every run of the job, or a new account's DID would be another.
+pub fn draw(turn: &mut Turn, purpose: Use) -> Result<SecretKey, Stop> {
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&turn.draw(purpose.draw(), 32));
+    match SecretKey::from_bytes(purpose.curve(), &secret) {
+        Some(key) => Ok(key),
+        // One of 2^32 random secrets of P-256 is over the curve's order, and one of 2^128 of secp256k1.
+        None => Err(Fault::internal("a random secret wasn't a key").into()),
+    }
+}
+
+fn row_of_did(purpose: Use, did: &str) -> Vec<u8> {
+    rows::reserved_key(purpose.letter(), &format!("for {}", did))
+}
+
+fn row_of_key(purpose: Use, key: &PublicKey) -> Vec<u8> {
+    rows::reserved_key(purpose.letter(), &format!("key {}", key.to_did_key()))
+}
+
+fn read(turn: &Turn, row: &[u8]) -> Result<Option<SecretKey>, Stop> {
+    match turn.root.meta(row)? {
+        Some(value) => match rows::read_key(&value) {
+            Some(key) => Ok(Some(key)),
+            None => Err(Fault::internal("a reserved key can't be read").into()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// com.atproto.server.reserveSigningKey
+pub fn reserve_signing_key(turn: &mut Turn) -> Result<Done, Stop> {
+    reserve(turn, Use::Signing, "signingKey")
+}
+
+/// com.atproto.server.reserveKemKey
+pub fn reserve_kem_key(turn: &mut Turn) -> Result<Done, Stop> {
+    reserve(turn, Use::Kem, "kemKey")
+}
+
+fn reserve(turn: &mut Turn, purpose: Use, member: &str) -> Result<Done, Stop> {
+    let did = text_of(turn.input, "did").filter(|did| !did.is_empty());
+    let answer = |key: &SecretKey| Obj::new().text(member, &key.public().to_did_key()).response();
+    let new = draw(turn, purpose)?;
+    let row = match &did {
+        Some(did) => row_of_did(purpose, did),
+        None => row_of_key(purpose, &new.public()),
+    };
+    if let Some(known) = read(turn, &row)? {
+        return Ok(Done::read(answer(&known)));
+    }
+    let mut batch = batch();
+    let version = turn.root.version();
+    let mut table = match turn.root.meta(rows::RESERVED)? {
+        Some(value) => match Reserved::read(&value) {
+            Some(table) => table,
+            None => return Err(Fault::internal("the count of reserved keys can't be read").into()),
+        },
+        None => Reserved { count: 0 },
+    };
+    if table.count >= MOST {
+        let excess = (table.count - MOST).min(MOST_AT_ONCE as u64) as usize + 1;
+        for (note, _) in turn.root.scan_meta(rows::RESERVED_NOTES, None, excess)? {
+            // This one's own row is there only if its key was used, and then it gets a new one.
+            if let Some(oldest) = rows::reserved_of_note(&note).filter(|oldest| *oldest != row) {
+                batch.meta.push((0, oldest, None));
+            }
+            batch.meta.push((0, note, None));
+            table.count -= 1;
+        }
+    }
+    table.count += 1;
+    batch.expect.push((0, rows::RESERVED.to_vec(), version));
+    batch.expect.push((0, row.clone(), version));
+    batch.meta.push((0, rows::RESERVED.to_vec(), Some(table.write())));
+    batch.meta.push((0, rows::reserved_note(turn.now, &row), Some(Vec::new())));
+    batch.meta.push((0, row, Some(rows::write_key(&new))));
+    Ok(Done::write(answer(&new), batch))
+}
+
+/// The key that was reserved for the account of this DID, if there is one. It is used up by `batch`.
+pub fn take(turn: &Turn, purpose: Use, did: &str, batch: &mut Batch) -> Result<Option<SecretKey>, Stop> {
+    let row = row_of_did(purpose, did);
+    let key = read(turn, &row)?;
+    if key.is_some() {
+        batch.expect.push((0, row.clone(), turn.root.version()));
+        batch.meta.push((0, row, None));
+    }
+    Ok(key)
+}

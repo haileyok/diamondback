@@ -1,0 +1,549 @@
+//! New DIDs in the PLC directory, and changes of those that accounts have.
+//!
+//! **New ones.** `Genesis` is an operation that this program built, `Published` the proof that the directory took it, or may have taken it. Only
+//! `Genesis::sent` makes a `Published`, and `Published::of_row` from the row that a `Genesis` left. Only a `Published` can be
+//! tombstoned. So whatever goes wrong while an account is made, a DID that somebody brought is never touched.
+//!
+//! **Changes.** `Last` is what the directory says that a DID's last operation is. Out of that and nothing else comes an `Update`, the next
+//! operation, which names the one that it follows. So a signature of ours is never good for another DID, nor for another moment of this one. A
+//! `Submission` is an operation that a client signed or had us sign. Who may send one, and what it has to say, is in directory.rt.
+
+use crate::config::Config;
+use crate::did;
+use crate::fault::Fault;
+use crate::rows::Orphan;
+use crate::turn::{Failure, Fetched, Question};
+use cbor::{Cid, Codec, Limits, Value};
+use curve::{PublicKey, SecretKey};
+use encoding::{base32_encode, base64url_encode};
+use hash::sha256;
+use json::Json;
+use say::say;
+
+/// An operation from the directory. It takes none that is longer than a few KB.
+const OPERATION: Limits = Limits { depth: 16, items: 10_000 };
+
+/// Without one no operation can be made or sent. What the directory gets can't be taken back, so there is one only if the
+/// operator said `DIAMONDBACK_PLC_WRITES=true`.
+#[derive(Clone, Copy)]
+pub struct Writer<'a>(&'a Config);
+
+impl<'a> Writer<'a> {
+    pub fn of(config: &'a Config) -> Option<Writer<'a>> {
+        if config.plc_writes { Some(Writer(config)) } else { None }
+    }
+}
+
+pub struct Genesis {
+    did: String,
+    /// With its signature.
+    operation: Value,
+}
+
+/// A DID that this job made, and that the directory now has.
+pub struct Published {
+    did: String,
+    operation: Cid,
+}
+
+pub enum Publication {
+    None,
+    /// The directory doesn't have the DID.
+    Refused,
+    /// The directory may have it.
+    Unclear,
+    Done(Published),
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn object(members: Vec<(&str, Value)>) -> Value {
+    let members = members.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+    match cbor::map(members) {
+        Some(map) => map,
+        None => unreachable!(),
+    }
+}
+
+/// `operation` and its signature, which is over the operation without it.
+fn signed(mut members: Vec<(&str, Value)>, key: &SecretKey) -> Value {
+    let mut bytes = Vec::new();
+    cbor::encode(&object(members.clone()), &mut bytes);
+    members.push(("sig", text(&base64url_encode(&key.sign(&sha256(&bytes))))));
+    object(members)
+}
+
+fn encoded(operation: &Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    cbor::encode(operation, &mut bytes);
+    bytes
+}
+
+fn send(writer: Writer, did: &str, operation: &Value) -> Question {
+    let mut body = Vec::new();
+    json::write_value(operation, &mut body);
+    Question {
+        is_post: true,
+        // A colon is escaped in the reference's client, and the directory reads either.
+        url: did::place(&writer.0.plc_url, did),
+        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        body,
+        most: 64 * 1024,
+        redirects: 0,
+        timeout_ms: 10_000,
+    }
+}
+
+/// What the PLC directory says to a rotation key that is none. The reference sends it there, and passes the answer on.
+pub fn not_a_key(key: &str) -> String {
+    let is_digit = |byte: u8| byte.is_ascii_alphanumeric() && !b"0OIl".contains(&byte);
+    let problem = if let Some(digits) = key.strip_prefix("did:key:z") {
+        if digits.bytes().all(is_digit) { "Unsupported key type".to_string() } else { "Non-base58btc character".to_string() }
+    } else if let Some(rest) = key.strip_prefix("did:key:") {
+        format!("Incorrect prefix for multikey: {}", rest)
+    } else {
+        format!("Incorrect prefix for did:key: {}", key)
+    };
+    format!("Unsupported key type {}: Error: {}", key, problem)
+}
+
+impl Genesis {
+    /// The operation that makes a DID with this handle, these keys, and `recovery` before our own rotation key.
+    pub fn new(writer: Writer, handle: &str, signing: &PublicKey, kem: &PublicKey, recovery: Option<&str>) -> Genesis {
+        let config = writer.0;
+        let mut rotation = Vec::new();
+        if let Some(key) = recovery {
+            rotation.push(text(key));
+        }
+        if let Some(key) = &config.recovery_key {
+            rotation.push(text(key));
+        }
+        rotation.push(text(&config.rotation_key.public().to_did_key()));
+        let methods = object(vec![("atproto", text(&signing.to_did_key())), ("atproto_kem", text(&kem.to_did_key()))]);
+        let service = object(vec![("type", text("AtprotoPersonalDataServer")), ("endpoint", text(&config.url))]);
+        let operation = signed(
+            vec![
+                ("type", text("plc_operation")),
+                ("verificationMethods", methods),
+                ("rotationKeys", Value::Array(rotation)),
+                ("alsoKnownAs", Value::Array(vec![text(&format!("at://{}", handle))])),
+                ("services", object(vec![("atproto_pds", service)])),
+                ("prev", Value::Null),
+            ],
+            &config.rotation_key,
+        );
+        let name = base32_encode(&sha256(&encoded(&operation)));
+        Genesis { did: format!("did:plc:{}", &name[..24]), operation }
+    }
+
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The operation's CID, which the next one has to name.
+    pub fn operation(&self) -> Cid {
+        Cid::of(Codec::DagCbor, &encoded(&self.operation))
+    }
+
+    /// The request that sends it.
+    pub fn question(&self, writer: Writer) -> Question {
+        send(writer, &self.did, &self.operation)
+    }
+
+    /// What the directory's answer means.
+    pub fn sent(&self, answer: &Result<Fetched, Failure>) -> Publication {
+        match answer {
+            Ok(answer) if answer.status >= 200 && answer.status < 300 => {
+                Publication::Done(Published { did: self.did.clone(), operation: self.operation() })
+            }
+            Ok(answer) => {
+                // `{:?}` keeps it on one line.
+                let start = &answer.body[..answer.body.len().min(300)];
+                say!("the PLC directory answered {} to {}: {:?}", answer.status, self.did, String::from_utf8_lossy(start));
+                // Something in front of the directory may have said the rest, after it passed the operation on.
+                if answer.status >= 400 && answer.status < 500 { Publication::Refused } else { Publication::Unclear }
+            }
+            Err(Failure::NoSuchName) | Err(Failure::Unreachable) | Err(Failure::Unsent) | Err(Failure::NoRoom) => {
+                say!("the PLC directory can't be reached");
+                Publication::Refused
+            }
+            Err(Failure::Refused | Failure::Other) => {
+                say!("the PLC directory didn't answer to {}", self.did);
+                Publication::Unclear
+            }
+        }
+    }
+}
+
+impl Published {
+    /// From the row that `orphans::note` wrote about a `Genesis`.
+    pub fn of_row(did: &str, row: &Orphan) -> Option<Published> {
+        Some(Published { did: did.to_string(), operation: Cid::from_text(&row.operation)? })
+    }
+
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The request that ends the DID for good.
+    pub fn tombstone(self, writer: Writer) -> Question {
+        let last = self.operation.to_text();
+        let members = vec![("type", text("plc_tombstone")), ("prev", text(&last))];
+        let mut question = send(writer, &self.did, &signed(members, &writer.0.rotation_key));
+        question.headers.push(("If-Match".to_string(), format!("\"{}\"", last)));
+        question
+    }
+}
+
+// ---- Changes
+
+/// What an operation says, in today's form.
+#[derive(Clone)]
+pub struct Operation {
+    rotation: Vec<String>,
+    /// `alsoKnownAs`
+    names: Vec<String>,
+    /// `verificationMethods`: names, and keys as `did:key`
+    methods: Vec<(String, String)>,
+    /// Names, types and endpoints
+    services: Vec<(String, (String, String))>,
+}
+
+/// The last operation of a DID.
+pub struct Last {
+    did: String,
+    cid: Cid,
+    /// `None`: it ended the DID.
+    operation: Option<Operation>,
+}
+
+/// What an update puts in the place of what the last operation says. The lexicon calls two of these unknown, so `Edits::read` has to look.
+pub struct Edits {
+    pub rotation: Option<Vec<String>>,
+    pub names: Option<Vec<String>>,
+    pub methods: Option<Vec<(String, String)>>,
+    pub services: Option<Vec<(String, (String, String))>>,
+}
+
+/// The next operation of a DID that is there, signed by us.
+pub struct Update {
+    did: String,
+    /// The CID of the one before it.
+    prev: String,
+    /// With its signature.
+    operation: Value,
+}
+
+/// An operation that a client wants to be sent.
+pub struct Submission {
+    did: String,
+    operation: Operation,
+    prev: Option<String>,
+    signature: String,
+}
+
+/// A text that isn't half a surrogate pair somewhere.
+fn text_in(object: &Json, key: &str) -> Option<String> {
+    object.get(key)?.text().map(|text: &str| text.to_string())
+}
+
+fn texts_of(value: &Json) -> Option<Vec<String>> {
+    let Json::Array(items) = value else { return None };
+    items.iter().map(|item| item.text().map(|text: &str| text.to_string())).collect()
+}
+
+/// An object whose members are all texts.
+fn methods_of(value: &Json) -> Option<Vec<(String, String)>> {
+    let Json::Object(members) = value else { return None };
+    members.iter().map(|(name, key)| key.text().map(|key: &str| (name.clone(), key.to_string()))).collect()
+}
+
+fn services_of(value: &Json) -> Option<Vec<(String, (String, String))>> {
+    let Json::Object(members) = value else { return None };
+    let service = |json: &Json| if has_only(json, &["type", "endpoint"]) { Some((text_in(json, "type")?, text_in(json, "endpoint")?)) } else { None };
+    members.iter().map(|(name, json)| service(json).map(|service| (name.clone(), service))).collect()
+}
+
+/// Whether it is an object with these members and no others. The CID of an operation depends on each, so one that we don't know can't be left out.
+fn has_only(json: &Json, names: &[&str]) -> bool {
+    match json {
+        Json::Object(members) => members.len() == names.len() && names.iter().all(|name| json.get(name).is_some()),
+        _ => false,
+    }
+}
+
+fn is_of(json: &Json, kind: &str) -> bool {
+    text_in(json, "type").as_deref() == Some(kind)
+}
+
+const MEMBERS: [&str; 7] = ["type", "rotationKeys", "verificationMethods", "alsoKnownAs", "services", "prev", "sig"];
+
+fn as_url(text: &str) -> String {
+    if text.starts_with("http://") || text.starts_with("https://") { text.to_string() } else { format!("https://{}", text) }
+}
+
+fn as_name(handle: &str) -> String {
+    if handle.starts_with("at://") {
+        return handle.to_string();
+    }
+    format!("at://{}", handle.replacen("http://", "", 1).replacen("https://", "", 1))
+}
+
+impl Operation {
+    /// With `prev` and `sig`, which stand beside it. The reference's schema (`plc.def.operation` in @did-plc/lib 1.0.0) is as strict.
+    fn read(json: &Json) -> Option<(Operation, Option<String>, String)> {
+        if !has_only(json, &MEMBERS) || !is_of(json, "plc_operation") {
+            return None;
+        }
+        let prev = match json.get("prev")? {
+            Json::Null => None,
+            prev => Some(prev.text()?.to_string()),
+        };
+        let operation = Operation {
+            rotation: texts_of(json.get("rotationKeys")?)?,
+            names: texts_of(json.get("alsoKnownAs")?)?,
+            methods: methods_of(json.get("verificationMethods")?)?,
+            services: services_of(json.get("services")?)?,
+        };
+        Some((operation, prev, text_in(json, "sig")?))
+    }
+
+    /// All but the signature.
+    fn members(&self, prev: Option<&str>) -> Vec<(&str, Value)> {
+        let texts = |values: &[String]| Value::Array(values.iter().map(|value| text(value)).collect());
+        let service = |of: &(String, String)| object(vec![("type", text(&of.0)), ("endpoint", text(&of.1))]);
+        vec![
+            ("type", text("plc_operation")),
+            ("rotationKeys", texts(&self.rotation)),
+            ("alsoKnownAs", texts(&self.names)),
+            ("verificationMethods", object(self.methods.iter().map(|(name, key)| (name.as_str(), text(key))).collect())),
+            ("services", object(self.services.iter().map(|(name, of)| (name.as_str(), service(of))).collect())),
+            ("prev", prev.map_or(Value::Null, text)),
+        ]
+    }
+
+    fn method(&self, name: &str) -> Option<&str> {
+        self.methods.iter().find(|method| method.0 == name).map(|method| method.1.as_str())
+    }
+}
+
+/// An operation of the first kind that there was, `create`, with its text members.
+fn read_first(json: &Json) -> Option<(Operation, Value)> {
+    const TEXTS: [&str; 6] = ["type", "signingKey", "recoveryKey", "handle", "service", "sig"];
+    if json.get("prev") != Some(&Json::Null) || !has_only(json, &["type", "signingKey", "recoveryKey", "handle", "service", "prev", "sig"]) {
+        return None;
+    }
+    let mut members = vec![("prev", Value::Null)];
+    for name in TEXTS {
+        members.push((name, text(&text_in(json, name)?)));
+    }
+    let (signing, recovery) = (text_in(json, "signingKey")?, text_in(json, "recoveryKey")?);
+    let home = ("AtprotoPersonalDataServer".to_string(), as_url(&text_in(json, "service")?));
+    let operation = Operation {
+        rotation: vec![recovery, signing.clone()],
+        names: vec![as_name(&text_in(json, "handle")?)],
+        methods: vec![("atproto".to_string(), signing)],
+        services: vec![("atproto_pds".to_string(), home)],
+    };
+    Some((operation, object(members)))
+}
+
+impl Last {
+    /// Asks the directory for it. With `is_again` the question is another one, so a job that knows the answer from before asks once more.
+    pub fn question(plc_url: &str, did: &str, is_again: bool) -> Question {
+        let mut question = Question::get(format!("{}/log/last", did::place(plc_url, did)));
+        if is_again {
+            question.headers.push(("Cache-Control".to_string(), "no-cache".to_string()));
+        }
+        question
+    }
+
+    /// `None`: this is no operation that we know. Its CID is over all of it, so nothing in it is passed over.
+    pub fn read(did: &str, body: &[u8]) -> Option<Last> {
+        let json = json::parse(body, &OPERATION).ok()?;
+        let (operation, value) = if is_of(&json, "plc_tombstone") {
+            if !has_only(&json, &["type", "prev", "sig"]) {
+                return None;
+            }
+            let value = object(vec![("type", text("plc_tombstone")), ("prev", text(&text_in(&json, "prev")?)), ("sig", text(&text_in(&json, "sig")?))]);
+            (None, value)
+        } else if is_of(&json, "create") {
+            let (operation, value) = read_first(&json)?;
+            (Some(operation), value)
+        } else {
+            let (operation, prev, signature) = Operation::read(&json)?;
+            let mut members = operation.members(prev.as_deref());
+            members.push(("sig", text(&signature)));
+            let value = object(members);
+            (Some(operation), value)
+        };
+        Some(Last { did: did.to_string(), cid: Cid::of(Codec::DagCbor, &encoded(&value)), operation })
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.operation.is_none()
+    }
+
+    /// The first `at://` name.
+    pub fn handle(&self) -> Option<&str> {
+        self.operation.as_ref()?.names.iter().find_map(|name| name.strip_prefix("at://"))
+    }
+
+    /// Whether it is this update.
+    pub fn is_update(&self, update: &Update) -> bool {
+        self.cid == Cid::of(Codec::DagCbor, &encoded(&update.operation))
+    }
+
+    /// Whether it is this operation.
+    pub fn is_submission(&self, submission: &Submission) -> bool {
+        self.cid == Cid::of(Codec::DagCbor, &encoded(&submission.value()))
+    }
+
+    /// The next operation, which only gives the DID another handle. `None`: the DID has ended.
+    pub fn rename(&self, writer: Writer, handle: &str) -> Option<Update> {
+        let mut operation = self.operation.clone()?;
+        let name = format!("at://{}", handle);
+        match operation.names.iter().position(|name| name.starts_with("at://")) {
+            Some(at) => operation.names[at] = name,
+            None => operation.names.insert(0, name),
+        }
+        Some(self.next(writer, &operation))
+    }
+
+    /// The next operation, with what a client wants to be otherwise. `None`: the DID has ended.
+    pub fn edit(&self, writer: Writer, edits: Edits) -> Option<Update> {
+        let mut operation = self.operation.clone()?;
+        if let Some(rotation) = edits.rotation {
+            operation.rotation = rotation;
+        }
+        if let Some(names) = edits.names {
+            operation.names = names;
+        }
+        if let Some(methods) = edits.methods {
+            operation.methods = methods;
+        }
+        if let Some(services) = edits.services {
+            operation.services = services;
+        }
+        Some(self.next(writer, &operation))
+    }
+
+    fn next(&self, writer: Writer, operation: &Operation) -> Update {
+        let prev = self.cid.to_text();
+        let operation = signed(operation.members(Some(&prev)), &writer.0.rotation_key);
+        Update { did: self.did.clone(), prev, operation }
+    }
+}
+
+impl Edits {
+    /// From the body of signPlcOperation. The error is the name of the member that no operation can have so.
+    pub fn read(input: &Json) -> Result<Edits, &'static str> {
+        let given = |name: &str| input.get(name).filter(|value| **value != Json::Null);
+        let mut edits = Edits { rotation: None, names: None, methods: None, services: None };
+        if let Some(keys) = given("rotationKeys") {
+            edits.rotation = Some(texts_of(keys).ok_or("rotationKeys")?);
+        }
+        if let Some(names) = given("alsoKnownAs") {
+            edits.names = Some(texts_of(names).ok_or("alsoKnownAs")?);
+        }
+        if let Some(methods) = given("verificationMethods") {
+            edits.methods = Some(methods_of(methods).ok_or("verificationMethods")?);
+        }
+        if let Some(services) = given("services") {
+            edits.services = Some(services_of(services).ok_or("services")?);
+        }
+        Ok(edits)
+    }
+}
+
+/// The directory takes it only if it still follows on the last operation. The header says the same to whatever is in front of it.
+fn follow(mut question: Question, prev: &str) -> Question {
+    if Cid::from_text(prev).is_some() {
+        question.headers.push(("If-Match".to_string(), format!("\"{}\"", prev)));
+    }
+    question
+}
+
+impl Update {
+    /// The request that sends it.
+    pub fn question(&self, writer: Writer) -> Question {
+        follow(send(writer, &self.did, &self.operation), &self.prev)
+    }
+
+    /// As JSON, for the client that asked for it.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        json::write_value(&self.operation, out);
+    }
+}
+
+impl Submission {
+    /// `None`: it isn't an operation.
+    pub fn read(did: &str, json: &Json) -> Option<Submission> {
+        let (operation, prev, signature) = Operation::read(json)?;
+        Some(Submission { did: did.to_string(), operation, prev, signature })
+    }
+
+    fn value(&self) -> Value {
+        let mut members = self.operation.members(self.prev.as_deref());
+        members.push(("sig", text(&self.signature)));
+        object(members)
+    }
+
+    pub fn has_rotation_key(&self, key: &str) -> bool {
+        self.operation.rotation.iter().any(|known| known == key)
+    }
+
+    /// The type and the endpoint of a service.
+    pub fn service(&self, name: &str) -> Option<(&str, &str)> {
+        self.operation.services.iter().find(|service| service.0 == name).map(|service| (service.1.0.as_str(), service.1.1.as_str()))
+    }
+
+    pub fn method(&self, name: &str) -> Option<&str> {
+        self.operation.method(name)
+    }
+
+    /// The first of all names, which has to be the account's handle.
+    pub fn first_name(&self) -> Option<&str> {
+        self.operation.names.first().map(|name: &String| name.as_str())
+    }
+
+    /// The request that sends it.
+    pub fn question(&self, writer: Writer) -> Question {
+        let question = send(writer, &self.did, &self.value());
+        match &self.prev {
+            Some(prev) => follow(question, prev),
+            None => question,
+        }
+    }
+}
+
+/// The body of the directory's answer, or what the client hears instead: the directory's own words where it has any (P/index.ts:183-203 in the
+/// reference).
+pub fn body_of(answer: &Result<Fetched, Failure>) -> Result<&[u8], Fault> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(_) => return Err(Fault::internal("the PLC directory can't be reached, or didn't answer")),
+    };
+    if answer.status >= 200 && answer.status < 300 {
+        return Ok(&answer.body);
+    }
+    let said = json::parse(&answer.body, &OPERATION).ok().and_then(|json| text_in(&json, "message"));
+    let message = said.unwrap_or("Unable to perform PLC operation".to_string());
+    if answer.status >= 400 && answer.status < 500 {
+        return Err(Fault::invalid(&message));
+    }
+    say!("the PLC directory answered {}: {:?}", answer.status, message);
+    Err(Fault::new(502, "UpstreamFailure", &message))
+}
+
+/// Whether an operation may have been taken although the answer doesn't say so.
+pub fn is_unclear(answer: &Result<Fetched, Failure>) -> bool {
+    match answer {
+        // Whoever refuses it says so. Something in front of the directory may have said the rest, after it passed the operation on.
+        Ok(answer) => !(answer.status >= 200 && answer.status < 300 || answer.status >= 400 && answer.status < 500),
+        Err(Failure::NoSuchName | Failure::Unreachable | Failure::Unsent | Failure::NoRoom) => false,
+        Err(Failure::Refused | Failure::Other) => true,
+    }
+}

@@ -1,0 +1,517 @@
+//! Bodies that come in while they are read: a queue between the connection that receives one and whoever pulls it.
+
+use std::collections::VecDeque;
+use std::io;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::client::ClientError;
+use crate::mailbox::{Parked, Waker};
+use crate::message::{Next, Source};
+use crate::output::BUFFER;
+
+/// A connection reads no further while this many bytes wait to be pulled, and goes on below the second number.
+const FULL: usize = 256 * 1024;
+const LOW: usize = 64 * 1024;
+
+/// A buffer has at least so much room, so that a body in chunks of one byte doesn't take a buffer for each.
+const PIECE: usize = 4 * 1024;
+
+struct Queue {
+    pieces: VecDeque<Vec<u8>>,
+    size: usize,
+    /// The memory that the pieces take.
+    held: usize,
+    /// The connection that receives it counts what waits here, and not the one that pulls.
+    is_writers: bool,
+    /// So much of it has the connection that pulls counted for its client, or will, since it was woken.
+    counted: usize,
+    has_ended: bool,
+    failure: Option<ClientError>,
+    /// Nobody will pull any more.
+    is_dropped: bool,
+    /// Set while the one who pulls waits.
+    reader: Option<Waker>,
+    reader_waits: bool,
+    /// Set while the connection waits.
+    writer: Waker,
+    writer_waits: bool,
+}
+
+impl Queue {
+    fn add(&mut self, bytes: &[u8]) {
+        self.size += bytes.len();
+        if let Some(last) = self.pieces.back_mut() {
+            if bytes.len() <= last.capacity() - last.len() {
+                last.extend_from_slice(bytes);
+                return;
+            }
+        }
+        let mut piece = Vec::with_capacity(bytes.len().max(PIECE));
+        piece.extend_from_slice(bytes);
+        self.held += BUFFER + piece.capacity();
+        self.pieces.push_back(piece);
+    }
+
+    fn is_passed_on(&self) -> bool {
+        match &self.reader {
+            Some(reader) => reader.is_of_connection(),
+            None => false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pieces = VecDeque::new();
+        self.size = 0;
+        self.held = 0;
+    }
+}
+
+pub(crate) struct Pipe(Mutex<Queue>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    Open,
+    /// Don't push before the next wake.
+    Full,
+    /// Nobody reads it.
+    Dropped,
+}
+
+impl Pipe {
+    /// `writer` is the connection that receives the body. A request's counts for that one, `is_writers`, until it gives that up, and a
+    /// response's for the client's, once that pulls.
+    pub fn new(writer: Waker, is_writers: bool) -> Arc<Pipe> {
+        Arc::new(Pipe(Mutex::new(Queue {
+            pieces: VecDeque::new(),
+            size: 0,
+            held: 0,
+            is_writers,
+            counted: 0,
+            has_ended: false,
+            failure: None,
+            is_dropped: false,
+            reader: None,
+            reader_waits: false,
+            writer,
+            writer_waits: false,
+        })))
+    }
+
+    /// Adds bytes. After the last ones that are there for now, `tell` has to follow, since a wake for each chunk of one byte
+    /// would keep the loop busy.
+    pub fn push(&self, bytes: &[u8]) -> Room {
+        let mut queue = self.0.lock().unwrap();
+        if queue.is_dropped {
+            return Room::Dropped;
+        }
+        queue.add(bytes);
+        if queue.size < FULL {
+            return Room::Open;
+        }
+        queue.writer_waits = true;
+        Room::Full
+    }
+
+    /// Wakes whoever pulls if there is something for them. A connection that pulls also counts what waits here for its client,
+    /// so it is woken whenever that has grown, though the client may take nothing: a buffer has room for many small chunks, so
+    /// this isn't for each of them.
+    pub fn tell(&self) {
+        let reader = {
+            let mut queue = self.0.lock().unwrap();
+            let has_ended = queue.has_ended || queue.failure.is_some();
+            let is_wanted = queue.reader_waits && (has_ended || !queue.pieces.is_empty());
+            let is_uncounted = !queue.is_writers && queue.held > queue.counted && queue.is_passed_on();
+            if is_wanted || has_ended || is_uncounted {
+                queue.reader_waits = false;
+                queue.counted = queue.held;
+                queue.reader.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
+    /// The memory that waits here.
+    pub fn held(&self) -> usize {
+        self.0.lock().unwrap().held
+    }
+
+    /// Whether a connection pulls, which then counts what waits here.
+    pub fn is_passed_on(&self) -> bool {
+        self.0.lock().unwrap().is_passed_on()
+    }
+
+    /// Whether whoever pulls puts it all together.
+    pub fn is_gathered(&self) -> bool {
+        match &self.0.lock().unwrap().reader {
+            Some(reader) => reader.is_of_gathering(),
+            None => false,
+        }
+    }
+
+    pub fn end(&self) {
+        self.0.lock().unwrap().has_ended = true;
+        self.tell();
+    }
+
+    /// It was cut short. If that is said twice, the first reason counts.
+    pub fn fail(&self, error: ClientError) {
+        self.0.lock().unwrap().failure.get_or_insert_with(|| error);
+        self.tell();
+    }
+
+    /// Fails, and throws away what waits here.
+    pub fn discard(&self, error: ClientError) {
+        self.0.lock().unwrap().clear();
+        self.fail(error);
+    }
+
+    /// The connection that received it goes, or has another request. From now on what is left here counts for the one that pulls.
+    pub fn give_over(&self) {
+        self.0.lock().unwrap().is_writers = false;
+        self.tell();
+    }
+
+    /// Whether the connection may read on. If not, it is woken later.
+    pub fn room(&self) -> Room {
+        let mut queue = self.0.lock().unwrap();
+        if queue.is_dropped {
+            Room::Dropped
+        } else if queue.size > LOW {
+            queue.writer_waits = true;
+            Room::Full
+        } else {
+            Room::Open
+        }
+    }
+}
+
+/// A body as it comes in. Dropping it before its end closes the connection that it comes from.
+pub struct Incoming {
+    pipe: Arc<Pipe>,
+    parked: Option<Arc<Parked>>,
+}
+
+impl Incoming {
+    pub(crate) fn new(pipe: Arc<Pipe>) -> Incoming {
+        Incoming { pipe, parked: None }
+    }
+
+    /// The next piece, for a thread that may wait. `Ok(None)` is the end, and `Err` a body that was cut short.
+    pub fn read(&mut self) -> io::Result<Option<Arc<Vec<u8>>>> {
+        self.read_until(None)
+    }
+
+    /// The same, but it waits no longer than this. `ErrorKind::TimedOut`: nothing has come up to then, and it may be asked again.
+    pub fn read_within(&mut self, most: Duration) -> io::Result<Option<Arc<Vec<u8>>>> {
+        self.read_until(Instant::now().checked_add(most))
+    }
+
+    fn read_until(&mut self, until: Option<Instant>) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let parked = match &self.parked {
+            Some(parked) => parked.clone(),
+            None => {
+                let parked = Arc::new(Parked::new());
+                self.start(Waker::thread(parked.clone()));
+                self.parked = Some(parked.clone());
+                parked
+            }
+        };
+        // Once the time is over it looks a last time. So neither a wake for nothing nor an empty piece ends this early or late.
+        let mut is_over = false;
+        loop {
+            match self.next(FULL) {
+                Next::Data(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
+                Next::End => return Ok(None),
+                Next::Fail => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                _ if is_over => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Next::Data(_) => {}
+                Next::Wait => parked.wait(until),
+            }
+            is_over = until.is_some_and(|until| Instant::now() >= until);
+        }
+    }
+}
+
+impl Source for Incoming {
+    fn start(&mut self, waker: Waker) {
+        self.pipe.0.lock().unwrap().reader = Some(waker);
+    }
+
+    fn next(&mut self, _room: usize) -> Next {
+        let (piece, writer) = {
+            let mut queue = self.pipe.0.lock().unwrap();
+            match queue.pieces.pop_front() {
+                Some(piece) => {
+                    queue.size -= piece.len();
+                    queue.held -= BUFFER + piece.capacity();
+                    let goes_on = queue.size <= LOW && mem::replace(&mut queue.writer_waits, false);
+                    (piece, if goes_on { Some(queue.writer.clone()) } else { None })
+                }
+                None => {
+                    if queue.failure.is_some() {
+                        return Next::Fail;
+                    }
+                    if queue.has_ended {
+                        return Next::End;
+                    }
+                    queue.reader_waits = true;
+                    return Next::Wait;
+                }
+            }
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+        Next::Data(Arc::new(piece))
+    }
+
+    fn failure(&self) -> ClientError {
+        self.pipe.0.lock().unwrap().failure.unwrap_or(ClientError::Broken)
+    }
+
+    fn held(&self) -> usize {
+        let mut queue = self.pipe.0.lock().unwrap();
+        if queue.is_writers {
+            return 0;
+        }
+        queue.counted = queue.held;
+        queue.held
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let writer = {
+            let mut queue = self.pipe.0.lock().unwrap();
+            queue.is_dropped = true;
+            queue.clear();
+            if queue.has_ended || queue.failure.is_some() { None } else { Some(queue.writer.clone()) }
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mailbox::{Id, Mailbox};
+    use http_wire::{BodyReader, Framing, Part};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    /// A connection that passes a body on hears of all that waits for its client, also if the client takes nothing, and once for
+    /// each time that it has grown.
+    #[test]
+    fn what_waits_is_told() {
+        let mailbox = Arc::new(Mailbox::new().unwrap());
+        let wakes = || {
+            let mut ids = Vec::new();
+            mailbox.take(&mut Vec::new(), &mut ids, false);
+            ids.iter().filter(|id| id.slot == 1).count()
+        };
+        let pipe = Pipe::new(Waker::connection(mailbox.clone(), Id { slot: 0, generation: 0 }), false);
+        let mut body = Incoming::new(pipe.clone());
+        let push = |size: usize| {
+            pipe.push(&vec![0; size]);
+            pipe.tell();
+        };
+        push(PIECE);
+        assert_eq!(wakes(), 0, "nobody reads it yet");
+        body.start(Waker::connection(mailbox.clone(), Id { slot: 1, generation: 0 }));
+
+        assert_eq!(body.held(), PIECE + BUFFER);
+        push(1);
+        assert_eq!(wakes(), 1);
+        push(1);
+        assert_eq!(wakes(), 0, "there was room for it in what has been told");
+        push(PIECE);
+        push(PIECE);
+        assert_eq!(wakes(), 2);
+        // The reader takes two, looks at what is left, and has its client wait. The next two are no more than there was before.
+        body.next(0);
+        body.next(0);
+        assert_eq!(body.held(), 2 * (PIECE + BUFFER));
+        push(PIECE);
+        push(PIECE);
+        assert_eq!(wakes(), 2);
+        assert_eq!(pipe.held(), 4 * (PIECE + BUFFER));
+        for _ in 0..4 {
+            body.next(0);
+        }
+        assert!(matches!(body.next(0), Next::Wait) && body.held() == 0);
+        push(1);
+        assert_eq!(wakes(), 1);
+    }
+
+    /// What waits of a request counts once: for the connection that receives it, and after that for the one that pulls.
+    #[test]
+    fn a_request_is_given_over() {
+        let mailbox = Arc::new(Mailbox::new().unwrap());
+        let wakes = || {
+            let mut ids = Vec::new();
+            mailbox.take(&mut Vec::new(), &mut ids, false);
+            ids.iter().filter(|id| id.slot == 1).count()
+        };
+        let pipe = Pipe::new(Waker::connection(mailbox.clone(), Id { slot: 0, generation: 0 }), true);
+        let mut body = Incoming::new(pipe.clone());
+        body.start(Waker::connection(mailbox.clone(), Id { slot: 1, generation: 0 }));
+        pipe.push(&[0; PIECE]);
+        pipe.tell();
+        assert_eq!((wakes(), body.held(), pipe.held()), (0, 0, PIECE + BUFFER));
+        pipe.give_over();
+        assert_eq!((wakes(), body.held()), (1, PIECE + BUFFER));
+        pipe.discard(ClientError::Timeout);
+        assert_eq!((wakes(), body.held(), pipe.held()), (1, 0, 0));
+        assert!(matches!(body.next(0), Next::Fail) && body.failure() == ClientError::Timeout);
+    }
+
+    /// The rest of a body, and how it ended. `most`: how long each read waits.
+    fn rest(body: &mut Incoming, most: Option<Duration>) -> (Vec<u8>, Option<io::ErrorKind>) {
+        let mut all = Vec::new();
+        loop {
+            let next = match most {
+                Some(most) => body.read_within(most),
+                None => body.read(),
+            };
+            match next {
+                Ok(Some(piece)) => all.extend_from_slice(&piece),
+                Ok(None) => return (all, None),
+                Err(error) => return (all, Some(error.kind())),
+            }
+        }
+    }
+
+    /// Wherever a body stops for a while, a read that didn't wait for that leaves the next one just what would have come.
+    #[test]
+    fn a_read_that_ends_loses_nothing() {
+        let mailbox = Arc::new(Mailbox::new().unwrap());
+        let text = b"what comes in a body";
+        let wire = b"7\r\nwhat co\r\n1;x=y\r\nm\r\nC\r\nes in a body\r\n0\r\nmore: of it\r\n\r\n";
+        let whole: [(&[u8], Framing); 2] = [(wire, Framing::Chunked), (text, Framing::Length(text.len() as u64))];
+        for (wire, framing) in whole {
+            for cut in 0..=wire.len() {
+                for is_broken in [false, true] {
+                    let pipe = Pipe::new(Waker::connection(mailbox.clone(), Id { slot: 0, generation: 0 }), true);
+                    let (mut body, mut reader, mut at) = (Incoming::new(pipe.clone()), BodyReader::new(framing), 0);
+                    // As a connection does it with what has come so far
+                    let mut come = |wire: &[u8]| {
+                        let mut length = 0;
+                        loop {
+                            match reader.part(wire, &mut at) {
+                                Part::More => break,
+                                Part::Data(piece) => {
+                                    pipe.push(piece);
+                                    length += piece.len();
+                                }
+                                Part::Done => break pipe.end(),
+                                Part::Refused => panic!("it is a body"),
+                            }
+                        }
+                        pipe.tell();
+                        length
+                    };
+                    let first = come(&wire[..cut]);
+                    let end = if cut == wire.len() { None } else { Some(io::ErrorKind::TimedOut) };
+                    for most in [Duration::ZERO, Duration::from_micros(200)] {
+                        let (bytes, how) = rest(&mut body, Some(most));
+                        assert!(how == end && bytes == &text[..if most.is_zero() { first } else { 0 }], "{cut}: {bytes:?}, {how:?}");
+                    }
+                    if is_broken && end.is_some() {
+                        pipe.fail(ClientError::Broken);
+                        assert_eq!(rest(&mut body, Some(Duration::from_secs(60))), (Vec::new(), Some(io::ErrorKind::UnexpectedEof)));
+                        continue;
+                    }
+                    if end.is_some() {
+                        assert_eq!(come(wire), text.len() - first);
+                    }
+                    let most = if cut % 2 == 0 { None } else { Some(Duration::from_secs(60)) };
+                    assert_eq!(rest(&mut body, most), (text[first..].to_vec(), None), "{cut}");
+                }
+            }
+        }
+    }
+
+    /// A piece that arrives when a read has looked in vain and its time runs out, before anybody is woken for it: the read's last look has to
+    /// find it. By chance only the fuzzer came by here, so this stops the read between its two looks.
+    #[test]
+    fn a_piece_as_the_time_runs_out() {
+        let mailbox = Arc::new(Mailbox::new().unwrap());
+        for most in [Duration::ZERO, Duration::from_millis(20)] {
+            let pipe = Pipe::new(Waker::connection(mailbox.clone(), Id { slot: 0, generation: 0 }), true);
+            let mut body = Incoming::new(pipe.clone());
+            // The first read makes what the next ones wait at.
+            assert!(body.read_within(Duration::ZERO).is_err());
+            let parked = body.parked.clone().unwrap();
+            pipe.0.lock().unwrap().reader_waits = false;
+            thread::scope(|scope| {
+                let held = parked.hold();
+                let reader = scope.spawn(|| (body.read_within(most), Instant::now()));
+                let start = Instant::now();
+                while !pipe.0.lock().unwrap().reader_waits {
+                    assert!(start.elapsed() < Duration::from_secs(60), "the read never looks");
+                    thread::yield_now();
+                }
+                // It has looked and can't begin to wait. No `tell` follows, as if the connection had come no further yet.
+                pipe.push(b"just in time");
+                thread::sleep(most * 2);
+                let released = Instant::now();
+                drop(held);
+                let (result, returned) = reader.join().unwrap();
+                assert!(returned >= released, "the read didn't wait here, so this has tried nothing");
+                assert_eq!(result.unwrap().unwrap().as_slice(), b"just in time");
+            });
+            // And it is gone only once.
+            assert_eq!(body.read_within(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    /// A read ends when its time is over, whatever wakes it up to then, and at once when something comes.
+    #[test]
+    fn a_read_ends_in_its_time() {
+        let mailbox = Arc::new(Mailbox::new().unwrap());
+        let pipe = Pipe::new(Waker::connection(mailbox, Id { slot: 0, generation: 0 }), true);
+        let mut body = Incoming::new(pipe.clone());
+        let most = Duration::from_millis(60);
+        for wakes in 0..3 {
+            let (is_done, now) = (AtomicBool::new(false), Instant::now());
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    while wakes > 0 && !is_done.load(Ordering::Relaxed) {
+                        assert!(now.elapsed() < Duration::from_secs(60), "the read goes on as long as it is woken");
+                        if wakes == 1 {
+                            pipe.push(&[]);
+                            pipe.tell();
+                        } else {
+                            let reader = pipe.0.lock().unwrap().reader.clone();
+                            reader.iter().for_each(|reader: &Waker| reader.wake());
+                        }
+                    }
+                });
+                let result = body.read_within(most);
+                is_done.store(true, Ordering::Relaxed);
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert!(now.elapsed() >= most, "{:?}", now.elapsed());
+            });
+        }
+        // This one would take a minute.
+        let now = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(most);
+                pipe.push(b"it");
+                pipe.tell();
+            });
+            assert_eq!(body.read_within(Duration::MAX).unwrap().unwrap().as_slice(), b"it");
+            assert!(body.read_within(Duration::ZERO).is_err());
+        });
+        assert!(now.elapsed() >= most && now.elapsed() < Duration::from_secs(60));
+    }
+}

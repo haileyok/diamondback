@@ -1,0 +1,152 @@
+-- What a crash may leave of the log, and what recovery makes of it.
+--
+-- One group is written at a time, and the next only after the sync of this one has succeeded. So at a crash some groups are synced, and
+-- at most one is being written.
+--
+-- All of this ends at the list of groups. What a start makes of them is not in here: see what stands at `RecoversAll`.
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, drop, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, [], ◌∷◌
+from Rattle.store.specs.Log use
+    Group, Segment, damaged, fine, join, largest, log, page, read, recover, recover_all
+
+-- A group that the writer makes, and that the reader takes. So the sizes in it fit into their fields.
+pub record Fits (group : Group) : Type 0 where
+  pub small : length (join group) ≤ largest
+
+abbrev pub AllFit : List Group → Type 0
+AllFit [] = Unit {0}
+AllFit (group ∷ rest) = Fits group × AllFit rest
+
+abbrev pub end_of : (sum : List ℕ → ℕ) (position : ℕ) → List Group → ℕ
+end_of sum position groups = position + length (log sum position groups)
+
+-- What the disk is trusted with: the synced bytes are there, unchanged. Behind them may be ANY bytes, of any number. So a torn write,
+-- sectors that arrived in another order, zeros, garbage and a file that is longer or shorter than it should be are all allowed.
+pub record Crashed (sum : List ℕ → ℕ) (position : ℕ) (synced : List Group) (disk : List ℕ) : Type 0 where
+  pub tail : List ℕ
+  pub is : disk ≡ log sum position synced ++ tail
+
+-- What the CHECKSUM is trusted with, and nothing can prove: whatever passes for a group in the bytes behind the synced ones is the group that
+-- was being written, whole and in its place. A torn group with a right checksum by chance, or a forged one, would break this.
+abbrev pub TellsTorn : (sum : List ℕ → ℕ) (end : ℕ) (writing : Option Group) (tail : List ℕ) → Type 0
+TellsTorn sum end writing tail =
+  (skipped : ℕ) (group : Group) (rest : List ℕ)
+  → read sum (end + page * skipped) (drop (page * skipped) tail) ≡ Some (group, rest)
+  → (skipped ≡ 0) × (writing ≡ Some group)
+
+-- THE THEOREM. After a crash, `recover` gives the groups that were synced, or those and the one that was being written, whole.
+-- It never takes a crash for damage, as long as the floor doesn't claim more than was synced.
+-- Refuses, for example: `leb` for `ltb` in `judge`.
+abbrev pub Recovers : (sum : List ℕ → ℕ) → Type 0
+Recovers sum =
+  (position floor : ℕ) (synced : List Group) (writing : Option Group) (disk : List ℕ)
+  → AllFit synced
+  → (crashed : Crashed sum position synced disk)
+  → TellsTorn sum (end_of sum position synced) writing crashed.tail
+  → floor ≤ end_of sum position synced
+  → (recover sum floor position disk ≡ fine synced (end_of sum position synced))
+    ⊎ ((group : Group)
+      × (writing ≡ Some group)
+      × (recover sum floor position disk ≡ fine (synced ++ [ group ]) (end_of sum position (synced ++ [ group ]))))
+
+-- With no assumption at all, about crashes or the checksum: what `recover` returns is on the disk, byte for byte, and reaches the floor.
+-- Refuses, for example: a `read` that compares only `before_sum`, and so never looks at the sum.
+abbrev pub Honest : (sum : List ℕ → ℕ) → Type 0
+Honest sum =
+  (position floor : ℕ) (disk : List ℕ) (groups : List Group) (end : ℕ)
+  → recover sum floor position disk ≡ fine groups end
+  → ((rest : List ℕ) × (disk ≡ log sum position groups ++ rest))
+    × (end ≡ end_of sum position groups)
+    × (floor ≤ end)
+
+-- What isn't as it was, is found. Something is known to have been synced behind the place where the whole groups end: the floor says so, or there
+-- is a whole group further on. Then the answer is `damaged`, and it names that place.
+-- Refuses, for example: `judge` without `any_group`.
+abbrev pub FindsDamage : (sum : List ℕ → ℕ) → Type 0
+FindsDamage sum =
+  (position floor : ℕ) (groups : List Group) (tail : List ℕ)
+  → AllFit groups
+  → read sum (end_of sum position groups) tail ≡ None
+  → (end_of sum position groups < floor)
+    ⊎ ((skipped : ℕ) × (group : Group) × (rest : List ℕ)
+      × (0 < skipped)
+      × (read sum (end_of sum position groups + page * skipped) (drop (page * skipped) tail) ≡ Some (group, rest)))
+  → recover sum floor position (log sum position groups ++ tail) ≡ damaged (end_of sum position groups)
+
+-- The same for the log in all its files.
+--
+-- `Synced`: what is known of the files before the last one, whatever happens. All their groups were synced before the next file was begun, each
+-- begins where the one before it ends, and behind the groups nothing passes for a group. There are only zeros there, for which `zeros-tell` shows it.
+-- It ends with the position at which the last file begins.
+abbrev pub Synced : (sum : List ℕ → ℕ) (position : ℕ) → List (List Group × List ℕ) → (last : ℕ) → Type 0
+Synced _ position [] last = position ≡ last
+Synced sum position ((groups, tail) ∷ rest) last =
+  AllFit groups × TellsTorn sum (end_of sum position groups) None tail × Synced sum (end_of sum position groups) rest last
+
+-- Those files with the last one behind them, as `recover_all` takes them.
+abbrev pub files : (sum : List ℕ → ℕ) (position : ℕ) → List (List Group × List ℕ) → (last : List ℕ) → List ℕ × List Segment
+files _ _ [] last = (last, [])
+files sum position ((groups, tail) ∷ rest) last =
+  let next = end_of sum position groups in
+  let behind = files sum next rest last in
+  (log sum position groups ++ tail, (next, behind.0) ∷ behind.1)
+
+abbrev pub all_groups : List (List Group × List ℕ) → List Group
+all_groups [] = []
+all_groups ((groups, _) ∷ rest) = groups ++ all_groups rest
+
+--
+-- It leaves out everything that comes after: what is made of the batches (accounts, DIDs, events), checkpoints and their images, the accounts' files,
+-- and the mark. `floor` is any number here; that the one which recovery.rt takes from the mark and the checkpoint is no larger than what was synced is
+-- a premise. Replay.antt says how a checkpoint and the batches behind it go together, and `Opens` in Opening.antt puts the two together, but only for a model of
+-- the index. So a store can lose a DID with all of this proved, and did when `RecoversAll` was.
+--
+-- Refuses, for example: `recover_all` with `floor` for `next`, which takes the end of a file that isn't the last one for damage.
+abbrev pub RecoversAll : (sum : List ℕ → ℕ) → Type 0
+RecoversAll sum =
+  (position last floor : ℕ) (older : List (List Group × List ℕ)) (synced : List Group) (writing : Option Group) (disk : List ℕ)
+  → Synced sum position older last
+  → AllFit synced
+  → (crashed : Crashed sum last synced disk)
+  → TellsTorn sum (end_of sum last synced) writing crashed.tail
+  → floor ≤ end_of sum last synced
+  → let all = files sum position older disk in
+    (recover_all sum floor position all.0 all.1 ≡ fine (all_groups older ++ synced) (end_of sum last synced))
+    ⊎ ((group : Group)
+      × (writing ≡ Some group)
+      × (recover_all sum floor position all.0 all.1
+          ≡ fine (all_groups older ++ synced ++ [ group ]) (end_of sum last (synced ++ [ group ]))))
+
+-- With no assumption at all: every file has its part of the groups on it, byte for byte, and each part ends exactly where the next file begins.
+-- Refuses, for example: `recover_all` without `eqb end next`.
+abbrev pub Chained : (sum : List ℕ → ℕ) (position : ℕ) → List ℕ → List Segment → List Group → (end : ℕ) → Type 0
+Chained sum position bytes [] groups end =
+  ((rest : List ℕ) × (bytes ≡ log sum position groups ++ rest)) × (end ≡ end_of sum position groups)
+Chained sum position bytes ((next, more) ∷ others) groups end =
+  (first : List Group) × (later : List Group)
+  × (groups ≡ first ++ later)
+  × ((rest : List ℕ) × (bytes ≡ log sum position first ++ rest))
+  × (next ≡ end_of sum position first)
+  × Chained sum next more others later end
+
+abbrev pub HonestAll : (sum : List ℕ → ℕ) → Type 0
+HonestAll sum =
+  (position floor : ℕ) (disk : List ℕ) (others : List Segment) (groups : List Group) (end : ℕ)
+  → recover_all sum floor position disk others ≡ fine groups end
+  → Chained sum position disk others groups end × (floor ≤ end)
+
+-- Damage in the last file is found, whatever stands in front of it. (In an older one `HonestAll` finds it: its groups must end where the next begins.)
+-- Refuses, for example: a `recover_all` that judges the last file without `any_group`.
+abbrev pub FindsDamageAll : (sum : List ℕ → ℕ) → Type 0
+FindsDamageAll sum =
+  (position last floor : ℕ) (older : List (List Group × List ℕ)) (groups : List Group) (tail : List ℕ)
+  → Synced sum position older last
+  → AllFit groups
+  → read sum (end_of sum last groups) tail ≡ None
+  → (end_of sum last groups < floor)
+    ⊎ ((skipped : ℕ) × (group : Group) × (rest : List ℕ)
+      × (0 < skipped)
+      × (read sum (end_of sum last groups + page * skipped) (drop (page * skipped) tail) ≡ Some (group, rest)))
+  → let all = files sum position older (log sum last groups ++ tail) in
+    recover_all sum floor position all.0 all.1 ≡ damaged (end_of sum last groups)

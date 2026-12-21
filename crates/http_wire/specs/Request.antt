@@ -1,0 +1,261 @@
+-- A request as its sender writes it, and which ones we take. RFC 9112 lets a server read more than this: a bare LF, a folded
+-- line, a `Content-Length` beside a `Transfer-Encoding`. A proxy in front may read those otherwise, so none is a request here.
+--
+-- What this leaves free: which refusal a wrong request gets, and when one that can't become right is refused.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.http_wire.specs.Bytes use
+    all_are, are_same, ascii, hexadecimal, is_empty, is_hex, is_host, is_target, is_token, is_value, read_length, same_name,
+    split, trim
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub crlf : List ℕ
+crlf = [ 13, 10 ]
+
+-- ---- Fields
+
+pub record Field : Type 0 where
+  pub name : List ℕ
+  -- All that stands between the colon and the CRLF
+  pub text : List ℕ
+
+abbrev pub IsField : Field → Type 0
+IsField field =
+    (all_are is_token field.name ≡ true) × (is_empty field.name ≡ false) × (all_are is_value field.text ≡ true)
+
+-- What a reader takes from each: the name, and the text with no blanks around it
+abbrev pub read_fields : List Field → List (List ℕ × List ℕ)
+read_fields [] = []
+read_fields (field ∷ rest) = (field.name, trim field.text) ∷ read_fields rest
+
+abbrev pub AreFields : List Field → Type 0
+AreFields [] = Unit
+AreFields (field ∷ rest) = IsField field × AreFields rest
+
+abbrev pub write_fields : List Field → List ℕ
+write_fields [] = crlf
+write_fields (field ∷ rest) = field.name ++ b':' ∷ field.text ++ crlf ++ write_fields rest
+
+-- The values of all fields with this name, with no blanks around them.
+abbrev pub values : (name : List ℕ) → List Field → List (List ℕ)
+values _ [] = []
+values name (field ∷ rest) = cond (same_name field.name name) (trim field.text ∷ values name rest) (values name rest)
+
+abbrev pub has : (name : List ℕ) → List (List ℕ) → Bool
+has _ [] = false
+has name (one ∷ rest) = same_name one name || has name rest
+
+abbrev pub is_each : (name : List ℕ) → List (List ℕ) → Bool
+is_each _ [] = true
+is_each name (one ∷ rest) = same_name one name && is_each name rest
+
+-- What a `Connection` lists, in all its fields together
+abbrev pub trims : List (List ℕ) → List (List ℕ)
+trims [] = []
+trims (part ∷ rest) = trim part ∷ trims rest
+
+abbrev pub listed : List (List ℕ) → List (List ℕ)
+listed [] = []
+listed (list ∷ rest) = trims (split b',' list) ++ listed rest
+
+abbrev pub options : List Field → List (List ℕ)
+options fields = listed (values (ascii "connection") fields)
+
+-- ---- How long the body is
+
+pub data Framing : Type 0 where
+  empty chunked : Framing
+  sized : (length : ℕ) → Framing
+
+abbrev pub framing_of : (minor : ℕ) (lengths codings : List (List ℕ)) → Option Framing
+framing_of _ [] [] = some empty
+framing_of _ (one ∷ []) [] = sized_by (read_length one)
+  where
+    sized_by : Option ℕ → Option Framing
+    sized_by none = none
+    sized_by (some length) = some (sized length)
+framing_of (suc _) [] (one ∷ []) = cond (same_name one (ascii "chunked")) (some chunked) none
+framing_of _ _ _ = none
+
+-- `none` for everything that two readers may take differently: two lengths, equal or not, a length beside a coding, a coding in
+-- HTTP/1.0, any coding but `chunked`, and a length that isn't a plain number.
+abbrev pub framing : (minor : ℕ) → List Field → Option Framing
+framing minor fields =
+    framing_of minor (values (ascii "content-length") fields) (values (ascii "transfer-encoding") fields)
+
+-- One host that is one, or in HTTP/1.0 none.
+abbrev pub is_host_known : (minor : ℕ) (hosts : List (List ℕ)) → Bool
+is_host_known zero [] = true
+is_host_known _ (one ∷ []) = all_are is_host one
+is_host_known _ _ = false
+
+-- ---- Chunks
+
+pub record Chunk : Type 0 where
+  pub size : List ℕ
+  -- With the `;` before it, or empty
+  pub extension : List ℕ
+  pub payload : List ℕ
+
+abbrev pub is_extension : List ℕ → Bool
+is_extension [] = true
+is_extension (byte ∷ rest) = eqb byte b';' && all_are is_value rest
+
+abbrev pub write_size : (size extension : List ℕ) → List ℕ
+write_size size extension = size ++ extension ++ crlf
+
+abbrev pub IsSize : (size extension : List ℕ) (value : ℕ) → Type 0
+IsSize size extension value =
+    (all_are is_hex size ≡ true)
+    × 0 < length size
+    × length size ≤ 8
+    × (hexadecimal size ≡ value)
+    × (is_extension extension ≡ true)
+
+abbrev pub AreChunks : List Chunk → Type 0
+AreChunks [] = Unit
+AreChunks (chunk ∷ rest) =
+    (IsSize chunk.size chunk.extension (length chunk.payload) × 0 < length chunk.payload) × AreChunks rest
+
+abbrev pub write_chunks : List Chunk → (last : List ℕ) → List ℕ
+write_chunks [] last = last
+write_chunks (chunk ∷ rest) last =
+    write_size chunk.size chunk.extension ++ chunk.payload ++ crlf ++ write_chunks rest last
+
+-- What follows the last data: a size of 0, and fields that nobody uses.
+pub record Ending : Type 0 where
+  pub size : List ℕ
+  pub extension : List ℕ
+  pub trailers : List Field
+
+abbrev pub IsEnding : Ending → Type 0
+IsEnding ending = IsSize ending.size ending.extension 0 × AreFields ending.trailers
+
+abbrev pub write_ending : Ending → List ℕ
+write_ending ending = write_size ending.size ending.extension ++ write_fields ending.trailers
+
+-- ---- Heads
+
+pub record Head : Type 0 where
+  pub method : List ℕ
+  pub target : List ℕ
+  -- The 0 or 1 of HTTP/1.0 or HTTP/1.1
+  pub minor : ℕ
+  pub fields : List Field
+
+-- A path, or the `*` that OPTIONS may have. A target with a host in it isn't taken, since `Host` names one too.
+abbrev pub is_target_for : (method target : List ℕ) → Bool
+is_target_for _ [] = false
+is_target_for method (byte ∷ rest) =
+    cond (eqb byte b'*') (is_empty rest && are_same method (ascii "OPTIONS")) (eqb byte b'/' && all_are is_target rest)
+
+abbrev pub IsHead : Head → Type 0
+IsHead it =
+    (all_are is_token it.method ≡ true)
+    × (is_empty it.method ≡ false)
+    × (is_target_for it.method it.target ≡ true)
+    × it.minor ≤ 1
+    × AreFields it.fields
+    × (is_host_known it.minor (values (ascii "host") it.fields) ≡ true)
+    × (is_each (ascii "100-continue") (values (ascii "expect") it.fields) ≡ true)
+    × ¬ (framing it.minor it.fields ≡ none)
+
+abbrev pub write_head : Head → List ℕ
+write_head it =
+    it.method ++ b' ' ∷ it.target ++ ascii " HTTP/1." ++ (b'0' + it.minor) ∷ crlf ++ write_fields it.fields
+
+-- Whether another request may follow
+abbrev pub keeps_alive : (minor : ℕ) → List Field → Bool
+keeps_alive minor fields =
+    cond (has (ascii "close") (options fields)) false (eqb minor 1 || has (ascii "keep-alive") (options fields))
+
+abbrev pub has_body : Option Framing → Bool
+has_body none = false
+has_body (some empty) = false
+has_body (some (sized zero)) = false
+has_body (some (sized (suc _))) = true
+has_body (some chunked) = true
+
+-- Whether the client waits for a `100 Continue` before it sends a body. HTTP/1.0 has none, and without a body there is nothing to wait for.
+abbrev pub waits : (minor : ℕ) → List Field → Bool
+waits zero _ = false
+waits (suc minor) fields =
+    has (ascii "100-continue") (values (ascii "expect") fields) && has_body (framing (suc minor) fields)
+
+-- The methods that have a name of their own in the code
+abbrev pub is_known : (method : List ℕ) → Bool
+is_known method =
+    are_same method (ascii "GET") || are_same method (ascii "HEAD") || are_same method (ascii "POST")
+      || are_same method (ascii "PUT") || are_same method (ascii "DELETE") || are_same method (ascii "OPTIONS")
+      || are_same method (ascii "PATCH")
+
+abbrev pub upgrades : Head → Bool
+upgrades it =
+    are_same it.method (ascii "GET") && eqb it.minor 1
+      && has (ascii "upgrade") (options it.fields)
+      && has (ascii "websocket") (values (ascii "upgrade") it.fields)
+
+-- ---- What a parser may say of the bytes that came so far, within limits on a head's bytes and fields
+
+abbrev pub count : List Field → ℕ
+count [] = 0
+count (_ ∷ rest) = suc (count rest)
+
+abbrev pub IsWithin : (most_bytes most_fields : ℕ) → Head → Type 0
+IsWithin most_bytes most_fields it = length (write_head it) ≤ most_bytes × count it.fields ≤ most_fields
+
+-- They start with this head. By `one_start` with no other, whatever the limits are and whatever comes later.
+abbrev pub StartsWith : (most_bytes most_fields : ℕ) (input : List ℕ) → Head → Type 0
+StartsWith most_bytes most_fields input it =
+    IsHead it × IsWithin most_bytes most_fields it × ((rest : List ℕ) × (input ≡ write_head it ++ rest))
+
+-- No head is whole yet.
+abbrev pub HasNone : (most_bytes most_fields : ℕ) (input : List ℕ) → Type 0
+HasNone most_bytes most_fields input = (it : Head) → ¬ StartsWith most_bytes most_fields input it
+
+-- No head will be, whatever comes.
+abbrev pub IsHopeless : (most_bytes most_fields : ℕ) (input : List ℕ) → Type 0
+IsHopeless most_bytes most_fields input = (more : List ℕ) → HasNone most_bytes most_fields (input ++ more)
+
+-- ---- Requests
+
+pub data Body : Type 0 where
+  nothing : Body
+  whole : (payload : List ℕ) → Body
+  chunks : List Chunk → Ending → Body
+
+abbrev pub write_body : Body → List ℕ
+write_body nothing = []
+write_body (whole it) = it
+write_body (chunks them ending) = write_chunks them (write_ending ending)
+
+-- The body is of the one kind that the fields announce.
+abbrev pub Fits : Option Framing → Body → Type 0
+Fits (some empty) nothing = Unit
+Fits (some (sized count)) (whole it) = length it ≡ count
+Fits (some chunked) (chunks them ending) = AreChunks them × IsEnding ending
+Fits _ _ = ⊥
+
+pub record Request : Type 0 where
+  pub head : Head
+  pub body : Body
+
+abbrev pub IsRequest : Request → Type 0
+IsRequest it = IsHead it.head × Fits (framing it.head.minor it.head.fields) it.body
+
+abbrev pub write_request : Request → List ℕ
+write_request it = write_head it.head ++ write_body it.body
+
+-- Requests one after another, as a client that doesn't wait for the answers sends them.
+abbrev pub AreRequests : List Request → Type 0
+AreRequests [] = Unit
+AreRequests (it ∷ rest) = IsRequest it × AreRequests rest
+
+abbrev pub write_requests : List Request → List ℕ
+write_requests [] = []
+write_requests (it ∷ rest) = write_request it ++ write_requests rest

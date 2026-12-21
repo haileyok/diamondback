@@ -1,0 +1,719 @@
+-- What `src/cursor.rt` and `Cid::from_bytes` read, one way out after the other, said of the specs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cbor.specs.Data use
+    Cid, Codec, DagCbor, Decoded, Decodes, IsCid, Raw, cid_bytes, codec_number, head, link
+from Rattle.cbor.specs.Items use
+    Array, Bool, Bytes, Int, IsFront, IsItem, Item, Link, Map, Null, Reads, ReadsNumber, Text,
+    item_bytes
+from Rattle.cbor.specs.Lemmas.Head use big_endian_shows, head_shows
+from Rattle.cbor.specs.Lemmas.Items use
+    body, item_is_some, kind, number, number_small, starts_with_head
+from Rattle.cbor.specs.Lemmas.Loops use ReadsFront, and_next, decoded, decodes, take_front
+from Rattle.cbor.specs.Lemmas.Order use same_if_text_eq, text_eq_if_same
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.encoding.specs use AreBytes
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-append, length-take, take, take-append-drop
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool as Truth, cond, false, true
+from std.List use List, [], head-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- `number`
+
+-- Its four arms for numbers of more than one byte: what the first byte says, how many bytes follow, and the least number that
+-- needs them.
+abbrev pub IsArm : (low count least : ℕ) → Type 0
+IsArm low count least =
+    ((low ≡ 24) × (count ≡ 1) × (least ≡ 24))
+    ⊎ (((low ≡ 25) × (count ≡ 2) × (least ≡ 2 ^ 8))
+        ⊎ (((low ≡ 26) × (count ≡ 4) × (least ≡ 2 ^ 16))
+            ⊎ ((low ≡ 27) × (count ≡ 8) × (least ≡ 2 ^ 32))))
+
+-- What a head with this first byte says
+head_arm : (low count least m : ℕ) (after rest : List ℕ)
+    → IsArm low count least
+    → m < 2 ^ 64
+    → low ∷ after ≡ head 0 m ++ rest
+    → (least ≤ m) × (m < 2 ^ (8 * count)) × (after ≡ big_endian count m ++ rest)
+head_arm low count least m after rest (inl (l, c, k)) small same = grind
+head_arm low count least m after rest (inr (inl (l, c, k))) small same = grind
+head_arm low count least m after rest (inr (inr (inl (l, c, k)))) small same = grind
+head_arm low count least m after rest (inr (inr (inr (l, c, k)))) small same = grind
+
+pub number_short : (low : ℕ) (after : List ℕ) → low < 24 → ReadsNumber low after (some (low, after))
+number_short low after short = (omega, grind)
+
+-- `n` is what `from_be_bytes` made of the first `count` bytes.
+pub number_read : (low count least n : ℕ) (after rest : List ℕ)
+    → IsArm low count least
+    → after ≡ big_endian count n ++ rest
+    → n < 2 ^ (8 * count)
+    → least ≤ n
+    → ReadsNumber low after (some (n, rest))
+number_read low count least n after rest (inl (l, c, k)) same small enough = grind
+number_read low count least n after rest (inr (inl (l, c, k))) same small enough = grind
+number_read low count least n after rest (inr (inr (inl (l, c, k)))) same small enough = grind
+number_read low count least n after rest (inr (inr (inr (l, c, k)))) same small enough = grind
+
+pub number_not_shortest : (low count least n : ℕ) (after rest : List ℕ)
+    → IsArm low count least
+    → after ≡ big_endian count n ++ rest
+    → n < 2 ^ (8 * count)
+    → n < least
+    → ReadsNumber low after none
+number_not_shortest low count least n after rest arm same small few m more m_small whole =
+    omega (is.0, few, mod-eq_of_lt small, mod-eq_of_lt is.1,
+      (big_endian_shows count n m rest more (sym same ∙ is.2)).0)
+  where
+    is : (least ≤ m) × (m < 2 ^ (8 * count)) × (after ≡ big_endian count m ++ more)
+    is = head_arm low count least m after more arm m_small whole
+
+length-big_endian : (count n : ℕ) → length (big_endian count n) ≡ count
+length-big_endian zero n = refl
+length-big_endian (suc count) n = ap suc (length-big_endian count n)
+
+pub number_ended : (low count least : ℕ) (after : List ℕ)
+    → IsArm low count least
+    → length after < count
+    → ReadsNumber low after none
+number_ended low count least after arm few m more small whole = omega (few,
+    ap length (head_arm low count least m after more arm small whole).2,
+    length-append (big_endian count m) more, length-big_endian count m)
+
+-- 28 to 31 say no number.
+pub number_unsupported : (low : ℕ) (after : List ℕ) → 27 < low → ReadsNumber low after none
+number_unsupported low after large m more small whole = grind
+
+-- ---- `next`, from the number
+
+pub number_once : (low : ℕ) (after : List ℕ) (n m : ℕ) (rest more : List ℕ)
+    → ReadsNumber low after (some (n, rest))
+    → ReadsNumber low after (some (m, more))
+    → (n ≡ m) × (rest ≡ more)
+number_once low after n m rest more (small, same) (small', same') =
+    let heads = head_shows 0 0 n m rest more omega omega small small' (sym same ∙ same') in
+    (heads.1, heads.2)
+
+head_is : (kind n : ℕ) (rest : List ℕ) (first : ℕ) (after : List ℕ)
+    → kind < 8
+    → first ∷ after ≡ head kind n ++ rest
+    → (kind ≡ first / 32) × (first % 32 ∷ after ≡ head 0 n ++ rest)
+head_is kind n rest first after small same = grind
+
+pub is_head : (first n : ℕ) (after rest : List ℕ)
+    → first % 32 ∷ after ≡ head 0 n ++ rest
+    → first ∷ after ≡ head (first / 32) n ++ rest
+is_head first n after rest same = grind
+
+-- The item that is at the front, if there is one, has this kind and this number.
+pub front_parts : (first : ℕ) (after : List ℕ) (item : Item) (rest : List ℕ)
+    → IsFront (first ∷ after) item rest
+    → (kind item ≡ first / 32)
+      × ReadsNumber (first % 32) after (some (number item, body item ++ rest))
+front_parts first after item rest (is, same) =
+    let parts =
+      head_is (kind item) (number item) (body item ++ rest) first after grind
+        (same ∙ starts_with_head item rest) in
+    (parts.0, (number_small item rest is, parts.1))
+
+-- With no number there is no item.
+pub no_number : (first : ℕ) (after : List ℕ)
+    → ReadsNumber (first % 32) after none
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+no_number first after refused rest' item rest read =
+    let parts = front_parts first after item rest read in
+    refused (number item) (body item ++ rest) parts.1.0 parts.1.1
+
+-- With a number, `after'` follows it. What an item with this kind and this number needs:
+pub item_is : (first n : ℕ) (after after' : List ℕ) (item : Item) (rest : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → kind item ≡ first / 32
+    → number item ≡ n
+    → after' ≡ body item ++ rest
+    → IsItem item rest
+    → IsFront (first ∷ after) item rest
+item_is first n after after' item rest read kinds numbers follows is = (is,
+    is_head first n after after' read.1
+      ∙ (λ i. head (sym kinds i) (sym numbers i) ++ follows i)
+      ∙ sym (starts_with_head item rest))
+
+-- And what any item here has:
+pub item_has : (first n : ℕ) (after after' : List ℕ) (item : Item) (rest : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → IsFront (first ∷ after) item rest
+    → (kind item ≡ first / 32) × (number item ≡ n) × (body item ++ rest ≡ after') × IsItem item rest
+item_has first n after after' item rest read is =
+    let parts = front_parts first after item rest is in
+    let once =
+      number_once (first % 32) after (number item) n (body item ++ rest) after' parts.1 read in
+    (parts.0, once.0, once.1, is.0)
+
+abbrev text_in : Item → List ℕ
+text_in (Text it) = it
+text_in _ = []
+
+-- The ways out of `next`'s last match
+pub int_too_large : (first n : ℕ) (after after' : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → first / 32 < 2
+    → 2 ^ 63 ≤ n
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+int_too_large first n after after' read low large rest' item rest is =
+    let has = item_has first n after after' item rest read is in no item has.0 has.1 has.3
+  where
+    no : (item : Item) → kind item ≡ first / 32 → number item ≡ n → IsItem item rest → ⊥
+    no item kinds numbers is = grind
+
+pub part_too_long : (first n : ℕ) (after after' : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → (first / 32 ≡ 2) ⊎ (first / 32 ≡ 3)
+    → length after' < n
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+part_too_long first n after after' read two few rest' item rest is =
+    let has = item_has first n after after' item rest read is in
+    omega (few, ap length has.2, length-append (body item) rest, long item has.0 has.1)
+  where
+    long : (item : Item) → kind item ≡ first / 32 → number item ≡ n → length (body item) ≡ n
+    long item kinds numbers = grind
+
+pub not_text : (first n : ℕ) (after after' : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → first / 32 ≡ 3
+    → ¬ (IsUtf8 (take n after'))
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+not_text first n after after' read three not_utf8 rest' item rest is =
+    let has = item_has first n after after' item rest read is in no item has.0 has.1 has.2 has.3
+  where
+    no : (item : Item)
+        → kind item ≡ first / 32
+        → number item ≡ n
+        → body item ++ rest ≡ after'
+        → IsItem item rest
+        → ⊥
+    no item kinds numbers bodies is =
+        grind (is, not_utf8, sym bodies, take_front (text_in item) rest)
+
+pub list_too_long : (first n : ℕ) (after after' : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → first / 32 ≡ 4
+    → length after' < n
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+list_too_long first n after after' read four few rest' item rest is =
+    let has = item_has first n after after' item rest read is in no item has.0 has.1 has.2 has.3
+  where
+    no : (item : Item)
+        → kind item ≡ first / 32
+        → number item ≡ n
+        → body item ++ rest ≡ after'
+        → IsItem item rest
+        → ⊥
+    no item kinds numbers bodies is = grind (is, bodies)
+
+pub map_too_long : (first n : ℕ) (after after' : List ℕ)
+    → ReadsNumber (first % 32) after (some (n, after'))
+    → first / 32 ≡ 5
+    → length after' / 2 < n
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+map_too_long first n after after' read five few rest' item rest is =
+    let has = item_has first n after after' item rest read is in no item has.0 has.1 has.2 has.3
+  where
+    no : (item : Item)
+        → kind item ≡ first / 32
+        → number item ≡ n
+        → body item ++ rest ≡ after'
+        → IsItem item rest
+        → ⊥
+    no item kinds numbers bodies is = grind (is, bodies)
+
+-- The first byte is none that starts an item: a float, a simple value, or a tag that isn't 42.
+pub unsupported : (first : ℕ) (after : List ℕ)
+    → 6 ≤ first / 32
+    → first ≢ 0xf4
+    → first ≢ 0xf5
+    → first ≢ 0xf6
+    → first ≢ 0xd8
+    → (rest' : List ℕ) → Reads (first ∷ after) none rest'
+unsupported first after high no_false no_true no_null no_link rest' item rest (is, same) =
+    no item is same
+  where
+    no : (item : Item) → IsItem item rest → first ∷ after ≡ item_bytes item ++ rest → ⊥
+    no Null is same = no_null (head-eq_of_cons-eq same)
+    no (Bool true) is same = no_true (head-eq_of_cons-eq same)
+    no (Bool false) is same = no_false (head-eq_of_cons-eq same)
+    no (Link cid) is same = no_link (head-eq_of_cons-eq same)
+    no (Int n) is same = absurd (grind (high, front_parts first after (Item.Int n) rest (is, same)))
+    no (Text it) is same =
+        absurd (omega (high, (front_parts first after (Item.Text it) rest (is, same)).0))
+    no (Bytes it) is same =
+        absurd (omega (high, (front_parts first after (Item.Bytes it) rest (is, same)).0))
+    no (Array it) is same =
+        absurd (omega (high, (front_parts first after (Item.Array it) rest (is, same)).0))
+    no (Map it) is same =
+        absurd (omega (high, (front_parts first after (Item.Map it) rest (is, same)).0))
+
+-- ---- `Cid::from_bytes`
+
+abbrev with_digest : (codec : Codec) (rest : List ℕ) → Option Cid
+with_digest codec rest =
+    cond (eqb (length rest) 32) (some record { codec = codec; digest = rest }) none
+
+abbrev start_of : Codec → List ℕ
+start_of codec = [ 1, codec_number codec, 0x12, 32 ]
+
+abbrev pub cid_from : (input : List ℕ) → Option Cid
+cid_from input =
+    cond (text_eq (take 4 input) (start_of DagCbor)) (with_digest DagCbor (drop 4 input))
+      (cond (text_eq (take 4 input) (start_of Raw)) (with_digest Raw (drop 4 input)) none)
+
+AreBytes-drop : (count : ℕ) (them : List ℕ) → AreBytes them → AreBytes (drop count them)
+AreBytes-drop zero them are = are
+AreBytes-drop (suc count) [] are = tt
+AreBytes-drop (suc count) (x ∷ xs) are = AreBytes-drop count xs are.1
+
+AreBytes-take : (count : ℕ) (them : List ℕ) → AreBytes them → AreBytes (take count them)
+AreBytes-take zero them are = tt
+AreBytes-take (suc count) [] are = tt
+AreBytes-take (suc count) (x ∷ xs) are = (are.0, AreBytes-take count xs are.1)
+
+pub cid_reads : (input : List ℕ) → AreBytes input → Decodes IsCid cid_bytes input (cid_from input)
+cid_reads input are =
+    by_start (text_eq (take 4 input) (start_of DagCbor)) (text_eq (take 4 input) (start_of Raw))
+      refl refl
+  where
+    whole : (codec : Codec)
+        → text_eq (take 4 input) (start_of codec) ≡ true
+        → input ≡ start_of codec ++ drop 4 input
+    whole codec is =
+        sym (take-append-drop 4 input) ∙ ap (λ it. it ++ drop 4 input) (same_if_text_eq _ _ is)
+
+    with_size : (codec : Codec) (test : Truth)
+        → eqb (length (drop 4 input)) 32 ≡ test
+        → text_eq (take 4 input) (start_of codec) ≡ true
+        → Decodes IsCid cid_bytes input
+            (cond test (some record { codec = codec; digest = drop 4 input }) none)
+    with_size codec true size is = ((AreBytes-drop 4 input are, grind size), whole codec is)
+    with_size codec false size is =
+        λ cid fits same. grind (size, fits.1, ap (λ it. length (drop 4 it)) same)
+
+    by_start : (cbor raw : Truth)
+        → text_eq (take 4 input) (start_of DagCbor) ≡ cbor
+        → text_eq (take 4 input) (start_of Raw) ≡ raw
+        → Decodes IsCid cid_bytes input (
+            cond cbor
+              (with_digest DagCbor (drop 4 input))
+              (cond raw (with_digest Raw (drop 4 input)) none))
+    by_start true raw is is' = with_size DagCbor (eqb (length (drop 4 input)) 32) refl is
+    by_start false true is is' = with_size Raw (eqb (length (drop 4 input)) 32) refl is'
+    by_start false false is is' = λ cid fits same. no cid.codec (ap (take 4) same) is is'
+      where
+        differs : (codec : Codec)
+            → take 4 input ≡ start_of codec
+            → text_eq (take 4 input) (start_of codec) ≢ false
+        differs codec same is =
+            grind only (is, text_eq_if_same (take 4 input) (start_of codec) same)
+
+        no : (codec : Codec)
+            → take 4 input ≡ start_of codec
+            → text_eq (take 4 input) (start_of DagCbor) ≡ false
+            → text_eq (take 4 input) (start_of Raw) ≡ false
+            → ⊥
+        no DagCbor same is is' = differs DagCbor same is
+        no Raw same is is' = differs Raw same is'
+
+pub cid_size : (cid : Cid) → IsCid cid → length (cid_bytes cid) ≡ 36
+cid_size cid is = omega is.1
+
+-- ---- `link`
+
+link_is : (cid : Cid) → IsCid cid → link cid ≡ 0xd8 ∷ 42 ∷ 0x58 ∷ 37 ∷ 0 ∷ cid_bytes cid
+link_is cid is = ap (λ size. head 6 42 ++ (head 2 size ++ (0 ∷ cid_bytes cid))) size
+  where
+    size : length (0 ∷ cid_bytes cid) ≡ 37
+    size = omega is.1
+
+abbrev pub link_start : List ℕ
+link_start = [ 0xd8, 42, 0x58, 37, 0 ]
+
+-- The five bytes of `LINK`, and then a CID's 36
+pub link_read : (cid : Cid) (rest : List ℕ)
+    → IsCid cid
+    → IsFront (link_start ++ (cid_bytes cid ++ rest)) (Item.Link cid) rest
+link_read cid rest is = (is, sym (ap (λ it. it ++ rest) (link_is cid is)))
+
+-- Anything else that starts with a tag is no item.
+pub no_link : (after : List ℕ)
+    → ((cid : Cid) (rest : List ℕ)
+        → IsCid cid
+        → 0xd8 ∷ after ≢ link_start ++ (cid_bytes cid ++ rest))
+    → (rest' : List ℕ) → Reads (0xd8 ∷ after) none rest'
+no_link after refused rest' item rest (is, same) = no item is same
+  where
+    no : (item : Item) → IsItem item rest → 0xd8 ∷ after ≡ item_bytes item ++ rest → ⊥
+    no (Link cid) is same = refused cid rest is (same ∙ ap (λ it. it ++ rest) (link_is cid is))
+    no Null is same = absurd (grind only same)
+    no (Bool true) is same = absurd (grind only same)
+    no (Bool false) is same = absurd (grind only same)
+    no (Int n) is same = absurd (grind (front_parts 0xd8 after (Item.Int n) rest (is, same)))
+    no (Text it) is same = absurd (omega (front_parts 0xd8 after (Item.Text it) rest (is, same)).0)
+    no (Bytes it) is same =
+        absurd (omega (front_parts 0xd8 after (Item.Bytes it) rest (is, same)).0)
+    no (Array it) is same =
+        absurd (omega (front_parts 0xd8 after (Item.Array it) rest (is, same)).0)
+    no (Map it) is same = absurd (omega (front_parts 0xd8 after (Item.Map it) rest (is, same)).0)
+
+-- ---- `next`, as a function
+
+same : (one other : ℕ) → eqb one other ≡ true → one ≡ other
+same one other is = grind is
+
+differs : (one other : ℕ) → eqb one other ≡ false → one ≢ other
+differs one other is = grind is
+
+pub nothing_there : Reads [] none []
+nothing_there item rest (is, whole) = omega (ap length whole, item_is_some item rest)
+
+-- `from_be` and `is_text` are std's, with what their contracts say.
+mod _ (from_be : List ℕ → ℕ)
+    (from_be_is : (them : List ℕ)
+      → AreBytes them
+      → (big_endian (length them) (from_be them) ≡ them) × (from_be them < 2 ^ (8 * length them)))
+    (is_text : List ℕ → Truth)
+    (is_text_is : (them : List ℕ)
+      → (is_text them ≡ true → IsUtf8 them) × (IsUtf8 them → is_text them ≡ true)) where
+  abbrev wide : (count least : ℕ) (after : List ℕ) → Option (ℕ × List ℕ)
+  wide count least after = cond (ltb (length after) count) none (
+      cond (ltb (from_be (take count after)) least) none
+        (some (from_be (take count after), drop count after)))
+
+  abbrev number_of : (low : ℕ) (after : List ℕ) → Option (ℕ × List ℕ)
+  number_of low after = cond (ltb low 24) (some (low, after)) (
+      cond (eqb low 24) (wide 1 24 after) (
+        cond (eqb low 25) (wide 2 (2 ^ 8) after) (
+          cond (eqb low 26) (wide 4 (2 ^ 16) after)
+            (cond (eqb low 27) (wide 8 (2 ^ 32) after) none))))
+
+  taken : (count : ℕ) (after : List ℕ)
+      → AreBytes after
+      → count ≤ length after
+      → (after ≡ big_endian count (from_be (take count after)) ++ drop count after)
+        × (from_be (take count after) < 2 ^ (8 * count))
+  taken count after are enough =
+      (sym (take-append-drop count after)
+          ∙ ap (λ it. it ++ drop count after)
+              (sym (
+                subst (λ size. big_endian size (from_be (take count after)) ≡ take count after) size
+                  is.0)),
+        subst (λ size. from_be (take count after) < 2 ^ (8 * size)) size is.1)
+    where
+      size : length (take count after) ≡ count
+      size = omega (length-take count after, enough)
+
+      is :
+          (big_endian (length (take count after)) (from_be (take count after)) ≡ take count after)
+          × (from_be (take count after) < 2 ^ (8 * length (take count after)))
+      is = from_be_is (take count after) (AreBytes-take count after are)
+
+  wide_reads : (low count least : ℕ) (after : List ℕ)
+      → IsArm low count least
+      → AreBytes after
+      → ReadsNumber low after (wide count least after)
+  wide_reads low count least after arm are = by_size (ltb (length after) count) refl
+    where
+      by_least : (test : Truth)
+          → ltb (from_be (take count after)) least ≡ test
+          → count ≤ length after
+          → ReadsNumber low after
+              (cond test none (some (from_be (take count after), drop count after)))
+      by_least true is enough =
+          number_not_shortest low count least (from_be (take count after)) after (drop count after)
+            arm (taken count after are enough).0 (taken count after are enough).1 (grind is)
+      by_least false is enough =
+          number_read low count least (from_be (take count after)) after (drop count after) arm
+            (taken count after are enough).0 (taken count after are enough).1 (grind is)
+
+      by_size : (test : Truth)
+          → ltb (length after) count ≡ test
+          → ReadsNumber low after (
+              cond test none (
+                cond
+                  (ltb (from_be (take count after)) least)
+                  none
+                  (some (from_be (take count after), drop count after))))
+      by_size true is = number_ended low count least after arm (grind is)
+      by_size false is = by_least (ltb (from_be (take count after)) least) refl (grind is)
+
+  number_reads : (low : ℕ) (after : List ℕ)
+      → low < 32
+      → AreBytes after
+      → ReadsNumber low after (number_of low after)
+  number_reads low after small are =
+      by_low (ltb low 24) (eqb low 24) (eqb low 25) (eqb low 26) (eqb low 27) refl refl refl refl
+        refl
+    where
+      by_low : (short one two four eight : Truth)
+          → ltb low 24 ≡ short
+          → eqb low 24 ≡ one
+          → eqb low 25 ≡ two
+          → eqb low 26 ≡ four
+          → eqb low 27 ≡ eight
+          → ReadsNumber low after (
+              cond short (some (low, after)) (
+                cond one (wide 1 24 after) (
+                  cond two
+                    (wide 2 (2 ^ 8) after)
+                    (cond four (wide 4 (2 ^ 16) after) (cond eight (wide 8 (2 ^ 32) after) none)))))
+      by_low true one two four eight is a b c d = number_short low after (grind is)
+      by_low false true two four eight is a b c d =
+          wide_reads low 1 24 after (inl (grind a, refl, refl)) are
+      by_low false false true four eight is a b c d =
+          wide_reads low 2 (2 ^ 8) after (inr (inl (grind b, refl, refl))) are
+      by_low false false false true eight is a b c d =
+          wide_reads low 4 (2 ^ 16) after (inr (inr (inl (grind c, refl, refl)))) are
+      by_low false false false false true is a b c d =
+          wide_reads low 8 (2 ^ 32) after (inr (inr (inr (grind d, refl, refl)))) are
+      by_low false false false false false is a b c d =
+          number_unsupported low after (grind (is, a, b, c, d))
+
+  -- `next`'s last match
+  abbrev of_kind : (kind n : ℕ) (after : List ℕ) → Option (Item × List ℕ)
+  of_kind zero n after = cond (ltb n (2 ^ 63)) (some (Item.Int (pos n), after)) none
+  of_kind (suc zero) n after = cond (ltb n (2 ^ 63)) (some (Item.Int (negsuc n), after)) none
+  of_kind (suc (suc zero)) n after =
+      cond (ltb (length after) n) none (some (Item.Bytes (take n after), drop n after))
+  of_kind (suc (suc (suc zero))) n after =
+      cond (ltb (length after) n) none
+        (cond (is_text (take n after)) (some (Item.Text (take n after), drop n after)) none)
+  of_kind (suc (suc (suc (suc zero)))) n after =
+      cond (ltb (length after) n) none (some (Item.Array n, after))
+  of_kind (suc (suc (suc (suc (suc _))))) n after =
+      cond (ltb (length after / 2) n) none (some (Item.Map n, after))
+
+  kind_reads : (kind first n : ℕ) (after after' : List ℕ)
+      → first / 32 ≡ kind
+      → kind < 6
+      → ReadsNumber (first % 32) after (some (n, after'))
+      → ReadsFront (first ∷ after) (of_kind kind n after')
+  kind_reads zero first n after after' is small read = by_test (ltb n (2 ^ 63)) refl
+    where
+      by_test : (test : Truth)
+          → ltb n (2 ^ 63) ≡ test
+          → ReadsFront (first ∷ after) (cond test (some (Item.Int (pos n), after')) none)
+      by_test true fits =
+          item_is first n after after' (Item.Int (pos n)) after' read (sym is) refl refl
+            (grind fits)
+      by_test false large = int_too_large first n after after' read (omega is) (grind large) []
+  kind_reads (suc zero) first n after after' is small read = by_test (ltb n (2 ^ 63)) refl
+    where
+      by_test : (test : Truth)
+          → ltb n (2 ^ 63) ≡ test
+          → ReadsFront (first ∷ after) (cond test (some (Item.Int (negsuc n), after')) none)
+      by_test true fits =
+          item_is first n after after' (Item.Int (negsuc n)) after' read (sym is) refl refl
+            (grind fits)
+      by_test false large = int_too_large first n after after' read (omega is) (grind large) []
+  kind_reads (suc (suc zero)) first n after after' is small read =
+      by_test (ltb (length after') n) refl
+    where
+      by_test : (test : Truth)
+          → ltb (length after') n ≡ test
+          → ReadsFront
+              (first ∷ after)
+              (cond test none (some (Item.Bytes (take n after'), drop n after')))
+      by_test true long = part_too_long first n after after' read (inl is) (grind long) []
+      by_test false fits =
+          item_is first n after after' (Item.Bytes (take n after')) (drop n after') read (sym is)
+            (size fits) (sym (take-append-drop n after')) (omega (size fits, read.0))
+        where
+          size : ltb (length after') n ≡ false → length (take n after') ≡ n
+          size fits = omega (length-take n after', enough fits)
+            where
+              enough : ltb (length after') n ≡ false → n ≤ length after'
+              enough is = grind is
+  kind_reads (suc (suc (suc zero))) first n after after' is small read =
+      by_test (ltb (length after') n) (is_text (take n after')) refl refl
+    where
+      size : ltb (length after') n ≡ false → length (take n after') ≡ n
+      size fits = omega (length-take n after', enough fits)
+        where
+          enough : ltb (length after') n ≡ false → n ≤ length after'
+          enough is = grind is
+
+      by_test : (test utf8 : Truth)
+          → ltb (length after') n ≡ test
+          → is_text (take n after') ≡ utf8
+          → ReadsFront
+              (first ∷ after)
+              (cond test none (cond utf8 (some (Item.Text (take n after'), drop n after')) none))
+      by_test true utf8 long _ = part_too_long first n after after' read (inr is) (grind long) []
+      by_test false true fits utf8 =
+          item_is first n after after' (Item.Text (take n after')) (drop n after') read (sym is)
+            (size fits) (sym (take-append-drop n after'))
+            ((is_text_is (take n after')).0 utf8, omega (size fits, read.0))
+      by_test false false fits other =
+          not_text first n after after' read is
+            (λ utf8. grind only (other, (is_text_is (take n after')).1 utf8)) []
+  kind_reads (suc (suc (suc (suc zero)))) first n after after' is small read =
+      by_test (ltb (length after') n) refl
+    where
+      by_test : (test : Truth)
+          → ltb (length after') n ≡ test
+          → ReadsFront (first ∷ after) (cond test none (some (Item.Array n, after')))
+      by_test true long = list_too_long first n after after' read is (grind long) []
+      by_test false fits =
+          item_is first n after after' (Item.Array n) after' read (sym is) refl refl
+            (read.0, grind fits)
+  kind_reads (suc (suc (suc (suc (suc zero))))) first n after after' is small read =
+      by_test (ltb (length after' / 2) n) refl
+    where
+      by_test : (test : Truth)
+          → ltb (length after' / 2) n ≡ test
+          → ReadsFront (first ∷ after) (cond test none (some (Item.Map n, after')))
+      by_test true long = map_too_long first n after after' read is (grind long) []
+      by_test false fits =
+          item_is first n after after' (Item.Map n) after' read (sym is) refl refl
+            (read.0, grind fits)
+  kind_reads (suc (suc (suc (suc (suc (suc kind)))))) first n after after' is small read =
+      absurd (omega small)
+
+  -- `link`: the tag, the length and the zero, and then a CID
+  abbrev link_of : (after : List ℕ) → Option (Item × List ℕ)
+  link_of after =
+      cond (text_eq (take 5 (0xd8 ∷ after)) link_start)
+        (cond (ltb (length (drop 4 after)) 36) none (
+          and_next (cid_from (take 36 (drop 4 after)))
+            λ cid. some (Item.Link cid, drop 36 (drop 4 after))))
+        none
+
+  link_reads : (after : List ℕ) → AreBytes after → ReadsFront (0xd8 ∷ after) (link_of after)
+  link_reads after are = by_start (text_eq (take 5 (0xd8 ∷ after)) link_start) refl
+    where
+      more : List ℕ
+      more = drop 4 after
+
+      follows : (cid : Cid) (rest : List ℕ)
+          → 0xd8 ∷ after ≡ link_start ++ (cid_bytes cid ++ rest)
+          → more ≡ cid_bytes cid ++ rest
+      follows cid rest same = ap (drop 5) same
+
+      by_cid : (result : Option Cid)
+          → 0xd8 ∷ after ≡ link_start ++ more
+          → Decodes IsCid cid_bytes (take 36 more) result
+          → ReadsFront (0xd8 ∷ after) (and_next result λ cid. some (Item.Link cid, drop 36 more))
+      by_cid (some cid) whole (is, same) =
+          subst (λ it. IsFront it (Item.Link cid) (drop 36 more))
+            (sym (
+              whole
+              ∙ ap (λ it. link_start ++ it)
+                  (sym (take-append-drop 36 more) ∙ ap (λ it. it ++ drop 36 more) same)))
+            (link_read cid (drop 36 more) is)
+      by_cid none whole refused =
+          no_link after
+            (λ cid rest is same. refused cid is (
+              ap (take 36) (follows cid rest same)
+              ∙ ap (λ size. take size (cid_bytes cid ++ rest)) (sym (cid_size cid is))
+              ∙ take_front (cid_bytes cid) rest))
+            []
+
+      by_size : (test : Truth)
+          → ltb (length more) 36 ≡ test
+          → 0xd8 ∷ after ≡ link_start ++ more
+          → ReadsFront (0xd8 ∷ after) (
+              cond test none
+                (and_next (cid_from (take 36 more)) λ cid. some (Item.Link cid, drop 36 more)))
+      by_size true few whole =
+          no_link after
+            (λ cid rest is same. omega (short few, ap length (follows cid rest same),
+              length-append (cid_bytes cid) rest, cid_size cid is))
+            []
+        where
+          short : ltb (length more) 36 ≡ true → length more < 36
+          short is = grind is
+      by_size false enough whole =
+          by_cid (cid_from (take 36 more)) whole
+            (cid_reads (take 36 more) (AreBytes-take 36 more (AreBytes-drop 4 after are)))
+
+      by_start : (test : Truth)
+          → text_eq (take 5 (0xd8 ∷ after)) link_start ≡ test
+          → ReadsFront (0xd8 ∷ after) (
+              cond test
+                (cond
+                  (ltb (length more) 36)
+                  none
+                  (and_next (cid_from (take 36 more)) λ cid. some (Item.Link cid, drop 36 more)))
+                none)
+      by_start true is = by_size (ltb (length more) 36) refl (
+          sym (take-append-drop 5 (0xd8 ∷ after))
+          ∙ ap (λ it. it ++ more) (same_if_text_eq (take 5 (0xd8 ∷ after)) link_start is))
+      by_start false is =
+          no_link after
+            (λ cid rest _ same.
+              grind only
+                (is, text_eq_if_same (take 5 (0xd8 ∷ after)) link_start (ap (take 5) same)))
+            []
+
+  -- All of `next`
+  abbrev pub next : (input : List ℕ) → Option (Item × List ℕ)
+  next [] = none
+  next (first ∷ after) = cond (eqb first 0xf4) (some (Item.Bool false, after)) (
+      cond (eqb first 0xf5) (some (Item.Bool true, after)) (
+        cond (eqb first 0xf6) (some (Item.Null, after)) (
+          cond (eqb first 0xd8) (link_of after) (
+            cond (leb 6 (first / 32)) none
+              (and_next (number_of (first % 32) after) λ it. of_kind (first / 32) it.0 it.1)))))
+
+  pub next_reads : (input : List ℕ) → AreBytes input → ReadsFront input (next input)
+  next_reads [] are = nothing_there
+  next_reads (first ∷ after) are =
+      by_first (eqb first 0xf4) (eqb first 0xf5) (eqb first 0xf6) (eqb first 0xd8)
+        (leb 6 (first / 32)) refl refl refl refl refl
+    where
+      with_number : (result : Option (ℕ × List ℕ))
+          → first / 32 < 6
+          → ReadsNumber (first % 32) after result
+          → ReadsFront (first ∷ after) (and_next result λ it. of_kind (first / 32) it.0 it.1)
+      with_number (some (n, after')) low read =
+          kind_reads (first / 32) first n after after' refl low read
+      with_number none low refused = no_number first after refused []
+
+      by_first : (is_false is_true is_null is_tag high : Truth)
+          → eqb first 0xf4 ≡ is_false
+          → eqb first 0xf5 ≡ is_true
+          → eqb first 0xf6 ≡ is_null
+          → eqb first 0xd8 ≡ is_tag
+          → leb 6 (first / 32) ≡ high
+          → ReadsFront (first ∷ after) (
+              cond is_false (some (Item.Bool false, after)) (
+                cond is_true (some (Item.Bool true, after)) (
+                  cond is_null (some (Item.Null, after)) (
+                    cond is_tag (link_of after) (
+                      cond high none (
+                        and_next
+                          (number_of (first % 32) after)
+                          λ it. of_kind (first / 32) it.0 it.1))))))
+      by_first true b c d e is is' is'' tag kind = (tt, ap (λ it. it ∷ after) (same first 0xf4 is))
+      by_first false true c d e is is' is'' tag kind =
+          (tt, ap (λ it. it ∷ after) (same first 0xf5 is'))
+      by_first false false true d e is is' is'' tag kind =
+          (tt, ap (λ it. it ∷ after) (same first 0xf6 is''))
+      by_first false false false true e is is' is'' tag kind =
+          subst (λ it. ReadsFront (it ∷ after) (link_of after)) (sym (same first 0xd8 tag))
+            (link_reads after are.1)
+      by_first false false false false true is is' is'' tag kind =
+          unsupported first after (grind kind) (differs first 0xf4 is) (differs first 0xf5 is')
+            (differs first 0xf6 is'') (differs first 0xd8 tag) []
+      by_first false false false false false is is' is'' tag kind =
+          with_number (number_of (first % 32) after) (grind kind)
+            (number_reads (first % 32) after omega are.1)
+
+  -- So `decode`, with `next` as it is, returns what its contract says.
+  pub decode_decodes : (depth most : ℕ) (input : List ℕ)
+      → AreBytes input
+      → Decoded depth most input (decoded next depth most input)
+  decode_decodes = decodes next next_reads

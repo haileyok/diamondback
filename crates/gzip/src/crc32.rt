@@ -1,0 +1,135 @@
+//! CRC-32 (RFC 1952, section 8).
+//!
+//! The bits of the data are the coefficients of a polynomial, and the CRC is its remainder by a fixed one, P. This is
+//! 0 modulo P, in bytes and with the highest power first: a one, and ones 145, 183, 211 and 300 bytes after it. So a
+//! byte may be taken out of the data and added at those four places after it, and the remainder stays the same. Thirty-two
+//! bytes at a time go that way until only the last 300 are left, which tables reduce. That is the method of Sam Russell's
+//! "Chorba: A novel CRC32 implementation" (arXiv 2412.16398). tools/gzip/sparse.py finds the places, which are also those of
+//! zlib-ng, in words of 8 bytes there.
+
+use core::simd::prelude::u8x32;
+use core::slice::chunk_at_mut;
+
+/// How far a byte's farthest place is.
+const FAR: usize = 300;
+
+/// Room for the bytes that were taken out: the last `FAR` of them, and then those of the part at hand.
+const ROOM: usize = 2048;
+
+/// How many bytes a part has at most.
+const PART: usize = ROOM - FAR - 4;
+
+/// By how many bytes follow and by the byte: its remainder.
+static TABLES: [[u32; 256]; 8] = tables();
+
+const fn tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
+    let mut byte = 0;
+    'bytes: while byte < 256 {
+        let (mut value, mut k) = (byte as u32, 0);
+        'bits: while k < 8 {
+            value = value / 2 ^ value % 2 * 0xedb8_8320;
+            k += 1;
+        }
+        tables[0][byte] = value;
+        byte += 1;
+    }
+    let mut k = 1;
+    'tables: while k < 8 {
+        byte = 0;
+        'bytes: while byte < 256 {
+            let value = tables[k - 1][byte];
+            tables[k][byte] = value / 256 ^ tables[0][(value % 256) as usize];
+            byte += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+/// The register after some more bytes. It starts as `START`, and in the end the CRC is its complement.
+pub(crate) fn update(register: u32, bytes: &[u8]) -> u32
+    ensures { result ≡ specs.update register bytes.now }
+{
+    if bytes.len() < 2 * FAR {
+        by_tables(register, bytes)
+    } else {
+        by_parts(register, bytes)
+    }
+}
+
+pub(crate) const START: u32 = 0xffff_ffff;
+
+fn by_tables(mut register: u32, bytes: &[u8]) -> u32
+    ensures { result ≡ specs.update register bytes.now }
+{
+    let mut at = 0;
+    'words: while bytes.len() - at >= 8 {
+        let word = bytes::load64(bytes, at) ^ register as u64;
+        register = TABLES[7][(word & 255) as usize]
+            ^ TABLES[6][(word >> 8 & 255) as usize]
+            ^ TABLES[5][(word >> 16 & 255) as usize]
+            ^ TABLES[4][(word >> 24 & 255) as usize]
+            ^ TABLES[3][(word >> 32 & 255) as usize]
+            ^ TABLES[2][(word >> 40 & 255) as usize]
+            ^ TABLES[1][(word >> 48 & 255) as usize]
+            ^ TABLES[0][(word >> 56) as usize];
+        at += 8;
+    }
+    'bytes: while at < bytes.len() {
+        register = register / 256 ^ TABLES[0][((register ^ bytes[at] as u32) % 256) as usize];
+        at += 1;
+    }
+    register
+}
+
+#[inline(always)]
+fn load(bytes: &[u8], at: usize) -> u8x32
+    requires { at + 32 ≤ length bytes.now }
+{
+    u8x32::from_slice(bytes.split_at(at).1.split_at(32).0)
+}
+
+/// What the bytes that were taken out add to the 32 at `at`.
+#[inline(always)]
+fn added(out: &[u8; ROOM], at: usize) -> u8x32
+    requires { (types.crc32-FAR ≤ at) × (at ≤ types.crc32-ROOM - 32) }
+{
+    load(out, at - 145) ^ load(out, at - 183) ^ load(out, at - 211) ^ load(out, at - 300)
+}
+
+fn by_parts(register: u32, bytes: &[u8]) -> u32
+    requires { 2 * types.crc32-FAR ≤ length bytes.now }
+    ensures { result ≡ specs.update register bytes.now }
+{
+    let (mut out, mut at) = ([0u8; ROOM], 0);
+    // As if these had been taken out before: they add the register to the first four bytes.
+    *chunk_at_mut(&mut out, 0) = register.to_le_bytes();
+    'parts: loop {
+        let end = FAR + (bytes.len() - at - FAR).min(PART) / 32 * 32;
+        // `end - FAR` is a multiple of 32.
+        assert!(end <= ROOM);
+        let mut to = FAR;
+        'words: while to + 32 <= end {
+            let word = load(bytes, at) ^ added(&out, to);
+            *chunk_at_mut(&mut out, to) = word.to_array();
+            to += 32;
+            at += 32;
+        }
+        out.copy_within(end - FAR..end, 0);
+        if bytes.len() - at < FAR + 32 {
+            break;
+        }
+    }
+    // Nothing more is taken out, so what follows has only what was added so far.
+    let (mut last, rest) = ([0u8; FAR + 52], bytes.split_at(at).1);
+    bytes::put(&mut last, 0, rest);
+    out[FAR..2 * FAR + 32].fill(0);
+    let mut to = 0;
+    'last: while to < FAR {
+        let word = load(&last, to) ^ added(&out, FAR + to);
+        *chunk_at_mut(&mut last, to) = word.to_array();
+        to += 32;
+    }
+    by_tables(0, &last[..rest.len()])
+}

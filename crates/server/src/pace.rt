@@ -1,0 +1,192 @@
+//! A body on its way to another server that is too long to be here as a whole: how much of it there may be, and how slowly it may come.
+//!
+//! http has limits for a client that sends slowly, but an upload to us costs little while it waits. This one has a place among the
+//! requests that go on (shares.rt) and a connection to the egress proxy. So the client has to be quicker than that, and nobody hears
+//! from the other server that it wasn't: the client gets our answer.
+
+use crate::fault::Fault;
+use crate::later::Later;
+use http::{Body, Next, Source, Waker};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the client may keep us waiting, at a time and in all. For each so many bytes it has a second more in all.
+const PATIENCE: Duration = Duration::from_secs(10);
+const PER_SECOND: u64 = 16 * 1024;
+/// If we look this much later than at the end of that, it was us who didn't get to it.
+const LATE: Duration = Duration::from_secs(1);
+
+/// Why the body was given up, once it was.
+pub struct Trouble(Arc<Mutex<Option<Fault>>>);
+
+impl Trouble {
+    pub fn fault(&self) -> Option<Fault> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The answer to a body with more bytes than may go on.
+pub fn too_long() -> Fault {
+    Fault::new(413, "PayloadTooLarge", "request entity too large")
+}
+
+fn too_slow() -> Fault {
+    Fault::new(408, "RequestTimeout", "The body came too slowly")
+}
+
+/// The body, which now breaks off if there is more of it than `most` or if it comes too slowly.
+pub fn watch(body: Body, most: u64, later: &Later) -> (Body, Trouble) {
+    let trouble = Arc::new(Mutex::new(None));
+    let body = match body {
+        Body::Stream(source) => Body::Stream(Box::new(Watched {
+            source,
+            most,
+            patience: Patience::new(),
+            waker: None,
+            later: later.clone(),
+            wake: None,
+            trouble: trouble.clone(),
+        })),
+        // That is here already.
+        other => other,
+    };
+    (body, Trouble(trouble))
+}
+
+/// How much has come, and how long the client has kept us waiting for it.
+struct Patience {
+    size: u64,
+    /// Before its last bytes
+    waited: Duration,
+    /// Since when it does so now
+    since: Option<Instant>,
+}
+
+impl Patience {
+    fn new() -> Patience {
+        Patience { size: 0, waited: Duration::ZERO, since: None }
+    }
+
+    /// When it's too long, for a wait that began then. It never gets sooner.
+    fn end(&self, since: Instant) -> Instant {
+        let in_all = PATIENCE + Duration::from_millis(self.size * 1000 / PER_SECOND);
+        since + in_all.saturating_sub(self.waited).min(PATIENCE)
+    }
+
+    /// The program stood still, or had far too much to do: somebody is woken at the end, and looks. What the client has sent since may be here, and nobody has read it.
+    /// So that wait isn't the client's.
+    fn is_ours(&self, now: Instant) -> bool {
+        self.since.is_some_and(|since| now > self.end(since) + LATE)
+    }
+
+    /// Nothing is there. Gives the end, unless it is over.
+    fn wait(&mut self, now: Instant) -> Option<Instant> {
+        if self.is_ours(now) {
+            self.since = None;
+        }
+        let since = *self.since.get_or_insert(now);
+        Some(self.end(since)).filter(|end| now < *end)
+    }
+
+    fn came(&mut self, now: Instant, count: usize) {
+        if !self.is_ours(now)
+            && let Some(since) = self.since
+        {
+            self.waited += now.duration_since(since);
+        }
+        self.since = None;
+        self.size += count as u64;
+    }
+}
+
+struct Watched {
+    source: Box<dyn Source + Send>,
+    most: u64,
+    patience: Patience,
+    waker: Option<Waker>,
+    later: Later,
+    /// When we are woken to look at the clock. A client that sends nothing wakes nobody.
+    wake: Option<Instant>,
+    trouble: Arc<Mutex<Option<Fault>>>,
+}
+
+impl Watched {
+    fn give_up(&mut self, fault: Fault) -> Next {
+        *self.trouble.lock().unwrap() = Some(fault);
+        Next::Fail
+    }
+
+    fn wait(&mut self) -> Next {
+        let now = Instant::now();
+        // It never gets sooner, so a wake that is still to come isn't too late.
+        let Some(end) = self.patience.wait(now) else { return self.give_up(too_slow()) };
+        if let Some(waker) = &self.waker
+            && self.wake.is_none_or(|wake| wake <= now)
+        {
+            self.later.wake(waker.clone(), end);
+            self.wake = Some(end);
+        }
+        Next::Wait
+    }
+}
+
+impl Source for Watched {
+    fn start(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
+        self.source.start(waker);
+    }
+
+    fn next(&mut self, room: usize) -> Next {
+        match self.source.next(room) {
+            Next::Data(bytes) => {
+                self.patience.came(Instant::now(), bytes.len());
+                if self.patience.size > self.most { self.give_up(too_long()) } else { Next::Data(bytes) }
+            }
+            Next::Wait => self.wait(),
+            end => end,
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.source.held()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_clients_own_time_counts() {
+        let began = Instant::now();
+        let at = |seconds: f64| began + Duration::from_secs_f64(seconds);
+        let with = |size: usize| {
+            let mut patience = Patience::new();
+            patience.came(at(0.0), size);
+            assert!(patience.wait(at(0.0)) == Some(at(10.0)));
+            patience
+        };
+        // Whoever is woken at the end finds that it's over, also a bit later. Until then it isn't.
+        for (now, end) in [(9.9, Some(at(10.0))), (10.0, None), (10.9, None), (11.0, None)] {
+            assert!(with(0).wait(at(now)) == end, "{now}");
+        }
+        // More bytes at first give it no longer at a time.
+        assert!(with(160 << 10).wait(at(10.0)).is_none());
+        // Whoever comes much later was slow themselves. The client has as long again from then on, and not a third time if it's still silent.
+        let mut patience = with(0);
+        assert!(patience.wait(at(11.1)) == Some(at(21.1)));
+        assert!(patience.wait(at(21.1)).is_none());
+        // What came is read first, and that wait doesn't count either. Any other does: here 9 of the 10 seconds.
+        for (now, end) in [(60.0, 70.0), (9.0, 10.0)] {
+            let mut patience = with(0);
+            patience.came(at(now), 0);
+            assert!(patience.wait(at(now)) == Some(at(end)), "{now}");
+        }
+        // With 32 KiB there are 2 seconds more in all.
+        let mut patience = with(0);
+        patience.came(at(9.0), 32 << 10);
+        assert!(patience.wait(at(9.0)) == Some(at(12.0)));
+        assert!(patience.wait(at(12.5)).is_none());
+        assert!(patience.wait(at(13.5)) == Some(at(16.5)));
+    }
+}

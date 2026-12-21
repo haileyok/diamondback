@@ -1,0 +1,250 @@
+-- A relay accepts nothing but the truth: if both roots are roots of maps, the ops are all that changed.
+--
+-- Undoing the ops in the new map, and not only in the nodes that the relay has, gives a map again, and what the relay made is a part of its
+-- tree. So that tree has the old root. Its blocks are those that the relay made or read, and below its nodes blocks of the new tree, since
+-- the relay never looked into those. So it is known of all of them that no other block has their CID, and the map is the old one.
+
+from Rattle.cbor.specs.Data use Cid, Codec, cid_bytes, codec_number
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq
+from Rattle.mst.specs.Blocks use Block, Has, blocks, root
+from Rattle.mst.specs.Covering use Accepts, AreForOneKeyEach, AreTheDifference, Each, HasOp, IsCidIfAny, IsOp, Op, is_same, undo
+from Rattle.mst.specs.Edits use change, get, then_do
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Lemmas.Among use IsAmong, among, blocks_are, named
+from Rattle.mst.specs.Lemmas.Changes use change_is_change
+from Rattle.mst.specs.Lemmas.Known use Agree, in_first, in_second
+from Rattle.mst.specs.Lemmas.Maps use find_changed, find_unchanged
+from Rattle.mst.specs.Lemmas.NoLie use is_part_of_tree, part_finds, same_root_same_map
+from Rattle.mst.specs.Lemmas.Order use same_key
+from Rattle.mst.specs.Lemmas.Parts use change_part, what_follows
+from Rattle.mst.specs.Lemmas.Relay use decide_list, each_map
+from Rattle.mst.specs.Lemmas.SomeNodes use part_has_the_root
+from Rattle.mst.specs.Parts use IsPart, IsPartOf
+from Rattle.mst.specs.Promises use IsChange, RelayAcceptsNoLie
+use Rattle.mst.specs.Records
+from Rattle.mst.specs.Records use AreRecords, Records, find
+from Rattle.mst.specs.Tree use Tree, tree
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What undoing did
+
+-- `is_same` compares bytes, and these show the CID, also one whose digest doesn't have 32 of them.
+same_if_is_same : (one other : Option Cid) → is_same one other ≡ true → one ≡ other
+same_if_is_same none none e = refl
+same_if_is_same none (some _) e = absurd (grind only e)
+same_if_is_same (some _) none e = absurd (grind only e)
+same_if_is_same (some one) (some other) e = by (compare (cid_bytes one) (cid_bytes other)) refl e
+  where
+    same_codec : (one other : Codec) → codec_number one ≡ codec_number other → one ≡ other
+    same_codec one other is = grind
+
+    shown : cid_bytes one ≡ cid_bytes other → one ≡ other
+    shown same =
+        let codec = same_codec one.codec other.codec (cc only same) in
+        let digest : one.digest ≡ other.digest = cc only same in
+        λ i. record { codec = codec i; digest = digest i }
+
+    by : (order : Ordering) → compare (cid_bytes one) (cid_bytes other) ≡ order → is_eq order ≡ true → some one ≡ some other
+    by Less _ e = absurd (grind only e)
+    by Equal same _ = ap some (shown (same_key (cid_bytes one) (cid_bytes other) same))
+    by Greater _ e = absurd (grind only e)
+
+-- What there was when the first op was undone, if undoing them all gave something.
+pub record First (op : Op) (ops : List Op) (part before : Tree) : Type 0 where
+  pub found : Option Cid
+  pub changed : Tree
+  pub was_there : get op.key part ≡ some found
+  pub is_right : found ≡ op.cid
+  pub was_changed : change op.key op.prev part ≡ some changed
+  pub others_undone : undo ops changed ≡ some before
+
+pub first_undone : (op : Op) (ops : List Op) (part before : Tree) → undo (op ∷ ops) part ≡ some before → First op ops part before
+first_undone op ops part before e = by (get op.key part) refl (change op.key op.prev part) refl e
+  where
+    by : (got : Option (Option Cid)) → get op.key part ≡ got
+        → (did : Option Tree) → change op.key op.prev part ≡ did
+        → then_do got (λ found. cond (is_same found op.cid) (then_do did (undo ops)) none) ≡ some before
+        → First op ops part before
+    by none e did e' is = absurd (cc only is)
+    by (some found) e did e' is = then (is_same found op.cid) refl did e' is
+      where
+        then : (same : Bool) → is_same found op.cid ≡ same
+            → (did : Option Tree) → change op.key op.prev part ≡ did
+            → cond same (then_do did (undo ops)) none ≡ some before
+            → First op ops part before
+        then false _ did e' is = absurd (cc only is)
+        then true _ none e' is = absurd (cc only is)
+        then true same (some changed) e' is =
+            record {
+              found = found;
+              changed = changed;
+              was_there = e;
+              is_right = same_if_is_same found op.cid same;
+              was_changed = e';
+              others_undone = is;
+            }
+
+-- The map that the ops were undone in too, beginning with `now`. What the relay made is a part of its tree.
+record Undone (known : List Block) (ops : List Op) (now : Records) (before : Tree) : Type 0 where
+  old : Records
+  are_records : AreRecords old
+  is_part : IsPart (IsAmong known) before (tree old)
+  right : Each (λ op. (op.prev ≡ find op.key old) × (op.cid ≡ find op.key now)) ops
+  others : (key : Key) → ¬ (HasOp ops key) → find key old ≡ find key now
+
+-- What an op says was there before may be put there.
+may_be : (op : Op) → IsOp op → IsChange op.key op.prev
+may_be op is = by op.prev is.prev
+  where
+    by : (value : Option Cid) → IsCidIfAny value → IsChange op.key value
+    by none are = tt
+    by (some _) are = (is.key, are)
+
+next_is_part : (known : List Block) (op : Op) (now : Records) (part changed : Tree) (next : Records)
+    → IsPart (IsAmong known) part (tree now)
+    → change op.key op.prev part ≡ some changed
+    → change op.key op.prev (tree now) ≡ some (tree next)
+    → IsPart (IsAmong known) changed (tree next)
+next_is_part known op now part changed next is e e' =
+    let its =
+      what_follows (IsPart (IsAmong known)) (change op.key op.prev part) (change op.key op.prev (tree now)) changed
+        (change_part (IsAmong known) op.key op.prev part (tree now) is) e in
+    let same : its.0 ≡ tree next = cc only (its.1, e') in
+    subst (IsPart (IsAmong known) changed) same its.2
+
+undone_too : (known : List Block) (ops : List Op) (now : Records) (part before : Tree)
+    → AreRecords now
+    → IsPart (IsAmong known) part (tree now)
+    → undo ops part ≡ some before
+    → Each IsOp ops
+    → AreForOneKeyEach ops
+    → Undone known ops now before
+undone_too known [] now part before are is e are_ops one_each =
+    record {
+      old = now;
+      are_records = are;
+      is_part = subst (λ it. IsPart (IsAmong known) it (tree now)) (cc only e) is;
+      right = tt;
+      others = λ _ _. refl;
+    }
+undone_too known (op ∷ ops) now part before are is e are_ops one_each =
+    let its = first_undone op ops part before e in
+    let next = Records.change op.key op.prev now in
+    let one = change_is_change now op.key op.prev are (may_be op are_ops.0) in
+    let done =
+      undone_too known ops next its.changed before one.0 (next_is_part known op now part its.changed next is its.was_changed one.1)
+        its.others_undone are_ops.1 one_each.1 in
+    let was : op.cid ≡ find op.key now =
+      sym its.is_right ∙ part_finds part now op.key its.found are (named known part (tree now) is) its.was_there in
+    record {
+      old = done.old;
+      are_records = done.are_records;
+      is_part = done.is_part;
+      right =
+        ((sym (done.others op.key one_each.0 ∙ find_changed now op.key op.prev are), was),
+          each_map _ _ ops
+            (λ other has right.
+              (right.0, right.1 ∙ find_unchanged now op.key other.key op.prev are λ same. one_each.0 (subst (HasOp ops) same has)))
+            done.right);
+      others = λ key hasnt.
+        done.others key (λ has. hasnt (inr has)) ∙ find_unchanged now op.key key op.prev are λ same. hasnt (inl same);
+    }
+
+-- ---- What the relay learns
+
+decide_has_op : (ops : List Op) (key : Key) → HasOp ops key ⊎ ¬ (HasOp ops key)
+decide_has_op [] key = inr λ has. has
+decide_has_op (op ∷ ops) key = by (decide_list key op.key) (decide_has_op ops key)
+  where
+    by : (key ≡ op.key) ⊎ (key ≢ op.key) → HasOp ops key ⊎ ¬ (HasOp ops key) → HasOp (op ∷ ops) key ⊎ ¬ (HasOp (op ∷ ops) key)
+    by (inl same) _ = inl (inl same)
+    by (inr apart) (inl has) = inl (inr has)
+    by (inr apart) (inr hasnt) = inr λ has. elim has [ inl same ↦ apart same | inr has ↦ hasnt has ]
+
+-- The ops are what differs between the new map and the map that they were undone in.
+are_the_difference : (known : List Block) (ops : List Op) (new : Records) (before : Tree) (its : Undone known ops new before)
+    → Each IsOp ops
+    → AreForOneKeyEach ops
+    → AreTheDifference ops its.old new
+are_the_difference known ops new before its are_ops one_each =
+    record { one_each = one_each; right = both ops its.right are_ops; all = λ key differ. by key differ (decide_has_op ops key) }
+  where
+    both : (ops : List Op)
+        → Each (λ op. (op.prev ≡ find op.key its.old) × (op.cid ≡ find op.key new)) ops
+        → Each IsOp ops
+        → Each (λ op. (op.prev ≡ find op.key its.old) × (op.cid ≡ find op.key new) × (op.prev ≢ op.cid)) ops
+    both [] right are = tt
+    both (op ∷ ops) right are = ((right.0.0, right.0.1, are.0.differ), both ops right.1 are.1)
+
+    by : (key : Key) → find key its.old ≢ find key new → HasOp ops key ⊎ ¬ (HasOp ops key) → HasOp ops key
+    by key differ (inl has) = has
+    by key differ (inr hasnt) = absurd (differ (its.others key hasnt))
+
+-- Three pairs of trees matter to it: the blocks of the two in each pair have to be the same where their CIDs are.
+pub relay_learns : (old new : Records) (ops : List Op) (sent : List Block)
+    → AreRecords old
+    → AreRecords new
+    → (accepts : Accepts sent (root old) (root new) ops)
+    → Agree (blocks accepts.part) (blocks (tree new))
+    → Agree (blocks accepts.before) (blocks (tree old))
+    → Agree (blocks (tree new)) (blocks (tree old))
+    → AreTheDifference ops old new
+relay_learns old new ops sent are are' accepts read made whole =
+    subst (λ old. AreTheDifference ops old new) same_map
+      (are_the_difference (blocks (tree new)) ops new accepts.before its accepts.are_ops accepts.one_each)
+  where
+    is_part : IsPartOf accepts.part (tree new)
+    is_part = is_part_of_tree accepts.part new are' accepts.has_root accepts.is_sound read accepts.is_new
+
+    its : Undone (blocks (tree new)) ops new accepts.before
+    its =
+        undone_too (blocks (tree new)) ops new accepts.part accepts.before are'
+          (among (blocks (tree new)) accepts.part (tree new) (λ _ has. has) is_part) accepts.undone accepts.are_ops accepts.one_each
+
+    agree : Agree (blocks (tree its.old)) (blocks (tree old))
+    agree x y has has' = by (blocks_are (blocks (tree new)) accepts.before (tree its.old) its.is_part x has)
+      where
+        by : Has (blocks accepts.before) x ⊎ Has (blocks (tree new)) x → x.0 ≡ y.0 → x.1 ≡ y.1
+        by (inl has) = made x y has has'
+        by (inr has) = whole x y has has'
+
+    same_map : its.old ≡ old
+    same_map =
+        same_root_same_map its.old old its.are_records are agree
+          (sym (part_has_the_root accepts.before (tree its.old) (named (blocks (tree new)) accepts.before (tree its.old) its.is_part))
+            ∙ accepts.is_old)
+
+pub relay_accepts_no_lie : RelayAcceptsNoLie
+relay_accepts_no_lie old new ops sent are are' accepts none_collide =
+    relay_learns old new ops sent are are' accepts
+      (λ x y has has'. none_collide x y (in_read x has) (in_new y has'))
+      (λ x y has has'. none_collide x y (in_made x has) (in_old y has'))
+      (λ x y has has'. none_collide x y (in_new x has) (in_old y has'))
+  where
+    read : List Block
+    read = blocks accepts.part
+
+    made : List Block
+    made = blocks accepts.before
+
+    of_old : List Block
+    of_old = blocks (tree old)
+
+    of_new : List Block
+    of_new = blocks (tree new)
+
+    in_read : (it : Block) → Has read it → Has (read ++ made ++ of_old ++ of_new) it
+    in_read it has = in_first (read ++ made ++ of_old) of_new it (in_first (read ++ made) of_old it (in_first read made it has))
+
+    in_made : (it : Block) → Has made it → Has (read ++ made ++ of_old ++ of_new) it
+    in_made it has = in_first (read ++ made ++ of_old) of_new it (in_first (read ++ made) of_old it (in_second read made it has))
+
+    in_old : (it : Block) → Has of_old it → Has (read ++ made ++ of_old ++ of_new) it
+    in_old it has = in_first (read ++ made ++ of_old) of_new it (in_second (read ++ made) of_old it has)
+
+    in_new : (it : Block) → Has of_new it → Has (read ++ made ++ of_old ++ of_new) it
+    in_new it has = in_second (read ++ made ++ of_old) of_new it has

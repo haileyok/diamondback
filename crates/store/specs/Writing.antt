@@ -1,0 +1,166 @@
+-- Writing the log, and what a crash at any moment leaves of it.
+--
+-- `RecoversAll` has premises that the writer has to meet: at most one group is on its way to the disk, a file is begun only behind groups that are all
+-- synced, and it begins where they end. Here the log is made by steps that keep them, as src/pen.rt takes them: whoever wants to write gives the pen away, and
+-- gets it back only from a sync that succeeded. pen.rt's contracts say that each of its steps is one of these.
+--
+-- What this rests on is `DiskKeeps` in Disk.antt, about the disk, and `TellsTorn` in Crash.antt, about the checksum. The second has to be true of the group that
+-- was being written, and of what stands behind the groups of each file that was finished: those are zeros, and `zeros-tell` shows it for them.
+
+from Rattle.store.specs.Crash use AllFit, Fits, Synced, TellsTorn, all_groups, end_of, files
+from Rattle.store.specs.Disk use DiskKeeps, RenameKeeps
+from Rattle.store.specs.Log use Group, Segment, encode, fine, log, page, recover_all
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- A log that somebody writes.
+pub record Written : Type 0 where
+  -- The files before the last one: the groups of each, and what stands behind them.
+  pub older : List (List Group × List ℕ)
+  -- The groups of the last one that were synced, and where it begins.
+  pub synced : List Group
+  pub first : ℕ
+  -- Where the next group goes.
+  pub at : ℕ
+
+-- What is always so. `position` is where the oldest file begins.
+pub record Holds (sum : List ℕ → ℕ) (position : ℕ) (it : Written) : Type 0 where
+  pub before : Synced sum position it.older it.first
+  pub fit : AllFit it.synced
+  pub end : it.at ≡ end_of sum it.first it.synced
+
+pub data Step : Type 0 where
+  -- This group was written behind the others, and synced.
+  writes : Group → Step
+  -- A new file was begun. The old one has these bytes behind its groups.
+  begins : (tail : List ℕ) → Step
+
+abbrev pub May : (sum : List ℕ → ℕ) → Written → Step → Type 0
+May _ _ (writes group) = Fits group
+May sum it (begins tail) = TellsTorn sum it.at None tail
+
+abbrev pub step : (sum : List ℕ → ℕ) → Written → Step → Written
+step sum it (writes group) = record {
+  older = it.older;
+  synced = it.synced ++ [ group ];
+  first = it.first;
+  at = it.at + length (encode sum it.at group);
+}
+step _ it (begins tail) = record {
+  older = it.older ++ [ (it.synced, tail) ];
+  synced = [];
+  first = it.at;
+  at = it.at;
+}
+
+-- What somebody knows who writes such a log: where the last file begins, and where the next group goes.
+abbrev pub Stands : Written → (first at : ℕ) → Type 0
+Stands it first at = (it.first ≡ first) × (it.at ≡ at)
+
+-- That this step may be taken, and where he stands then.
+abbrev pub IsStep : (sum : List ℕ → ℕ) → Written → Step → (first at : ℕ) → Type 0
+IsStep sum it one first at = May sum it one × Stands (step sum it one) first at
+
+-- The same for a new file. What is behind the last group of the old one he doesn't know, so whether he may is for the disk to say.
+abbrev pub IsBegun : (sum : List ℕ → ℕ) → Written → (tail : List ℕ) (first at : ℕ) → Type 0
+IsBegun sum it tail first at = Stands (step sum it (begins tail)) first at
+
+abbrev pub MayAll : (sum : List ℕ → ℕ) → Written → List Step → Type 0
+MayAll _ _ [] = Unit {0}
+MayAll sum it (one ∷ rest) = May sum it one × MayAll sum (step sum it one) rest
+
+abbrev pub after : (sum : List ℕ → ℕ) → Written → List Step → Written
+after _ it [] = it
+after sum it (one ∷ rest) = after sum (step sum it one) rest
+
+abbrev pub groups_in : Written → List Group
+groups_in it = all_groups it.older ++ it.synced
+
+abbrev pub groups_of : List Step → List Group
+groups_of [] = []
+groups_of (writes group ∷ rest) = group ∷ groups_of rest
+groups_of (begins _ ∷ rest) = groups_of rest
+
+-- THE THEOREM. However many steps were taken, a crash leaves all groups that were synced, in their order, and perhaps the one that was being written, whole.
+-- The crash may come between two steps or in the middle of one. `left` is what a start finds, and has any bytes behind the groups that were synced.
+-- Refuses, for example: a `begins` that begins the file elsewhere than at `at`, and a `write_of` that writes one page further back.
+abbrev pub Survives : (sum : List ℕ → ℕ) → Type 0
+Survives sum =
+    (position floor : ℕ) (it : Written) (steps : List Step) (writing : Option Group) (left : List ℕ × List Segment)
+    → Holds sum position it
+    → MayAll sum it steps
+    → let now = after sum it steps in
+      let there = groups_in it ++ groups_of steps in
+      (disk : DiskKeeps sum position now.older now.first now.at now.synced writing left)
+      → TellsTorn sum now.at writing (drop (page + (now.at - now.first)) disk.last)
+      → floor ≤ now.at
+      → (recover_all sum floor position left.0 left.1 ≡ fine there now.at)
+        ⊎ ((group : Group) × (writing ≡ Some group)
+            × (recover_all sum floor position left.0 left.1
+                ≡ fine (there ++ [ group ]) (now.at + length (encode sum now.at group))))
+
+-- And a start gives a log on which one can go on so. With no assumption: whatever stands in the files, if `recover_all` takes them, its groups and its end
+-- are those of a log for which `Holds` is true.
+abbrev pub Reopens : (sum : List ℕ → ℕ) → Type 0
+Reopens sum =
+    (position floor : ℕ) (disk : List ℕ) (others : List Segment) (groups : List Group) (end : ℕ)
+    → recover_all sum floor position disk others ≡ fine groups end
+    → (it : Written) × (tail : List ℕ) × Holds sum position it
+      × ((disk, others) ≡ files sum position it.older (log sum it.first it.synced ++ tail))
+      × TellsTorn sum it.at None tail
+      × (groups ≡ groups_in it)
+      × (end ≡ it.at)
+      × (floor ≤ end)
+
+-- ---- A start, and a crash while it runs
+--
+-- What a start finds may never have reached the disk: a process that was killed leaves what the kernel has. So a start writes the last file again, with the
+-- groups that it found and zeros behind them, under another name. It syncs that, renames it over the old one, and syncs the folder. `Pen::again` does that.
+-- Only then the store is open, and somebody may be told of what it has.
+
+-- What a crash leaves while somebody writes, or while nobody does.
+pub record Left (sum : List ℕ → ℕ) (position : ℕ) (now : Written) (writing : Option Group) (left : List ℕ × List Segment) : Type 0 where
+  pub disk : DiskKeeps sum position now.older now.first now.at now.synced writing left
+  pub tells : TellsTorn sum now.at writing (drop (page + (now.at - now.first)) disk.last)
+
+-- A start that a crash ended.
+pub record Start : Type 0 where
+  -- What it found in the files, and the position that it took for surely synced.
+  pub found : List ℕ × List Segment
+  pub floor : ℕ
+  -- The log that it made of them. The last file of it is what it writes again.
+  pub it : Written
+  -- Whether it had synced the folder after the rename.
+  pub is_synced : Bool
+
+-- `Before` is what a crash could leave before this start. Until the rename it still can, as nothing that a start reads was touched.
+pub record Began (sum : List ℕ → ℕ) (position end : ℕ) (one : Start) (Before : List ℕ × List Segment → Type 0) (left : List ℕ × List Segment) : Type 0 where
+  pub before : Before one.found
+  pub took : recover_all sum one.floor position one.found.0 one.found.1 ≡ fine (groups_in one.it) one.it.at
+  pub holds : Holds sum position one.it
+  -- No start raises the floor. It writes the mark, but with the position that was in it.
+  pub claimed : one.floor ≤ end
+  pub rename : RenameKeeps one.is_synced Before (Left sum position one.it None) left
+
+-- What a crash leaves after all these starts, the last one first.
+abbrev pub Leaves : (sum : List ℕ → ℕ) (position : ℕ) (now : Written) (writing : Option Group) → List Start → List ℕ × List Segment → Type 0
+Leaves sum position now writing [] = Left sum position now writing
+Leaves sum position now writing (one ∷ earlier) = Began sum position now.at one (Leaves sum position now writing earlier)
+
+-- THE THEOREM, and `Survives` is the case without a start. However often a start is ended by a crash, and at whatever moment, the next one finds all groups
+-- that were synced, and perhaps the one that was being written. Which of the two may change from one start to the next. Nobody was told of that group before a
+-- start came to its end, and then it stays: `stays` in Opening.antt.
+-- Refuses, for example: a new file that gets the name before it is synced, and a start that raises the floor to the end of what it found.
+abbrev pub SurvivesStarts : (sum : List ℕ → ℕ) → Type 0
+SurvivesStarts sum =
+    (position floor : ℕ) (it : Written) (steps : List Step) (writing : Option Group) (starts : List Start) (left : List ℕ × List Segment)
+    → Holds sum position it
+    → MayAll sum it steps
+    → let now = after sum it steps in
+      let there = groups_in it ++ groups_of steps in
+      Leaves sum position now writing starts left
+      → floor ≤ now.at
+      → (recover_all sum floor position left.0 left.1 ≡ fine there now.at)
+        ⊎ ((group : Group) × (writing ≡ Some group)
+            × (recover_all sum floor position left.0 left.1
+                ≡ fine (there ++ [ group ]) (now.at + length (encode sum now.at group))))

@@ -1,0 +1,180 @@
+//! Apps that sign: their keys (RFC 7517, section 5), and the small JWT with which one of them says who it is (`private_key_jwt`, RFC 7523).
+
+use crate::jwk::Jwk;
+use hash::sha256;
+use json::Json;
+use token::{TokenError, milliseconds, parse_signed};
+
+/// So many keys are looked through for each request.
+const MOST_KEYS: usize = 100;
+/// How long an assertion is good, as in the reference, and how wrong the app's clock may be, for which the reference allows nothing.
+const LASTS: u64 = 60_000;
+const TOLERANCE: u64 = 30_000;
+const MINUTE: u64 = 60_000;
+/// As for a proof.
+const LONGEST_ID: usize = 256;
+/// The only kind that there is (RFC 7523, section 2.2).
+const KIND: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// The keys that an app says are its own, as far as it can sign with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keys(Vec<Key>);
+
+#[derive(Clone, PartialEq)]
+struct Key {
+    id: String,
+    jwk: Jwk,
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.id, self.jwk.thumbprint)
+    }
+}
+
+impl Keys {
+    /// `Err` says what is wrong with all of it. A key that we can't use is left out, as the RFC asks: the app may have it for somebody else.
+    pub fn read(set: &Json) -> Result<Keys, String> {
+        let Some(Json::Array(all)) = set.get("keys") else { return Err("keys isn't a list".to_string()) };
+        if all.len() > MOST_KEYS {
+            return Err(format!("keys has more than {MOST_KEYS}"));
+        }
+        Ok(Keys(all.iter().filter_map(read_key).collect()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// About how many bytes of memory it takes.
+    pub fn size(&self) -> usize {
+        self.0.iter().map(|key| key.id.len() + key.jwk.thumbprint.len() + size_of::<Key>() + 96).sum::<usize>()
+    }
+
+    /// The one with this name. Where two have it, nobody can say whose signature that is.
+    fn find(&self, id: &str) -> Option<&Jwk> {
+        let mut found = self.0.iter().filter(|key| key.id == id);
+        match (found.next(), found.next()) {
+            (Some(key), None) => Some(&key.jwk),
+            _ => None,
+        }
+    }
+}
+
+/// One that ES256 signatures are checked with, and that has a name.
+fn read_key(json: &Json) -> Option<Key> {
+    let is = |name: &str, wanted: &str| json.get(name).is_none_or(|value| value.text() == Some(wanted));
+    if !is("alg", "ES256") || !is("use", "sig") || !verifies(json) || json.get("revoked").is_some() {
+        return None;
+    }
+    let id = json.get("kid")?.text().filter(|id| !id.is_empty())?;
+    Some(Key { id: id.to_string(), jwk: Jwk::read(json)? })
+}
+
+/// Whether it says that it checks signatures, or nothing of what it is for. The RFC says that a key shouldn't be for more than one thing (section 4.3), but the reference's own
+/// client library publishes all of an app's keys as good for these three, unless the app has said `use`.
+fn verifies(json: &Json) -> bool {
+    let uses = match json.get("key_ops") {
+        None => return true,
+        Some(Json::Array(uses)) => uses,
+        Some(_) => return false,
+    };
+    let count = |name: &str| uses.iter().filter(|one| one.text() == Some(name)).count();
+    let others = if json.get("use").is_none() { [count("encrypt"), count("wrapKey")] } else { [0, 0] };
+    // No other, and none twice
+    count("verify") == 1 && others[0] <= 1 && others[1] <= 1 && uses.len() == 1 + others[0] + others[1]
+}
+
+/// What an app sent to show who it is, if it did.
+pub fn assertion_in(sent: &Json) -> Option<&str> {
+    let text = |name: &str| sent.get(name).and_then(Json::text);
+    text("client_assertion").filter(|_| text("client_assertion_type") == Some(KIND))
+}
+
+/// An assertion that is right.
+#[derive(Debug, PartialEq)]
+pub struct Signed {
+    /// The thumbprint of the app's key that made it.
+    pub signer: String,
+    /// The same for two only if they are of the same app and have the same `jti`. **Whoever takes one has to refuse it if its mark was there
+    /// before**, until this minute is past, as with a proof's nonce.
+    pub mark: [u8; 16],
+    pub minute: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Unsigned {
+    /// The app has no such key, as far as we know. It may have a new one.
+    NoKey,
+    Invalid(&'static str),
+}
+
+/// Whether this app made this for us (`issuer`) a moment ago. The signature, which costs the most, comes last.
+pub fn check_assertion(assertion: &str, client: &str, issuer: &str, keys: &Keys, now: u64) -> Result<Signed, Unsigned> {
+    let bad = |why| Err(Unsigned::Invalid(why));
+    let Ok(signed) = parse_signed(assertion) else { return bad("it isn't a JWT") };
+    let claims = signed.claims();
+    let text = |name: &str| claims.get(name).and_then(Json::text);
+    for (name, missing, unexpected) in [
+        ("iss", "missing required \"iss\" claim", "unexpected \"iss\" claim value"),
+        ("sub", "missing required \"sub\" claim", "unexpected \"sub\" claim value"),
+    ] {
+        if text(name) != Some(client) {
+            return bad(if claims.get(name).is_none() { missing } else { unexpected });
+        }
+    }
+    let is_for_us = match claims.get("aud") {
+        Some(Json::Array(all)) => all.iter().any(|one| one.text() == Some(issuer)),
+        Some(one) => one.text() == Some(issuer),
+        None => return bad("missing required \"aud\" claim"),
+    };
+    if !is_for_us {
+        return bad("unexpected \"aud\" claim value");
+    }
+    let id = match text("jti") {
+        Some(id) if !id.is_empty() && id.len() <= LONGEST_ID => id,
+        Some(_) => return bad("\"jti\" claim is empty or too long"),
+        None => return bad("missing required \"jti\" claim"),
+    };
+    let ends = match read_times(claims, now) {
+        Ok(ends) => ends,
+        Err(why) => return bad(why),
+    };
+    let Some(name) = signed.header().get("kid").and_then(Json::text) else { return bad("\"kid\" required in client_assertion") };
+    let Some(key) = keys.find(name) else { return Err(Unsigned::NoKey) };
+    match signed.verify(&key.key) {
+        Ok(()) => {}
+        Err(TokenError::WrongAlgorithm) => return bad("\"alg\" (Algorithm) Header Parameter value not allowed"),
+        Err(_) => return bad("signature verification failed"),
+    }
+
+    // The name of an app has no space in it, so no other pair of texts gives the same bytes.
+    let digest = sha256(format!("{client} {id}").as_bytes());
+    let mut mark = [0; 16];
+    mark.copy_from_slice(&digest[..16]);
+    // A mark goes when the minute after its own is past.
+    Ok(Signed { signer: key.thumbprint.clone(), mark, minute: (ends / MINUTE).saturating_sub(1) })
+}
+
+/// When it can't be used any more. `iat` has to be there, `exp` and `nbf` needn't, but if they are, they count.
+fn read_times(claims: &Json, now: u64) -> Result<u64, &'static str> {
+    let time = |name: &str, wrong: &'static str| match claims.get(name) {
+        Some(claim) => milliseconds(claim).ok_or(wrong).map(Some),
+        None => Ok(None),
+    };
+    let made = time("iat", "\"iat\" claim must be a number")?.ok_or("missing required \"iat\" claim")?;
+    let until = time("exp", "\"exp\" claim must be a number")?.map(|end| end.saturating_add(TOLERANCE));
+    if time("nbf", "\"nbf\" claim must be a number")?.is_some_and(|from| from > now + TOLERANCE) {
+        return Err("\"nbf\" claim timestamp check failed");
+    }
+    if made > now + TOLERANCE {
+        return Err("\"iat\" claim timestamp check failed (it should be in the past)");
+    }
+    if now > made.saturating_add(LASTS + TOLERANCE) {
+        return Err("\"iat\" claim timestamp check failed (too far in the past)");
+    }
+    if until.is_some_and(|until| now >= until) {
+        return Err("\"exp\" claim timestamp check failed");
+    }
+    Ok(until.unwrap_or(u64::MAX).min(made + LASTS + TOLERANCE))
+}

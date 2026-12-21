@@ -1,0 +1,1417 @@
+-- What the loops of `src/varint.rt` and `src/digits.rt` do in one turn, said of the specs.
+--
+-- The invariants to use are that these don't change, from the start of a loop to its end:
+--   `write`          `out ++ spell symbols (unwritten width held waiting rest)`, by `unwritten_start` to `unwritten_last`
+--   `read`           `read width digits out held waiting rest`, by `read_reads`, and `Blocks.read_after` when `out` isn't empty
+--   `varint_encode`  `out ++ varint n`, by `varint_more` and `varint_last`
+--   `varint_decode`  `varint_read at n rest`, by `varint_read_reads`
+-- What they say of sizes, for the checks on arithmetic and indexing, is in `HasRead`, `waiting_after_byte`,
+-- `digit_in_range`, `last_digit_in_range`, `joined_small`, `symbol_of_digit` and `varint_room`.
+-- `base32_write` and `base32_decode` go by blocks first, and only the rest of a text comes here: `Blocks.antt` has theirs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.encoding.specs use
+    All, AreBytes, Decodes, DecodesFront, DecodesPadded, IsBare, IsReverse, base64, bits, bits_of,
+    digits, digits_within, number, padding, spell, varint, varint_within
+from Rattle.encoding.specs.Lemmas.Digits use
+    AreBits, bits_apart, bits_of_are_bits, digits_small, drop_are_bits, half_of_parts, length-bits,
+    length-bits_of, number_small
+from Rattle.encoding.specs.Lemmas.Front use same_size
+from native.Bits use two-pow-pos
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff, of_all_below
+from native.List use
+    drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or,
+    get_or-eq_default, length, length-append, length-drop, length-replicate, replicate, take,
+    take-append-drop, take_of_length-le
+from native.Nat use
+    add-mul, add-zero, div-add-mod', div-div-eq-div-mul, div-eq_of_lt, div-lt_iff_lt-mul,
+    mod-eq_of_lt, mod-lt, mod-mod, mod-one, mul-add-div, mul-add-div_right, mul-add-mod_self_right,
+    mul-le-mul_right, mul-lt-mul_of_pos_right, mul-pos, mul-suc, mul_assoc, mul_comm, one-le-pow,
+    pow-add, pow-le-pow_right, pow-suc, sub-eq-zero_of_le, sub-zero, suc-add, suc-mul, suc-sub-suc,
+    two-pow-succ, zero-add, zero-div, zero-mod, zero-mul, zero-sub
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use
+    List, [], append-nil, append_assoc, head-eq_of_cons-eq, tail-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Bits
+
+-- Only the low bits count.
+bits_low : (count n m : ℕ) → n % 2 ^ count ≡ m % 2 ^ count → bits count n ≡ bits count m
+bits_low zero n m same = refl
+bits_low (suc count) n m same = ap₂ (λ bit rest. bit ∷ rest) parts.0 (bits_low count n m parts.1)
+  where
+    halves :
+        n / 2 ^ count % 2 * 2 ^ count + n % 2 ^ count
+        ≡ m / 2 ^ count % 2 * 2 ^ count + m % 2 ^ count
+    halves = sym (half_of_parts n (2 ^ count)) ∙ rw (← scaled) same ∙ half_of_parts m (2 ^ count)
+      where
+        scaled : 2 ^ suc count ≡ 2 * 2 ^ count
+        scaled = omega (two-pow-succ count)
+
+    bit : (it other low low' : ℕ)
+        → it < 2
+        → other < 2
+        → low < 2 ^ count
+        → low' < 2 ^ count
+        → it * 2 ^ count + low ≡ other * 2 ^ count + low'
+        → (it ≡ other) × (low ≡ low')
+    bit zero zero low low' _ _ _ _ same = (refl, omega)
+    bit zero (suc zero) low low' _ _ small _ same = absurd omega
+    bit (suc zero) zero low low' _ _ _ small same = absurd omega
+    bit (suc zero) (suc zero) low low' _ _ _ _ same = (refl, omega)
+    bit (suc (suc _)) _ low low' is _ _ _ same = absurd omega
+    bit _ (suc (suc _)) low low' _ is _ _ same = absurd omega
+
+    parts : (n / 2 ^ count % 2 ≡ m / 2 ^ count % 2) × (n % 2 ^ count ≡ m % 2 ^ count)
+    parts =
+        bit _ _ _ _ omega omega (mod-lt n (two-pow-pos count)) (mod-lt m (two-pow-pos count)) halves
+
+bits_join : (count more a b : ℕ)
+    → b < 2 ^ more
+    → bits count a ++ bits more b ≡ bits (count + more) (a * 2 ^ more + b)
+bits_join zero more a b small =
+    rw (zero-add more)
+      (bits_low more b (a * 2 ^ more + b) (rw (mul-add-mod_self_right a (2 ^ more) b) refl))
+bits_join (suc count) more a b small =
+    rw (suc-add count more, higher)
+      (ap (λ rest. a / 2 ^ count % 2 ∷ rest) (bits_join count more a b small))
+  where
+    higher : (a * 2 ^ more + b) / 2 ^ (count + more) ≡ a / 2 ^ count
+    higher = rw (size, ← (div-div-eq-div-mul (a * 2 ^ more + b) (2 ^ more) (2 ^ count)), lower) refl
+      where
+        size : 2 ^ (count + more) ≡ 2 ^ more * 2 ^ count
+        size = pow-add 2 count more ∙ mul_comm (2 ^ count) (2 ^ more)
+
+        lower : (a * 2 ^ more + b) / 2 ^ more ≡ a
+        lower = omega (mul-add-div_right (two-pow-pos more) a b, div-eq_of_lt small)
+
+-- ---- `digits_within` and its fuel
+
+digits_enough : (most enough width : ℕ) (them : List ℕ)
+    → length them ≤ most
+    → length them ≤ enough
+    → digits_within most (suc width) them ≡ digits_within enough (suc width) them
+digits_enough zero zero width [] small small' = refl
+digits_enough zero (suc enough) width [] small small' = refl
+digits_enough (suc most) zero width [] small small' = refl
+digits_enough (suc most) (suc enough) width [] small small' = refl
+digits_enough zero enough width (x ∷ xs) small small' = absurd omega
+digits_enough (suc most) zero width (x ∷ xs) small small' = absurd omega
+digits_enough (suc most) (suc enough) width (x ∷ xs) small small' =
+    ap (λ rest. number (suc width) (x ∷ xs) ∷ rest)
+      (digits_enough most enough width (drop width xs) (omega (length-drop width xs))
+        (omega (length-drop width xs)))
+
+-- ---- The loops of `write`
+
+-- The digits that are still to be written, when `held` bits wait in `waiting` and `rest` hasn't been read.
+abbrev pub unwritten : (width held waiting : ℕ) (rest : List ℕ) → List ℕ
+unwritten width held waiting rest =
+    digits_within (held + 8 * length rest) width (bits held waiting ++ bits_of rest)
+
+-- Before the first byte
+pub unwritten_start : (width : ℕ) (all : List ℕ) → unwritten width 0 0 all ≡ digits width all
+unwritten_start width all = rw (zero-add (8 * length all)) refl
+
+-- `waiting = waiting * 256 + byte; held += 8`
+pub unwritten_byte : (width held waiting byte : ℕ) (rest : List ℕ)
+    → byte < 256
+    → unwritten width held waiting (byte ∷ rest)
+      ≡ unwritten width (held + 8) (waiting * 256 + byte) rest
+unwritten_byte width held waiting byte rest small = rw (fuel, ← joined) refl
+  where
+    fuel : held + 8 * length (byte ∷ rest) ≡ held + 8 + 8 * length rest
+    fuel = omega
+
+    joined :
+        bits held waiting ++ (bits 8 byte ++ bits_of rest)
+        ≡ bits (held + 8) (waiting * 256 + byte) ++ bits_of rest
+    joined =
+        sym (append_assoc (bits held waiting) (bits 8 byte) (bits_of rest))
+        ∙ ap (λ them. them ++ bits_of rest) (bits_join held 8 waiting byte small)
+
+pub waiting_after_byte : (held waiting byte : ℕ)
+    → waiting < 2 ^ held
+    → byte < 256
+    → waiting * 256 + byte < 2 ^ (held + 8)
+waiting_after_byte held waiting byte small small' = rw (pow-add 2 held 8) (omega (small, small'))
+
+number_bits : (count left n : ℕ) (more : List ℕ)
+    → number count (bits (count + left) n ++ more) ≡ n / 2 ^ left % 2 ^ count
+number_bits zero left n more = omega
+number_bits (suc count) left n more =
+    rw (suc-add count left, number_bits count left n more, scaled, size,
+        half_of_parts (n / 2 ^ left) (2 ^ count))
+      refl
+  where
+    scaled : 2 ^ suc count ≡ 2 * 2 ^ count
+    scaled = omega (two-pow-succ count)
+
+    size : n / 2 ^ (count + left) ≡ n / 2 ^ left / 2 ^ count
+    size =
+        ap (λ it. n / it) (pow-add 2 count left ∙ mul_comm (2 ^ count) (2 ^ left))
+        ∙ sym (div-div-eq-div-mul n (2 ^ left) (2 ^ count))
+
+drop_bits : (count left n : ℕ) (more : List ℕ)
+    → drop count (bits (count + left) n ++ more) ≡ bits left n ++ more
+drop_bits zero left n more = rw (zero-add left) refl
+drop_bits (suc count) left n more = rw (suc-add count left) (drop_bits count left n more)
+
+number_short :
+    (count extra n : ℕ) → number (count + extra) (bits count n) ≡ n % 2 ^ count * 2 ^ extra
+number_short zero extra n = rw (zero-add extra) (nothing extra)
+  where
+    nothing : (extra : ℕ) → number extra [] ≡ n % 2 ^ 0 * 2 ^ extra
+    nothing extra =
+        none extra ∙ sym (zero-mul (2 ^ extra)) ∙ ap (λ it. it * 2 ^ extra) (sym (mod-one n))
+      where
+        none : (extra : ℕ) → number extra [] ≡ 0
+        none zero = refl
+        none (suc extra) = refl
+number_short (suc count) extra n =
+    rw (suc-add count extra, number_short count extra n, pow-add 2 count extra, scaled,
+        half_of_parts n (2 ^ count), add-mul, mul_assoc)
+      refl
+  where
+    scaled : 2 ^ suc count ≡ 2 * 2 ^ count
+    scaled = omega (two-pow-succ count)
+
+digits_step : (most width : ℕ) (them : List ℕ)
+    → 0 < length them
+    → digits_within (suc most) (suc width) them
+      ≡ number (suc width) them ∷ digits_within most (suc width) (drop (suc width) them)
+digits_step most width [] positive = absurd omega
+digits_step most width (x ∷ xs) positive = refl
+
+digit_first : (width left waiting : ℕ) (rest : List ℕ)
+    → waiting < 2 ^ (suc width + left)
+    → unwritten (suc width) (suc width + left) waiting rest
+      ≡ waiting / 2 ^ left ∷ unwritten (suc width) left (waiting % 2 ^ left) rest
+digit_first width left waiting rest small =
+    ap (λ most. digits_within most (suc width) (bits (suc width + left) waiting ++ bits_of rest))
+      fuel
+    ∙ digits_step (width + left + 8 * length rest) width _ positive
+    ∙ ap₂ (λ digit them. digit ∷ them) first
+        (digits_enough (width + left + 8 * length rest) (left + 8 * length rest) width
+            (drop (suc width) (bits (suc width + left) waiting ++ bits_of rest))
+            (omega (size, others)) (omega size)
+          ∙ ap (digits_within (left + 8 * length rest) (suc width)) dropped)
+  where
+    positive : 0 < length (bits (suc width + left) waiting ++ bits_of rest)
+    positive = omega (length-append (bits (suc width + left) waiting) (bits_of rest),
+        length-bits (suc width + left) waiting)
+
+    fuel : suc width + left + 8 * length rest ≡ suc (width + left + 8 * length rest)
+    fuel = omega
+
+    others : left ≤ width + left
+    others = omega
+
+    first :
+        number (suc width) (bits (suc width + left) waiting ++ bits_of rest) ≡ waiting / 2 ^ left
+    first =
+        number_bits (suc width) left waiting (bits_of rest)
+        ∙ mod-eq_of_lt
+            ((div-lt_iff_lt-mul (two-pow-pos left)).1 (rw (← (pow-add 2 (suc width) left)) small))
+
+    dropped :
+        drop (suc width) (bits (suc width + left) waiting ++ bits_of rest)
+        ≡ bits left (waiting % 2 ^ left) ++ bits_of rest
+    dropped =
+        drop_bits (suc width) left waiting (bits_of rest)
+        ∙ ap (λ them. them ++ bits_of rest)
+            (bits_low left waiting (waiting % 2 ^ left) (sym (mod-mod waiting (2 ^ left))))
+
+    size :
+        length (drop (suc width) (bits (suc width + left) waiting ++ bits_of rest))
+        ≡ left + 8 * length rest
+    size =
+        ap length (drop_bits (suc width) left waiting (bits_of rest))
+        ∙ omega (length-append (bits left waiting) (bits_of rest), length-bits left waiting,
+            length-bits_of rest)
+
+-- `held -= width; out.push(symbols[waiting >> held]); waiting %= 1 << held`
+pub unwritten_digit : (width held waiting : ℕ) (rest : List ℕ)
+    → 0 < width
+    → width ≤ held
+    → waiting < 2 ^ held
+    → unwritten width held waiting rest
+      ≡ waiting / 2 ^ (held - width)
+        ∷ unwritten width (held - width) (waiting % 2 ^ (held - width)) rest
+unwritten_digit zero held waiting rest positive enough small = absurd omega
+unwritten_digit (suc width) held waiting rest positive enough small =
+    subst
+      (λ it.
+        unwritten (suc width) it waiting rest
+        ≡ waiting / 2 ^ (held - suc width)
+          ∷ unwritten (suc width) (held - suc width) (waiting % 2 ^ (held - suc width)) rest)
+      parts (digit_first width (held - suc width) waiting rest (rw parts small))
+  where
+    parts : suc width + (held - suc width) ≡ held
+    parts = omega enough
+
+-- The digit is one that has a symbol.
+pub digit_in_range : (width held waiting : ℕ)
+    → width ≤ held
+    → waiting < 2 ^ held
+    → waiting / 2 ^ (held - width) < 2 ^ width
+digit_in_range width held waiting enough small =
+    (div-lt_iff_lt-mul (two-pow-pos (held - width))).1
+      (rw (← (pow-add 2 width (held - width)), parts) small)
+  where
+    parts : width + (held - width) ≡ held
+    parts = omega enough
+
+pub last_digit_in_range : (width held waiting : ℕ)
+    → held ≤ width
+    → waiting < 2 ^ held
+    → waiting * 2 ^ (width - held) < 2 ^ width
+last_digit_in_range width held waiting enough small =
+    rw (← parts, pow-add 2 held (width - held))
+      (rw parts (mul-lt-mul_of_pos_right small (two-pow-pos (width - held))))
+  where
+    parts : held + (width - held) ≡ width
+    parts = omega enough
+
+-- After the last byte, when nothing waits
+pub unwritten_none : (width waiting : ℕ) → unwritten width 0 waiting [] ≡ []
+unwritten_none width waiting = refl
+
+-- After the last byte, `out.push(symbols[waiting << (width - held)])`
+pub unwritten_last : (width held waiting : ℕ)
+    → 0 < held
+    → held < width
+    → waiting < 2 ^ held
+    → unwritten width held waiting [] ≡ [ waiting * 2 ^ (width - held) ]
+unwritten_last width zero waiting positive few small = absurd omega
+unwritten_last zero (suc held) waiting positive few small = absurd omega
+unwritten_last (suc width) (suc held) waiting positive few small =
+    ap (λ most. digits_within most (suc width) (bits (suc held) waiting ++ [])) fuel
+    ∙ ap₂ (λ digit them. digit ∷ them) first
+        (ap (digits_within held (suc width)) dropped ∙ nothing held)
+  where
+    wide : suc width ≡ suc held + (suc width - suc held)
+    wide = omega few
+
+    first :
+        number (suc width) (bits (suc held) waiting ++ []) ≡ waiting * 2 ^ (suc width - suc held)
+    first =
+        ap (number (suc width)) (append-nil (bits (suc held) waiting))
+        ∙ ap (λ it. number it (bits (suc held) waiting)) wide
+        ∙ number_short (suc held) (suc width - suc held) waiting
+        ∙ ap (λ it. it * 2 ^ (suc width - suc held)) (mod-eq_of_lt small)
+
+    fuel : suc held + 8 * length {A = ℕ} [] ≡ suc held
+    fuel = omega
+
+    dropped : drop (suc width) (bits (suc held) waiting ++ []) ≡ []
+    dropped = drop_of_length-le (bits (suc held) waiting ++ []) {i = suc width} (
+        omega
+          (ap length (append-nil (bits (suc held) waiting)), length-bits (suc held) waiting, few))
+
+    nothing : (most : ℕ) → digits_within most (suc width) [] ≡ []
+    nothing zero = refl
+    nothing (suc most) = refl
+
+-- ---- `write` as a function
+
+-- The inner loop: the digits that it writes, and what is held and waits after it. It turns at most `most` times.
+abbrev pub write_digits : (most width held waiting : ℕ) → List ℕ × (ℕ × ℕ)
+write_digits zero width held waiting = ([], (held, waiting))
+write_digits (suc most) width held waiting =
+    cond (ltb held width) ([], (held, waiting))
+      let later = write_digits most width (held - width) (waiting % 2 ^ (held - width)) in
+        (waiting / 2 ^ (held - width) ∷ later.0, later.1)
+
+abbrev pub write : (width held waiting : ℕ) (rest : List ℕ) → List ℕ
+write width held waiting [] = cond (ltb 0 held) [ waiting * 2 ^ (width - held) ] []
+write width held waiting (byte ∷ rest) =
+    let turns = write_digits (held + 8) width (held + 8) (waiting * 256 + byte) in
+    turns.0 ++ write width turns.1.0 turns.1.1 rest
+
+-- The inner loop's invariant, with what it has written and its state
+abbrev pub Keeps : (width held waiting : ℕ) (rest : List ℕ) (result : List ℕ × (ℕ × ℕ)) → Type 0
+Keeps width held waiting rest result =
+    (unwritten width held waiting rest ≡ result.0 ++ unwritten width result.1.0 result.1.1 rest)
+    × (result.1.0 < width)
+    × (result.1.1 < 2 ^ result.1.0)
+
+write_digits_right : (most width held waiting : ℕ) (rest : List ℕ)
+    → 0 < width
+    → held ≤ most
+    → waiting < 2 ^ held
+    → Keeps width held waiting rest (write_digits most width held waiting)
+write_digits_right zero width held waiting rest positive enough small = (refl, omega, small)
+write_digits_right (suc most) width held waiting rest positive enough small =
+    either (ltb held width) refl λ more.
+      write_digits_right most width (held - width) (waiting % 2 ^ (held - width)) rest positive
+        (omega (more, enough)) (mod-lt waiting (two-pow-pos (held - width)))
+  where
+    later : List ℕ × (ℕ × ℕ)
+    later = write_digits most width (held - width) (waiting % 2 ^ (held - width))
+
+    either : (few : Bool)
+        → ltb held width ≡ few
+        → (width ≤ held → Keeps width (held - width) (waiting % 2 ^ (held - width)) rest later)
+        → Keeps width held waiting rest
+            (cond few ([], (held, waiting)) (waiting / 2 ^ (held - width) ∷ later.0, later.1))
+    either true is _ = (refl, (ltb-eq-true_iff held width).0 is, small)
+    either false is after =
+        let more = (ltb-eq-false_iff held width).0 is in
+        let turns = after more in
+        (unwritten_digit width held waiting rest positive more small
+            ∙ ap (λ them. waiting / 2 ^ (held - width) ∷ them) turns.0,
+          turns.1, turns.2)
+
+write_right : (width held waiting : ℕ) (rest : List ℕ)
+    → 0 < width
+    → held < width
+    → waiting < 2 ^ held
+    → AreBytes rest
+    → write width held waiting rest ≡ unwritten width held waiting rest
+write_right width held waiting [] positive few small are =
+    grind (unwritten_none width waiting, unwritten_last width held waiting, few, small)
+write_right width held waiting (byte ∷ rest) positive few small are =
+    let turns =
+      write_digits_right (held + 8) width (held + 8) (waiting * 256 + byte) rest positive omega
+        (waiting_after_byte held waiting byte small are.0) in
+    let next = write_digits (held + 8) width (held + 8) (waiting * 256 + byte) in
+    ap (λ them. next.0 ++ them)
+      (write_right width next.1.0 next.1.1 rest positive turns.1 turns.2 are.1)
+    ∙ sym turns.0
+    ∙ sym (unwritten_byte width held waiting byte rest are.0)
+
+-- What `write` appends is what its contract says.
+pub write_writes : (width : ℕ) (symbols all : List ℕ)
+    → 0 < width
+    → AreBytes all
+    → spell symbols (write width 0 0 all) ≡ spell symbols (digits width all)
+write_writes width symbols all positive are =
+    ap (spell symbols)
+      (write_right width 0 0 all positive positive omega are ∙ unwritten_start width all)
+
+-- ---- Digits back to bits
+
+abbrev pub digit_bits : (width : ℕ) (digits : List ℕ) → List ℕ
+digit_bits width [] = []
+digit_bits width (digit ∷ rest) = bits width digit ++ digit_bits width rest
+
+digit_bits-append : (width : ℕ) (xs ys : List ℕ)
+    → digit_bits width (xs ++ ys) ≡ digit_bits width xs ++ digit_bits width ys
+digit_bits-append width [] ys = refl
+digit_bits-append width (x ∷ xs) ys =
+    ap (λ them. bits width x ++ them) (digit_bits-append width xs ys)
+    ∙ sym (append_assoc (bits width x) (digit_bits width xs) (digit_bits width ys))
+
+bits_of-append : (xs ys : List ℕ) → bits_of (xs ++ ys) ≡ bits_of xs ++ bits_of ys
+bits_of-append [] ys = refl
+bits_of-append (x ∷ xs) ys =
+    ap (λ them. bits 8 x ++ them) (bits_of-append xs ys)
+    ∙ sym (append_assoc (bits 8 x) (bits_of xs) (bits_of ys))
+
+length-digit_bits :
+    (width : ℕ) (them : List ℕ) → length (digit_bits width them) ≡ width * length them
+length-digit_bits width [] = omega
+length-digit_bits width (x ∷ xs) = omega (length-append (bits width x) (digit_bits width xs),
+    length-bits width x, length-digit_bits width xs, mul-suc width (length xs))
+
+bits_zero : (count : ℕ) → bits count 0 ≡ replicate count 0
+unfolding replicate
+bits_zero zero = refl
+bits_zero (suc count) =
+    ap₂ (λ bit rest. bit ∷ rest) (rw (zero-div (2 ^ count)) refl) (bits_zero count)
+
+bits_of_number : (count : ℕ) (them : List ℕ)
+    → AreBits them
+    → bits count (number count them) ≡ take count them ++ replicate (count - length them) 0
+unfolding AreBits replicate
+bits_of_number zero them are = rw (zero-sub (length them)) refl
+bits_of_number (suc count) [] are = rw (sub-zero (suc count)) (bits_zero (suc count))
+bits_of_number (suc count) (bit ∷ rest) are =
+    ap₂ (λ first others. first ∷ others) top
+      (bits_low count _ (number count rest)
+          (mul-add-mod_self_right bit (2 ^ count) (number count rest))
+        ∙ bits_of_number count rest are.1
+        ∙ ap (λ spare. take count rest ++ replicate spare 0)
+            (sym (suc-sub-suc count (length rest))))
+  where
+    top : (bit * 2 ^ count + number count rest) / 2 ^ count % 2 ≡ bit
+    top =
+        ap (λ it. it % 2)
+          (mul-add-div_right (two-pow-pos count) bit (number count rest)
+            ∙ ap (λ it. bit + it) (div-eq_of_lt (number_small count rest are.1))
+            ∙ add-zero bit)
+        ∙ mod-eq_of_lt are.0
+
+-- The bits of a text's digits are the bits of its bytes, and then a few zeros.
+digits_none : (most width : ℕ) → digits_within most width [] ≡ []
+digits_none zero width = refl
+digits_none (suc most) width = refl
+
+abbrev HasSpare : (most width : ℕ) (them : List ℕ) → Type 0
+HasSpare most width them =
+    (spare : ℕ) × (spare < width)
+    × (digit_bits width (digits_within most width them) ≡ them ++ replicate spare 0)
+
+digits_back : (most width : ℕ) (them : List ℕ)
+    → AreBits them
+    → length them ≤ most
+    → HasSpare most (suc width) them
+unfolding AreBits replicate
+digits_back most width [] are enough =
+    (0, omega, ap (digit_bits (suc width)) (digits_none most (suc width)))
+digits_back zero width (x ∷ xs) are enough = absurd omega
+digits_back (suc most) width (x ∷ xs) are enough = either (ltb (length (x ∷ xs)) (suc width)) refl (
+    digits_back most width (drop width xs) (drop_are_bits width xs are.1)
+      (omega (length-drop width xs, enough)))
+  where
+    them : List ℕ
+    them = x ∷ xs
+
+    front :
+        digit_bits (suc width) (digits_within (suc most) (suc width) them)
+        ≡ (take (suc width) them ++ replicate (suc width - length them) 0)
+          ++ digit_bits (suc width) (digits_within most (suc width) (drop (suc width) them))
+    front =
+        ap
+          (λ it.
+            it ++ digit_bits (suc width) (digits_within most (suc width) (drop (suc width) them)))
+          (bits_of_number (suc width) them are)
+
+    either : (few : Bool)
+        → ltb (length them) (suc width) ≡ few
+        → HasSpare most (suc width) (drop (suc width) them)
+        → HasSpare (suc most) (suc width) them
+    either true is _ = (suc width - length them, omega few,
+        front
+          ∙ ap₂ (λ it rest. (it ++ replicate {A = ℕ} (suc width - length them) 0) ++ rest) whole
+              nothing
+          ∙ append-nil _)
+      where
+        few : length them < suc width
+        few = (ltb-eq-true_iff (length them) (suc width)).0 is
+
+        whole : take (suc width) them ≡ them
+        whole = take_of_length-le them {i = suc width} (omega few)
+
+        nothing :
+            digit_bits (suc width) (digits_within most (suc width) (drop (suc width) them)) ≡ []
+        nothing =
+            ap (λ rest. digit_bits (suc width) (digits_within most (suc width) rest))
+              (drop_of_length-le them {i = suc width} (omega few))
+            ∙ ap (digit_bits (suc width)) (digits_none most (suc width))
+    either false is (spare, small, back) = (spare, small,
+        front
+          ∙ ap₂ (λ it rest. (take (suc width) them ++ it) ++ rest) nothing back
+          ∙ ap (λ it. it ++ (drop (suc width) them ++ replicate spare 0))
+              (append-nil (take (suc width) them))
+          ∙ sym (append_assoc (take (suc width) them) (drop (suc width) them) (replicate spare 0))
+          ∙ ap (λ it. it ++ replicate spare 0) (take-append-drop (suc width) them))
+      where
+        many : suc width ≤ length them
+        many = (ltb-eq-false_iff (length them) (suc width)).0 is
+
+        nothing : replicate {A = ℕ} (suc width - length them) 0 ≡ []
+        nothing = ap (λ count. replicate {A = ℕ} count 0) (sub-eq-zero_of_le many)
+
+digit_bits_apart : (width : ℕ) (xs ys : List ℕ)
+    → All (λ digit. digit < 2 ^ width) xs
+    → All (λ digit. digit < 2 ^ width) ys
+    → length xs ≡ length ys
+    → digit_bits width xs ≡ digit_bits width ys
+    → xs ≡ ys
+digit_bits_apart width [] [] small small' sizes same = refl
+digit_bits_apart width [] (y ∷ ys) small small' sizes same = absurd omega
+digit_bits_apart width (x ∷ xs) [] small small' sizes same = absurd omega
+digit_bits_apart width (x ∷ xs) (y ∷ ys) small small' sizes same =
+    let parts =
+      same_size (bits width x) (bits width y) (digit_bits width xs) (digit_bits width ys)
+        (length-bits width x ∙ sym (length-bits width y)) same in
+    ap₂ (λ digit rest. digit ∷ rest)
+      (sym (mod-eq_of_lt small.0) ∙ bits_apart width x y parts.0 ∙ mod-eq_of_lt small'.0)
+      (digit_bits_apart width xs ys small.1 small'.1 omega parts.1)
+
+-- ---- `read` as a function
+
+-- What `read` returns, from what it has at the start of a turn: `table` is `digits`, and `rest` hasn't been read. The
+-- loop's invariant is that this doesn't change.
+abbrev pub read :
+    (width : ℕ) (table out : List ℕ) (held waiting : ℕ) (rest : List ℕ) → Option (List ℕ)
+read width table out held waiting [] = cond (ltb held width && eqb waiting 0) (some out) none
+read width table out held waiting (symbol ∷ rest) =
+    let digit = get_or table symbol 255 in
+    let more = waiting * 2 ^ width + digit in
+    let left = held + width - 8 in
+    cond (eqb digit 255) none (
+      cond (ltb (held + width) 8) (read width table out (held + width) more rest)
+        (read width table (out ++ [ more / 2 ^ left ]) left (more % 2 ^ left) rest))
+
+-- The digits `before` have been read.
+abbrev pub HasRead : (width : ℕ) (before out : List ℕ) (held waiting : ℕ) → Type 0
+HasRead width before out held waiting =
+    All (λ digit. digit < 2 ^ width) before
+    × AreBytes out
+    × held < 8
+    × waiting < 2 ^ held
+    × (digit_bits width before ≡ bits_of out ++ bits held waiting)
+
+-- `waiting = (waiting << width) + digit; held += width`
+has_read_digit : (width held waiting digit : ℕ) (before out : List ℕ)
+    → digit < 2 ^ width
+    → digit_bits width before ≡ bits_of out ++ bits held waiting
+    → digit_bits width (before ++ [ digit ])
+      ≡ bits_of out ++ bits (held + width) (waiting * 2 ^ width + digit)
+has_read_digit width held waiting digit before out small same =
+    digit_bits-append width before [ digit ]
+    ∙ ap₂ (λ front back. front ++ back) same (append-nil (bits width digit))
+    ∙ append_assoc (bits_of out) (bits held waiting) (bits width digit)
+    ∙ ap (λ them. bits_of out ++ them) (bits_join held width waiting digit small)
+
+-- `held -= 8; out.push(waiting >> held); waiting %= 1 << held`
+has_read_byte : (left waiting : ℕ) (out : List ℕ)
+    → bits_of out ++ bits (8 + left) waiting
+      ≡ bits_of (out ++ [ waiting / 2 ^ left ]) ++ bits left (waiting % 2 ^ left)
+has_read_byte left waiting out =
+    ap (λ them. bits_of out ++ them)
+      (ap (bits (8 + left)) (sym (div-add-mod' waiting (2 ^ left)))
+        ∙ sym (
+            bits_join 8 left (waiting / 2 ^ left) (waiting % 2 ^ left)
+              (mod-lt waiting (two-pow-pos left)))
+        ∙ ap (λ them. them ++ bits left (waiting % 2 ^ left))
+            (sym (append-nil (bits 8 (waiting / 2 ^ left)))))
+    ∙ sym (
+        append_assoc (bits_of out) (bits_of [ waiting / 2 ^ left ])
+          (bits left (waiting % 2 ^ left)))
+    ∙ ap (λ them. them ++ bits left (waiting % 2 ^ left))
+        (sym (bits_of-append out [ waiting / 2 ^ left ]))
+
+same_count :
+    (width a b s t : ℕ) → s < width → t < width → width * a + s ≡ width * b + t → (a ≡ b) × (s ≡ t)
+same_count width a b s t small small' same = (firsts, omega (same, ap (λ it. width * it) firsts))
+  where
+    first : (x y : ℕ) → y < width → (width * x + y) / width ≡ x
+    first x y small =
+        mul-add-div (omega small) x y ∙ ap (λ it. x + it) (div-eq_of_lt small) ∙ add-zero x
+
+    firsts : a ≡ b
+    firsts = sym (first a s small) ∙ ap (λ it. it / width) same ∙ first b t small'
+
+-- At the end, with zeros left that are fewer than a digit's bits
+read_all : (width held : ℕ) (before out : List ℕ)
+    → held < suc width
+    → HasRead (suc width) before out held 0
+    → before ≡ digits (suc width) out
+read_all width held before out few (small, are, _, _, same) =
+    let (spare, spare_small, back) =
+      digits_back (8 * length out) width (bits_of out) (bits_of_are_bits out)
+        (omega (length-bits_of out)) in
+    let counts =
+      same_count (suc width) (length before) (length (digits (suc width) out)) spare held
+        spare_small few
+        (omega (length-digit_bits (suc width) before,
+          length-digit_bits (suc width) (digits (suc width) out), ap length same, ap length back,
+          length-append (bits_of out) (bits held 0),
+          length-append (bits_of out) (replicate spare 0), length-bits held 0,
+          length-replicate {A = ℕ} spare 0)) in
+    digit_bits_apart (suc width) before (digits (suc width) out) small
+      (digits_small (8 * length out) (suc width) (bits_of out) (bits_of_are_bits out)) counts.0
+      (same
+        ∙ ap (λ them. bits_of out ++ them)
+            (bits_zero held ∙ ap (λ count. replicate {A = ℕ} count 0) (sym counts.1))
+        ∙ sym back)
+
+-- At the end, whatever is left: it is that, if any bytes have these digits.
+read_no_other : (width held waiting : ℕ) (before out them : List ℕ)
+    → suc width ≤ 8
+    → HasRead (suc width) before out held waiting
+    → AreBytes them
+    → before ≡ digits (suc width) them
+    → (held < suc width) × (waiting ≡ 0)
+read_no_other width held waiting before out them narrow (small, are, few, waits, same) are' is =
+    let (spare, spare_small, back) =
+      digits_back (8 * length them) width (bits_of them) (bits_of_are_bits them)
+        (omega (length-bits_of them)) in
+    let whole : bits_of them ++ replicate spare 0 ≡ bits_of out ++ bits held waiting =
+      sym back ∙ sym (ap (digit_bits (suc width)) is) ∙ same in
+    let counts : (length them ≡ length out) × (spare ≡ held) =
+      same_count 8 (length them) (length out) spare held (omega (spare_small, narrow)) few (
+        omega (ap length whole, length-append (bits_of them) (replicate spare 0),
+          length-append (bits_of out) (bits held waiting), length-bits held waiting,
+          length-replicate {A = ℕ} spare 0, length-bits_of them, length-bits_of out)) in
+    let parts =
+      same_size (bits_of them) (bits_of out) (replicate spare 0) (bits held waiting)
+        (length-bits_of them ∙ ap (λ it. 8 * it) counts.0 ∙ sym (length-bits_of out)) whole in
+    (omega (counts.1, spare_small),
+      sym (mod-eq_of_lt waits)
+        ∙ bits_apart held waiting 0
+            (sym parts.1 ∙ ap (λ count. replicate {A = ℕ} count 0) counts.1 ∙ sym (bits_zero held))
+        ∙ zero-mod (2 ^ held))
+
+-- ---- Symbols and the table
+
+get_or_of : (them : List ℕ) (i it other : ℕ) → get_elem? them i ≡ some it → get_or them i other ≡ it
+get_or_of [] i it other is = absurd (grind only is)
+get_or_of (x ∷ xs) zero it other is = grind only is
+get_or_of (x ∷ xs) (suc i) it other is = get_or_of xs i it other is
+
+-- A digit's symbol has that digit in the table.
+pub digit_of_symbol : (symbols table : List ℕ)
+    → IsReverse symbols table
+    → (digit : ℕ) → digit < length symbols
+    → get_or table (get_or symbols digit 0) 255 ≡ digit
+digit_of_symbol symbols table reverse digit small =
+    get_or_of table (get_or symbols digit 0) digit 255
+      (reverse.1 (get_or symbols digit 0) digit (get_elem?-eq-get_or symbols 0 small))
+
+-- What the table has for a byte, unless that is `NONE`, is the digit whose symbol the byte is.
+pub symbol_of_digit : (symbols table : List ℕ)
+    → IsReverse symbols table
+    → (symbol : ℕ) → get_or table symbol 255 ≢ 255
+    → (get_or table symbol 255 < length symbols)
+      × (get_or symbols (get_or table symbol 255) 0 ≡ symbol)
+symbol_of_digit symbols table reverse symbol known =
+    (has_symbol, get_or_of symbols digit symbol 0 is_symbol)
+  where
+    digit : ℕ
+    digit = get_or table symbol 255
+
+    in_table : symbol < length table
+    in_table = grind (get_or-eq_default table 255 {n = symbol}, known)
+
+    pick :
+        (digit ≡ 255) ⊎ (get_elem? symbols digit ≡ some symbol)
+        → get_elem? symbols digit ≡ some symbol
+    pick (inl is) = absurd (known is)
+    pick (inr is) = is
+
+    is_symbol : get_elem? symbols digit ≡ some symbol
+    is_symbol = pick (reverse.2 symbol digit (get_elem?-eq-get_or table 255 in_table))
+
+    has_symbol : digit < length symbols
+    has_symbol = grind (get_elem?-eq-none symbols {n = digit}, is_symbol)
+
+spells_apart : (symbols table xs ys : List ℕ)
+    → IsReverse symbols table
+    → All (λ digit. digit < length symbols) xs
+    → All (λ digit. digit < length symbols) ys
+    → spell symbols xs ≡ spell symbols ys
+    → xs ≡ ys
+spells_apart symbols table [] [] reverse small small' same = refl
+spells_apart symbols table [] (y ∷ ys) reverse small small' same = absurd (grind only same)
+spells_apart symbols table (x ∷ xs) [] reverse small small' same = absurd (grind only same)
+spells_apart symbols table (x ∷ xs) (y ∷ ys) reverse small small' same =
+    ap₂ (λ digit rest. digit ∷ rest)
+      (sym (digit_of_symbol symbols table reverse x small.0)
+        ∙ ap (λ symbol. get_or table symbol 255) (head-eq_of_cons-eq same)
+        ∙ digit_of_symbol symbols table reverse y small'.0)
+      (spells_apart symbols table xs ys reverse small.1 small'.1 (tail-eq_of_cons-eq same))
+
+symbol_spelled : (symbols before digits : List ℕ) (symbol : ℕ) (rest : List ℕ)
+    → All (λ digit. digit < length symbols) digits
+    → spell symbols before ++ symbol ∷ rest ≡ spell symbols digits
+    → (digit : ℕ) × (digit < length symbols) × (symbol ≡ get_or symbols digit 0)
+symbol_spelled symbols [] [] symbol rest small same = absurd (grind only same)
+symbol_spelled symbols [] (y ∷ ys) symbol rest small same = (y, small.0, head-eq_of_cons-eq same)
+symbol_spelled symbols (x ∷ xs) [] symbol rest small same = absurd (grind only same)
+symbol_spelled symbols (x ∷ xs) (y ∷ ys) symbol rest small same =
+    symbol_spelled symbols xs ys symbol rest small.1 (tail-eq_of_cons-eq same)
+
+spell-append : (symbols before : List ℕ) (digit : ℕ) (rest : List ℕ)
+    → spell symbols (before ++ [ digit ]) ++ rest
+      ≡ spell symbols before ++ get_or symbols digit 0 ∷ rest
+spell-append symbols [] digit rest = refl
+spell-append symbols (x ∷ xs) digit rest =
+    ap (λ them. get_or symbols x 0 ∷ them) (spell-append symbols xs digit rest)
+
+all-append :
+    (Holds : ℕ → Type 0) (xs ys : List ℕ) → All Holds xs → All Holds ys → All Holds (xs ++ ys)
+all-append Holds [] ys are are' = are'
+all-append Holds (x ∷ xs) ys are are' = (are.0, all-append Holds xs ys are.1 are')
+
+pub joined_small : (m n a b : ℕ) → a < 2 ^ m → b < 2 ^ n → a * 2 ^ n + b < 2 ^ (m + n)
+joined_small m n a b small small' =
+    rw (pow-add 2 m n) (omega (mul-le-mul_right (2 ^ n) small, suc-mul a (2 ^ n), small'))
+
+-- ---- What `read` gives
+
+Reads : (width : ℕ) (symbols text : List ℕ) → Option (List ℕ) → Type 0
+Reads width symbols = Decodes AreBytes λ them. spell symbols (digits width them)
+
+-- The digits of any bytes have symbols.
+digits_of_small : (width : ℕ) (symbols them : List ℕ)
+    → length symbols ≡ 2 ^ width
+    → All (λ digit. digit < length symbols) (digits width them)
+digits_of_small width symbols them sizes =
+    subst (λ count. All (λ digit. digit < count) (digits width them)) (sym sizes)
+      (digits_small (8 * length them) width (bits_of them) (bits_of_are_bits them))
+
+read_end : (width : ℕ) (symbols table before out : List ℕ) (held waiting : ℕ)
+    → suc width ≤ 6
+    → IsReverse symbols table
+    → length symbols ≡ 2 ^ suc width
+    → HasRead (suc width) before out held waiting
+    → (done : Bool) → (ltb held (suc width) && eqb waiting 0) ≡ done
+    → Reads (suc width) symbols (spell symbols before ++ []) (cond done (some out) none)
+unfolding Reads
+read_end width symbols table before out held waiting narrow reverse sizes state true is = (state.1,
+    append-nil _
+      ∙ ap (spell symbols) (
+          read_all width held before out few.0 (state.0, state.1, state.2, two-pow-pos held,
+            state.4 ∙ ap (λ it. bits_of out ++ bits held it) few.1)))
+  where
+    few : (held < suc width) × (waiting ≡ 0)
+    few = grind is
+read_end width symbols table before out held waiting narrow reverse sizes state false is =
+    λ them are same.
+      let left = read_no_other width held waiting before out them (omega narrow) state are (
+        spells_apart symbols table before (digits (suc width) them) reverse
+          (subst (λ count. All (λ digit. digit < count) before) (sym sizes) state.0)
+          (digits_of_small (suc width) symbols them sizes) (sym (append-nil _) ∙ same)) in
+      grind (left, is)
+
+read_right : (width : ℕ) (symbols table before out : List ℕ) (held waiting : ℕ) (rest : List ℕ)
+    → suc width ≤ 6
+    → IsReverse symbols table
+    → length symbols ≡ 2 ^ suc width
+    → HasRead (suc width) before out held waiting
+    → Reads
+        (suc width)
+        symbols
+        (spell symbols before ++ rest)
+        (read (suc width) table out held waiting rest)
+unfolding Reads
+read_right width symbols table before out held waiting [] narrow reverse sizes state =
+    read_end width symbols table before out held waiting narrow reverse sizes state _ refl
+read_right width symbols table before out held waiting (symbol ∷ rest) narrow reverse sizes state =
+    either (eqb digit 255) refl (ltb (held + suc width) 8) refl
+      (λ known few.
+        read_right width symbols table (before ++ [ digit ]) out (held + suc width) more rest narrow
+          reverse sizes (state_short known few))
+      λ known many.
+        read_right width symbols table (before ++ [ digit ]) (out ++ [ more / 2 ^ left ]) left
+          (more % 2 ^ left) rest narrow reverse sizes (state_long known many)
+  where
+    digit : ℕ
+    digit = get_or table symbol 255
+
+    more : ℕ
+    more = waiting * 2 ^ suc width + digit
+
+    left : ℕ
+    left = held + suc width - 8
+
+    unknown_symbol : (it : ℕ) → it < length symbols → symbol ≡ get_or symbols it 0 → digit ≡ 255 → ⊥
+    unknown_symbol it small its_symbol is =
+        omega
+          (sym is
+              ∙ ap (λ symbol. get_or table symbol 255) its_symbol
+              ∙ digit_of_symbol symbols table reverse it small,
+            small, sizes, pow-le-pow_right {n = 2} omega narrow)
+
+    digit_small : digit ≢ 255 → digit < 2 ^ suc width
+    digit_small known = rw (← sizes) (symbol_of_digit symbols table reverse symbol known).0
+
+    text :
+        digit ≢ 255
+        → spell symbols (before ++ [ digit ]) ++ rest ≡ spell symbols before ++ symbol ∷ rest
+    text known =
+        spell-append symbols before digit rest
+        ∙ ap (λ it. spell symbols before ++ it ∷ rest)
+            (symbol_of_digit symbols table reverse symbol known).1
+
+    digits_small' : digit ≢ 255 → All (λ it. it < 2 ^ suc width) (before ++ [ digit ])
+    digits_small' known =
+        all-append (λ it. it < 2 ^ suc width) before [ digit ] state.0 (digit_small known, tt)
+
+    more_small : digit ≢ 255 → more < 2 ^ (held + suc width)
+    more_small known = joined_small held (suc width) waiting digit state.3 (digit_small known)
+
+    taken :
+        digit ≢ 255
+        → digit_bits (suc width) (before ++ [ digit ]) ≡ bits_of out ++ bits (held + suc width) more
+    taken known =
+        has_read_digit (suc width) held waiting digit before out (digit_small known) state.4
+
+    state_short :
+        digit ≢ 255
+        → held + suc width < 8
+        → HasRead (suc width) (before ++ [ digit ]) out (held + suc width) more
+    state_short known few = (digits_small' known, state.1, few, more_small known, taken known)
+
+    state_long :
+        digit ≢ 255
+        → 8 ≤ held + suc width
+        → HasRead
+            (suc width)
+            (before ++ [ digit ])
+            (out ++ [ more / 2 ^ left ])
+            left
+            (more % 2 ^ left)
+    state_long known many = (digits_small' known,
+        all-append (λ it. it < 256) out [ more / 2 ^ left ] state.1 (byte_small, tt),
+        omega (state.2, narrow, many), mod-lt more (two-pow-pos left),
+        taken known
+          ∙ ap (λ it. bits_of out ++ bits it more) (sym parts)
+          ∙ has_read_byte left more out)
+      where
+        parts : 8 + left ≡ held + suc width
+        parts = omega many
+
+        byte_small : more / 2 ^ left < 2 ^ 8
+        byte_small =
+            (div-lt_iff_lt-mul (two-pow-pos left)).1
+              (rw (← (pow-add 2 8 left), parts) (more_small known))
+
+    either : (unknown : Bool)
+        → eqb digit 255 ≡ unknown
+        → (few : Bool) → ltb (held + suc width) 8 ≡ few
+        → (digit ≢ 255
+            → held + suc width < 8
+            → Reads
+                (suc width)
+                symbols
+                (spell symbols (before ++ [ digit ]) ++ rest)
+                (read (suc width) table out (held + suc width) more rest))
+        → (digit ≢ 255
+            → 8 ≤ held + suc width
+            → Reads
+                (suc width)
+                symbols
+                (spell symbols (before ++ [ digit ]) ++ rest)
+                (read (suc width) table (out ++ [ more / 2 ^ left ]) left (more % 2 ^ left) rest))
+        → Reads (suc width) symbols (spell symbols before ++ symbol ∷ rest) (
+            cond unknown none (
+              cond few
+                (read (suc width) table out (held + suc width) more rest)
+                (read (suc width) table (out ++ [ more / 2 ^ left ]) left (more % 2 ^ left) rest)))
+    either true is few _ short long = λ them are same.
+        absurd
+          let (its_digit, small, its_symbol) =
+              symbol_spelled symbols before (digits (suc width) them) symbol rest
+                (digits_of_small (suc width) symbols them sizes) same in
+            unknown_symbol its_digit small its_symbol ((eqb-eq-true_iff digit 255).0 is)
+    either false is true is_few short long =
+        subst
+          (λ text.
+            Reads (suc width) symbols text
+              (read (suc width) table out (held + suc width) more rest))
+          (text known) (short known ((ltb-eq-true_iff _ 8).0 is_few))
+      where
+        known : digit ≢ 255
+        known = (eqb-eq-false_iff digit 255).0 is
+    either false is false is_few short long =
+        subst
+          (λ text.
+            Reads (suc width) symbols text
+              (read (suc width) table (out ++ [ more / 2 ^ left ]) left (more % 2 ^ left) rest))
+          (text known) (long known ((ltb-eq-false_iff _ 8).0 is_few))
+      where
+        known : digit ≢ 255
+        known = (eqb-eq-false_iff digit 255).0 is
+
+-- What `read` returns is what its contract says: the bytes with this text, if there are any.
+pub read_reads : (width : ℕ) (symbols table text : List ℕ)
+    → 0 < width
+    → width ≤ 6
+    → IsReverse symbols table
+    → length symbols ≡ 2 ^ width
+    → Decodes AreBytes
+        (λ them. spell symbols (digits width them))
+        text
+        (read width table [] 0 0 text)
+unfolding Reads
+read_reads zero symbols table text positive narrow reverse sizes = absurd omega
+read_reads (suc width) symbols table text positive narrow reverse sizes =
+    read_right width symbols table [] [] 0 0 text narrow reverse sizes (tt, tt, omega, omega, refl)
+
+-- ---- `varint_encode`
+
+varint_enough : (most enough n : ℕ)
+    → n < 128 ^ suc most
+    → n < 128 ^ suc enough
+    → varint_within (suc most) n ≡ varint_within (suc enough) n
+varint_enough zero zero n small small' = refl
+varint_enough zero (suc enough) n small small' = grind small
+varint_enough (suc most) zero n small small' = grind small'
+varint_enough (suc most) (suc enough) n small small' =
+    grind (varint_enough most enough (n / 128) less less')
+  where
+    less : n / 128 < 128 ^ suc most
+    less = omega (small, pow-suc 128 (suc most))
+
+    less' : n / 128 < 128 ^ suc enough
+    less' = omega (small', pow-suc 128 (suc enough))
+
+-- `out.push((n % 128) as u8 + 128); n /= 128`
+pub varint_more : (n : ℕ) → 128 ≤ n → n < 2 ^ 64 → varint n ≡ (128 + n % 128) ∷ varint (n / 128)
+varint_more n large small = grind (varint_enough 8 9 (n / 128) less less', large)
+  where
+    less : n / 128 < 128 ^ 9
+    less = omega small
+
+    less' : n / 128 < 128 ^ 10
+    less' = omega small
+
+-- The last byte
+pub varint_last : (n : ℕ) → n < 128 → varint n ≡ [ n ]
+varint_last n small = grind small
+
+-- ---- `varint_decode` as a function
+
+-- What `varint_decode` returns, from what it has at the start of a turn: `rest` is what follows the first `at` bytes. The
+-- loop's invariant is that this doesn't change.
+abbrev pub varint_read : (at n : ℕ) (rest : List ℕ) → Option (ℕ × ℕ)
+varint_read at n [] = none
+varint_read at n (byte ∷ rest) =
+    cond (ltb at 9)
+      (cond (ltb byte 128)
+        (cond (eqb byte 0 && ltb 0 at) none (some (n + byte * 2 ^ (7 * at), suc at)))
+        (varint_read (suc at) (n + (byte - 128) * 2 ^ (7 * at)) rest))
+      none
+
+place : (at : ℕ) → 2 ^ (7 * at) ≡ 128 ^ at
+place zero = refl
+place (suc at) = rw (more, pow-add 2 (7 * at) 7, place at, pow-suc 128 at) refl
+  where
+    more : 7 * suc at ≡ 7 * at + 7
+    more = omega
+
+-- The first `at` bytes of a longer varint, when `n` is what they say.
+abbrev pub opening : (at n : ℕ) → List ℕ
+opening zero n = []
+opening (suc at) n = (128 + n % 128) ∷ opening at (n / 128)
+
+length-opening : (at n : ℕ) → length (opening at n) ≡ at
+length-opening zero n = refl
+length-opening (suc at) n = ap suc (length-opening at (n / 128))
+
+opening_more : (at n digit : ℕ)
+    → n < 128 ^ at
+    → digit < 128
+    → opening (suc at) (n + digit * 128 ^ at) ≡ opening at n ++ [ 128 + digit ]
+opening_more zero n digit small small' = ap (λ it. [ 128 + it ]) (omega (small, small'))
+opening_more (suc at) n digit small small' =
+    ap₂ (λ it rest. (128 + it) ∷ rest) (omega step)
+      (ap (opening (suc at)) (omega step) ∙ opening_more at (n / 128) digit less small')
+  where
+    step : digit * 128 ^ suc at ≡ digit * 128 ^ at * 128
+    step = rw (pow-suc 128 at) (sym (mul_assoc digit (128 ^ at) 128))
+
+    less : n / 128 < 128 ^ at
+    less = omega (small, pow-suc 128 at)
+
+varint_step : (most n : ℕ)
+    → 128 ≤ n
+    → varint_within (suc most) n ≡ (128 + n % 128) ∷ varint_within most (n / 128)
+varint_step most n large = grind large
+
+opening_closes : (most at n digit : ℕ)
+    → at < most
+    → n < 128 ^ at
+    → digit < 128
+    → (0 < at → 0 < digit)
+    → varint_within most (n + digit * 128 ^ at) ≡ opening at n ++ [ digit ]
+opening_closes zero at n digit fits small small' last = absurd omega
+opening_closes (suc most) zero n digit fits small small' last = grind (small, small')
+opening_closes (suc most) (suc at) n digit fits small small' last =
+    varint_step most _ (omega (step, more))
+    ∙ ap₂ (λ it rest. (128 + it) ∷ rest) (omega step)
+        (ap (varint_within most) (omega step)
+          ∙ opening_closes most at (n / 128) digit (omega fits) less small' λ _. last omega)
+  where
+    step : digit * 128 ^ suc at ≡ digit * 128 ^ at * 128
+    step = rw (pow-suc 128 at) (sym (mul_assoc digit (128 ^ at) 128))
+
+    less : n / 128 < 128 ^ at
+    less = omega (small, pow-suc 128 at)
+
+    more : 0 < digit * 128 ^ at
+    more = mul-pos (last omega) (one-le-pow at 128 omega)
+
+-- What starts like a longer varint, and is one, goes on as one.
+goes_on : (at left n m : ℕ) (rest more : List ℕ)
+    → opening at n ++ rest ≡ varint_within (left + at) m ++ more
+    → (rest ≡ varint_within left (m / 128 ^ at) ++ more) × (0 < at → 0 < m / 128 ^ at)
+goes_on zero left n m rest more same =
+    (same ∙ ap₂ (λ most it. varint_within most it ++ more) all whole, λ none. absurd omega)
+  where
+    all : left + 0 ≡ left
+    all = omega
+
+    whole : m ≡ m / 128 ^ 0
+    whole = omega
+goes_on (suc at) left n m rest more same =
+    let others =
+      goes_on at left (n / 128) (m / 128) rest more (
+        tail-eq_of_cons-eq (same' ∙ ap (λ them. them ++ more) (varint_step (left + at) m large))) in
+    (others.0 ∙ ap (λ it. varint_within left it ++ more) (sym higher),
+      λ _. rw higher (positive at others.1))
+  where
+    same' : opening (suc at) n ++ rest ≡ varint_within (suc (left + at)) m ++ more
+    same' = same ∙ ap (λ most. varint_within most m ++ more) grows
+      where
+        grows : left + suc at ≡ suc (left + at)
+        grows = omega
+
+    large : 128 ≤ m
+    large = grind same'
+
+    higher : m / 128 ^ suc at ≡ m / 128 / 128 ^ at
+    higher =
+        rw (pow-suc 128 at, mul_comm (128 ^ at) 128) (sym (div-div-eq-div-mul m 128 (128 ^ at)))
+
+    positive : (at : ℕ) → (0 < at → 0 < m / 128 / 128 ^ at) → 0 < m / 128 / 128 ^ at
+    positive zero _ = omega large
+    positive (suc at) is = is omega
+
+continues : (at n m : ℕ) (rest more : List ℕ)
+    → at ≤ 9
+    → opening at n ++ rest ≡ varint m ++ more
+    → (rest ≡ varint_within (suc (9 - at)) (m / 128 ^ at) ++ more) × (0 < at → 0 < m / 128 ^ at)
+continues at n m rest more few same =
+    goes_on at (suc (9 - at)) n m rest more (same ∙ ap (λ most. varint_within most m ++ more) parts)
+  where
+    parts : 10 ≡ suc (9 - at) + at
+    parts = omega few
+
+never_empty : (most n : ℕ) (more : List ℕ) → ¬ ([] ≡ varint_within (suc most) n ++ more)
+never_empty most n more same = grind same
+
+no_zero_last :
+    (most n : ℕ) (rest more : List ℕ) → 0 < n → ¬ (0 ∷ rest ≡ varint_within (suc most) n ++ more)
+no_zero_last most n rest more positive same = grind (same, positive)
+
+take_front :
+    (xs : List ℕ) (x : ℕ) (rest : List ℕ) → take (length xs + 1) (xs ++ x ∷ rest) ≡ xs ++ [ x ]
+take_front [] x rest = refl
+take_front (y ∷ ys) x rest =
+    rw (suc-add (length ys) 1) (ap (λ them. y ∷ them) (take_front ys x rest))
+
+-- The number so far has room for the next seven bits, and stays below 2^63.
+pub varint_room : (at n digit : ℕ)
+    → at < 9
+    → n < 2 ^ (7 * at)
+    → digit < 128
+    → n + digit * 2 ^ (7 * at) < 2 ^ (7 * suc at)
+varint_room at n digit few small small' = rw (more, pow-add 2 (7 * at) 7) (omega (small, limit))
+  where
+    more : 7 * suc at ≡ 7 * at + 7
+    more = omega
+
+    limit : digit * 2 ^ (7 * at) ≤ 127 * 2 ^ (7 * at)
+    limit = mul-le-mul_right (2 ^ (7 * at)) (omega small')
+
+abbrev IsSmall : ℕ → Type 0
+IsSmall n = n < 2 ^ 63
+
+varint_right : (at n : ℕ) (rest : List ℕ)
+    → at ≤ 9
+    → n < 2 ^ (7 * at)
+    → AreBytes rest
+    → DecodesFront IsSmall varint (opening at n ++ rest) (varint_read at n rest)
+varint_right at n [] few small are =
+    λ m more valid same. never_empty _ _ more (continues at n m [] more few same).0
+varint_right at n (byte ∷ rest) few small are =
+    either (ltb at 9) refl (ltb byte 128) refl (eqb byte 0 && ltb 0 at) refl λ left high.
+      varint_right (suc at) (n + (byte - 128) * 2 ^ (7 * at)) rest left
+        (varint_room at n (byte - 128) left small (omega (high, are.0))) are.1
+  where
+    is_few : ltb at 9 ≡ true → at < 9
+    is_few = (ltb-eq-true_iff at 9).0
+
+    is_low_byte : ltb byte 128 ≡ true → byte < 128
+    is_low_byte = (ltb-eq-true_iff byte 128).0
+
+    is_zero : (eqb byte 0 && ltb 0 at) ≡ true → (byte ≡ 0) × (0 < at)
+    is_zero is = grind is
+
+    not_zero : (eqb byte 0 && ltb 0 at) ≡ false → 0 < at → 0 < byte
+    not_zero is = grind is
+
+    too_long : (m : ℕ) → m < 2 ^ 63 → ltb at 9 ≡ false → (0 < at → 0 < m / 128 ^ at) → ⊥
+    too_long m small is high =
+        omega (small, subst (λ it. 0 < m / 128 ^ it) nine (high (omega nine)))
+      where
+        nine : at ≡ 9
+        nine = omega (few, (ltb-eq-false_iff at 9).0 is)
+
+    whole :
+        128 ≤ byte
+        → opening (suc at) (n + (byte - 128) * 2 ^ (7 * at)) ++ rest ≡ opening at n ++ byte ∷ rest
+    whole high =
+        ap (λ it. opening (suc at) (n + (byte - 128) * it) ++ rest) (place at)
+        ∙ ap (λ them. them ++ rest)
+            (opening_more at n (byte - 128) (rw (← (place at)) small) (omega (high, are.0)))
+        ∙ append_assoc (opening at n) [ 128 + (byte - 128) ] rest
+        ∙ ap (λ it. opening at n ++ it ∷ rest) (omega high)
+
+    either : (left : Bool)
+        → ltb at 9 ≡ left
+        → (low : Bool) → ltb byte 128 ≡ low
+        → (padded : Bool) → (eqb byte 0 && ltb 0 at) ≡ padded
+        → (at < 9
+            → 128 ≤ byte
+            → DecodesFront IsSmall varint
+                (opening (suc at) (n + (byte - 128) * 2 ^ (7 * at)) ++ rest)
+                (varint_read (suc at) (n + (byte - 128) * 2 ^ (7 * at)) rest))
+        → DecodesFront IsSmall varint (opening at n ++ byte ∷ rest) (
+            cond left
+              (cond low
+                (cond padded none (some (n + byte * 2 ^ (7 * at), suc at)))
+                (varint_read (suc at) (n + (byte - 128) * 2 ^ (7 * at)) rest))
+              none)
+    either false is_left _ _ _ _ later = λ m more valid same.
+        absurd (too_long m valid is_left ((continues at n m (byte ∷ rest) more few same).1))
+    either true is_left true is_low true is_padded later = λ m more valid same.
+        no_zero_last _ _ rest more
+          ((continues at n m (byte ∷ rest) more few same).1 (is_zero is_padded).1)
+          (ap (λ it. it ∷ rest) (sym (is_zero is_padded).0)
+            ∙ (continues at n m (byte ∷ rest) more few same).0)
+    either true is_left true is_low false is_padded later =
+        (omega (varint_room at n byte (is_few is_left) small (is_low_byte is_low),
+            pow-le-pow_right {n = 2} omega {i = 7 * suc at} {j = 63} (omega (is_few is_left))),
+          omega (length-append (opening at n) (byte ∷ rest), length-opening at n),
+          ap (λ count. take count (opening at n ++ byte ∷ rest)) size
+            ∙ take_front (opening at n) byte rest
+            ∙ sym (
+                opening_closes 10 at n byte (omega few) (rw (← (place at)) small)
+                  (is_low_byte is_low) (not_zero is_padded))
+            ∙ ap (λ it. varint (n + byte * it)) (sym (place at)))
+      where
+        size : suc at ≡ length (opening at n) + 1
+        size = omega (length-opening at n)
+    either true is_left false is_low _ _ later =
+        subst
+          (λ all.
+            DecodesFront IsSmall varint all
+              (varint_read (suc at) (n + (byte - 128) * 2 ^ (7 * at)) rest))
+          (whole high) (later (is_few is_left) high)
+      where
+        high : 128 ≤ byte
+        high = (ltb-eq-false_iff byte 128).0 is_low
+
+-- What `varint_decode` returns is what its contract says.
+pub varint_read_reads :
+    (all : List ℕ) → AreBytes all → DecodesFront (λ n. n < 2 ^ 63) varint all (varint_read 0 0 all)
+varint_read_reads all are = varint_right 0 0 all omega omega are
+
+-- ---- `unpadded`
+
+padding_two : (count : ℕ) → count % 4 ≡ 2 → padding count ≡ [ 61, 61 ]
+padding_two count is = grind is
+
+padding_one : (count : ℕ) → count % 4 ≡ 3 → padding count ≡ [ 61 ]
+padding_one count is = grind is
+
+padding_none : (count : ℕ) → count % 4 ≢ 2 → count % 4 ≢ 3 → padding count ≡ []
+padding_none count is is' = grind (is, is')
+
+data Pads (count : ℕ) : Type 0 where
+  two_signs : count % 4 ≡ 2 → padding count ≡ [ 61, 61 ] → Pads count
+  one_sign : count % 4 ≡ 3 → padding count ≡ [ 61 ] → Pads count
+  no_sign : count % 4 ≢ 2 → count % 4 ≢ 3 → padding count ≡ [] → Pads count
+
+pads : (count : ℕ) → Pads count
+pads count = either (eqb (count % 4) 2) refl (eqb (count % 4) 3) refl
+  where
+    either : (two : Bool)
+        → eqb (count % 4) 2 ≡ two
+        → (three : Bool) → eqb (count % 4) 3 ≡ three
+        → Pads count
+    either true is _ _ =
+        let is_two = (eqb-eq-true_iff (count % 4) 2).0 is in
+        two_signs is_two (padding_two count is_two)
+    either false _ true is =
+        let is_three = (eqb-eq-true_iff (count % 4) 3).0 is in
+        one_sign is_three (padding_one count is_three)
+    either false is false is' =
+        let not_two = (eqb-eq-false_iff (count % 4) 2).0 is in
+        let not_three = (eqb-eq-false_iff (count % 4) 3).0 is' in
+        no_sign not_two not_three (padding_none count not_two not_three)
+
+last_same : (xs ys : List ℕ) (x : ℕ) → xs ++ [ x ] ≡ ys ++ [ x ] → xs ≡ ys
+last_same xs ys x same =
+    (same_size xs ys [ x ] [ x ]
+      (omega (ap length same, length-append xs [ x ], length-append ys [ x ])) same).0
+
+two_last : (xs : List ℕ) → xs ++ [ 61, 61 ] ≡ (xs ++ [ 61 ]) ++ [ 61 ]
+two_last xs = sym (append_assoc xs [ 61 ] [ 61 ])
+
+-- A text in base64 has no `=`.
+no_sign_last : (them front : List ℕ) → All (λ symbol. symbol ≢ 61) them → them ≢ front ++ [ 61 ]
+no_sign_last [] [] are same = grind only same
+no_sign_last [] (y ∷ ys) are same = grind only same
+no_sign_last (x ∷ xs) [] are same = are.0 (head-eq_of_cons-eq same)
+no_sign_last (x ∷ xs) (y ∷ ys) are same = no_sign_last xs ys are.1 (tail-eq_of_cons-eq same)
+
+abbrev symbols64 : List ℕ
+symbols64 = bytes "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+spelled_without : (them : List ℕ)
+    → All (λ digit. digit < 64) them
+    → All (λ symbol. symbol ≢ 61) (spell symbols64 them)
+spelled_without [] small = tt
+spelled_without (x ∷ xs) small =
+    ((eqb-eq-false_iff _ 61).0 (
+        is_false _
+          (of_all_below 64 (λ digit. not (eqb (get_or symbols64 digit 0) 61)) refl x small.0)),
+      spelled_without xs small.1)
+  where
+    is_false : (it : Bool) → not it ≡ true → it ≡ false
+    is_false it is = grind is
+
+base64_without : (them : List ℕ) → All (λ symbol. symbol ≢ 61) (base64 them)
+base64_without them =
+    spelled_without (digits 6 them)
+      (digits_small (8 * length them) 6 (bits_of them) (bits_of_are_bits them))
+
+-- `[front @ .., b'=', b'=']`, of a text whose length is a multiple of four
+pub bare_of_two :
+    (text front : List ℕ) → length text % 4 ≡ 0 → text ≡ front ++ [ 61, 61 ] → IsBare text front
+bare_of_two text front whole same =
+    inl (same ∙ ap (λ them. front ++ them) (sym (padding_two (length front) two)), inl two)
+  where
+    two : length front % 4 ≡ 2
+    two = omega (whole, ap length same, length-append front [ 61, 61 ])
+
+-- `[front @ .., b'=']`, when the arm before it doesn't match
+pub bare_of_one : (text front : List ℕ)
+    → length text % 4 ≡ 0
+    → ((front : List ℕ) → text ≢ front ++ [ 61, 61 ])
+    → text ≡ front ++ [ 61 ]
+    → IsBare text front
+bare_of_one text front whole other same =
+    inl (same ∙ ap (λ them. front ++ them) (sym (padding_one (length front) three)),
+      inr λ rest is. other rest (same ∙ ap (λ it. it ++ [ 61 ]) is ∙ sym (two_last rest)))
+  where
+    three : length front % 4 ≡ 3
+    three = omega (whole, ap length same, length-append front [ 61 ])
+
+-- When neither arm matches
+pub bare_of_none : (text : List ℕ)
+    → length text % 4 ≡ 0
+    → ((front : List ℕ) → text ≢ front ++ [ 61 ])
+    → IsBare text text
+bare_of_none text whole other =
+    inl
+      (sym (append-nil text)
+          ∙ ap (λ them. text ++ them)
+              (sym (padding_none (length text) (omega whole) (omega whole))),
+        inr other)
+
+-- What reading the bare text gives is what `base64_decode`'s contract says of the whole text.
+pub reads_padded : (text bare : List ℕ) (result : Option (List ℕ))
+    → IsBare text bare
+    → Decodes AreBytes base64 bare result
+    → DecodesPadded text result
+reads_padded text bare (some it) (inl is) (are, same) =
+    (are, inr (is.0 ∙ ap (λ them. them ++ padding (length them)) same))
+reads_padded text bare (some it) (inr is) (are, same) = (are, inl (is.0 ∙ same))
+reads_padded text bare none (inr is) refused = λ it are. (λ same. refused it are (sym is.0 ∙ same),
+    λ same. after it are (pads (length (base64 it))) (sym is.0 ∙ same))
+  where
+    uneven : length bare % 4 ≢ 0
+    uneven zero_left = is.1 (ap (λ them. length them % 4) is.0 ∙ zero_left)
+
+    after : (it : List ℕ)
+        → AreBytes it
+        → Pads (length (base64 it))
+        → bare ≢ base64 it ++ padding (length (base64 it))
+    after it are (two_signs count signs) same = uneven (
+        omega (ap length (same ∙ ap (λ them. base64 it ++ them) signs),
+          length-append (base64 it) [ 61, 61 ], count))
+    after it are (one_sign count signs) same = uneven (
+        omega (ap length (same ∙ ap (λ them. base64 it ++ them) signs),
+          length-append (base64 it) [ 61 ], count))
+    after it are (no_sign _ _ signs) same =
+        refused it are (same ∙ ap (λ them. base64 it ++ them) signs ∙ append-nil (base64 it))
+reads_padded text bare none (inl is) refused = λ it are.
+    (λ same. bare_only it are (pads (length bare)) (sym is.0 ∙ same),
+      λ same. both it are is.1 (pads (length bare)) (pads (length (base64 it))) (sym is.0 ∙ same))
+  where
+    signed : (them signs signs' : List ℕ)
+        → padding (length bare) ≡ signs
+        → padding (length them) ≡ signs'
+        → bare ++ padding (length bare) ≡ them ++ padding (length them)
+        → bare ++ signs ≡ them ++ signs'
+    signed them signs signs' is is' same =
+        ap (λ it. bare ++ it) (sym is) ∙ same ∙ ap (λ it. them ++ it) is'
+
+    clean :
+        (length bare % 4 ≡ 2 ⊎ ((front : List ℕ) → bare ≢ front ++ [ 61 ]))
+        → length bare % 4 ≢ 2
+        → (front : List ℕ) → bare ≢ front ++ [ 61 ]
+    clean (inl two) not_two front same = not_two two
+    clean (inr ends) _ front same = ends front same
+
+    both : (it : List ℕ)
+        → AreBytes it
+        → (length bare % 4 ≡ 2 ⊎ ((front : List ℕ) → bare ≢ front ++ [ 61 ]))
+        → Pads (length bare)
+        → Pads (length (base64 it))
+        → bare ++ padding (length bare) ≢ base64 it ++ padding (length (base64 it))
+    both it are _ (two_signs _ signs) (two_signs _ signs') same = refused it are (
+        last_same bare (base64 it) 61 (
+          last_same (bare ++ [ 61 ]) (base64 it ++ [ 61 ]) 61 (
+            sym (two_last bare) ∙ signed (base64 it) _ _ signs signs' same ∙ two_last (base64 it))))
+    both it are _ (two_signs _ signs) (one_sign _ signs') same =
+        no_sign_last (base64 it) bare (base64_without it) (
+          sym (
+            last_same (bare ++ [ 61 ]) (base64 it) 61
+              (sym (two_last bare) ∙ signed (base64 it) _ _ signs signs' same)))
+    both it are _ (two_signs _ signs) (no_sign _ _ signs') same =
+        no_sign_last (base64 it) (bare ++ [ 61 ]) (base64_without it) (
+          sym (append-nil (base64 it))
+          ∙ sym (signed (base64 it) _ _ signs signs' same)
+          ∙ two_last bare)
+    both it are ends (one_sign count signs) (two_signs _ signs') same =
+        clean ends (omega count) (base64 it) (
+          last_same bare (base64 it ++ [ 61 ]) 61
+            (signed (base64 it) _ _ signs signs' same ∙ two_last (base64 it)))
+    both it are _ (one_sign _ signs) (one_sign _ signs') same =
+        refused it are (last_same bare (base64 it) 61 (signed (base64 it) _ _ signs signs' same))
+    both it are _ (one_sign _ signs) (no_sign _ _ signs') same =
+        no_sign_last (base64 it) bare (base64_without it)
+          (sym (append-nil (base64 it)) ∙ sym (signed (base64 it) _ _ signs signs' same))
+    both it are ends (no_sign not_two _ signs) (two_signs _ signs') same =
+        clean ends not_two (base64 it ++ [ 61 ])
+          (sym (append-nil bare) ∙ signed (base64 it) _ _ signs signs' same ∙ two_last (base64 it))
+    both it are ends (no_sign not_two _ signs) (one_sign _ signs') same =
+        clean ends not_two (base64 it)
+          (sym (append-nil bare) ∙ signed (base64 it) _ _ signs signs' same)
+    both it are _ (no_sign _ _ signs) (no_sign _ _ signs') same =
+        refused it are (
+          sym (append-nil bare) ∙ signed (base64 it) _ _ signs signs' same ∙ append-nil (base64 it))
+
+    bare_only :
+        (it : List ℕ) → AreBytes it → Pads (length bare) → bare ++ padding (length bare) ≢ base64 it
+    bare_only it are (two_signs _ signs) same =
+        no_sign_last (base64 it) (bare ++ [ 61 ]) (base64_without it)
+          (sym same ∙ ap (λ them. bare ++ them) signs ∙ two_last bare)
+    bare_only it are (one_sign _ signs) same =
+        no_sign_last (base64 it) bare (base64_without it)
+          (sym same ∙ ap (λ them. bare ++ them) signs)
+    bare_only it are (no_sign _ _ signs) same =
+        refused it are (sym (append-nil bare) ∙ ap (λ them. bare ++ them) (sym signs) ∙ same)
+
+-- What `IsBare` says beyond this is needed. This lets `AA=` be what is left of `AA==`, which has no bytes though the text
+-- has.
+abbrev IsUnpadded : (text bare : List ℕ) → Type 0
+IsUnpadded text bare =
+    (text ≡ bare ++ padding (length bare)) ⊎ ((text ≡ bare) × (length bare % 4 ≢ 0))
+
+pub unpadded_says_too_little : ¬ (
+    (text bare : List ℕ) (result : Option (List ℕ))
+    → IsUnpadded text bare
+    → Decodes AreBytes base64 bare result
+    → DecodesPadded text result)
+unpadded_says_too_little says =
+    (says (bytes "AA==") (bytes "AA=") none (inl refl)
+        (λ it are same. no_sign_last (base64 it) (bytes "AA") (base64_without it) (sym same)) [ 0 ]
+        (omega, tt)).1
+      refl

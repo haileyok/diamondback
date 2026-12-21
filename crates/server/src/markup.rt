@@ -1,0 +1,314 @@
+//! What a text in HTML says without its markup. A moderator's words come in HTML, and we only mail plain text: so nobody gets a link that hides where it
+//! goes, or a picture that tells its sender who reads the mail.
+
+/// The names of characters that a text from an editor has. All others stay as they are written.
+const NAMES: [(&str, &str); 17] = [
+    ("amp", "&"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("nbsp", " "),
+    ("ndash", "\u{2013}"),
+    ("mdash", "\u{2014}"),
+    ("lsquo", "\u{2018}"),
+    ("rsquo", "\u{2019}"),
+    ("ldquo", "\u{201c}"),
+    ("rdquo", "\u{201d}"),
+    ("hellip", "\u{2026}"),
+    ("bull", "\u{2022}"),
+    ("middot", "\u{b7}"),
+    ("copy", "\u{a9}"),
+    ("euro", "\u{20ac}"),
+];
+/// The longest of them, or a number such as `#x10ffff`.
+const LONGEST_NAME: usize = 8;
+
+/// Elements whose text nobody sees.
+const UNSEEN: [&str; 6] = ["head", "script", "style", "template", "textarea", "title"];
+/// With an empty line before and after them.
+const PARAGRAPHS: [&str; 13] = ["blockquote", "dl", "h1", "h2", "h3", "h4", "h5", "h6", "ol", "p", "pre", "table", "ul"];
+/// On lines of their own.
+const LINES: [&str; 16] = [
+    "address", "article", "aside", "dd", "div", "dt", "figcaption", "figure", "footer", "form", "header", "li", "main", "nav", "section", "tr",
+];
+
+struct Writer {
+    out: String,
+    /// What goes before the next character: line ends or a space, unless it is the first one, and the mark of an item in a list.
+    lines: usize,
+    has_space: bool,
+    mark: Option<String>,
+    /// Line ends and spaces are kept.
+    is_plain: bool,
+    /// For each open list how many items it has, if it has numbers.
+    lists: Vec<Option<u32>>,
+    /// Where an open link goes, and where its text begins.
+    link: Option<(String, usize)>,
+}
+
+/// It goes through the text once.
+pub fn to_text(html: &str) -> String {
+    let is_plain = !html.contains('<');
+    let mut writer = Writer { out: String::new(), lines: 0, has_space: false, mark: None, is_plain, lists: Vec::new(), link: None };
+    let mut rest = html;
+    while let Some(first) = rest.chars().next() {
+        if first == '<'
+            && let Some(after) = markup(rest, &mut writer)
+        {
+            rest = after;
+            continue;
+        }
+        if first == '&'
+            && let Some((text, after)) = named(rest)
+        {
+            for letter in text.chars() {
+                writer.add(letter);
+            }
+            rest = after;
+            continue;
+        }
+        writer.add(first);
+        rest = &rest[first.len_utf8()..];
+    }
+    writer.end_link();
+    writer.out
+}
+
+/// What follows the tag or the comment that a text starts with. `None`: it is only a `<`.
+fn markup<'a>(text: &'a str, writer: &mut Writer) -> Option<&'a str> {
+    if let Some(comment) = text.strip_prefix("<!--") {
+        return Some(comment.find("-->").map_or("", |end| &comment[end + 3..]));
+    }
+    let inner = &text[1..];
+    let is_end = inner.starts_with('/');
+    let inner = if is_end { &inner[1..] } else { inner };
+    let first = inner.bytes().next()?;
+    if !first.is_ascii_alphabetic() && first != b'!' && first != b'?' {
+        return None;
+    }
+    let length = tag_len(inner.as_bytes());
+    // Without an end it is no tag, and nobody sees what was to be one.
+    let Some(after) = inner.get(length + 1..) else { return Some("") };
+    let tag = &inner[..length];
+    let name_len = tag.bytes().position(|byte: u8| !byte.is_ascii_alphanumeric()).unwrap_or(tag.len());
+    let name = tag[..name_len].to_ascii_lowercase();
+    if !is_end && UNSEEN.contains(&name.as_str()) {
+        return Some(behind(after, &name));
+    }
+    writer.tag(&name, is_end, &tag[name_len..]);
+    Some(after)
+}
+
+/// How long a tag is that starts here, without its `>`. There may be one in a value.
+fn tag_len(tag: &[u8]) -> usize {
+    let mut quote = None;
+    let mut is_value = false;
+    for (at, byte) in tag.iter().enumerate() {
+        match quote {
+            Some(open) if open == *byte => quote = None,
+            Some(_) => {}
+            None if *byte == b'>' => return at,
+            None if is_value && (*byte == b'"' || *byte == b'\'') => quote = Some(*byte),
+            None => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            is_value = *byte == b'=';
+        }
+    }
+    tag.len()
+}
+
+/// What follows the end tag of this element.
+fn behind<'a>(text: &'a str, name: &str) -> &'a str {
+    let mut rest = text;
+    while let Some(at) = rest.find("</") {
+        rest = &rest[at + 2..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= name.len() && bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
+            return rest.get(tag_len(bytes) + 1..).unwrap_or("");
+        }
+    }
+    ""
+}
+
+/// The character that `&..;` stands for, and what follows it.
+fn named(text: &str) -> Option<(String, &str)> {
+    let end = text.bytes().take(LONGEST_NAME + 2).position(|byte| byte == b';')?;
+    let (name, after) = (&text[1..end], &text[end + 1..]);
+    if let Some(number) = name.strip_prefix('#') {
+        let number = match number.strip_prefix(|letter: char| letter == 'x' || letter == 'X') {
+            Some(digits) => u32::from_str_radix(digits, 16),
+            None => number.parse::<u32>(),
+        };
+        return Some((char::from_u32(number.ok()?)?.to_string(), after));
+    }
+    let known = NAMES.iter().find(|known| known.0 == name)?;
+    Some((known.1.to_string(), after))
+}
+
+/// The value of an attribute, from what follows the name of the tag.
+fn attribute(attributes: &str, name: &str) -> Option<String> {
+    let mut rest = attributes.trim_start();
+    while !rest.is_empty() {
+        let length = rest.bytes().position(|byte: u8| byte == b'=' || byte.is_ascii_whitespace()).unwrap_or(rest.len());
+        let found = &rest[..length];
+        rest = rest[length..].trim_start();
+        let Some(value) = rest.strip_prefix('=') else { continue };
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|first: &char| *first == '"' || *first == '\'');
+        let (value, after) = match quote {
+            Some(quote) => value[1..].split_once(quote).unwrap_or((&value[1..], "")),
+            None => value.split_at(value.bytes().position(|byte: u8| byte.is_ascii_whitespace()).unwrap_or(value.len())),
+        };
+        if found.eq_ignore_ascii_case(name) {
+            return Some(value.to_string());
+        }
+        rest = after.trim_start();
+    }
+    None
+}
+
+impl Writer {
+    fn add(&mut self, letter: char) {
+        if letter == '\n' && self.is_plain {
+            self.out.push('\n');
+        } else if letter.is_whitespace() && !(self.is_plain && letter == ' ') {
+            self.has_space = true;
+        } else if !letter.is_control() {
+            self.start();
+            self.out.push(letter);
+        }
+    }
+
+    /// Writes what has to go before the next character.
+    fn start(&mut self) {
+        if !self.out.is_empty() {
+            if self.lines > 0 {
+                self.out.push_str(&"\n".repeat(self.lines));
+            } else if self.has_space && !self.out.ends_with('\n') {
+                self.out.push(' ');
+            }
+        }
+        self.lines = 0;
+        self.has_space = false;
+        if let Some(mark) = self.mark.take() {
+            self.out.push_str(&mark);
+        }
+    }
+
+    fn tag(&mut self, name: &str, is_end: bool, attributes: &str) {
+        if name == "a" {
+            self.end_link();
+            if !is_end && let Some(target) = attribute(attributes, "href") {
+                self.link = Some((shown(&target), self.out.len()));
+            }
+        } else if name == "br" {
+            self.lines = (self.lines + 1).min(2);
+        } else if PARAGRAPHS.contains(&name) {
+            // One that begins an item is on the line of its mark.
+            if self.mark.is_none() {
+                self.lines = 2;
+            }
+        } else if LINES.contains(&name) || name == "hr" {
+            self.lines = self.lines.max(1);
+        } else if name == "td" || name == "th" {
+            self.has_space = true;
+        }
+        if name == "ul" || name == "ol" {
+            if is_end {
+                self.mark = None;
+                self.lists.pop();
+            } else {
+                self.lists.push(if name == "ol" { Some(0) } else { None });
+            }
+        }
+        if name == "li" && is_end {
+            // Nothing was in it.
+            self.mark = None;
+        } else if name == "li" {
+            self.mark = Some(match self.lists.last_mut() {
+                Some(Some(count)) => {
+                    *count += 1;
+                    format!("{}. ", count)
+                }
+                Some(None) | None => "* ".to_string(),
+            });
+        }
+    }
+
+    /// Says where a link went, unless its text does.
+    fn end_link(&mut self) {
+        let Some((target, start)) = self.link.take() else { return };
+        let is_address = ["https://", "http://", "mailto:"].iter().any(|start| target.starts_with(*start));
+        if is_address && self.out[start..].trim() != target {
+            self.has_space = true;
+            self.start();
+            self.out.push_str(&format!("({})", target));
+        }
+    }
+}
+
+/// An address as it is meant, on one line.
+fn shown(target: &str) -> String {
+    let mut out = String::new();
+    let mut rest = target.trim();
+    while let Some(first) = rest.chars().next() {
+        if first == '&'
+            && let Some((text, after)) = named(rest)
+        {
+            out.push_str(&text);
+            rest = after;
+            continue;
+        }
+        out.push(first);
+        rest = &rest[first.len_utf8()..];
+    }
+    out.retain(|letter: char| !letter.is_whitespace() && !letter.is_control());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is(html: &str, text: &str) {
+        assert_eq!(to_text(html), text, "{}", html);
+    }
+
+    #[test]
+    fn a_text_without_markup_stays() {
+        for text in ["", "a", "Hello,\n\n  you  &  me\nbye", "a & b &x; &#; &#x; &#xd800; &#x110000; &#99999999; &longername; &"] {
+            is(text, text);
+        }
+        is("a\r\nb\tc", "a\nb c");
+        is("&lt;b&gt; &amp;amp; &#65;&#x1f600;&#X41;", "<b> &amp; A\u{1f600}A");
+    }
+
+    #[test]
+    fn paragraphs_lists_and_links() {
+        is("<p>One\n  <b>t</b>wo </p>\n<p>three<br>four<br/><br />five</p>", "One two\n\nthree\nfour\n\nfive");
+        is("<H1>Hi</H1><div>a</div><div>b</div><hr>c<table><tr><td>d</td><td>e</td></tr><tr><td>f</table>", "Hi\n\na\nb\nc\n\nd e\nf");
+        is("<ol><li>a</li><li><p>b</p><ul><li>c</ul></li><li>d</li></ol>e<li>f", "1. a\n2. b\n\n* c\n\n3. d\n\ne\n* f");
+        is("<ul><li></li><li>a<li></ul><p>b</p>", "* a\n\nb");
+        is("See <a class=x href=\"https://a.zz/?b=1&amp;c=2\">this</a>.", "See this (https://a.zz/?b=1&c=2).");
+        is("<a href='https://a.zz'>https://a.zz</a> <a href=mailto:a@b.zz>\n us\n</a>", "https://a.zz us (mailto:a@b.zz)");
+        is("<a href = \"https://a.zz/>\">one<a HREF=https://b.zz disabled>two", "one (https://a.zz/>)two (https://b.zz)");
+        is("<a href=\"javascript:x()\">a</a><a href=\"#b\">b</a><a name=\"https://c.zz\">c</a><a href>d</a>", "abcd");
+        // It goes somewhere else than it says.
+        is("<a href=\"https://evil.zz\">https://pds.zz</a>", "https://pds.zz (https://evil.zz)");
+        is("<a href=\"https://a.zz/&#10;b\nc\"><img src=x></a>", "(https://a.zz/bc)");
+    }
+
+    #[test]
+    fn what_nobody_sees() {
+        is("<!DOCTYPE html><html><HEAD><title>t</title></HEAD><body>a<!-- <b> -->b<script>if (a</b) \"</p>\"</Script >c<style>d", "abc");
+        is("a\u{0}\u{7f}\u{9b}b&#0;&#27;<b>c", "abc");
+        is("<p title=\"a>b\">c</p><p title='\"'>d", "c\n\nd");
+        // What isn't a tag, and what has no end
+        is("1 < 2 <3 << <b>4</b> </ >5", "1 < 2 <3 << 4 </ >5");
+        for cut in ["a<b", "a<b c=\"", "a<!-- b", "a</", "a<a href=\"https://a.zz>b", "a<title>b</titl"] {
+            is(cut, if cut == "a</" { "a</" } else { "a" });
+        }
+    }
+}

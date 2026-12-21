@@ -1,0 +1,330 @@
+-- What a start makes of the batches that `recover` gives: a start from a checkpoint gives the same as applying every batch.
+--
+-- THIS IS ABOUT A MODEL, not about the code. accounts.rt has the accounts, their numbers and whom a DID leads to. Its contracts say that `Accounts::step`
+-- does there what `apply` below says of a part, that at a start `Images::restore`, `Start::step` and `Start::finish` do what `restore`, `replay_one` and
+-- `finish` say, and that `check` lets nothing through but what `Accepted` allows. For index.rt there is no other way to make an account, to delete one or
+-- to find the one that a part changes, and its types and those of accounts.rt let a start go in no other order. That index.rt gives `step` all parts of a batch
+-- in their order, and at a start those that are news, is in the contracts of `apply` there. The rest isn't proved: that recovery.rt gives it the batches in theirs and
+-- leaves out only those up to `from`, and that events.rt has the events and the deletions as `apply` puts them there.
+--
+-- What is taken for granted, and would have to be tested:
+-- - A batch is applied as a whole, before anybody sees it as durable, and an image or the outline is taken between two batches.
+-- - An image that is written and read again is the same account. What an account holds is left open here (`Kept`), and a change may do anything to it.
+-- - The log still has every batch that the checkpoint has.
+-- What isn't in it: sizes, times, `reserved`, `retired`, `last_event`, the accounts' files, and that old events are forgotten.
+
+from Prim.Native.Nat use max, suc, zero
+from Rattle.store.specs.Log use is_some
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- ---- What a batch does
+
+-- A DID is a number here, as all that matters is whether two are the same.
+pub data Part (Kept : Type 0) : Type 0 where
+  made : (number did : ℕ) → Part Kept
+  -- A commit, a row or new files: a change to one account. This may be account 0, the server itself.
+  changed : (number : ℕ) (act : Kept → Kept) → Part Kept
+  deleted : (number : ℕ) → Part Kept
+  -- An event, and how far behind the start of its batch it stands.
+  told : (number at : ℕ) → Part Kept
+
+-- A part, and where its batch stands in the log. A history is the parts of all batches, in their order. Those of one batch have the same `end`, so
+-- whatever goes by `end` takes whole batches.
+pub record Step (Kept : Type 0) : Type 0 where
+  pub start : ℕ
+  pub end : ℕ
+  pub part : Part Kept
+
+pub record Account (Kept : Type 0) : Type 0 where
+  pub did : ℕ
+  pub kept : Kept
+
+-- A map is a function here.
+pub record Index (Kept : Type 0) : Type 0 where
+  pub accounts : ℕ → Option (Account Kept)
+  pub dids : ℕ → Option ℕ
+  pub next_account : ℕ
+  -- The position of each event, and its account.
+  pub events : List (ℕ × ℕ)
+  -- Where the batch starts that deleted an account.
+  pub deletions : ℕ → Option ℕ
+
+abbrev pub put : {A : Type 0} → (ℕ → A) → (key : ℕ) → A → ℕ → A
+put map key value other = cond (eqb other key) value (map other)
+
+abbrev pub empty : {Kept : Type 0} (new : Kept) → Index Kept
+empty new = record {
+  accounts = put (λ _. None) 0 (Some (record { did = 0; kept = new }));
+  dids = λ _. None;
+  next_account = 1;
+  events = [];
+  deletions = λ _. None;
+}
+
+abbrev pub change : {Kept : Type 0} → (Kept → Kept) → Option (Account Kept) → Option (Account Kept)
+change _ None = None
+change act (Some account) = Some (record account { kept = act account.kept })
+
+-- The DIDs without that of an account that goes.
+abbrev pub without : {Kept : Type 0} → Option (Account Kept) → (ℕ → Option ℕ) → ℕ → Option ℕ
+without None dids = dids
+without (Some gone) dids = put dids gone.did None
+
+abbrev pub apply : {Kept : Type 0} (new : Kept) → Step Kept → Index Kept → Index Kept
+apply new step index = elim step.part [
+  | made number did ↦ record index {
+    accounts = put index.accounts number (Some (record { did = did; kept = new }));
+    dids = put index.dids did (Some number);
+    next_account = max index.next_account (number + 1);
+  }
+  | changed number act ↦ record index {
+    accounts = put index.accounts number (change act (index.accounts number));
+  }
+  | deleted number ↦ record index {
+    accounts = put index.accounts number None;
+    dids = without (index.accounts number) index.dids;
+    deletions = put index.deletions number (Some step.start);
+  }
+  | told number at ↦ record index { events = index.events ++ [ (step.start + at, number) ] }
+]
+
+abbrev pub run : {Kept : Type 0} (new : Kept) → List (Step Kept) → Index Kept → Index Kept
+run _ [] index = index
+run new (step ∷ rest) index = run new rest (apply new step index)
+
+-- What consumers see: not what stands before the batch that deleted the account.
+abbrev pub is_visible : {Kept : Type 0} → Index Kept → (ℕ × ℕ) → Bool
+is_visible index event = elim (index.deletions event.1) [
+  | None ↦ true
+  | Some start ↦ leb start event.0
+]
+
+abbrev pub filter : {A : Type 0} → (A → Bool) → List A → List A
+filter _ [] = []
+filter keeps (item ∷ rest) = cond (keeps item) (item ∷ filter keeps rest) (filter keeps rest)
+
+abbrev pub visible : {Kept : Type 0} → Index Kept → List (ℕ × ℕ)
+visible index = filter (is_visible index) index.events
+
+-- ---- Which histories there are
+
+-- What `check` in accounts.rt allows, for one part after the other as `encode` puts them: accounts, changes, deletions. `check` looks at a whole batch, and
+-- its contract says that whatever it allows is allowed here. It also refuses events of accounts that aren't there, which nothing below needs.
+abbrev pub Allowed : {Kept : Type 0} → Index Kept → Part Kept → Type 0
+Allowed index (made number did) =
+    -- The DID is free, and no account ever had the number.
+    (0 < number)
+    × (index.dids did ≡ None)
+    × (index.accounts number ≡ None)
+    × (index.deletions number ≡ None)
+Allowed {Kept} index (changed number _) =
+    (account : Account Kept) × (index.accounts number ≡ Some account)
+Allowed {Kept} index (deleted number) =
+    (0 < number) × (account : Account Kept) × (index.accounts number ≡ Some account)
+Allowed _ (told _ _) = Unit {0}
+
+-- Each part is allowed where it comes, and no batch ends before one that comes earlier. `at` is where the one before ends.
+abbrev pub Accepted : {Kept : Type 0} (new : Kept) (at : ℕ) → List (Step Kept) → Index Kept → Type 0
+Accepted _ _ [] _ = Unit {0}
+Accepted new at (step ∷ rest) index =
+    (at ≤ step.end) × Allowed index step.part × Accepted new step.end rest (apply new step index)
+
+-- ---- Checkpoints
+
+pub record Checkpoint (Kept : Type 0) : Type 0 where
+  -- The replay begins with the batches that end behind this.
+  pub from : ℕ
+  -- The outline has all batches up to here.
+  pub end : ℕ
+  -- Each account with its `seen`: it has all batches up to there.
+  pub images : ℕ → Option (ℕ × Account Kept)
+  pub next_account : ℕ
+  pub events : List (ℕ × ℕ)
+  pub deletions : ℕ → Option ℕ
+
+abbrev pub up_to : {Kept : Type 0} (position : ℕ) → List (Step Kept) → List (Step Kept)
+up_to _ [] = []
+up_to position (step ∷ rest) = cond (leb step.end position) (step ∷ up_to position rest) []
+
+abbrev pub index_at : {Kept : Type 0} (new : Kept) → List (Step Kept) → (position : ℕ) → Index Kept
+index_at new history position = run new (up_to position history) (empty new)
+
+abbrev pub image : {Kept : Type 0} (seen : ℕ) → Option (Account Kept) → Option (ℕ × Account Kept)
+image _ None = None
+image seen (Some account) = Some (seen, account)
+
+abbrev pub All : {A : Type 0} → (A → Type 0) → List A → Type 0
+All _ [] = Unit {0}
+All P (item ∷ rest) = P item × All P rest
+
+-- How a checkpoint is taken while batches go on. `seen` says at which moment the scan came to each number. There is no rule for these moments but the two
+-- below, so nothing here depends on the order of the scan. A number that had no account at its moment has no image.
+pub record Taken {Kept : Type 0} (new : Kept) (history : List (Step Kept))
+    (checkpoint : Checkpoint Kept) : Type 0 where
+  pub seen : ℕ → ℕ
+  -- At that moment every batch had happened that the replay leaves out. It isn't `from ≤ seen`: `from` is the end of a group, with its zeros, and
+  -- `seen` that of a batch.
+  pub not_before :
+      (number : ℕ) → All (λ step. step.end ≤ checkpoint.from → step.end ≤ seen number) history
+  -- The outline comes last.
+  pub not_behind : (number : ℕ) → seen number ≤ checkpoint.end
+  pub images : (number : ℕ)
+      → checkpoint.images number
+        ≡ image (seen number) ((index_at new history (seen number)).accounts number)
+  pub events : checkpoint.events ≡ (index_at new history checkpoint.end).events
+  pub deletions : checkpoint.deletions ≡ (index_at new history checkpoint.end).deletions
+  -- It may be higher: also a number that somebody has reserved and not used counts.
+  pub next_account : (index_at new history checkpoint.end).next_account ≤ checkpoint.next_account
+
+-- ---- A start
+
+pub record Replay (Kept : Type 0) : Type 0 where
+  pub index : Index Kept
+  -- Accounts that a part speaks of and that aren't there. If one is left at the end, the store doesn't open.
+  pub unknown : ℕ → Bool
+
+abbrev pub in_image : {Kept : Type 0} → Checkpoint Kept → (number end : ℕ) → Bool
+in_image checkpoint number end = elim (checkpoint.images number) [
+  | None ↦ false
+  | Some found ↦ leb end found.0
+]
+
+abbrev pub is_due : {Kept : Type 0} → Checkpoint Kept → Step Kept → Bool
+is_due checkpoint step = elim step.part [
+  | made number _ ↦ not (in_image checkpoint number step.end)
+  | changed number _ ↦ not (in_image checkpoint number step.end)
+  | deleted number ↦ not (in_image checkpoint number step.end)
+  | told _ _ ↦ ltb checkpoint.end step.end
+]
+
+abbrev pub unknown_after : {Kept : Type 0} → Checkpoint Kept → Step Kept → Replay Kept → ℕ → Bool
+unknown_after checkpoint step replay = elim step.part [
+  | made _ _ ↦ replay.unknown
+  | changed number _ ↦
+      cond (is_due checkpoint step && not (is_some (replay.index.accounts number)))
+        (put replay.unknown number true) replay.unknown
+  | deleted number ↦ put replay.unknown number false
+  | told _ _ ↦ replay.unknown
+]
+
+-- `act` is `apply new`, but for the version further down that is wrong.
+abbrev pub replay_one : {Kept : Type 0} (act : Step Kept → Index Kept → Index Kept)
+    → Checkpoint Kept
+    → Step Kept
+    → Replay Kept
+    → Replay Kept
+replay_one act checkpoint step replay = record {
+  index = cond (is_due checkpoint step) (act step replay.index) replay.index;
+  unknown = unknown_after checkpoint step replay;
+}
+
+abbrev pub replay_all : {Kept : Type 0} (act : Step Kept → Index Kept → Index Kept)
+    → Checkpoint Kept
+    → List (Step Kept)
+    → Replay Kept
+    → Replay Kept
+replay_all _ _ [] replay = replay
+replay_all act checkpoint (step ∷ rest) replay =
+    replay_all act checkpoint rest
+      (cond (ltb checkpoint.from step.end) (replay_one act checkpoint step replay) replay)
+
+-- Account 0 is always there, so it always has an image.
+abbrev pub restore : {Kept : Type 0} → Checkpoint Kept → Index Kept
+restore checkpoint = record {
+  accounts = λ number. elim (checkpoint.images number) [ None ↦ None | Some found ↦ Some found.1 ];
+  dids = λ _. None;
+  next_account = checkpoint.next_account;
+  events = checkpoint.events;
+  deletions = checkpoint.deletions;
+}
+
+-- Whom a DID leads to, made from the accounts below a number. Of two with the same one it is the higher, as the later one stays in a map. Account 0 has
+-- no DID.
+abbrev pub has_did : {Kept : Type 0} → Option (Account Kept) → (did : ℕ) → Bool
+has_did None _ = false
+has_did (Some account) did = eqb account.did did
+
+abbrev pub owner : {Kept : Type 0} → (ℕ → Option (Account Kept)) → (below did : ℕ) → Option ℕ
+owner _ zero _ = None
+owner accounts (suc number) did =
+    cond (ltb 0 number && has_did (accounts number) did) (Some number) (owner accounts number did)
+
+abbrev pub finish : {Kept : Type 0} → Index Kept → Index Kept
+finish index = record index { dids = owner index.accounts index.next_account }
+
+abbrev pub start : {Kept : Type 0} (new : Kept) → Checkpoint Kept → List (Step Kept) → Replay Kept
+start new checkpoint history =
+    let after =
+      replay_all (apply new) checkpoint history
+        (record { index = restore checkpoint; unknown = λ _. false }) in
+    record { index = finish after.index; unknown = after.unknown }
+
+-- ---- THE THEOREM
+
+pub record Same {Kept : Type 0} (checkpoint : Checkpoint Kept) (replay : Replay Kept)
+    (index : Index Kept) : Type 0 where
+  pub accounts : replay.index.accounts ≡ index.accounts
+  pub dids : replay.index.dids ≡ index.dids
+  pub events : replay.index.events ≡ index.events
+  pub deletions : replay.index.deletions ≡ index.deletions
+  pub visible : visible replay.index ≡ visible index
+  -- So no number is given twice, as this is behind all that the history has made. It may be more than that: numbers that were only reserved when the
+  -- checkpoint was taken are never given again.
+  pub next_account : replay.index.next_account ≡ max index.next_account checkpoint.next_account
+  -- No part speaks of an account that nobody has made or that is gone. So the store opens.
+  pub unknown : (number : ℕ) → replay.unknown number ≡ false
+
+-- Whatever the history and whenever the images were taken, a start gives what the history gives.
+-- `history` has all that the checkpoint has. For the code this is what `floor` in recovery.rt is for.
+abbrev pub Restarts :
+    (starts : (Kept : Type 0) → Kept → Checkpoint Kept → List (Step Kept) → Replay Kept) → Type 1
+Restarts starts =
+    (Kept : Type 0) (new : Kept) (history : List (Step Kept)) (checkpoint : Checkpoint Kept)
+    → Accepted new 0 history (empty new)
+    → Taken new history checkpoint
+    → Same checkpoint (starts Kept new checkpoint history) (run new history (empty new))
+
+-- What comes after the start goes on as if there had been none. So images that are taken later are again those of the whole history, as `Taken` wants them.
+abbrev pub Continues :
+    (starts : (Kept : Type 0) → Kept → Checkpoint Kept → List (Step Kept) → Replay Kept) → Type 1
+Continues starts =
+    (Kept : Type 0) (new : Kept) (history later : List (Step Kept)) (checkpoint : Checkpoint Kept)
+    → Accepted new 0 history (empty new)
+    → Taken new history checkpoint
+    → let after = starts Kept new checkpoint history in
+      Same checkpoint (record after { index = run new later after.index })
+        (run new (history ++ later) (empty new))
+
+-- ---- The version that was wrong
+
+-- index.rt as it was before: the DIDs come from the images and are kept up during the replay. A deletion takes the DID away only if it still leads to the account.
+abbrev pub leads_to : Option ℕ → (number : ℕ) → Bool
+leads_to None _ = false
+leads_to (Some found) number = eqb found number
+
+abbrev pub without_own :
+    {Kept : Type 0} (number : ℕ) → Option (Account Kept) → (ℕ → Option ℕ) → ℕ → Option ℕ
+without_own _ None dids = dids
+without_own number (Some gone) dids =
+    cond (leads_to (dids gone.did) number) (put dids gone.did None) dids
+
+abbrev pub apply_kept_up : {Kept : Type 0} (new : Kept) → Step Kept → Index Kept → Index Kept
+apply_kept_up new step index = elim step.part [
+  | made _ _ ↦ apply new step index
+  | changed _ _ ↦ apply new step index
+  | deleted number ↦ record (apply new step index) {
+    dids = without_own number (index.accounts number) index.dids;
+  }
+  | told _ _ ↦ apply new step index
+]
+
+-- This doesn't satisfy `Restarts`, as Lemmas/ReplayCases.antt shows. While the images are taken, account 1 is made and deleted, and account 2 is made with the
+-- same DID. Then the scan comes to account 2. The replay makes and deletes account 1 again, and leaves out that account 2 is made, since its image has
+-- it. Then the DID leads to nobody.
+abbrev pub start_kept_up :
+    {Kept : Type 0} (new : Kept) → Checkpoint Kept → List (Step Kept) → Replay Kept
+start_kept_up new checkpoint history =
+    replay_all (apply_kept_up new) checkpoint history
+      (record { index = finish (restore checkpoint); unknown = λ _. false })

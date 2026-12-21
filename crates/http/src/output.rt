@@ -1,0 +1,324 @@
+//! What a connection still has to send.
+
+use std::collections::VecDeque;
+use std::io::{ErrorKind, IoSlice, Write};
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+
+use crate::sys;
+use http_wire::Opcode;
+use http_wire::chunks::write_size;
+use http_wire::frames::server_frame;
+
+/// How many buffers go into one `writev`.
+const SLICES: usize = 32;
+
+/// About what a buffer takes besides its bytes.
+pub(crate) const BUFFER: usize = 96;
+
+enum Piece {
+    Owned(Vec<u8>, usize),
+    Shared(Arc<Vec<u8>>, usize),
+    /// A WebSocket message or a chunk, between what stands before it and perhaps a CRLF. The payload is shared with
+    /// every other reader of it.
+    Framed { start: [u8; 10], start_size: usize, payload: Arc<Vec<u8>>, end: &'static [u8], sent: usize },
+    File { file: OwnedFd, offset: u64, left: u64 },
+}
+
+pub(crate) struct Output {
+    /// Each with the memory that it counts for.
+    pieces: VecDeque<(Piece, usize)>,
+    /// The bytes that are left to send, those of files included.
+    left: u64,
+    held: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flush {
+    Done,
+    /// The socket takes no more for now.
+    Full,
+    /// It takes more, but others should have their turn.
+    Paused,
+    Broken,
+}
+
+/// How many bytes one connection may send before the next one's turn.
+const TURN: u64 = 1 << 20;
+
+impl Output {
+    pub fn new() -> Output {
+        Output { pieces: VecDeque::new(), left: 0, held: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// The memory that waits here.
+    pub fn held(&self) -> usize {
+        self.held
+    }
+
+    fn add(&mut self, piece: Piece, left: u64, held: usize) {
+        self.left += left;
+        self.held += BUFFER + held;
+        self.pieces.push_back((piece, BUFFER + held));
+    }
+
+    pub fn push(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let (left, held) = (bytes.len() as u64, bytes.capacity());
+            self.add(Piece::Owned(bytes, 0), left, held);
+        }
+    }
+
+    pub fn push_shared(&mut self, bytes: Arc<Vec<u8>>) {
+        if !bytes.is_empty() {
+            let (left, held) = (bytes.len() as u64, share(&bytes));
+            self.add(Piece::Shared(bytes, 0), left, held);
+        }
+    }
+
+    pub fn push_frame(&mut self, opcode: Opcode, payload: Arc<Vec<u8>>) {
+        let (start, start_size) = server_frame(opcode, payload.len());
+        let (left, held) = ((start_size + payload.len()) as u64, share(&payload));
+        self.add(Piece::Framed { start, start_size, payload, end: b"", sent: 0 }, left, held);
+    }
+
+    pub fn push_chunk(&mut self, payload: Arc<Vec<u8>>) {
+        if payload.is_empty() || payload.len() > 0x7fff_ffff {
+            return;
+        }
+        let mut line = Vec::with_capacity(10);
+        write_size(payload.len() as u32, &mut line);
+        let mut start = [0; 10];
+        start[..line.len()].copy_from_slice(&line);
+        let (left, held) = ((line.len() + payload.len() + 2) as u64, share(&payload));
+        self.add(Piece::Framed { start, start_size: line.len(), payload, end: b"\r\n", sent: 0 }, left, held);
+    }
+
+    pub fn push_file(&mut self, file: OwnedFd, offset: u64, length: u64) {
+        if length > 0 {
+            self.add(Piece::File { file, offset, left: length }, length, 0);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pieces = VecDeque::new();
+        self.left = 0;
+        self.held = 0;
+    }
+
+    /// Throws away all but what stands before the first WebSocket frame, and that frame if a part of it has gone out.
+    pub fn keep_begun(&mut self) {
+        let mut kept = 0;
+        for (piece, _) in &self.pieces {
+            if let Piece::Framed { sent, .. } = piece {
+                if *sent > 0 {
+                    kept += 1;
+                }
+                break;
+            }
+            kept += 1;
+        }
+        while self.pieces.len() > kept {
+            if let Some((Piece::Framed { start_size, payload, end, sent, .. }, held)) = self.pieces.pop_back() {
+                self.left -= (start_size + payload.len() + end.len() - sent) as u64;
+                self.held -= held;
+            }
+        }
+    }
+
+    /// Sends until all is sent or the socket is full. The number is how many bytes went out.
+    pub fn flush(&mut self, stream: &TcpStream) -> (Flush, u64) {
+        let before = self.left;
+        let socket = stream.as_raw_fd() as u32;
+        loop {
+            if before - self.left >= TURN && self.left > 0 {
+                return (Flush::Paused, before - self.left);
+            }
+            let sent = match self.pieces.front() {
+                None => return (Flush::Done, before - self.left),
+                Some((Piece::File { file, offset, left }, _)) => {
+                    let sent = sys::send_file(socket, file.as_raw_fd() as u32, *offset, *left);
+                    // The file is shorter than was said.
+                    if sent == 0 { -1 } else { sent }
+                }
+                Some((Piece::Owned(bytes, start), _)) if self.pieces.len() == 1 || self.has_file_next() => {
+                    sys::send(socket, &bytes[*start..], self.pieces.len() > 1)
+                }
+                Some(_) => self.send_some(stream),
+            };
+            if sent == sys::AGAIN {
+                return (Flush::Full, before - self.left);
+            }
+            if sent < 0 && sent != sys::INTERRUPTED {
+                return (Flush::Broken, before - self.left);
+            }
+            if sent > 0 {
+                self.drop_sent(sent as u64);
+            }
+        }
+    }
+
+    fn has_file_next(&self) -> bool {
+        match self.pieces.get(1) {
+            Some((Piece::File { .. }, _)) => true,
+            _ => false,
+        }
+    }
+
+    /// One `writev` of the pieces before the next file.
+    fn send_some(&self, stream: &TcpStream) -> isize {
+        let mut slices = [IoSlice::new(&[]); SLICES];
+        let mut count = 0;
+        for (piece, _) in &self.pieces {
+            if count + 3 > SLICES {
+                break;
+            }
+            match piece {
+                Piece::Owned(bytes, start) => {
+                    slices[count] = IoSlice::new(&bytes[*start..]);
+                    count += 1;
+                }
+                Piece::Shared(bytes, start) => {
+                    slices[count] = IoSlice::new(&bytes[*start..]);
+                    count += 1;
+                }
+                Piece::Framed { start, start_size, payload, end, sent } => {
+                    let mut skipped = *sent;
+                    for part in [&start[..*start_size], &payload[..], *end] {
+                        if skipped < part.len() {
+                            slices[count] = IoSlice::new(&part[skipped..]);
+                            count += 1;
+                            skipped = 0;
+                        } else {
+                            skipped -= part.len();
+                        }
+                    }
+                }
+                Piece::File { .. } => break,
+            }
+        }
+        let mut stream = stream;
+        match stream.write_vectored(&slices[..count]) {
+            Ok(sent) => sent as isize,
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock => sys::AGAIN,
+                ErrorKind::Interrupted => sys::INTERRUPTED,
+                _ => -1,
+            },
+        }
+    }
+
+    fn drop_sent(&mut self, sent: u64) {
+        let mut sent = sent;
+        self.left -= sent;
+        while sent > 0 {
+            let Some((piece, held)) = self.pieces.front_mut() else {
+                return;
+            };
+            let is_whole = match piece {
+                Piece::Owned(bytes, start) => {
+                    let here = sent.min((bytes.len() - *start) as u64);
+                    *start += here as usize;
+                    sent -= here;
+                    *start == bytes.len()
+                }
+                Piece::Shared(bytes, start) => {
+                    let here = sent.min((bytes.len() - *start) as u64);
+                    *start += here as usize;
+                    sent -= here;
+                    *start == bytes.len()
+                }
+                Piece::Framed { start_size, payload, end, sent: gone, .. } => {
+                    let size = *start_size + payload.len() + end.len();
+                    let here = sent.min((size - *gone) as u64);
+                    *gone += here as usize;
+                    sent -= here;
+                    *gone == size
+                }
+                Piece::File { offset, left, .. } => {
+                    let here = sent.min(*left);
+                    *offset += here;
+                    *left -= here;
+                    sent -= here;
+                    *left == 0
+                }
+            };
+            if is_whole {
+                self.held -= *held;
+                self.pieces.pop_front();
+            }
+        }
+        // After many small pieces the queue itself is large.
+        if self.pieces.is_empty() && self.pieces.capacity() > SLICES {
+            self.pieces = VecDeque::new();
+        }
+    }
+}
+
+/// What one of its owners counts for a shared buffer.
+pub(crate) fn share(bytes: &Arc<Vec<u8>>) -> usize {
+    bytes.capacity() / Arc::strong_count(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    fn bytes(from: usize, size: usize) -> Vec<u8> {
+        (from..from + size).map(|at| at as u8).collect()
+    }
+
+    /// The socket may take any part of what waits, also twice within one piece. What comes after it has to be the rest, to the byte.
+    #[test]
+    fn cut_anywhere() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+
+        // Frames on both sides of 126, where their head gets longer, and more of them than go into one call
+        let sizes: Vec<usize> = [0, 1, 125, 126, 130].into_iter().chain((0..40).map(|index| index % 4)).collect();
+        let fill = || {
+            let mut output = Output::new();
+            output.push(bytes(5, 12));
+            output.push_chunk(Arc::new(bytes(50, 18)));
+            output.push_shared(Arc::new(bytes(90, 7)));
+            for (index, size) in sizes.iter().enumerate() {
+                output.push_frame(Opcode::Binary, Arc::new(bytes(index, *size)));
+            }
+            output
+        };
+        let mut wanted = [&bytes(5, 12)[..], b"12\r\n", &bytes(50, 18), b"\r\n", &bytes(90, 7)].concat();
+        for (index, size) in sizes.iter().enumerate() {
+            wanted.push(0x82);
+            wanted.extend_from_slice(if *size < 126 { &[] } else { &[126, 0] });
+            wanted.push(*size as u8);
+            wanted.extend_from_slice(&bytes(index, *size));
+        }
+
+        for first in 0..=wanted.len() {
+            for second in 0..=(wanted.len() - first).min(3) {
+                let mut output = fill();
+                output.drop_sent(first as u64);
+                output.drop_sent(second as u64);
+                let rest = &wanted[first + second..];
+                assert_eq!(output.left(), rest.len() as u64);
+                let (flush, sent) = output.flush(&writer);
+                assert!(flush == Flush::Done && sent == rest.len() as u64 && output.is_empty() && output.held() == 0);
+                let mut got = vec![0; rest.len()];
+                reader.read_exact(&mut got).unwrap();
+                assert!(got == rest, "after {first} and {second} bytes: {got:x?}");
+            }
+        }
+    }
+}

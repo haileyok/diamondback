@@ -1,0 +1,121 @@
+//! What a server may be told.
+
+use std::sync::{Arc, Mutex};
+
+use crate::mailbox::{Mailbox, Message};
+use http_wire::HeadLimits;
+
+/// What the kernel keeps for a connection, unless told otherwise. It costs up to 5 ms of CPU for 64 MB more than its own sizes,
+/// and no time.
+pub(crate) const BUFFER: u32 = 128 * 1024;
+
+#[derive(Clone)]
+pub struct ServerOptions {
+    /// How many event loops, each with its thread. On one core it is 1.
+    pub loops: usize,
+    /// Node's limits, so the reference's: 16 KiB of names and values, and 1000 fields. These bytes include what stands
+    /// between them.
+    pub head: HeadLimits,
+    /// Open connections, those of all loops together. One in 16 of these places is kept free for new clients: beyond that connections end that are between two requests,
+    /// then those that wait for their client's close, and then requests that come and answers that go more slowly than `least_per_second`, first of all where one client
+    /// has the most. Such a request gets a 503. If nobody is left to end, new clients wait in the kernel's queue.
+    pub connections: usize,
+    /// With so many bytes a second in the last 16 seconds a request or an answer keeps its place when places run out, and goes last when memory does.
+    pub least_per_second: u64,
+    /// The header in which the proxy in front says who the client is, such as `CF-Connecting-IP`. A client could write it too,
+    /// so with this set nobody may reach the listener but through the proxy, which has to put its own word in the place of that:
+    /// where the header isn't there once, with a single address, `Head::client` is `None`. `None` if there is no proxy: then it is
+    /// the peer.
+    pub client_header: Option<String>,
+    /// How many connections of one loop a client may have, and how much of `memory`. Behind a proxy, it is the requests that are
+    /// under way. A connection beyond that is closed, and a request gets a 429. If a client holds too much, its slowest
+    /// connections end.
+    pub client_connections: usize,
+    pub client_memory: usize,
+    /// How long a client may take to send a head.
+    pub head_ms: u64,
+    /// How long a connection may stay open between two requests.
+    pub idle_ms: u64,
+    /// The longest pause while a client sends a body or reads an answer. It may take this long in all, and a second more
+    /// for each `bytes_per_second`.
+    pub pause_ms: u64,
+    pub bytes_per_second: u64,
+    /// How often a WebSocket that is silent gets a ping, and after how long without a word it is dropped.
+    pub ping_ms: u64,
+    pub pong_ms: u64,
+    /// How much memory one loop may hold for its connections: for requests that come in or are being handled, and for answers
+    /// that wait to be sent. Beyond that it ends those that take the longest with the most, and if that isn't enough, new
+    /// requests with a large body get a 503, and with an eighth more all do.
+    ///
+    /// The kernel's buffers count while the other side takes nothing or we take nothing. Beside `memory` they may hold twice
+    /// `send_buffer` for each connection whose answer has gone to the kernel and isn't read.
+    pub memory: usize,
+    /// How much of what one connection sends and gets the kernel keeps. It takes twice as much memory. 0 has it choose, and it
+    /// then goes up to 4 MB for a client that doesn't read.
+    ///
+    /// Over loopback, less than 64 KiB makes long bodies crawl, since a segment has that much and each waits for the one before.
+    /// Between two machines, one connection gets no further than about this much for each round trip.
+    pub send_buffer: u32,
+    pub receive_buffer: u32,
+    pub stop: Option<Stop>,
+    /// How long requests may go on after `Stop::stop`.
+    pub grace_ms: u64,
+}
+
+impl ServerOptions {
+    pub fn new() -> ServerOptions {
+        ServerOptions {
+            loops: 1,
+            head: HeadLimits { bytes: 20 * 1024, fields: 1000 },
+            connections: 50_000,
+            least_per_second: 4 * 1024,
+            client_header: None,
+            client_connections: 1_000,
+            client_memory: 64 << 20,
+            head_ms: 60_000,
+            idle_ms: 300_000,
+            pause_ms: 300_000,
+            bytes_per_second: 16 * 1024,
+            ping_ms: 30_000,
+            pong_ms: 90_000,
+            memory: 512 << 20,
+            send_buffer: BUFFER,
+            receive_buffer: BUFFER,
+            stop: None,
+            grace_ms: 10_000,
+        }
+    }
+}
+
+struct Stopping {
+    has_stopped: bool,
+    loops: Vec<Arc<Mailbox>>,
+}
+
+/// Ends `serve` from another thread. Requests that have begun are answered first, WebSockets get close code 1001, and
+/// after `grace_ms` whatever is left is cut.
+#[derive(Clone)]
+pub struct Stop(Arc<Mutex<Stopping>>);
+
+impl Stop {
+    pub fn new() -> Stop {
+        Stop(Arc::new(Mutex::new(Stopping { has_stopped: false, loops: Vec::new() })))
+    }
+
+    pub fn stop(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.has_stopped = true;
+        for mailbox in state.loops.drain(..) {
+            mailbox.post(Message::Stop);
+        }
+    }
+
+    pub(crate) fn add(&self, mailbox: &Arc<Mailbox>) {
+        let mut state = self.0.lock().unwrap();
+        if state.has_stopped {
+            mailbox.post(Message::Stop);
+        } else {
+            state.loops.push(mailbox.clone());
+        }
+    }
+}

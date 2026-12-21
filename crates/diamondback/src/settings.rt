@@ -1,0 +1,728 @@
+//! What an operator can set: variables that start with `DIAMONDBACK_`. A mistake in one ends the program, and no message
+//! says what a secret was.
+
+use curve::{Curve, PublicKey, SecretKey};
+use encoding::hex_decode;
+use http::ServerOptions;
+use say::say;
+use server::{Config, Service, check_app_name, origin_of};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::thread;
+use syntax::{is_did, is_handle};
+
+const PREFIX: &str = "DIAMONDBACK_";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// These are taken, but nothing uses them yet. The last is the test store's.
+const UNUSED: [&str; 2] = ["LOG_LEVEL", "MODEL_STORE"];
+
+/// How many descriptors are kept for what isn't a connection: the store's files, sockets that listen, and what a thread opens for a moment.
+const SPARE: u64 = 256;
+
+/// The fewest bytes that a session secret may have. Whoever guesses it can sign in as anybody.
+const LEAST_SECRET: usize = 32;
+
+pub struct Settings {
+    /// `LISTEN`, on loopback. A proxy in front of it has TLS.
+    pub listen: SocketAddr,
+    /// `CLIENT_HEADER`, the header in which that proxy names each request's client, such as `CF-Connecting-IP`. A request
+    /// where it isn't there once, with a single address, is refused. A client can write the header too, so the proxy has to put its own word
+    /// in the place of that, and nobody else may reach us. Without this setting the client is whoever connects: behind a proxy all visitors together, with the limits
+    /// of one.
+    pub client_header: Option<String>,
+    /// `CLIENT_CONNECTIONS`, how many requests of one client each event loop has under way at once, the firehose's too; without `CLIENT_HEADER` it is
+    /// connections. One more gets a 429. So a client can have this many times `LOOPS` at the most, and a proxy that takes only so many in all
+    /// needs it well below that.
+    pub client_connections: usize,
+    /// `CONNECTIONS`, how many connections all event loops have together, the firehose's too. One place in 16 is kept free by ending those that don't get on. A proxy in front with a limit of its own needs a higher one than this, or it turns people away before that
+    /// happens. Each may need two descriptors, its own and that of a file or of a connection to the egress proxy, so without this setting it is what the process's
+    /// limit allows, and no more than `ServerOptions` has.
+    pub connections: usize,
+    /// `DATA`, a folder that nobody else may look into.
+    pub data: PathBuf,
+    /// `LOOPS`, how many event loops.
+    pub loops: usize,
+    pub config: Config,
+}
+
+/// The variables that haven't been read yet, without their prefix.
+struct Rest(BTreeMap<String, String>);
+
+pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Settings, String> {
+    let mut rest = Rest::new(variables)?;
+    let hostname = rest.need("HOSTNAME")?;
+    if !is_handle(hostname.as_bytes()) || hostname != hostname.to_ascii_lowercase() {
+        return Err(wrong("HOSTNAME", "a host name such as pds.example.com, in lower case"));
+    }
+    let data = PathBuf::from(rest.need("DATA")?);
+    let did = rest.take("DID").unwrap_or(format!("did:web:{}", hostname));
+    if !is_did(did.as_bytes()) {
+        return Err(wrong("DID", "a DID"));
+    }
+    let appview = rest.service("APPVIEW")?;
+    let moderation = rest.service("MODERATION")?;
+    let reports = rest.service("REPORTS")?.or(moderation.clone());
+    let (has_oauth, oauth_apps) = rest.apps("OAUTH")?;
+    let config = Config {
+        did,
+        url: format!("https://{}", hostname),
+        handle_domains: rest.domains("HANDLE_DOMAINS", &hostname)?,
+        admin_password: rest.secret("ADMIN_PASSWORD")?,
+        session_secret: rest.secret("SESSION_SECRET")?.into_bytes(),
+        rotation_key: read_key(&rest.secret("ROTATION_KEY")?)?,
+        recovery_key: read_public_key(&mut rest)?,
+        plc_url: read_url(rest.need("PLC_URL")?)?,
+        // What is written there can't be taken back, so nobody writes there who didn't say so.
+        plc_writes: rest.flag("PLC_WRITES", false)?,
+        end_dids: rest.dids("END_DIDS")?,
+        invite_required: rest.flag("INVITE_REQUIRED", true)?,
+        blob_limit: rest.number("BLOB_LIMIT", 5 << 20)?,
+        account_blobs: rest.most("ACCOUNT_BLOBS")?,
+        blobs: data.join("blobs"),
+        keep_free: rest.number("KEEP_FREE", 1 << 30)? as u64,
+        mail_from: rest.address("MAIL_FROM")?,
+        appview,
+        appview_images: rest.pattern("APPVIEW_IMAGES")?,
+        moderation,
+        reports,
+        lookups_accounts_only: rest.flag("LOOKUPS_ACCOUNTS_ONLY", false)?,
+        any_service: rest.flag("ANY_SERVICE", false)?,
+        crawlers: rest.servers("CRAWLERS")?,
+        pass_limit: rest.number("PASS_LIMIT", 10 << 20)? as u64,
+        contact_email: rest.take("CONTACT_EMAIL"),
+        privacy_url: rest.take("PRIVACY_URL"),
+        terms_url: rest.take("TERMS_URL"),
+        has_rate_limits: rest.flag("RATE_LIMITS", true)?,
+        has_oauth,
+        oauth_apps,
+        oauth_refused: match rest.take("OAUTH_REFUSED") {
+            Some(text) => names_of_apps("OAUTH_REFUSED", &text, "the client_id of each app that may not sign in, with spaces between them")?,
+            None => Vec::new(),
+        },
+        documents_in_sessions: rest.flag("DID_DOC_IN_SESSIONS", false)?,
+        backfill_ms: DAY_MS,
+        tail_bytes: 192 << 20,
+        egress: rest.loopback("EGRESS", None)?,
+        hostname,
+    };
+    if config.session_secret.len() < LEAST_SECRET {
+        return Err(wrong("SESSION_SECRET", &format!("at least {} bytes long", LEAST_SECRET)));
+    }
+    let asked = match rest.take("CONNECTIONS") {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| wrong("CONNECTIONS", "a number"))?),
+        None => None,
+    };
+    let loops = rest.number("LOOPS", thread::available_parallelism().map_or(1, |count| count.get()).min(8))?.clamp(1, 64);
+    let settings = Settings {
+        listen: rest.loopback("LISTEN", Some("127.0.0.1:2583"))?,
+        client_header: rest.header("CLIENT_HEADER")?,
+        client_connections: rest.number("CLIENT_CONNECTIONS", ServerOptions::new().client_connections)?,
+        connections: connections(asked, http::most_descriptors())?,
+        data,
+        loops,
+        config,
+    };
+    // It would refuse everybody.
+    if settings.client_connections == 0 {
+        return Err(wrong("CLIENT_CONNECTIONS", "a number above 0"));
+    }
+    rest.end()?;
+    Ok(settings)
+}
+
+/// How many connections there may be, if so many are asked for and the process may have so many descriptors.
+fn connections(asked: Option<u64>, descriptors: Option<u64>) -> Result<usize, String> {
+    let usual = ServerOptions::new().connections as u64;
+    // If Linux doesn't say, whoever asks for a number knows it.
+    let most = descriptors.map_or(u64::MAX, |all| all.saturating_sub(SPARE) / 2);
+    let count = asked.unwrap_or(usual.min(most));
+    if count > most {
+        let all = descriptors.unwrap_or(0);
+        return Err(wrong("CONNECTIONS", &format!("{} at most, as the process may have {} descriptors, and needs two for each and {} more", most, all, SPARE)));
+    }
+    if count == 0 {
+        return Err(wrong("CONNECTIONS", &format!("a number above 0, and even for one the process needs {} descriptors", 2 + SPARE)));
+    }
+    Ok(count as usize)
+}
+
+fn wrong(name: &str, expected: &str) -> String {
+    format!("{}{} has to be {}", PREFIX, name, expected)
+}
+
+/// The names of some apps, one at least, with whitespace between them. `wanted` says what they are for.
+fn names_of_apps(name: &str, text: &str, wanted: &str) -> Result<Vec<String>, String> {
+    let mut apps: Vec<String> = Vec::new();
+    for app in text.split_ascii_whitespace() {
+        if let Some(why) = slip_in(app) {
+            return Err(wrong(name, &format!("{}. {:?} {}", wanted, app, why)));
+        }
+        if let Err(why) = check_app_name(app) {
+            return Err(wrong(name, &format!("{}. {:?} is none: {}", wanted, app, why)));
+        }
+        if apps.iter().any(|known| known == app) {
+            return Err(wrong(name, &format!("{}. {:?} is there twice", wanted, app)));
+        }
+        apps.push(app.to_string());
+    }
+    if apps.is_empty() { Err(wrong(name, wanted)) } else { Ok(apps) }
+}
+
+/// Why the name of an app is none that somebody has meant. All of these are addresses that an app could have, and the server would start and let in nobody by them.
+fn slip_in(app: &str) -> Option<&'static str> {
+    let lower = app.to_ascii_lowercase();
+    // The address of a program on a computer has others in it: `http://localhost?redirect_uri=http://127.0.0.1/`.
+    let begins_another = |at: usize| (lower[at..].starts_with("http://") || lower[at..].starts_with("https://")) && !lower[..at].ends_with('=');
+    if app.ends_with([',', ';']) {
+        Some("ends with a comma or a semicolon")
+    } else if app.split('?').next().is_some_and(|address| address.contains('*')) {
+        Some("has a * in it, and each of them is one app")
+    } else if lower.char_indices().any(|(at, _)| at > 0 && begins_another(at)) {
+        Some("is two of them, without a space between")
+    } else {
+        None
+    }
+}
+
+impl Rest {
+    fn new<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Rest, String> {
+        let mut all = BTreeMap::new();
+        for (name, value) in variables {
+            let Ok(name) = name.into_string() else { continue };
+            let Some(name) = name.strip_prefix(PREFIX) else { continue };
+            let Ok(value) = value.into_string() else { return Err(wrong(name, "UTF-8")) };
+            // Whoever starts us with an empty variable means that there is none.
+            if !value.is_empty() {
+                all.insert(name.to_string(), value);
+            }
+        }
+        Ok(Rest(all))
+    }
+
+    fn take(&mut self, name: &str) -> Option<String> {
+        self.0.remove(name)
+    }
+
+    fn need(&mut self, name: &str) -> Result<String, String> {
+        self.take(name).ok_or_else(|| format!("{}{} is missing", PREFIX, name))
+    }
+
+    /// The variable `NAME` itself, or the text of the file that `NAME_FILE` names.
+    fn secret(&mut self, name: &str) -> Result<String, String> {
+        let from_file = format!("{}_FILE", name);
+        match (self.take(name), self.take(&from_file)) {
+            (Some(_), Some(_)) => Err(format!("{}{} and {}{} are both set", PREFIX, name, PREFIX, from_file)),
+            (Some(value), None) => Ok(value),
+            (None, Some(path)) => read_secret(&from_file, Path::new(&path)),
+            (None, None) => Err(format!("{}{} is missing, and {}{} too", PREFIX, name, PREFIX, from_file)),
+        }
+    }
+
+    fn flag(&mut self, name: &str, usual: bool) -> Result<bool, String> {
+        match self.take(name).as_deref() {
+            None => Ok(usual),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(_) => Err(wrong(name, "true or false")),
+        }
+    }
+
+    /// Whether apps may sign in, and which: `true` is any, and otherwise these are their names.
+    fn apps(&mut self, name: &str) -> Result<(bool, Option<Vec<String>>), String> {
+        let text = match self.take(name) {
+            None => return Ok((false, None)),
+            Some(text) => text,
+        };
+        match text.as_str() {
+            "false" => return Ok((false, None)),
+            "true" => return Ok((true, None)),
+            _ => {}
+        }
+        let apps = names_of_apps(name, &text, "false, true, or the client_id of each app that may sign in, with spaces between them")?;
+        Ok((true, Some(apps)))
+    }
+
+    fn number(&mut self, name: &str, usual: usize) -> Result<usize, String> {
+        match self.take(name) {
+            None => Ok(usual),
+            Some(text) => text.parse::<usize>().map_err(|_| wrong(name, "a number")),
+        }
+    }
+
+    /// A limit that isn't there if nobody sets it. 0 could mean that there is none or that nothing is allowed, so it is a mistake.
+    fn most(&mut self, name: &str) -> Result<Option<u64>, String> {
+        match self.take(name) {
+            None => Ok(None),
+            Some(text) => match text.parse::<u64>() {
+                Ok(most) if most > 0 => Ok(Some(most)),
+                _ => Err(wrong(name, "a number above 0, or not set for no limit")),
+            },
+        }
+    }
+
+    /// A mail address.
+    fn address(&mut self, name: &str) -> Result<Option<String>, String> {
+        match self.take(name) {
+            Some(text) if !text.contains('@') || text.contains('<') || text.contains(' ') => {
+                Err(wrong(name, "a mail address such as pds@example.com, without a name"))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// A URL with three `%s` in it.
+    fn pattern(&mut self, name: &str) -> Result<Option<String>, String> {
+        match self.take(name) {
+            Some(text) if !text.starts_with("https://") || text.split("%s").count() != 4 => {
+                Err(wrong(name, "a URL such as https://cdn.example.com/%s/plain/%s/%s, for the kind of picture, the DID and the CID"))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Domains with a dot before each and commas between them. `.<host name>` if there are none.
+    fn domains(&mut self, name: &str, hostname: &str) -> Result<Vec<String>, String> {
+        let mut domains = Vec::new();
+        for domain in self.take(name).unwrap_or(format!(".{}", hostname)).split(',') {
+            let domain = domain.trim();
+            let is_right = domain.strip_prefix('.').is_some_and(|name| is_handle(name.as_bytes()));
+            if !is_right || domain != domain.to_ascii_lowercase() {
+                return Err(wrong(name, "domains such as .example.com, in lower case, with a dot before each and commas between them"));
+            }
+            domains.push(domain.to_string());
+        }
+        Ok(domains)
+    }
+
+    /// DIDs of the PLC directory, with commas between them.
+    fn dids(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let mut dids = Vec::new();
+        for did in self.take(name).unwrap_or_default().split(',') {
+            let did = did.trim();
+            if did.is_empty() {
+                continue;
+            }
+            if !is_did(did.as_bytes()) || !did.starts_with("did:plc:") {
+                return Err(wrong(name, "DIDs such as did:plc:ewvi7nxzyoun6zhxrhs64oiz, with commas between them"));
+            }
+            dids.push(did.to_string());
+        }
+        Ok(dids)
+    }
+
+    /// Where other servers are, with commas between them. Each is there once.
+    fn servers(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let mut servers = Vec::new();
+        let Some(text) = self.take(name) else { return Ok(servers) };
+        for url in text.split(',') {
+            match origin_of(&url.trim().to_ascii_lowercase()) {
+                Some(url) if servers.contains(&url) => {}
+                Some(url) => servers.push(url),
+                None => return Err(wrong(name, "https:// and a host's name, such as https://relay.example.com, with commas between several")),
+            }
+        }
+        Ok(servers)
+    }
+
+    /// Another server. `NAME` is its DID, and what follows a `#` there, as in `did:web:mod.example.com#atproto_labeler`, is let
+    /// go. `NAME_URL` is where it is, which a did:web says itself.
+    fn service(&mut self, name: &str) -> Result<Option<Service>, String> {
+        let url_name = format!("{}_URL", name);
+        let url = self.take(&url_name);
+        let Some(text) = self.take(name) else {
+            return if url.is_some() { Err(format!("{}{} is missing, and {}{} is set", PREFIX, name, PREFIX, url_name)) } else { Ok(None) };
+        };
+        let did = text.split('#').next().unwrap_or("").to_string();
+        if !is_did(did.as_bytes()) {
+            return Err(wrong(name, "a DID"));
+        }
+        let url = match (url, did.strip_prefix("did:web:")) {
+            (Some(url), _) => url,
+            (None, Some(host)) => format!("https://{}", host.replace("%3A", ":")),
+            (None, None) => return Err(format!("{}{} is missing, as a DID of this kind doesn't say it", PREFIX, url_name)),
+        };
+        match origin_of(&url) {
+            Some(url) => Ok(Some(Service { did, url })),
+            None => Err(wrong(&url_name, "https:// and a host's name, such as https://api.example.com")),
+        }
+    }
+
+    /// The name of a header.
+    fn header(&mut self, name: &str) -> Result<Option<String>, String> {
+        match self.take(name) {
+            Some(text) if !text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') => {
+                Err(wrong(name, "a header's name such as CF-Connecting-IP"))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// An address that only this machine can reach.
+    fn loopback(&mut self, name: &str, usual: Option<&str>) -> Result<SocketAddr, String> {
+        let text = match (self.take(name), usual) {
+            (Some(text), _) => text,
+            (None, Some(usual)) => usual.to_string(),
+            (None, None) => return Err(format!("{}{} is missing", PREFIX, name)),
+        };
+        match text.parse::<SocketAddr>() {
+            Ok(address) if address.ip().is_loopback() => Ok(address),
+            _ => Err(wrong(name, "a loopback address with a port, such as 127.0.0.1:2583")),
+        }
+    }
+
+    /// A name that we don't know may be one that we know, with a mistake in it, and then its value would be lost.
+    fn end(self) -> Result<(), String> {
+        let mut unused = Vec::new();
+        for name in self.0.into_keys() {
+            if !UNUSED.contains(&name.as_str()) {
+                return Err(format!("there is no setting {}{}", PREFIX, name));
+            }
+            unused.push(name);
+        }
+        if !unused.is_empty() {
+            say!("diamondback: nothing uses these settings yet: {}", unused.join(", "));
+        }
+        Ok(())
+    }
+}
+
+/// Whether only its owner may do anything with a file of this mode.
+#[total]
+fn is_private(mode: u32) -> bool
+    ensures { result ≡ eqb (mode % 64) 0 }
+{
+    mode % 0o100 == 0
+}
+
+fn read_secret(name: &str, path: &Path) -> Result<String, String> {
+    let fault = |error| format!("{}{}: can't read {}: {}", PREFIX, name, path.display(), error);
+    if !is_private(fs::metadata(path).map_err(fault)?.mode()) {
+        return Err(format!("{}{}: others may read {}, which is for its owner alone (chmod 600)", PREFIX, name, path.display()));
+    }
+    let text = fs::read_to_string(path).map_err(fault)?;
+    let text = text.trim_end();
+    if text.is_empty() { Err(format!("{}{}: {} is empty", PREFIX, name, path.display())) } else { Ok(text.to_string()) }
+}
+
+/// The key that signs what we send to the PLC directory, as 64 hex digits.
+fn read_key(text: &str) -> Result<SecretKey, String> {
+    let bytes = hex_decode(text.trim()).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    match bytes.and_then(|bytes| SecretKey::from_bytes(Curve::K256, &bytes)) {
+        Some(key) => Ok(key),
+        None => Err(wrong("ROTATION_KEY", "a secp256k1 key, as 64 hex digits")),
+    }
+}
+
+/// A key that somebody keeps elsewhere, and that can undo what ours does to a DID.
+fn read_public_key(rest: &mut Rest) -> Result<Option<String>, String> {
+    match rest.take("RECOVERY_KEY") {
+        Some(text) if PublicKey::from_did_key(&text).is_none() => Err(wrong("RECOVERY_KEY", "a public key as did:key:z..")),
+        other => Ok(other),
+    }
+}
+
+fn read_url(text: String) -> Result<String, String> {
+    if text.starts_with("https://") || text.starts_with("http://") {
+        Ok(text.trim_end_matches('/').to_string())
+    } else {
+        Err(wrong("PLC_URL", "an https:// URL"))
+    }
+}
+
+/// Makes the folder of all data if it isn't there. Only we may look into it: it has every password's hash and every key.
+pub fn make_private(folder: &Path) -> Result<(), String> {
+    match DirBuilder::new().mode(0o700).create(folder) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("can't make {}: {}", folder.display(), error)),
+    }
+    let found = fs::metadata(folder).map_err(|error| format!("can't look at {}: {}", folder.display(), error))?;
+    if !found.is_dir() {
+        return Err(format!("{} isn't a folder", folder.display()));
+    }
+    if !is_private(found.mode()) {
+        return Err(format!("others may look into {}, which is for its owner alone (chmod 700)", folder.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_with(name: &str, value: Option<&str>) -> Result<Settings, String> {
+        match value {
+            Some(value) => read_all(&[(name, value)]),
+            None => read_all(&[]),
+        }
+    }
+
+    #[test]
+    fn nobody_writes_to_the_directory_who_did_not_say_so() {
+        for (value, may_write) in [(None, false), (Some(""), false), (Some("false"), false), (Some("true"), true)] {
+            let Ok(settings) = read_with("PLC_WRITES", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.plc_writes, may_write, "{:?}", value);
+        }
+        for value in ["yes", "1", "True", "true "] {
+            assert!(read_with("PLC_WRITES", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn nobody_has_oauth_who_did_not_say_so() {
+        for (value, has_oauth) in [(None, false), (Some(""), false), (Some("false"), false), (Some("true"), true)] {
+            let Ok(settings) = read_with("OAUTH", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.has_oauth, has_oauth, "{:?}", value);
+        }
+        assert!(read_with("OAUTH", Some("yes")).is_err());
+    }
+
+    /// The apps that may sign in are named one by one. A list that somebody has got wrong starts no server: neither with too few of them nor with all.
+    #[test]
+    fn only_the_apps_that_are_named() {
+        let one = "https://app.zz/client-metadata.json";
+        let local = "http://localhost?scope=atproto%20blob:*/*&redirect_uri=http://127.0.0.1/back&redirect_uri=http%3A%2F%2F127.0.0.1%2F";
+        let Ok(settings) = read_with("OAUTH", Some(&format!("  {}\n\t{} ", one, local))) else { panic!() };
+        let config = settings.config;
+        assert!(config.has_oauth && config.oauth_apps == Some(vec![one.to_string(), local.to_string()]));
+        assert!(config.lets_in(one) && config.lets_in(local));
+        for other in ["", "http://localhost", "https://app.zz/client-metadata.jso", "https://APP.zz/client-metadata.json", "https://app.zz/client-metadata.json?a=b", "https://app.zz/"] {
+            assert!(!config.lets_in(other), "{}", other);
+        }
+        let Ok(any) = read_with("OAUTH", Some("true")) else { panic!() };
+        assert!(any.config.oauth_apps.is_none() && any.config.lets_in(one) && any.config.oauth_refused.is_empty());
+
+        // Whoever is refused is so whatever else is said, and with any query.
+        for oauth in ["true".to_string(), format!("{} {}", one, local)] {
+            let Ok(settings) = read_all(&[("OAUTH", &oauth), ("OAUTH_REFUSED", &format!("{}\n http://localhost?scope=atproto ", one))]) else { panic!("{}", oauth) };
+            let config = settings.config;
+            assert!(!config.lets_in(one) && !config.lets_in(&format!("{}?a=b", one)) && !config.lets_in("http://localhost?scope=atproto") && config.lets_in(local));
+            let is_any = oauth == "true";
+            for other in ["https://app.zz/client-metadata.jso", "https://app.zz/client-metadata.jsonx", "https://app.zz/client-metadata.json/x", "http://localhost", "http://localhost?scope=atproto%20a"] {
+                assert_eq!(config.lets_in(other), is_any, "{}", other);
+            }
+        }
+        let Ok(none) = read_all(&[("OAUTH", "true"), ("OAUTH_REFUSED", "http://localhost")]) else { panic!() };
+        assert!(!none.config.lets_in("http://localhost") && !none.config.lets_in(local) && none.config.lets_in(one));
+
+        for (text, names) in [
+            (" ".to_string(), "client_id"),
+            ("true false".into(), "\"true\""),
+            (format!("{} true", one), "\"true\""),
+            (format!("{}, {}", one, local), "comma"),
+            (format!("{}; {}", one, local), "semicolon"),
+            (format!("{} {},", one, local), "comma"),
+            (format!("{},{}", one, local), "is two"),
+            (format!("{};{}", one, local), "is two"),
+            (format!("{}{}", one, local), "is two"),
+            (format!("{},HTTPS://other.zz/client.json", one), "is two"),
+            ("https://app.zz/*".into(), "a *"),
+            (format!("{} {}", one, one), "twice"),
+            ("http://app.zz/client-metadata.json".into(), "http://app.zz"),
+            ("https://127.0.0.1/client-metadata.json".into(), "127.0.0.1"),
+            ("https://app.zz".into(), "https://app.zz"),
+        ] {
+            for name in ["OAUTH", "OAUTH_REFUSED"] {
+                let Err(why) = read_all(&[("OAUTH", "true"), (name, &text)]) else { panic!("{:?} is taken", text) };
+                assert!(why.starts_with(&format!("{}{} has to be ", PREFIX, name)) && why.contains(names), "{:?}: {}", text, why);
+            }
+        }
+    }
+
+    fn read_all(more: &[(&str, &str)]) -> Result<Settings, String> {
+        let usual = [
+            ("HOSTNAME", "pds.test"),
+            ("DATA", "/nowhere"),
+            ("ADMIN_PASSWORD", "x"),
+            ("SESSION_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("ROTATION_KEY", "0000000000000000000000000000000000000000000000000000000000000007"),
+            ("PLC_URL", "https://plc.test"),
+            ("EGRESS", "127.0.0.1:2584"),
+        ];
+        read(usual.iter().chain(more).map(|(name, value)| (format!("{}{}", PREFIX, name).into(), (*value).into())))
+    }
+
+    #[test]
+    fn nothing_goes_to_another_server_unless_somebody_says_so() {
+        let Ok(settings) = read_all(&[]) else { panic!() };
+        let config = settings.config;
+        assert!(config.appview.is_none() && config.moderation.is_none() && config.reports.is_none() && !config.any_service);
+        assert!(config.crawlers.is_empty());
+    }
+
+    #[test]
+    fn others_are_asked_for_anybody_unless_somebody_says_no() {
+        for (value, expected) in [(None, false), (Some(""), false), (Some("false"), false), (Some("true"), true)] {
+            let Ok(settings) = read_with("LOOKUPS_ACCOUNTS_ONLY", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.lookups_accounts_only, expected, "{:?}", value);
+        }
+        for value in ["yes", "1", "True", " true"] {
+            assert!(read_with("LOOKUPS_ACCOUNTS_ONLY", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn where_another_server_is() {
+        let places = |more: &[(&str, &str)]| match read_all(more) {
+            Ok(Settings { config, .. }) => {
+                let text = |service: Option<Service>| service.map_or(String::new(), |it| format!("{} {}", it.did, it.url));
+                Ok([text(config.appview), text(config.moderation), text(config.reports)])
+            }
+            Err(error) => Err(error),
+        };
+        let plc = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+        let texts = |a: &str, b: &str, c: &str| Ok([a.to_string(), b.to_string(), c.to_string()]);
+        let view = "did:web:view.test https://view.test";
+        assert_eq!(places(&[("APPVIEW", "did:web:view.test#bsky_appview")]), texts(view, "", ""));
+        assert_eq!(places(&[("APPVIEW", "did:web:view.test%3A8443")]), texts("did:web:view.test%3A8443 https://view.test:8443", "", ""));
+        assert_eq!(places(&[("APPVIEW", plc), ("APPVIEW_URL", "https://view.test/")]), texts(&format!("{} https://view.test", plc), "", ""));
+        // Reports go to whoever moderates, unless somebody else gets them.
+        assert_eq!(places(&[("MODERATION", "did:web:view.test")]), texts("", view, view));
+        assert_eq!(places(&[("MODERATION", "did:web:a.test"), ("REPORTS", "did:web:view.test")]), texts("", "did:web:a.test https://a.test", view));
+        for wrong in [
+            &[("APPVIEW", "view.test")][..],
+            &[("APPVIEW", plc)],
+            &[("APPVIEW_URL", "https://view.test")],
+            &[("APPVIEW", "did:web:localhost")],
+            &[("APPVIEW", "did:web:view.test:path")],
+            &[("APPVIEW", plc), ("APPVIEW_URL", "http://view.test")],
+            &[("APPVIEW", plc), ("APPVIEW_URL", "https://view.test/xrpc")],
+            &[("APPVIEW", plc), ("APPVIEW_URL", "https://10.0.0.1")],
+        ] {
+            assert!(places(wrong).is_err(), "{:?}", wrong);
+        }
+    }
+
+    #[test]
+    fn which_relays_are_asked_to_come() {
+        let cases: [(Option<&str>, &[&str]); 7] = [
+            (None, &[]),
+            (Some(""), &[]),
+            (Some("https://relay.test"), &["https://relay.test"]),
+            (Some("https://relay.test/"), &["https://relay.test"]),
+            (Some("https://relay.test,https://two.test:8443"), &["https://relay.test", "https://two.test:8443"]),
+            (Some(" https://relay.test , https://two.test "), &["https://relay.test", "https://two.test"]),
+            // Nobody is asked twice at once.
+            (Some("https://relay.test,https://Relay.test/,HTTPS://RELAY.TEST"), &["https://relay.test"]),
+        ];
+        for (value, expected) in cases {
+            let Ok(settings) = read_with("CRAWLERS", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.crawlers, expected, "{:?}", value);
+        }
+        for value in [
+            "relay.test",
+            "http://relay.test",
+            "wss://relay.test",
+            "https://",
+            "https://relay",
+            "https://localhost",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://somebody@relay.test",
+            "https://relay.test/xrpc",
+            "https://relay.test?a=b",
+            "https://relay.test,",
+            ",",
+            " ",
+            "https://relay.test https://two.test",
+            "https://relay.test;https://two.test",
+            "https://relay.test,http://two.test",
+        ] {
+            assert!(read_with("CRAWLERS", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn where_the_appview_has_pictures() {
+        let usual = "https://cdn.test/img/%s/plain/%s/%s@jpeg";
+        for (value, expected) in [(None, None), (Some(""), None), (Some(usual), Some(usual))] {
+            let Ok(settings) = read_with("APPVIEW_IMAGES", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.appview_images.as_deref(), expected);
+        }
+        for value in ["https://cdn.test/%s/%s", "https://cdn.test/%s/%s/%s/%s", "https://cdn.test", "http://cdn.test/%s/%s/%s", "%s/%s/%s"] {
+            assert!(read_with("APPVIEW_IMAGES", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn handles_are_below_the_host_name_or_where_an_operator_says() {
+        let cases: [(Option<&str>, &[&str]); 3] =
+            [(None, &[".pds.test"]), (Some(".example.com"), &[".example.com"]), (Some(".pds.test, .example.com"), &[".pds.test", ".example.com"])];
+        for (value, expected) in cases {
+            let Ok(settings) = read_with("HANDLE_DOMAINS", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.handle_domains, expected);
+        }
+        for value in ["example.com", ".Example.com", ".", ".com", "..example.com", ".example.com,", "*.example.com", ".example.com .pds.test"] {
+            assert!(read_with("HANDLE_DOMAINS", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn no_limit_for_an_accounts_blobs_is_said_by_saying_nothing() {
+        for (value, expected) in [(None, None), (Some(""), None), (Some("1"), Some(1)), (Some("2000000000"), Some(2_000_000_000))] {
+            let Ok(settings) = read_with("ACCOUNT_BLOBS", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.account_blobs, expected, "{:?}", value);
+        }
+        for value in ["0", "-1", "2GB", "2_000_000_000", "2e9", "18446744073709551616", " 1"] {
+            assert!(read_with("ACCOUNT_BLOBS", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn how_long_a_body_for_another_server_may_be() {
+        for (value, expected) in [(None, 10_485_760), (Some(""), 10_485_760), (Some("0"), 0), (Some("300000000"), 300_000_000)] {
+            let Ok(settings) = read_with("PASS_LIMIT", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.pass_limit, expected, "{:?}", value);
+        }
+        for value in ["-1", "10MB", "1e6"] {
+            assert!(read_with("PASS_LIMIT", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn how_much_one_client_may_have_under_way() {
+        for (value, expected) in [(None, 1000), (Some(""), 1000), (Some("1"), 1), (Some("25"), 25)] {
+            let Ok(settings) = read_with("CLIENT_CONNECTIONS", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.client_connections, expected, "{:?}", value);
+        }
+        for value in ["0", "-1", "many", "25 "] {
+            assert!(read_with("CLIENT_CONNECTIONS", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn how_many_connections_there_may_be() {
+        let of = |asked, descriptors| connections(asked, descriptors).ok();
+        // As many as the descriptors allow, but no more than 50,000
+        assert_eq!([of(None, Some(16_384)), of(None, Some(1 << 20)), of(None, Some(1024))], [Some(8_064), Some(50_000), Some(384)]);
+        assert_eq!([of(None, Some(258)), of(None, Some(257)), of(None, Some(0))], [Some(1), None, None]);
+        // What is asked for has to fit.
+        assert_eq!([of(Some(5_000), Some(16_384)), of(Some(8_064), Some(16_384)), of(Some(8_065), Some(16_384))], [Some(5_000), Some(8_064), None]);
+        assert_eq!([of(Some(0), Some(16_384)), of(Some(1), Some(16_384)), of(Some(u64::MAX), Some(u64::MAX))], [None, Some(1), None]);
+        // Linux doesn't say
+        assert_eq!([of(None, None), of(Some(70_000), None)], [Some(50_000), Some(70_000)]);
+
+        for (value, expected) in [("70", Some(70)), ("0", None), ("-1", None), ("many", None), ("99999999999", None)] {
+            assert_eq!(read_with("CONNECTIONS", Some(value)).ok().map(|it| it.connections), expected, "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn a_recovery_key_is_a_key() {
+        let key = "did:key:zQ3shohEB6sBd8nQRog3BWjGpLnhcnAYkMDM6grBEXjqfR9qR";
+        for (value, expected) in [(None, None), (Some(""), None), (Some(key), Some(key))] {
+            let Ok(settings) = read_with("RECOVERY_KEY", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.recovery_key.as_deref(), expected);
+        }
+        // Each sign-up would fail with one that is none.
+        for value in ["nope", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "zQ3shohEB6sBd8nQRog3BWjGpLnhcnAYkMDM6grBEXjqfR9qR"] {
+            assert!(read_with("RECOVERY_KEY", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+}

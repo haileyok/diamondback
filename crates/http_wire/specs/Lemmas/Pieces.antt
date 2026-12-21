@@ -1,0 +1,414 @@
+-- What src/chunks.rt promises of one call, from what the machine in Machine.antt does with all bytes at once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at, take_at
+from Rattle.http_wire.specs.Bytes use piece
+from Rattle.http_wire.specs.Lemmas.Chunks use
+    finds, goes-on, refuses, stays-refused, stays-small, take-all-data, take-some-data, turns, turns-away, waits
+from Rattle.http_wire.specs.Lemmas.OneReading use chunks-settled
+from Rattle.http_wire.specs.Machine use
+    AreWithin, Data, DataCr, Done, EndsWith, HasNoBody, HasRead, IsBody, IsOver, IsSmall, Reader, Refused, Size, State,
+    WillHaveNoBody, after, behind, is_between, payloads, reached, read, run, spare_after, start
+from Rattle.http_wire.specs.Request use Chunk, Ending, write_chunks, write_ending
+from native.List use
+    drop, drop-drop, drop_of_length-le, get_elem?, length, length-drop, length-take_of_le, take, take-add, take-append-drop
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One reading
+
+pub one_body :
+    (limit other : ℕ) (one two payload payload' rest rest' : List ℕ)
+    → IsBody limit one payload
+    → IsBody other two payload'
+    → one ++ rest ≡ two ++ rest'
+    → (one ≡ two) × (payload ≡ payload') × (rest ≡ rest')
+one_body limit other one two payload payload' rest rest' (chunks, ending, ok, end, _, is, found)
+    (chunks', ending', ok', end', _, is', found') same =
+    let one' : (chunks ≡ chunks') × (ending ≡ ending') × (rest ≡ rest') =
+          chunks-settled chunks chunks' ending ending' rest rest' ok ok' end end'
+            (ap (λ it. it ++ rest) (sym is) ∙ same ∙ ap (λ it. it ++ rest') is')
+    in ( is ∙ (λ i. write_chunks (one'.0 i) (write_ending (one'.1 i))) ∙ sym is'
+       , found ∙ ap payloads one'.0 ∙ sym found'
+       , one'.2)
+
+within-more :
+    (limit more before : ℕ) (chunks : List Chunk) (ending : Ending)
+    → limit ≤ more
+    → AreWithin limit before chunks ending
+    → AreWithin more before chunks ending
+within-more limit more before [] ending less fits = omega
+within-more limit more before (chunk ∷ chunks) ending less (fits, others) =
+    (omega, within-more limit more 2 chunks ending less others)
+
+pub same_body :
+    (limit more : ℕ) (bytes payload : List ℕ) → limit ≤ more → IsBody limit bytes payload → IsBody more bytes payload
+same_body limit more bytes payload less (chunks, ending, ok, end, fits, is, found) =
+    (chunks, ending, ok, end, within-more limit more 0 chunks ending less fits, is, found)
+
+-- ---- `new`
+
+not-done : {state : State} → is_between state ≡ true → ¬ (state ≡ Done)
+not-done between done = grind_qf
+
+pub at_the_start : (limit : ℕ) → HasRead [] [] (start limit)
+unfolding run
+at_the_start limit = (refl, not-done refl)
+
+-- ---- The loop in `step`
+
+-- Where the loop stands: `it` is `old` after the bytes from `from` up to `at`, in which no data was found.
+abbrev pub Reads : (old : Reader) (bytes : List ℕ) (from at : ℕ) → Reader → Type 0
+Reads old bytes from at it =
+    from ≤ at
+    × (it.limit ≡ old.limit)
+    × IsSmall it.state
+    × ((seen payload : List ℕ) → HasRead seen payload old → HasRead (seen ++ piece bytes from at) payload it)
+    × (IsOver old → (at ≡ from) × (it.state ≡ old.state))
+
+no-piece : (bytes : List ℕ) (from : ℕ) → piece bytes from from ≡ []
+no-piece bytes from = ap (λ count. take count (drop from bytes)) {x = from - from} {y = 0} omega
+
+piece-next :
+    (bytes : List ℕ) (from at : ℕ) {byte : ℕ}
+    → from ≤ at
+    → get_elem? bytes at ≡ some byte
+    → piece bytes from (at + 1) ≡ piece bytes from at ++ [ byte ]
+piece-next bytes from at {byte} after' is =
+    ap (λ count. take count (drop from bytes)) {x = at + 1 - from} {y = suc (at - from)} omega
+      ∙ take_at (drop from bytes) (at - from) found
+  where
+    found : get_elem? (drop from bytes) (at - from) ≡ some byte
+    found =
+        sym (at_drop (drop from bytes) (at - from))
+          ∙ ap (λ it. get_elem? it 0) (drop-drop (at - from) from bytes ∙ ap (λ n. drop n bytes) omega)
+          ∙ at_drop bytes at ∙ is
+
+piece-rest :
+    (bytes : List ℕ) (from at : ℕ) → from ≤ at → drop from bytes ≡ piece bytes from at ++ drop at bytes
+piece-rest bytes from at after' =
+    sym (take-append-drop (at - from) (drop from bytes))
+      ∙ ap (λ it. piece bytes from at ++ it) (drop-drop (at - from) from bytes ∙ ap (λ n. drop n bytes) omega)
+
+pub reads-start :
+    (old : Reader) (bytes : List ℕ) (from : ℕ) → IsSmall old.state → Reads old bytes from from old
+reads-start old bytes from small =
+    ( omega
+    , refl
+    , small
+    , (λ seen payload has. subst (λ it. HasRead it payload old) (sym (append-nil seen) ∙ ap (λ it. seen ++ it) (sym (no-piece bytes from))) has)
+    , (λ over. (refl, refl)) )
+
+-- What one byte does to the state, and that nothing does while the limit is used up
+abbrev pub Turns : (state : State) (spare byte : ℕ) (next : State) → Type 0
+Turns state spare byte next = ((spare ≡ 0) × (next ≡ Refused)) ⊎ (¬ (spare ≡ 0) × (next ≡ after state byte))
+
+pub turns-none : (state near : State) (spare byte : ℕ) {next : State}
+    → spare ≡ 0 → near ≡ Refused → next ≡ after near byte → Turns state spare byte next
+unfolding after
+turns-none state near spare byte none' is turned = inl (none', turned ∙ ap (λ it. after it byte) is)
+
+pub turns-one : (state near : State) (spare byte : ℕ) {next : State}
+    → ¬ (spare ≡ 0) → near ≡ state → next ≡ after near byte → Turns state spare byte next
+turns-one state near spare byte some' is turned = inr (some', turned ∙ ap (λ it. after it byte) is)
+
+between : (state : State) → ((left : ℕ) → ¬ (state ≡ Data left)) → ¬ (state ≡ Done) → is_between state ≡ true
+between (Data left) no-data _ = absurd (no-data left refl)
+between Done _ open' = absurd (open' refl)
+between _ _ _ = refl
+
+over-refuses : (state : State) (spare byte : ℕ) {next : State}
+    → ((state ≡ Done) ⊎ (state ≡ Refused)) → Turns state spare byte next → next ≡ Refused
+unfolding after
+over-refuses state spare byte over turn = grind_qf
+
+plain : (state : State) (spare : ℕ) → ¬ (state ≡ Done) → ¬ (state ≡ Refused) → spare_after state spare ≡ spare
+unfolding spare_after
+plain Done spare open' _ = absurd (open' refl)
+plain Refused spare _ good = absurd (good refl)
+plain _ spare _ _ = refl
+
+-- A byte between the data that neither ends the body nor is refused
+one-more :
+    (limit spare byte : ℕ) (state next : State) (seen payload : List ℕ)
+    → is_between state ≡ true
+    → ¬ (next ≡ Done)
+    → ¬ (next ≡ Refused)
+    → next ≡ after state byte
+    → ¬ (spare ≡ 0)
+    → read limit seen ≡ reached state spare payload
+    → read limit (seen ++ [ byte ]) ≡ reached next (spare - 1) payload
+unfolding run
+one-more limit zero byte state next seen payload free open' good is some' has = absurd (some' refl)
+one-more limit (suc spare) byte state next seen payload free open' good is some' has =
+    goes-on limit (Size 0 0) limit seen [ byte ] has
+      ∙ ap (behind payload)
+          (turns limit state spare byte [] free
+            ∙ (λ i. reached (sym is i) (spare_after (sym is i) spare) [])
+            ∙ ap (λ n. reached next n []) (plain next spare open' good ∙ omega))
+      ∙ ap (reached next (suc spare - 1)) (append-nil payload)
+
+joined : (seen : List ℕ) (bytes : List ℕ) (from at : ℕ) {byte : ℕ}
+    → from ≤ at
+    → get_elem? bytes at ≡ some byte
+    → seen ++ piece bytes from (at + 1) ≡ (seen ++ piece bytes from at) ++ [ byte ]
+joined seen bytes from at {byte} after' is =
+    ap (λ it. seen ++ it) (piece-next bytes from at after' is) ∙ sym (append_assoc seen (piece bytes from at) [ byte ])
+
+pub reads-on :
+    (old it : Reader) (bytes : List ℕ) (from at byte : ℕ) (next : State)
+    → Reads old bytes from at it
+    → ((left : ℕ) → ¬ (it.state ≡ Data left))
+    → get_elem? bytes at ≡ some byte
+    → Turns it.state it.spare byte next
+    → ¬ (next ≡ Refused)
+    → ¬ (next ≡ Done)
+    → Reads old bytes from (at + 1) (record { state = next; limit = it.limit; spare = it.spare - 1 })
+reads-on old it bytes from at byte next (after', same, small, has, over) no-data is turn good open' =
+    ( omega
+    , same
+    , subst IsSmall (sym turned) (stays-small it.state byte small)
+    , (λ seen payload was.
+        let now : HasRead (seen ++ piece bytes from at) payload it = has seen payload was in
+        ( ap (read it.limit) (joined seen bytes from at after' is)
+            ∙ one-more it.limit it.spare byte it.state next (seen ++ piece bytes from at) payload
+                (between it.state no-data now.1) open' good turned some' now.0
+        , open' ))
+    , (λ ended. absurd (good (over-refuses it.state it.spare byte (moved (sym (over ended).1) ended) turn))) )
+  where
+    moved : {a b : State} → a ≡ b → ((a ≡ Done) ⊎ (a ≡ Refused)) → (b ≡ Done) ⊎ (b ≡ Refused)
+    moved p = subst (λ state. (state ≡ Done) ⊎ (state ≡ Refused)) p
+    turned : next ≡ after it.state byte
+    turned = elim turn [ inl it ↦ absurd (good it.1) | inr it ↦ it.1 ]
+    some' : ¬ (it.spare ≡ 0)
+    some' = elim turn [ inl it ↦ absurd (good it.1) | inr it ↦ it.0 ]
+
+-- ---- What `step` returns
+
+apart : ¬ (Refused ≡ Done)
+apart p = cc
+
+-- A run that has come to its byte in a state that isn't data, over that byte and more
+at-byte :
+    (limit spare byte : ℕ) (state next : State) (rest : List ℕ)
+    → is_between state ≡ true
+    → Turns state spare byte next
+    → next ≡ Refused
+    → (run limit state spare (byte ∷ rest)).state ≡ Refused
+at-byte limit zero byte state next rest free turn refused = ap (λ it. it.state) (turns-away limit state byte rest free)
+at-byte limit (suc spare) byte state next rest free (inl (none', _)) refused = absurd omega
+at-byte limit (suc spare) byte state next rest free (inr (_, is)) refused =
+    ap (λ it. it.state)
+      (turns limit state spare byte rest free
+        ∙ (λ i. run limit ((sym is ∙ refused) i) (spare_after (after state byte) spare) rest)
+        ∙ stays-refused limit (spare_after (after state byte) spare) rest)
+
+pub refused-there :
+    (old it : Reader) (bytes : List ℕ) (from at byte : ℕ) (next : State)
+    → Reads old bytes from at it
+    → ((left : ℕ) → ¬ (it.state ≡ Data left))
+    → get_elem? bytes at ≡ some byte
+    → Turns it.state it.spare byte next
+    → next ≡ Refused
+    → (seen payload : List ℕ)
+    → HasRead seen payload old
+    → WillHaveNoBody old.limit (seen ++ drop from bytes)
+refused-there old it bytes from at byte next (after', same, _, has, _) no-data is turn refused seen payload was
+    more body payload' rest (chunks, ending, ok, end, fits, written, _) starts =
+    refuses old.limit (seen ++ drop from bytes) more chunks ending rest stays ok end fits
+      (starts ∙ ap (λ it. it ++ rest) written)
+  where
+    now : HasRead (seen ++ piece bytes from at) payload it
+    now = has seen payload was
+    whole : seen ++ drop from bytes ≡ (seen ++ piece bytes from at) ++ (byte ∷ drop (suc at) bytes)
+    whole =
+        ap (λ it. seen ++ it) (piece-rest bytes from at after' ∙ ap (λ it. piece bytes from at ++ it) (drop_at bytes at is))
+          ∙ sym (append_assoc seen (piece bytes from at) (byte ∷ drop (suc at) bytes))
+    stays : (read old.limit (seen ++ drop from bytes)).state ≡ Refused
+    stays =
+        ap (λ limit. (read limit (seen ++ drop from bytes)).state) (sym same)
+          ∙ ap (λ them. (read it.limit them).state) whole
+          ∙ ap (λ it. it.state)
+              (goes-on it.limit (Size 0 0) it.limit (seen ++ piece bytes from at) (byte ∷ drop (suc at) bytes) now.0)
+          ∙ at-byte it.limit it.spare byte it.state next (drop (suc at) bytes) (between it.state no-data now.1) turn refused
+
+-- The byte that ends a body
+at-end :
+    (limit spare byte : ℕ) (state next : State)
+    → is_between state ≡ true
+    → Turns state spare byte next
+    → next ≡ Done
+    → EndsWith [] [] (run limit state spare [ byte ])
+unfolding run
+at-end limit spare byte state next free (inl (_, refused)) done = absurd (apart (sym refused ∙ done))
+at-end limit zero byte state next free (inr (some', _)) done = absurd (some' refl)
+at-end limit (suc spare) byte state next free (inr (_, is)) done =
+    subst (EndsWith [] []) (sym (turns limit state spare byte [] free)) (sym is ∙ done, refl, refl)
+
+pub done-there :
+    (old it : Reader) (bytes : List ℕ) (from at byte : ℕ) (next : State)
+    → Reads old bytes from at it
+    → ((left : ℕ) → ¬ (it.state ≡ Data left))
+    → get_elem? bytes at ≡ some byte
+    → Turns it.state it.spare byte next
+    → next ≡ Done
+    → (seen payload : List ℕ)
+    → HasRead seen payload old
+    → IsBody old.limit (seen ++ piece bytes from (at + 1)) payload
+done-there old it bytes from at byte next (after', same, _, has, _) no-data is turn done seen payload was =
+    let (chunks, ending, ok, end, fits, written, found) = finds old.limit (seen ++ piece bytes from (at + 1)) payload [] ends in
+    (chunks, ending, ok, end, fits, written ∙ append-nil (write_chunks chunks (write_ending ending)), found)
+  where
+    now : HasRead (seen ++ piece bytes from at) payload it
+    now = has seen payload was
+    last : EndsWith [] [] (run it.limit it.state it.spare [ byte ])
+    last = at-end it.limit it.spare byte it.state next (between it.state no-data now.1) turn done
+    whole : read old.limit (seen ++ piece bytes from (at + 1)) ≡ behind payload (run it.limit it.state it.spare [ byte ])
+    whole =
+        ap (λ limit. read limit (seen ++ piece bytes from (at + 1))) (sym same)
+          ∙ ap (read it.limit) (joined seen bytes from at after' is)
+          ∙ goes-on it.limit (Size 0 0) it.limit (seen ++ piece bytes from at) [ byte ] now.0
+    ends : EndsWith payload [] (read old.limit (seen ++ piece bytes from (at + 1)))
+    ends =
+        subst (EndsWith payload []) (sym whole)
+          (last.0, ap (λ it. payload ++ it) last.1 ∙ append-nil payload, last.2)
+
+-- Data from `start` up to `end`
+abbrev pub Found : (old new : Reader) (bytes : List ℕ) (from start end : ℕ) → Type 0
+Found old new bytes from start end =
+    from ≤ start
+    × start < end
+    × end ≤ length bytes
+    × ((seen payload : List ℕ)
+      → HasRead seen payload old
+      → HasRead (seen ++ piece bytes from end) (payload ++ piece bytes start end) new)
+
+piece-length : (bytes : List ℕ) (start end : ℕ) → end ≤ length bytes → length (piece bytes start end) ≡ end - start
+piece-length bytes start end within = length-take_of_le (end - start) (drop start bytes) (omega (length-drop start bytes, within))
+
+piece-on :
+    (bytes : List ℕ) (from at end : ℕ)
+    → from ≤ at
+    → at ≤ end
+    → piece bytes from end ≡ piece bytes from at ++ piece bytes at end
+piece-on bytes from at end first last =
+    ap (λ count. take count (drop from bytes)) {x = end - from} {y = (at - from) + (end - at)} omega
+      ∙ take-add (at - from) (end - at) (drop from bytes)
+      ∙ ap (λ it. piece bytes from at ++ take (end - at) it) (drop-drop (at - from) from bytes ∙ ap (λ n. drop n bytes) omega)
+
+-- After data that the run over `piece bytes at end` found
+found-there :
+    (old it new : Reader) (bytes : List ℕ) (from at end : ℕ)
+    → Reads old bytes from at it
+    → at < end
+    → end ≤ length bytes
+    → run it.limit it.state it.spare (piece bytes at end) ≡ reached new.state new.spare (piece bytes at end)
+    → new.limit ≡ it.limit
+    → ¬ (new.state ≡ Done)
+    → Found old new bytes from at end
+found-there old it new bytes from at end (after', _, _, has, _) more within ran same open' =
+    ( after'
+    , more
+    , within
+    , (λ seen payload was.
+        ( ap (λ limit. read limit (seen ++ piece bytes from end)) same
+            ∙ ap (read it.limit)
+                (ap (λ it. seen ++ it) (piece-on bytes from at end after' omega)
+                  ∙ sym (append_assoc seen (piece bytes from at) (piece bytes at end)))
+            ∙ goes-on it.limit (Size 0 0) it.limit (seen ++ piece bytes from at) (piece bytes at end) (has seen payload was).0
+            ∙ ap (behind payload) ran
+        , open' )) )
+
+pub some-found :
+    (old it new : Reader) (bytes : List ℕ) (from at left : ℕ)
+    → Reads old bytes from at it
+    → it.state ≡ Data left
+    → at < length bytes
+    → length bytes - at < left
+    → new ≡ record { state = Data (left - (length bytes - at)); limit = it.limit; spare = it.spare }
+    → Found old new bytes from at (length bytes)
+some-found old it new bytes from at left reads is before more new-is =
+    subst (λ new. Found old new bytes from at (length bytes)) (sym new-is)
+      (found-there old it (record { state = Data (left - (length bytes - at)); limit = it.limit; spare = it.spare }) bytes from
+        at (length bytes) reads before omega
+        ((λ i. run it.limit (is i) it.spare (piece bytes at (length bytes)))
+          ∙ take-some-data it.limit it.spare left (piece bytes at (length bytes)) (omega (long, more))
+          ∙ (λ i. reached (Data (left - long i)) it.spare (piece bytes at (length bytes))))
+        refl (λ p. cc))
+  where
+    long : length (piece bytes at (length bytes)) ≡ length bytes - at
+    long = piece-length bytes at (length bytes) omega
+
+pub all-found :
+    (old it new : Reader) (bytes : List ℕ) (from at left : ℕ)
+    → Reads old bytes from at it
+    → it.state ≡ Data left
+    → 0 < left
+    → at < length bytes
+    → left ≤ length bytes - at
+    → new ≡ record { state = DataCr; limit = it.limit; spare = it.limit }
+    → Found old new bytes from at (at + left)
+all-found old it new bytes from at left reads is some' before few new-is =
+    subst (λ new. Found old new bytes from at (at + left)) (sym new-is)
+      (found-there old it (record { state = DataCr; limit = it.limit; spare = it.limit }) bytes from at (at + left) reads omega
+        omega
+        ((λ i. run it.limit ((is ∙ ap Data (sym long)) i) it.spare (piece bytes at (at + left)))
+          ∙ take-all-data it.limit it.spare (piece bytes at (at + left)) (omega (long, some')))
+        refl (λ p. cc))
+  where
+    long : length (piece bytes at (at + left)) ≡ left
+    long = piece-length bytes at (at + left) omega ∙ omega
+
+pub all-read :
+    (old it : Reader) (bytes : List ℕ) (from at : ℕ)
+    → Reads old bytes from at it
+    → length bytes ≤ at
+    → (seen payload : List ℕ)
+    → HasRead seen payload old
+    → HasRead (seen ++ drop from bytes) payload it × HasNoBody old.limit (seen ++ drop from bytes)
+all-read old it bytes from at (after', same, _, has, _) ended seen payload was = (now, none-yet)
+  where
+    rest : drop from bytes ≡ piece bytes from at
+    rest =
+        piece-rest bytes from at after' ∙ ap (λ it. piece bytes from at ++ it) (drop_of_length-le bytes ended)
+          ∙ append-nil (piece bytes from at)
+    now : HasRead (seen ++ drop from bytes) payload it
+    now = subst (λ them. HasRead (seen ++ them) payload it) (sym rest) (has seen payload was)
+    none-yet : HasNoBody old.limit (seen ++ drop from bytes)
+    none-yet body payload' rest' (chunks, ending, ok, end, fits, written, _) starts =
+        waits old.limit (seen ++ drop from bytes) chunks ending rest'
+          (λ done.
+            now.1 (sym (ap (λ it. it.state) now.0) ∙ ap (λ limit. (read limit (seen ++ drop from bytes)).state) same ∙ done))
+          ok end fits (starts ∙ ap (λ it. it ++ rest') written)
+
+-- ---- After the end or a refusal
+
+pub no-data-after :
+    (old it : Reader) (bytes : List ℕ) (from at left : ℕ) → Reads old bytes from at it → it.state ≡ Data left → ¬ IsOver old
+no-data-after old it bytes from at left (_, _, _, _, over) is (inl done) = cc (sym is, (over (inl done)).1, done)
+no-data-after old it bytes from at left (_, _, _, _, over) is (inr refused) =
+    cc (sym is, (over (inr refused)).1, refused)
+
+pub has-spare : (state : State) (spare byte : ℕ) (next : State) → Turns state spare byte next → ¬ (next ≡ Refused) → 1 ≤ spare
+has-spare state spare byte next (inl (_, refused)) good = absurd (good refused)
+has-spare state spare byte next (inr (some', _)) good = omega
+
+pub no-end-after :
+    (old it : Reader) (bytes : List ℕ) (from at byte : ℕ) (next : State)
+    → Reads old bytes from at it
+    → Turns it.state it.spare byte next
+    → next ≡ Done
+    → ¬ IsOver old
+no-end-after old it bytes from at byte next (_, _, _, _, over) turn done ended =
+    apart (sym (over-refuses it.state it.spare byte still turn) ∙ done)
+  where
+    still : (it.state ≡ Done) ⊎ (it.state ≡ Refused)
+    still = subst (λ state. (state ≡ Done) ⊎ (state ≡ Refused)) (sym (over ended).1) ended
+
+pub still-over :
+    (old it : Reader) (bytes : List ℕ) (from at : ℕ) → Reads old bytes from at it → IsOver old → IsOver it
+still-over old it bytes from at (_, _, _, _, over) ended =
+    subst (λ state. (state ≡ Done) ⊎ (state ≡ Refused)) (sym (over ended).1) ended

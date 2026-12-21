@@ -1,0 +1,161 @@
+//! A keyed tag, for texts that this process gives to others and wants to know again, as an HTTP answer by its ETag. It is
+//! made for speed: SHA-1 takes over ten times as long, and SHA-256 longer still.
+//!
+//! The text is a polynomial, evaluated at two secret points modulo 2^61 - 1, and the tag is SHA-256 of a secret and both sums.
+//! - Two texts, whoever chose them, have the same sum at one point with a chance of at most n / 2^60, where `n` is the number of
+//!   words of 7 bytes. So for texts of a megabyte, two tags are the same with a chance below 2^-83. `specs/Tag.antt` says why.
+//! - That needs the points to be secret, and a bare sum gives its point away: whoever has one short text and its sum only has to
+//!   find the roots of a polynomial, which takes a hundredth of a second. This is what SHA-256 is for: a tag shows nothing but
+//!   whether two pairs of sums are the same.
+
+use crate::sha256::sha256;
+use std::marker::Model;
+
+ghost { from native.List use get_or };
+
+const PRIME: u64 = (1 << 61) - 1;
+
+/// It has no Debug, as it must not get into a log.
+pub struct TagKey {
+    /// The powers from 0 to 8 of the first point.
+    first: [u64; 9],
+    second: [u64; 9],
+    secret: [u8; 32],
+    ghost first_right: { specs.tag.ArePowers (get_or first 1 0) first },
+    ghost second_right: { specs.tag.ArePowers (get_or second 1 0) second },
+}
+
+/// Clauses see the two points themselves.
+impl Model for TagKey {
+    ghost Value = { specs.tag.Key };
+    ghost TagKey = { λ first second secret. record { first = get_or first 1 0; second = get_or second 1 0; secret = secret } };
+}
+
+impl TagKey {
+    /// From random bytes that nobody else knows. Any others make a key too, but not a good one. A point is never 0 or 1: with 0 only
+    /// the text's length would count, and with 1 the order of its words wouldn't.
+    pub fn new(random: &[u8; 48]) -> TagKey
+        ensures { result ≡ specs.tag.key_of random.now }
+    {
+        let &[a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, secret @ ..] = random;
+        TagKey {
+            first: powers(u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]) % (PRIME - 2) + 2),
+            second: powers(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) % (PRIME - 2) + 2),
+            secret,
+        }
+    }
+
+    /// The same text has the same tag under the same key.
+    pub fn tag(&self, text: &[u8]) -> [u8; 32]
+        ensures { result ≡ specs.tag.tag self.now text.now }
+    {
+        let (mut a, mut b) = (0, 0);
+        let (blocks, rest) = text.as_chunks::<56>();
+        'blocks: for block in blocks {
+            let words = eight_words(block);
+            a = after_eight(&self.first, a, &words);
+            b = after_eight(&self.second, b, &words);
+        }
+        let (words, last) = rest.as_chunks::<7>();
+        'words: for word in words {
+            let word = number(*word);
+            a = after(self.first[1], a, word);
+            b = after(self.second[1], b, word);
+        }
+        if !last.is_empty() {
+            let mut full = [0u8; 7];
+            full[..last.len()].copy_from_slice(last);
+            a = after(self.first[1], a, number(full));
+            b = after(self.second[1], b, number(full));
+        }
+        // Without the length, a text would have the sum of the same text with a zero byte behind it.
+        a = after(self.first[1], a, text.len() as u64);
+        b = after(self.second[1], b, text.len() as u64);
+
+        let mut message = [0u8; 48];
+        message[..32].copy_from_slice(&self.secret);
+        message[32..40].copy_from_slice(&a.to_le_bytes());
+        message[40..].copy_from_slice(&b.to_le_bytes());
+        sha256(&message)
+    }
+}
+
+fn powers(point: u64) -> [u64; 9]
+    requires { point < specs.tag.prime }
+    ensures { specs.tag.ArePowers point result × (get_or result 1 0 ≡ point) }
+{
+    let mut powers = [1; 9];
+    'powers: for i in 1..9 {
+        powers[i] = after(point, powers[i - 1], 0);
+    }
+    powers
+}
+
+/// The remainder by the prime.
+#[inline(always)]
+fn reduce(x: u128) -> u64
+    ensures { result ≡ x % specs.tag.prime }
+{
+    // 2^61 leaves a remainder of 1, so what is above the lowest 61 bits counts as if it stood below them.
+    let x = (x & PRIME as u128) + (x >> 61);
+    let x = (x & PRIME as u128) as u64 + (x >> 61) as u64;
+    // It is below 2 PRIME by now, and from PRIME on `x + 1` has the bit 2^61.
+    (x + (x + 1 >> 61)) & PRIME
+}
+
+#[inline(always)]
+fn after(point: u64, state: u64, word: u64) -> u64
+    requires { (point < specs.tag.prime) × (state < specs.tag.prime) }
+    ensures { result ≡ specs.tag.step point state word }
+{
+    reduce(state as u128 * point as u128 + word as u128)
+}
+
+/// Eight words with one reduction, which is much faster than one by one.
+#[inline(always)]
+fn after_eight(powers: &[u64; 9], state: u64, words: &[u64; 8]) -> u64
+    requires { specs.tag.ArePowers (get_or powers.now 1 0) powers.now × (state < specs.tag.prime) × specs.tag.AreWords words.now }
+    ensures { result ≡ specs.tag.fold (get_or powers.now 1 0) state words.now }
+{
+    let &[_, p1, p2, p3, p4, p5, p6, p7, p8] = powers;
+    let &[a, b, c, d, e, f, g, h] = words;
+    reduce(
+        state as u128 * p8 as u128
+            + a as u128 * p7 as u128
+            + b as u128 * p6 as u128
+            + c as u128 * p5 as u128
+            + d as u128 * p4 as u128
+            + e as u128 * p3 as u128
+            + f as u128 * p2 as u128
+            + g as u128 * p1 as u128
+            + h as u128,
+    )
+}
+
+#[inline(always)]
+fn number(word: [u8; 7]) -> u64
+    ensures { result ≡ specs.tag.value word }
+{
+    let [a, b, c, d, e, f, g] = word;
+    u64::from_le_bytes([a, b, c, d, e, f, g, 0])
+}
+
+#[inline(always)]
+fn eight_words(block: &[u8; 56]) -> [u64; 8]
+    ensures { result ≡ specs.tag.words 8 block.now }
+{
+    let &[
+        a0, a1, a2, a3, a4, a5, a6, b0, b1, b2, b3, b4, b5, b6, c0, c1, c2, c3, c4, c5, c6, d0, d1, d2, d3, d4, d5, d6,
+        e0, e1, e2, e3, e4, e5, e6, f0, f1, f2, f3, f4, f5, f6, g0, g1, g2, g3, g4, g5, g6, h0, h1, h2, h3, h4, h5, h6,
+    ] = block;
+    [
+        number([a0, a1, a2, a3, a4, a5, a6]),
+        number([b0, b1, b2, b3, b4, b5, b6]),
+        number([c0, c1, c2, c3, c4, c5, c6]),
+        number([d0, d1, d2, d3, d4, d5, d6]),
+        number([e0, e1, e2, e3, e4, e5, e6]),
+        number([f0, f1, f2, f3, f4, f5, f6]),
+        number([g0, g1, g2, g3, g4, g5, g6]),
+        number([h0, h1, h2, h3, h4, h5, h6]),
+    ]
+}

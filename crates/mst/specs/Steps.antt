@@ -1,0 +1,270 @@
+-- What the functions below those of `src/tree.rt` that others call promise each other: of what is in memory, of the edits on it, and of what
+-- they read. `Memory` has what they are for, and `Node` what they promise of a node's bytes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.cbor.specs.Data use Cid
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
+from Rattle.mst.specs.Blocks use Block, Holds, block, blocks, cid
+from Rattle.mst.specs.Covering use cover_row, is_after, is_before
+from Rattle.mst.specs.Keys use Key, compare, layer
+from Rattle.mst.specs.Memory use
+    Any, Child, Children, Empty, IsClean, IsHeld, IsNoDeeper, IsNode, IsNodeOf, Open, Outcome, Passed, Shows, Stored, changed, child_then,
+    done, no_children, no_key, no_tree, not_given, row_of
+from Rattle.mst.specs.Node use IsDecoded, LeadsTo, is_empty
+from Rattle.mst.specs.Parts use IsLoaded, Store
+from Rattle.mst.specs.Records use AreRecords, Records
+from Rattle.mst.specs.Tree use IsKnown, IsTreeIn, Tree, empty, last, node, records_of, stored
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Perm, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Sorted keys
+
+abbrev pub AreSortedKeys : List Key → Type 0
+AreSortedKeys [] = Unit {0}
+AreSortedKeys (_ ∷ []) = Unit {0}
+AreSortedKeys (key ∷ next ∷ rest) = (compare key next ≢ Greater) × AreSortedKeys (next ∷ rest)
+
+-- Of sorted keys, how many come before this one, and whether they go on with it.
+abbrev pub count_before : Key → List Key → ℕ
+count_before _ [] = 0
+count_before key (it ∷ rest) = elim (compare it key) [ Less ↦ 1 + count_before key rest | Equal ↦ 0 | Greater ↦ 0 ]
+
+abbrev pub starts_with : Key → List Key → Bool
+starts_with _ [] = false
+starts_with key (it ∷ _) = elim (compare it key) [ Less ↦ false | Equal ↦ true | Greater ↦ false ]
+
+-- ---- What keeps the code from panicking, whatever the store gives
+
+abbrev pub IsWithin : (layer : ℕ) → Child → Type 0
+IsWithin layer it = IsNoDeeper layer it × (shown : Tree) × Shows Any it shown
+
+abbrev pub IsThere : Child → Type 0
+IsThere Empty = Unit {0}
+IsThere (Stored _) = ⊥
+IsThere (Open _ _ _) = Unit {0}
+IsThere (Passed _ _ _ _ _) = Unit {0}
+
+-- A search for a key of layer `own` can go on through what is there.
+abbrev pub IsNear : (own : ℕ) → Key → (layer : ℕ) → Child → Type 0
+IsNear _ _ _ Empty = Unit {0}
+IsNear _ _ _ (Stored _) = ⊥
+IsNear _ _ _ (Open _ _ _) = Unit {0}
+IsNear own key layer (Passed its_bytes _ index _ _) = own < layer × LeadsTo key index its_bytes
+
+abbrev pub LeadsToAll : List Key → Child → Type 0
+LeadsToAll _ Empty = ⊥
+LeadsToAll _ (Stored _) = ⊥
+LeadsToAll _ (Open _ _ _) = ⊥
+LeadsToAll [] (Passed _ _ _ _ _) = Unit {0}
+LeadsToAll (key ∷ rest) (Passed its_bytes name index at child) =
+    LeadsTo key index its_bytes × LeadsToAll rest (Passed its_bytes name index at child)
+
+-- All nodes on the way to a key are open, down to where it isn't, so that they can be cut there.
+abbrev mutual
+  pub IsOpenTo : Key → Child → Type 0
+  IsOpenTo _ Empty = Unit {0}
+  IsOpenTo _ (Stored _) = ⊥
+  IsOpenTo key (Open items children _) = IsOpenToIn key items children
+  IsOpenTo _ (Passed _ _ _ _ _) = ⊥
+
+  pub IsOpenToIn : Key → Records → Children → Type 0
+  IsOpenToIn _ _ no_children = ⊥
+  IsOpenToIn key [] (child_then child _) = IsOpenTo key child
+  IsOpenToIn key (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦ IsOpenTo key child
+    | Equal ↦ IsOpenTo key child
+    | Greater ↦ IsOpenToIn key items rest ]
+
+-- And what an insertion of a key of layer `own` needs in a tree at `layer`: the way to the node where it goes, and below that the same.
+abbrev mutual
+  pub IsReadyFor : (own : ℕ) → Key → (layer : ℕ) → Child → Type 0
+  IsReadyFor _ _ _ Empty = Unit {0}
+  IsReadyFor _ _ _ (Stored _) = ⊥
+  IsReadyFor own key layer (Open items children _) = IsReadyIn own key layer items children
+  IsReadyFor own key layer (Passed its_bytes _ index _ child) =
+      own < layer × LeadsTo key index its_bytes × IsReadyFor own key (layer - 1) child
+
+  pub IsReadyIn : (own : ℕ) → Key → (layer : ℕ) → Records → Children → Type 0
+  IsReadyIn _ _ _ _ no_children = ⊥
+  IsReadyIn own key layer [] (child_then child _) = cond (ltb own layer) (IsReadyFor own key (layer - 1) child) (IsOpenTo key child)
+  IsReadyIn own key layer (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦ cond (ltb own layer) (IsReadyFor own key (layer - 1) child) (IsOpenTo key child)
+    | Equal ↦ ⊥
+    | Greater ↦ IsReadyIn own key layer items rest ]
+
+-- And changing one that is there: the node that has it is open, and those above it are at least passed on the way.
+abbrev mutual
+  pub HasKey : Key → Child → Type 0
+  HasKey _ Empty = ⊥
+  HasKey _ (Stored _) = ⊥
+  HasKey key (Open items children _) = HasKeyIn key items children
+  HasKey key (Passed its_bytes _ index _ child) = LeadsTo key index its_bytes × HasKey key child
+
+  pub HasKeyIn : Key → Records → Children → Type 0
+  HasKeyIn _ _ no_children = ⊥
+  HasKeyIn key [] (child_then child _) = HasKey key child
+  HasKeyIn key (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦ HasKey key child
+    | Equal ↦ Unit {0}
+    | Greater ↦ HasKeyIn key items rest ]
+
+-- And removing it, which makes one tree of the two beside it. These are the nodes that this goes through.
+abbrev mutual
+  pub IsSeamOpen : (before after : Child) → Type 0
+  IsSeamOpen Empty _ = Unit {0}
+  IsSeamOpen (Stored _) after = after ≡ Empty
+  IsSeamOpen (Open _ _ _) Empty = Unit {0}
+  IsSeamOpen (Open _ _ _) (Stored _) = ⊥
+  IsSeamOpen (Open _ _ _) (Open _ no_children _) = ⊥
+  IsSeamOpen (Open _ children _) (Open _ (child_then after _) _) = IsSeamOpenIn children after
+  IsSeamOpen (Open _ _ _) (Passed _ _ _ _ _) = ⊥
+  IsSeamOpen (Passed _ _ _ _ _) after = after ≡ Empty
+
+  pub IsSeamOpenIn : (children : Children) → (after : Child) → Type 0
+  IsSeamOpenIn no_children _ = ⊥
+  IsSeamOpenIn (child_then before no_children) after = IsSeamOpen before after
+  IsSeamOpenIn (child_then _ (child_then before rest)) after = IsSeamOpenIn (child_then before rest) after
+
+-- What was below the key may become the root, down to the first node that has a key.
+abbrev pub IsOpenAtTop : Child → Type 0
+IsOpenAtTop Empty = Unit {0}
+IsOpenAtTop (Stored _) = ⊥
+IsOpenAtTop (Open [] (child_then child _) _) = IsOpenAtTop child
+IsOpenAtTop (Open [] no_children _) = ⊥
+IsOpenAtTop (Open (_ ∷ _) _ _) = Unit {0}
+IsOpenAtTop (Passed _ _ _ _ _) = Unit {0}
+
+abbrev pub CanBeOne : (before after : Child) → Type 0
+CanBeOne before after =
+    cond (is_empty before) (IsOpenAtTop after) (cond (is_empty after) (IsOpenAtTop before) (IsSeamOpen before after))
+
+abbrev mutual
+  pub CanBeRemoved : Key → Child → Type 0
+  CanBeRemoved _ Empty = ⊥
+  CanBeRemoved _ (Stored _) = ⊥
+  CanBeRemoved key (Open items children _) = CanBeRemovedIn key items children
+  CanBeRemoved key (Passed its_bytes _ index _ child) = LeadsTo key index its_bytes × CanBeRemoved key child
+
+  pub CanBeRemovedIn : Key → Records → Children → Type 0
+  CanBeRemovedIn _ _ no_children = ⊥
+  CanBeRemovedIn key [] (child_then child _) = CanBeRemoved key child
+  CanBeRemovedIn _ (_ ∷ _) (child_then _ no_children) = ⊥
+  CanBeRemovedIn key (it ∷ items) (child_then child (child_then after rest)) = elim (compare key it.0) [
+      Less ↦ CanBeRemoved key child
+    | Equal ↦ CanBeOne child after
+    | Greater ↦ CanBeRemovedIn key items (child_then after rest) ]
+
+-- ---- Edits, on what is in memory. None of them reads anything.
+
+-- What `after` shows is what an edit makes of what `before` shows. The edit gives nothing if it needs a node that isn't there. The shape
+-- matters since a node that keeps its keys keeps its block, which a bare node below it would be in.
+abbrev pub IsEdited : (edit : Tree → Option Tree) → (before after : Child) → Type 0
+IsEdited edit before after =
+    (store : Store) (layers : ℕ) (it new : Tree)
+    → IsTreeIn layers it → Shows (IsHeld store) before it → edit it ≡ some new → Shows (IsHeld store) after new
+
+-- ---- Reading
+
+abbrev pub Answers : (holds : Cid → List ℕ → Type 0) → Store → Type 0
+Answers holds store = (it : Cid) (its_bytes : List ℕ) → holds it its_bytes → store it ≡ some its_bytes
+
+-- A child in memory and the whole tree that it stands for, of which the store has what isn't in memory.
+pub record Stands (store : Store) (child : Child) (it : Tree) : Type 0 where
+  pub is_known : IsKnown it
+  pub part : Tree
+  pub shows : Shows (IsHeld store) child part
+  pub is_part : IsLoaded store part it
+  pub is_clean : IsClean child
+
+-- A whole tree that can stand at a layer of a map's: such as the tree of a map that has a key of that layer, and each one below it.
+pub record IsWhole (layer : ℕ) (it : Tree) : Type 0 where
+  pub is_known : IsKnown it
+  pub has_shape : IsTreeIn (suc layer) it
+  pub are_records : AreRecords (records_of it)
+
+-- It is the store's fault, if anyone's: it failed when it was asked for a node of the tree.
+abbrev pub IsNoFault : {A : Type 0} → Tree → Outcome A → Type 0
+IsNoFault _ (done _) = Unit {0}
+IsNoFault _ no_key = ⊥
+IsNoFault it (not_given name) = IsNodeOf it name
+IsNoFault _ no_tree = ⊥
+
+-- It is still the same tree, and the same nodes of it changed.
+abbrev pub StillStands : (store : Store) (before after : Child) (it : Tree) → Stands store before it → Type 0
+StillStands store before after it old = (new : Stands store after it) × (changed after new.part ≡ changed before old.part)
+
+-- The root of an empty map, which nobody has to read.
+abbrev pub IsBareRoot : Child → Tree → Type 0
+IsBareRoot child it = IsThere child × (it ≡ node (last empty))
+
+-- What reading more of a tree does, whether or not it comes to its end.
+abbrev pub ReadsMore : (holds : Cid → List ℕ → Type 0) (layer : ℕ) (before after : Child) → {A : Type 0} → Outcome A → Type 0
+ReadsMore holds layer before after outcome =
+    (store : Store) (it : Tree)
+    → Answers holds store
+    → (old : Stands store before it)
+    → StillStands store before after it old × (IsWhole layer it ⊎ IsBareRoot before it → IsNoFault it outcome)
+
+-- A node as it was read from its block.
+abbrev pub IsParsed : (its_cid : Cid) (its_bytes : List ℕ) → Child → Type 0
+IsParsed its_cid its_bytes it =
+    (items : Records) × (children : Children)
+    × (it ≡ Open items children (some (its_cid, its_bytes)))
+    × IsDecoded its_bytes (some (items, children))
+
+-- What `pass` makes of a block. A node that has no keys, or has this one, can't be passed.
+abbrev pub IsRead : (its_cid : Cid) (its_bytes : List ℕ) → Child → Type 0
+IsRead its_cid its_bytes child =
+    (items : Records) × (kids : List Tree) × IsNode items kids × (its_bytes ≡ block (row_of items kids))
+    × ((store : Store)
+        → its_cid ≡ cid (row_of items kids) → Holds store (node (row_of items kids))
+        → Shows (IsHeld store) child (node (row_of items kids)))
+
+abbrev pub IsBareBlock : (its_bytes : List ℕ) → Type 0
+IsBareBlock its_bytes = its_bytes ≡ block (row_of [] [])
+
+-- Below a node at layer 0 there is none.
+abbrev pub AreEmpty : List Tree → Type 0
+AreEmpty [] = Unit {0}
+AreEmpty (it ∷ rest) = (it ≡ empty) × AreEmpty rest
+
+-- ---- Giving blocks
+
+-- Of a node itself, if it didn't change.
+abbrev pub own_block : Child → List Block
+own_block Empty = []
+own_block (Stored _) = []
+own_block (Open _ _ none) = []
+own_block (Open _ _ (some read)) = [ read ]
+own_block (Passed _ none _ _ _) = []
+own_block (Passed its_bytes (some name) _ _ _) = [ (name, its_bytes) ]
+
+-- What was added has all of the wanted part of a tree but for the nodes that changed, each once.
+abbrev pub HasGiven : (wanted : Tree → Tree) (store : Store) (child : Child) (added : List Block) (it : Tree) → Type 0
+HasGiven wanted store child added it =
+    (its : Stands store child it)
+    × (blocks (wanted its.part) ≡ blocks (wanted it))
+    × Perm (blocks (wanted it)) (added ++ changed child (wanted its.part))
+
+abbrev pub GivesOf : (wanted : Tree → Tree) (holds : Cid → List ℕ → Type 0) (before after : Child) (added : List Block)
+    → {A : Type 0} → Outcome A → Type 0
+GivesOf wanted holds before after added outcome =
+    (store : Store) (it : Tree) → Answers holds store → AreRecords (records_of it) → Stands store before it → elim outcome [
+        done _ ↦ HasGiven wanted store after added it
+      | no_key ↦ Unit {0}
+      | not_given _ ↦ Unit {0}
+      | no_tree ↦ Unit {0} ]
+
+-- The nodes of a covering proof from one on, whatever its own span.
+abbrev pub cover_here : (low high : Option Key) → List Key → Tree → Tree
+cover_here _ _ _ empty = empty
+cover_here low high keys (node it) = node (cover_row low high keys it)
+cover_here _ _ _ (stored it) = stored it
+
+abbrev pub AreInSpan : (low high : Option Key) → List Key → Type 0
+AreInSpan _ _ [] = Unit {0}
+AreInSpan low high (key ∷ rest) = ((is_after low key && is_before high key) ≡ true) × AreInSpan low high rest

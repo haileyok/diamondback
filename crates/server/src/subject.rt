@@ -1,0 +1,233 @@
+//! Takedowns: what a moderator sees of accounts, records and blobs, and changes.
+
+use crate::account::{self, Found};
+use crate::blob;
+use crate::clock;
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_of, text_of, text_param};
+use crate::rows::{self, Blob};
+use crate::status;
+use crate::turn::{Done, Stop, Turn, batch};
+use cbor::{Cid, Codec};
+use json::Json;
+use store::Batch;
+
+const ACCOUNT: &str = "com.atproto.admin.defs#repoRef";
+const RECORD: &str = "com.atproto.repo.strongRef";
+const BLOB: &str = "com.atproto.admin.defs#repoBlobRef";
+
+/// What somebody wants done about a subject.
+struct Takedown {
+    /// A text for whoever ordered it. `None`: the takedown is to be lifted.
+    reason: Option<String>,
+}
+
+/// com.atproto.admin.updateSubjectStatus
+pub fn update(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = turn.input;
+    let nothing = Json::Null;
+    let subject = input.get("subject").unwrap_or(&nothing);
+    let wish = input.get("takedown");
+    let takedown = wish.map(|wish: &Json| Takedown {
+        reason: if flag_of(wish, "applied") == Some(true) {
+            Some(text_of(wish, "ref").unwrap_or_else(|| clock::iso(turn.now)))
+        } else {
+            None
+        },
+    });
+    let is_off = input.get("deactivated").and_then(|wish: &Json| flag_of(wish, "applied"));
+    let is_down = matches!(&takedown, Some(Takedown { reason: Some(_) }));
+    if is_down && is_off == Some(false) {
+        return Err(Fault::invalid("Cannot activate and takedown an account at the same time").into());
+    }
+
+    let mut answer = Obj::new().put("subject", subject.clone());
+    if let Some(wish) = wish {
+        answer = answer.put("takedown", wish.clone());
+    }
+    let text = |name: &str| text_of(subject, name).unwrap_or_default();
+    let kind = text("$type");
+    let mut done = Done::read(answer.response());
+    done.batch = match (kind.as_str(), takedown) {
+        (ACCOUNT, takedown) => {
+            let (batch, ended) = change_account(turn, &text("did"), takedown, is_off)?;
+            done.ended = ended;
+            Some(batch)
+        }
+        // Only an account can be deactivated, and the reference lets that go without a word.
+        (_, None) => None,
+        (RECORD, Some(takedown)) => change_record(turn, &text("uri"), takedown)?,
+        (BLOB, Some(takedown)) => change_blob(turn, &text("did"), &text("cid"), takedown)?,
+        (kind, Some(_)) => return Err(Fault::invalid(&format!("Invalid subject ({})", kind)).into()),
+    };
+    Ok(done)
+}
+
+/// Everybody hears what state the account is in, also if nothing was to change. With the account of which all sessions end, as in `Done`.
+fn change_account(turn: &Turn, did: &str, takedown: Option<Takedown>, is_off: Option<bool>) -> Result<(Batch, Option<u32>), Stop> {
+    let mut batch = batch();
+    let Some(found) = account::find(turn, did)? else {
+        return match is_off {
+            Some(true) => Err(status::not_found().into()),
+            Some(false) => Err(status::no_user().into()),
+            None => {
+                // It may have been here once.
+                batch.events.push(status::event(turn, 0, did, Some("deleted")));
+                Ok((batch, None))
+            }
+        };
+    };
+    let mut account = found.account.clone();
+    if takedown.is_none() && is_off.is_none() {
+        batch.events.push(status::event(turn, found.number, did, account.status()));
+    }
+    if let Some(takedown) = takedown {
+        match takedown.reason {
+            Some(reason) => account.take_down(reason, turn.now),
+            None => account.put_back(turn.now),
+        }
+        // Also when it is lifted, as in the reference: then its owner signs in again. App passwords stay.
+        account.epoch += 1;
+        batch.events.push(status::event(turn, found.number, did, account.status()));
+    }
+    match is_off {
+        Some(true) => status::deactivate(turn, &found, &mut account, None, &mut batch),
+        Some(false) => status::activate(turn, &found, &mut account, &mut batch)?,
+        None => {}
+    }
+    status::put(&found, &account, &mut batch);
+    Ok((batch, if account.epoch > found.account.epoch { Some(found.number) } else { None }))
+}
+
+/// An account whose records and blobs somebody asks about.
+fn owner(turn: &Turn, did: &str) -> Result<Found, Stop> {
+    match account::find(turn, did)? {
+        Some(found) => Ok(found),
+        None => Err(Fault::named("NotFound", "Repo not found").into()),
+    }
+}
+
+/// The DID in an `at://` URI, and what follows it: `<collection>/<rkey>`, if it names a record.
+fn parts(uri: &str) -> Result<(&str, &str), Fault> {
+    let path = uri.strip_prefix("at://").unwrap_or("");
+    let (did, key) = path.split_once('/').unwrap_or((path, ""));
+    if did.starts_with("did:") {
+        Ok((did, key))
+    } else {
+        // An exception in the reference, so a 500
+        Err(Fault::invalid(&format!("AtUri \"{}\" does not have a DID hostname", uri)))
+    }
+}
+
+/// Whether a record can have this key. With a `#` it names a part of one.
+fn is_record(key: &str) -> bool {
+    key.contains('/') && !key.contains('#')
+}
+
+fn is_in_space(uri: &str) -> bool {
+    uri.starts_with("at:space/")
+}
+
+fn change_record(turn: &Turn, uri: &str, takedown: Takedown) -> Result<Option<Batch>, Stop> {
+    if is_in_space(uri) {
+        return Err(Fault::invalid("Space records cannot be taken down").into());
+    }
+    let (did, key) = parts(uri)?;
+    let found = owner(turn, did)?;
+    // As in the reference, nobody hears that there is no such record.
+    if !is_record(key) || found.view.record(key.as_bytes())?.is_none() {
+        return Ok(None);
+    }
+    let row = rows::taken_key(key.as_bytes());
+    let mut batch = batch();
+    // A commit that deletes the record writes this row too.
+    batch.expect.push((found.number, row.clone(), found.version()));
+    batch.meta.push((found.number, row, takedown.reason.map(|reason: String| reason.into_bytes())));
+    Ok(Some(batch))
+}
+
+/// What an upload can have. The lexicon knows more kinds of CIDs.
+fn blobs_cid(cid: &str) -> Option<Cid> {
+    Cid::from_text(cid).filter(|cid| cid.codec == Codec::Raw)
+}
+
+/// Its file stays where it is as long as a record names it, and nobody gets it while the row says so. If it has none, as it went with the last record or was
+/// never here, there is a row all the same while it is taken down, and nobody can upload it. That goes when the takedown is lifted.
+///
+/// So a moderator who comes a moment after the owner's deletion, or before an upload, is heard too. There is no limit to these rows. Each takes a request, and whoever may
+/// make one could take down every account here instead.
+fn change_blob(turn: &Turn, did: &str, cid: &str, takedown: Takedown) -> Result<Option<Batch>, Stop> {
+    let found = owner(turn, did)?;
+    let Some(cid) = blobs_cid(cid) else { return Ok(None) };
+    let mut blob = match blob::row_of(&found.view, &cid)? {
+        Some(blob) => blob,
+        None if takedown.reason.is_none() => return Ok(None),
+        None => Blob { mime: String::new(), size: 0, is_temporary: false, by: None, created: 0, takedown: None, is_gone: true },
+    };
+    blob.takedown = takedown.reason;
+    let row = rows::blob_key(&cid);
+    let mut batch = batch();
+    batch.expect.push((found.number, row.clone(), found.version()));
+    let is_over = blob.is_gone && blob.takedown.is_none();
+    batch.meta.push((found.number, row, if is_over { None } else { Some(blob.write()) }));
+    Ok(Some(batch))
+}
+
+// ---- What there is
+
+/// `{applied, ref}`
+fn applied(takedown: Option<&str>) -> Json {
+    Obj::new().flag("applied", takedown.is_some()).maybe("ref", takedown).done()
+}
+
+/// com.atproto.admin.getSubjectStatus
+pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
+    let (did, uri, cid) = (text_param(turn.params, "did"), text_param(turn.params, "uri"), text_param(turn.params, "blob"));
+    let answer = match (did, uri, cid) {
+        (Some(did), _, Some(cid)) => blob_status(turn, did, cid)?,
+        (None, _, Some(_)) => return Err(Fault::invalid("Must provide a did to request blob state").into()),
+        (_, Some(uri), None) => record_status(turn, uri)?,
+        (Some(did), None, None) => account_status(turn, did)?,
+        (None, None, None) => return Err(Fault::invalid("No provided subject").into()),
+    };
+    match answer {
+        Some(answer) => Ok(Done::read(answer.response())),
+        None => Err(Fault::named("NotFound", "Subject not found").into()),
+    }
+}
+
+fn account_status(turn: &Turn, did: &str) -> Result<Option<Obj>, Stop> {
+    let Some(found) = account::find(turn, did)? else { return Ok(None) };
+    let answer = Obj::new()
+        .put("subject", Obj::new().text("$type", ACCOUNT).text("did", did).done())
+        .put("takedown", applied(found.account.takedown.as_deref()))
+        .put("deactivated", Obj::new().flag("applied", found.account.deactivated.is_some()).done());
+    Ok(Some(answer))
+}
+
+fn blob_status(turn: &Turn, did: &str, cid: &str) -> Result<Option<Obj>, Stop> {
+    let found = owner(turn, did)?;
+    let blob = match blobs_cid(cid) {
+        Some(cid) => blob::row_of(&found.view, &cid)?,
+        None => None,
+    };
+    let Some(blob) = blob else { return Ok(None) };
+    let subject = Obj::new().text("$type", BLOB).text("did", did).text("cid", cid);
+    Ok(Some(Obj::new().put("subject", subject.done()).put("takedown", applied(blob.takedown.as_deref()))))
+}
+
+fn record_status(turn: &Turn, uri: &str) -> Result<Option<Obj>, Stop> {
+    // There are no spaces here yet.
+    if is_in_space(uri) {
+        return Ok(None);
+    }
+    let (did, key) = parts(uri)?;
+    let found = owner(turn, did)?;
+    if !is_record(key) {
+        return Ok(None);
+    }
+    let Some(record) = found.view.record(key.as_bytes())? else { return Ok(None) };
+    let takedown = found.view.meta(&rows::taken_key(key.as_bytes()))?.map(|row: Vec<u8>| String::from_utf8_lossy(&row).into_owned());
+    let subject = Obj::new().text("$type", RECORD).text("uri", uri).text("cid", &record.cid.to_text());
+    Ok(Some(Obj::new().put("subject", subject.done()).put("takedown", applied(takedown.as_deref()))))
+}

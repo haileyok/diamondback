@@ -1,0 +1,319 @@
+//! A whole tree in the order of its keys, a step at a time, and what differs between two trees.
+
+use crate::key::{append, compare, is_key, layer_of};
+use crate::node::{Child, Item, Node};
+use crate::read::{Blocks, MstError, fetch, fits, parse, root_layer};
+use cbor::{Cid, Codec};
+use core::cmp::Ordering;
+use core::mem;
+
+ghost { from Rattle.mst.specs.Parts use Store };
+ghost { from Rattle.mst.specs.Records use Records };
+
+/// Every layer that a key can lie in, 0 to 128. A path through a tree has no more nodes than this.
+const LAYERS: usize = 129;
+
+/// The bytes of the largest node that a walk reads. A commit's event has every node that the commit wrote, and the lexicon
+/// allows it this much (`com.atproto.sync.subscribeRepos#commit.blocks`), as `apply` does. So no repository has a larger one
+/// whose commits could be sent. A node's keys can take 18 times its bytes.
+pub const MAX_NODE: usize = 2_000_000;
+
+/// Goes through a tree: each node, then what it holds in the order of the keys, each child between its neighbours. It
+/// has one path in memory. An error leaves it where it was, so that nothing is skipped if the store has the block later.
+///
+/// It checks that the keys are in order over the whole tree, and that each node but the root holds one, itself or below it.
+/// So it gives no key twice, and reads a node a second time only as one of the last `LAYERS`, before an error. A strict
+/// walk also checks that the tree has just the shape that its keys ask for.
+#[derive(Drop)]
+pub struct Walk {
+    strict: bool,
+    /// The root, until it is read.
+    root: Option<Cid>,
+    /// The nodes from the root to where it is.
+    path: Vec<Frame>,
+    /// The last key, or empty.
+    last: Vec<u8>,
+    ghost well: { specs.IsWalker (specs.walker_data strict root path last) },
+}
+
+#[derive(Drop)]
+struct Frame {
+    node: Node,
+    /// `2 * i` if `children[i]` is next, and one more if `items[i]` is.
+    next: usize,
+    /// What it is in a tree of the right shape.
+    layer: u8,
+}
+
+#[derive(Drop)]
+pub enum Step {
+    Node { cid: Cid, block: Vec<u8> },
+    Record { key: Vec<u8>, value: Cid },
+}
+
+#[derive(Clone, Copy)]
+enum Ahead {
+    /// A node, with its layer in a tree of the right shape. A root's isn't known, and counts as the highest.
+    Node(Cid, u8),
+    Record,
+    End,
+}
+
+impl Walk {
+    /// The tree at `root`. Any tree will do whose keys are in order and whose nodes below the root all hold some. This is for
+    /// a tree that we made, and for reading what is in one that another server made and that may have the wrong shape.
+    pub fn new(root: Cid) -> Walk
+        ensures {
+            (store : Store) (records : Records)
+              → specs.AreRecords records
+              → specs.cid_data root ≡ specs.root records
+              → specs.Holds store (specs.tree records)
+              → specs.AreSmall (specs.steps (specs.tree records))
+              → specs.HasLeft store (specs.walk_data result) (specs.steps (specs.tree records))
+        }
+        ensures lenient { result.strict ≡ false }
+    {
+        Walk { strict: false, root: Some(root), path: Vec::new(), last: Vec::new() }
+    }
+
+    /// The tree at `root`, if it is just as `Tree` would make it.
+    pub fn strict(root: Cid) -> Walk
+        ensures {
+            (store : Store) (records : Records)
+              → specs.AreRecords records
+              → specs.cid_data root ≡ specs.root records
+              → specs.Holds store (specs.tree records)
+              → specs.AreSmall (specs.steps (specs.tree records))
+              → specs.HasLeft store (specs.walk_data result) (specs.steps (specs.tree records))
+        }
+        ensures begins { specs.Walk.HasGiven (specs.cid_data root) (specs.walk_data result) [] }
+    {
+        Walk { strict: true, root: Some(root), path: Vec::new(), last: Vec::new() }
+    }
+
+    pub fn next<B: Blocks>(&mut self, blocks: &B) -> Result<Option<Step>, MstError>
+        ensures {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.WalksOn store (specs.walk_data self.old) (specs.walk_data self.new) (specs.outcome_data (specs.optional specs.step_data) result)
+        }
+        ensures through {
+            (store : Store) (name : specs.Cid)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.IsStore store
+              → specs.WalksThrough name (specs.walk_data self.old) (specs.walk_data self.new) (specs.outcome_data (specs.optional specs.step_data) result)
+        }
+        ensures step { specs.StepsOn (specs.walk_data self.old) (specs.walk_data self.new) (specs.outcome_data (specs.optional specs.step_data) result) }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        match self.ahead() {
+            Ahead::Node(cid, layer) => {
+                let block = self.enter(blocks, cid, layer)?;
+                Ok(Some(Step::Node { cid, block }))
+            }
+            Ahead::Record => {
+                let (key, value) = self.record()?;
+                Ok(Some(Step::Record { key, value }))
+            }
+            Ahead::End => Ok(None),
+        }
+    }
+
+    /// What comes next. It leaves the nodes that have nothing more.
+    fn ahead(&mut self) -> Ahead
+        ensures does { (turns : ℕ) × (specs.ahead turns (specs.walk_data self.old) ≡ Some (specs.walk_data self.new, specs.ahead_data result)) }
+        ensures there {
+            specs.IsAhead (specs.walk_data self.new) (specs.ahead_data result) × specs.IsNextThere (specs.walk_data self.new) (specs.ahead_data result)
+        }
+    {
+        if let Some(cid) = self.root {
+            return Ahead::Node(cid, u8::MAX);
+        }
+        'path: loop {
+            let Some(frame) = self.path.last_mut() else { return Ahead::End };
+            let i = frame.next / 2;
+            if frame.next % 2 == 1 {
+                if i < frame.node.items.len() {
+                    return Ahead::Record;
+                }
+                self.path.pop();
+                continue 'path;
+            }
+            match &frame.node.children[i] {
+                Child::Stored(cid) => return Ahead::Node(*cid, frame.layer.saturating_sub(1)),
+                Child::Empty => frame.next += 1,
+                Child::Open(_) => unreachable!(),
+                Child::Passed(_) => unreachable!(),
+            }
+        }
+    }
+
+    /// Steps over the node or record that is next.
+    fn pass(&mut self)
+        requires { specs.HasNext (specs.walk_data self.old).path }
+        ensures { specs.walk_data self.new ≡ specs.pass (specs.walk_data self.old) }
+    {
+        self.root = None;
+        if let Some(frame) = self.path.last_mut() {
+            frame.next += 1;
+        }
+    }
+
+    /// Reads the node that is next and goes into it. Gives its block.
+    fn enter<B: Blocks>(&mut self, blocks: &B, cid: Cid, layer: u8) -> Result<Vec<u8>, MstError>
+        requires { specs.HasNext (specs.walk_data self.old).path }
+        ensures {
+            specs.EntersBy (B-Blocks.holds blocks.now) (specs.walk_data self.old) (specs.cid_data cid) layer
+              (specs.walk_data self.new, specs.outcome_data (λ it. it) result)
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        let is_root = self.root.is_some();
+        let bytes = fetch(blocks, cid)?;
+        // The CID of a node below another says that it is DAG-CBOR, or that one isn't read. This is for the root's.
+        if cid.codec != Codec::DagCbor || bytes.len() > MAX_NODE {
+            return Err(MstError::Malformed(cid));
+        }
+        let layer = if is_root { root_layer(&bytes) } else { layer };
+        let mut node = parse(cid, bytes)?;
+        let is_right = if node.is_bare() {
+            is_root
+        } else {
+            !self.strict || (fits(&node, layer) && all_at(&node.items, layer, is_root))
+        };
+        if self.path.len() >= LAYERS || !is_right {
+            return Err(MstError::Misplaced(cid));
+        }
+        let block = match node.read.take() {
+            Some(block) => block.bytes,
+            None => Vec::new(),
+        };
+        self.pass();
+        self.path.push(Frame { node, next: 0, layer });
+        Ok(block)
+    }
+
+    /// Takes the record that is next.
+    fn record(&mut self) -> Result<(Vec<u8>, Cid), MstError>
+        requires { specs.IsAhead (specs.walk_data self.old) specs.Record }
+        ensures {
+            specs.record_next (specs.walk_data self.old)
+              ≡ Some (specs.walk_data self.new, specs.outcome_data (λ it. (it.0, specs.cid_data it.1)) result)
+        }
+    {
+        let Some(frame) = self.path.last_mut() else { return Err(MstError::Unordered) };
+        let item = &mut frame.node.items[frame.next / 2];
+        // Keys aren't empty, so the first one comes after no key.
+        match compare(&self.last, &item.key) {
+            Ordering::Less => {}
+            Ordering::Equal => return Err(MstError::Unordered),
+            Ordering::Greater => return Err(MstError::Unordered),
+        }
+        let key = mem::take(&mut item.key);
+        frame.next += 1;
+        self.last.clear();
+        append(&mut self.last, &key);
+        Ok((key, item.value))
+    }
+
+    /// Orders the record that is next in each.
+    fn compare_next(&self, other: &Walk) -> Ordering
+        requires { specs.IsAhead (specs.walk_data self.now) specs.Record × specs.IsAhead (specs.walk_data other.now) specs.Record }
+        ensures { specs.compare_next (specs.walk_data self.now) (specs.walk_data other.now) ≡ Some result }
+    {
+        match (self.path.last(), other.path.last()) {
+            (Some(ours), Some(theirs)) => {
+                compare(&ours.node.items[ours.next / 2].key, &theirs.node.items[theirs.next / 2].key)
+            }
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+/// Whether each key is allowed and lies at `layer`, which that of the first one of the root gave.
+fn all_at(items: &[Item], layer: u8, is_root: bool) -> bool
+    ensures { result ≡ specs.are_at layer is_root (specs.items_data items.now) }
+{
+    let mut i = 0;
+    while i < items.len() {
+        let is_known = is_root && i == 0;
+        if !is_key(&items[i].key) || (!is_known && layer_of(&items[i].key) != layer) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A key whose value isn't the same in two trees. None: the tree doesn't hold it.
+#[derive(Drop)]
+pub struct Difference {
+    pub key: Vec<u8>,
+    pub old: Option<Cid>,
+    pub new: Option<Cid>,
+}
+
+/// What has to change in the tree at `old` for that at `new`, in the order of the keys. It reads only nodes that one of
+/// them has and the other doesn't, and next to them those on the way to a key that is only in one.
+pub fn diff<B: Blocks>(blocks: &B, old: Cid, new: Cid) -> Result<Vec<Difference>, MstError>
+    ensures {
+        (store : Store)
+          → specs.Answers (B-Blocks.holds blocks.now) store
+          → specs.Differ store (specs.cid_data old) (specs.cid_data new) (specs.outcome_data specs.differences_data result)
+    }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    let mut found = Vec::new();
+    let mut before = Walk::new(old);
+    let mut after = Walk::new(new);
+    'both: loop {
+        match (before.ahead(), after.ahead()) {
+            (Ahead::Node(one, high), Ahead::Node(other, low)) => {
+                if one == other {
+                    before.pass();
+                    after.pass();
+                } else if high >= low {
+                    before.enter(blocks, one, high)?;
+                } else {
+                    after.enter(blocks, other, low)?;
+                }
+            }
+            (Ahead::Node(cid, layer), _) => {
+                before.enter(blocks, cid, layer)?;
+            }
+            (_, Ahead::Node(cid, layer)) => {
+                after.enter(blocks, cid, layer)?;
+            }
+            (Ahead::Record, Ahead::Record) => match before.compare_next(&after) {
+                Ordering::Less => found.push(removed(&mut before)?),
+                Ordering::Greater => found.push(added(&mut after)?),
+                Ordering::Equal => {
+                    let (key, old) = before.record()?;
+                    let (_, new) = after.record()?;
+                    if old != new {
+                        found.push(Difference { key, old: Some(old), new: Some(new) });
+                    }
+                }
+            },
+            (Ahead::Record, Ahead::End) => found.push(removed(&mut before)?),
+            (Ahead::End, Ahead::Record) => found.push(added(&mut after)?),
+            (Ahead::End, Ahead::End) => return Ok(found),
+        }
+    }
+}
+
+fn removed(walk: &mut Walk) -> Result<Difference, MstError>
+    requires { specs.IsAhead (specs.walk_data walk.old) specs.Record }
+    ensures { specs.removed (specs.walk_data walk.old) ≡ Some (specs.walk_data walk.new, specs.outcome_data specs.difference_data result) }
+{
+    let (key, value) = walk.record()?;
+    Ok(Difference { key, old: Some(value), new: None })
+}
+
+fn added(walk: &mut Walk) -> Result<Difference, MstError>
+    requires { specs.IsAhead (specs.walk_data walk.old) specs.Record }
+    ensures { specs.added (specs.walk_data walk.old) ≡ Some (specs.walk_data walk.new, specs.outcome_data specs.difference_data result) }
+{
+    let (key, value) = walk.record()?;
+    Ok(Difference { key, old: None, new: Some(value) })
+}

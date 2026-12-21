@@ -1,0 +1,636 @@
+-- What events.rt remembers of the events, and what of it a consumer gets. The code keeps the notes in blocks; here they are one list, `all_in`.
+--
+-- What matters to whoever reads the firehose is in `Tells` and `GetsAll`: an event whose account isn't gone is among the notes, or it isn't newer than
+-- `forgotten`. So one who has everything up to a position gets, in their order, all that come behind it, or is told that some are missing.
+
+from Prim.Native.Nat use max, suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.store.specs.Batch use
+    Event, NewEvent, Part, StandAll, Wish, Written, account_part, account_wish, blocks_part, commit_part, commit_wish, deletion_part, deletion_wish, event_part, event_wish,
+    files_part, files_wish, filled, given, row_part, row_wish
+from Rattle.store.specs.Fields use part
+from Rattle.store.specs.Log use Group, join, page, pages, place
+use Rattle.store.specs.Log as twin
+from Rattle.store.specs.Replay use Accepted, Account, Index, Step, apply, changed, deleted, filter, made, put, run, told, visible
+from Rattle.store.specs.Versions use all_from
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, ltb, not, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop, length, take
+from std.List use map
+
+-- ---- Notes
+
+-- An event in the log.
+pub record Note : Type 0 where
+  pub position : ℕ
+  pub time_ms : ℕ
+  pub account : ℕ
+  pub length : ℕ
+
+pub record Block : Type 0 where
+  pub notes : List Note
+  pub latest : ℕ
+  pub earliest : ℕ
+
+abbrev pub all_in : List Block → List Note
+all_in [] = []
+all_in (first ∷ rest) = first.notes ++ all_in rest
+
+-- What is left from a place on: the note `note` of the block `block`.
+abbrev pub from_place : List Block → (block note : ℕ) → List Note
+from_place [] _ _ = []
+from_place (first ∷ rest) zero note = drop note first.notes ++ all_in rest
+from_place (first ∷ rest) (suc block) note = from_place rest block note
+
+-- And what stands before it.
+abbrev pub until_place : List Block → (block note : ℕ) → List Note
+until_place [] _ _ = []
+until_place (first ∷ rest) zero note = take note first.notes
+until_place (first ∷ rest) (suc block) note = first.notes ++ until_place rest block note
+
+-- Each stands behind the one before, and the first behind `at`.
+abbrev pub Climbs : (at : ℕ) → List Note → Type 0
+Climbs _ [] = Unit {0}
+Climbs at (note ∷ rest) = (at < note.position) × Climbs note.position rest
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each _ [] = Unit {0}
+Each P (item ∷ rest) = P item × Each P rest
+
+-- No block is empty, and its two times are right.
+pub record Holds (block : Block) : Type 0 where
+  pub some : (first : Note) × (rest : List Note) × (block.notes ≡ first ∷ rest)
+  pub times : Each (λ note. (note.time_ms ≤ block.latest) × (block.earliest ≤ note.time_ms)) block.notes
+
+pub record Good (blocks : List Block) : Type 0 where
+  pub climbs : Climbs 0 (all_in blocks)
+  pub holds : Each Holds blocks
+
+-- The place is one of a note, or behind all blocks.
+abbrev pub Stands : List Block → (block note : ℕ) → Type 0
+Stands [] _ _ = Unit {0}
+Stands (first ∷ rest) zero note = (next : Note) × (others : List Note) × (drop note first.notes ≡ next ∷ others)
+Stands (first ∷ rest) (suc block) note = Stands rest block note
+
+abbrev pub In : {A : Type 0} → A → List A → Type 0
+In _ [] = ⊥
+In item (first ∷ rest) = (item ≡ first) ⊎ In item rest
+
+abbrev pub last_of : {A : Type 0} → List A → Option A
+last_of [] = None
+last_of (item ∷ []) = Some item
+last_of (item ∷ next ∷ rest) = last_of (next ∷ rest)
+
+-- What a search for a position keeps. The blocks before `low` end at it or before it, and the block `high`, if there is one, ends behind it.
+abbrev pub Before : (position : ℕ) → List Note → Type 0
+Before position = Each λ note. note.position ≤ position
+
+abbrev pub Behind : (position : ℕ) → List Note → Type 0
+Behind position = Each λ note. position < note.position
+
+abbrev pub Ends : (position : ℕ) → List Block → (high : ℕ) → Type 0
+Ends _ [] _ = Unit {0}
+Ends position (first ∷ rest) zero = (last : Note) × (last_of first.notes ≡ Some last) × (position < last.position)
+Ends position (first ∷ rest) (suc high) = Ends position rest high
+
+-- And in that block the notes before `note` aren't behind it, and those from there on are.
+abbrev pub Cut : (position : ℕ) → List Block → (block note : ℕ) → Type 0
+Cut _ [] _ _ = Unit {0}
+Cut position (first ∷ rest) zero note = Before position (take note first.notes) × Behind position (drop note first.notes)
+Cut position (first ∷ rest) (suc block) note = Cut position rest block note
+
+abbrev pub behind : (position : ℕ) → List Note → List Note
+behind position = filter λ note. ltb position note.position
+
+-- Not older than `time_ms`.
+abbrev pub since : (time_ms : ℕ) → List Note → List Note
+since time_ms = filter λ note. not (ltb note.time_ms time_ms)
+
+abbrev pub is_older : (time_ms end : ℕ) → Note → Bool
+is_older time_ms end note = ltb note.time_ms time_ms && ltb note.position end
+
+abbrev pub head_of : {A : Type 0} → List A → Option A
+head_of [] = None
+head_of (item ∷ _) = Some item
+
+-- ---- How far a walk has to go
+
+-- The notes stand in blocks, `counts` of them in each. A walk is at the note `note` of the block `block`, and has this many notes and blocks before it.
+abbrev pub ahead : (counts : List ℕ) (block note : ℕ) → ℕ
+ahead [] _ _ = 0
+ahead (count ∷ rest) zero note = 1 + (count - note) + ahead rest 0 0
+ahead (count ∷ rest) (suc block) note = ahead rest block note
+
+-- ---- What a consumer gets
+
+pub record Feed : Type 0 where
+  pub notes : List Note
+  -- Where the batch starts that deleted an account.
+  pub deletions : ℕ → Option ℕ
+  -- Consumers see what stands before this.
+  pub durable : ℕ
+  -- None that they could see and that isn't among the notes any more was newer than this.
+  pub forgotten : ℕ
+  -- Every event that stands before this was told. No batch comes there any more.
+  pub end : ℕ
+  -- The events that can't be read any more, as ranges: where the last one of each stands, and the first. They come in order, and none overlaps another.
+  pub lost : List (ℕ × ℕ)
+
+-- Only the first range that ends there or behind it can have it.
+abbrev pub is_lost : List (ℕ × ℕ) → (position : ℕ) → Bool
+is_lost [] _ = false
+is_lost (range ∷ rest) position = cond (ltb range.0 position) (is_lost rest position) (not (ltb position range.1))
+
+-- A batch before `end` deleted the account after this event.
+abbrev pub is_deleted : (deletions : ℕ → Option ℕ) (end : ℕ) → Note → Bool
+is_deleted deletions end note = elim (deletions note.account) [
+  | None ↦ false
+  | Some start ↦ ltb note.position start && ltb start end
+]
+
+abbrev pub is_shown : Feed → Note → Bool
+is_shown feed note = ltb note.position feed.durable && not (is_deleted feed.deletions feed.durable note)
+
+-- All that somebody still has to get who has everything up to `position`.
+abbrev pub waiting : Feed → (position : ℕ) → List Note
+waiting feed position = behind position (filter (is_shown feed) feed.notes)
+
+-- ---- What each function does
+
+abbrev pub Nothing : Feed
+Nothing = record { notes = []; deletions = λ _. None; durable = 0; forgotten = 0; end = 0; lost = [] }
+
+abbrev pub pushed : Note → Feed → Feed
+pushed note feed = record feed { notes = feed.notes ++ [ note ] }
+
+abbrev pub hidden : (account start : ℕ) → Feed → Feed
+hidden account start feed = record feed { deletions = put feed.deletions account (Some start) }
+
+abbrev pub announced : (position : ℕ) → Feed → Feed
+announced position feed = record feed { durable = max feed.durable position; end = max feed.end position }
+
+-- The highest position there, if it is above `at`.
+abbrev pub newest : (at : ℕ) → List Note → ℕ
+newest at [] = at
+newest at (note ∷ rest) = newest (max at note.position) rest
+
+-- The notes that satisfy `goes` and that consumers could see. Once they are gone, whoever hasn't had them has to hear of it.
+abbrev pub missed : (goes : Note → Bool) → Feed → List Note
+missed goes feed = filter (λ note. goes note && not (is_deleted feed.deletions feed.durable note)) feed.notes
+
+-- Without all up to `last`.
+abbrev pub given_up : (last : Option Note) → Feed → Feed
+given_up None feed = feed
+given_up (Some last) feed = record feed {
+  notes = behind last.position feed.notes;
+  forgotten = newest feed.forgotten (missed (λ note. not (ltb last.position note.position)) feed);
+}
+
+-- The first one that is left, or what comes next.
+abbrev pub oldest : Feed → ℕ
+oldest feed = elim (head_of feed.notes) [ None ↦ feed.durable | Some note ↦ note.position ]
+
+-- What is left of a deletion, if some go that don't start behind `from`.
+abbrev pub Left : (from : ℕ) (was now : Option ℕ) → Type 0
+Left from was now = (now ≡ was) ⊎ ((now ≡ None) × (start : ℕ) × (was ≡ Some start) × (start ≤ from))
+
+-- A deletion hides what stands before it. So one before the oldest note hides none any more, and may go.
+abbrev pub Tidied : Feed → Feed → Type 0
+Tidied feed now =
+    (deletions : ℕ → Option ℕ) × (now ≡ record feed { deletions = deletions }) × ((account : ℕ) → Left (oldest feed) (feed.deletions account) (deletions account))
+
+-- Whether some notes that are older than `before_ms` go. If not all of them do, `has_more` says so.
+abbrev pub Forgets : (before_ms : ℕ) → Feed → Feed → (has_more : Bool) → Type 0
+Forgets before_ms feed now has_more = elim (last_of (filter (is_older before_ms feed.durable) feed.notes)) [
+  | None ↦ (now ≡ feed) × (has_more ≡ false)
+  | Some last ↦ (to : Note) × In to feed.notes × (to.position ≤ last.position) × (now ≡ given_up (Some to) feed) × (has_more ≡ false → to ≡ last)
+]
+
+-- A checkpoint's, once the log begins at `first`.
+abbrev pub from_first : (first : ℕ) → Feed → Feed
+from_first first feed = record feed {
+  notes = filter (λ note. not (ltb note.position first)) feed.notes;
+  forgotten = newest feed.forgotten (missed (λ note. ltb note.position first) feed);
+}
+
+-- Some ranges more are lost, or fewer. It is right for whatever ranges, as those that are lost are named to whoever asks (`Answers`).
+abbrev pub LosesOnly : Feed → Feed → Type 0
+LosesOnly feed now = (lost : List (ℕ × ℕ)) × (now ≡ record feed { lost = lost })
+
+-- What a list of deletions makes of a map, from its first one on.
+abbrev pub with_deletions : List (ℕ × ℕ) → (ℕ → Option ℕ) → ℕ → Option ℕ
+with_deletions [] deletions = deletions
+with_deletions (first ∷ rest) deletions = with_deletions rest (put deletions first.0 (Some first.1))
+
+-- Whether somebody who waits has something new to get, now that all before `position` is durable.
+abbrev pub is_news : (position : ℕ) → Feed → Bool
+is_news position feed = elim (last_of (filter (λ note. ltb note.position position) feed.notes)) [ None ↦ false | Some note ↦ not (ltb note.position feed.durable) ]
+
+-- The events from a time on that somebody gets.
+abbrev pub shown_since : (time_ms : ℕ) → Feed → List Note
+shown_since time_ms feed = filter (is_shown feed) (since time_ms feed.notes)
+
+-- Where they begin, if there are any.
+pub record Begins (feed : Feed) (time_ms position : ℕ) : Type 0 where
+  -- So there is a position before it, from which somebody can ask.
+  pub some : 0 < position
+  pub seen : position < feed.durable
+  -- The event there isn't older either, also if nobody gets it.
+  pub there : In position (map (λ note. note.position) (since time_ms feed.notes))
+  -- None of them stands before it.
+  pub first : Each (λ note. position ≤ note.position) (shown_since time_ms feed)
+  -- It is the first of them, or 2048 that aren't older stand before it, which are all of accounts that are gone.
+  pub near : In position (map (λ note. note.position) (shown_since time_ms feed)) ⊎ (2048 ≤ length (filter (λ note. ltb note.position position) (since time_ms feed.notes)))
+
+-- Two lists in step.
+abbrev pub Along : {A B : Type 0} → (A → B → Type 0) → List A → List B → Type 0
+Along _ [] [] = Unit {0}
+Along Is (one ∷ rest) (other ∷ others) = Is one other × Along Is rest others
+Along _ [] (_ ∷ _) = ⊥
+Along _ (_ ∷ _) [] = ⊥
+
+-- ---- Nothing is lost without a word
+
+-- All that ever was: the feed itself forgets what is old, of the deletions too.
+pub record Past : Type 0 where
+  pub events : List Note
+  -- Where the batch starts that deleted an account. It has only one, as a number isn't given again.
+  pub deletions : ℕ → Option ℕ
+
+-- `known`: what the feed has of `was`. If it has nothing, the deletion hides none of its notes.
+abbrev pub Knows : List Note → (known was : Option ℕ) → Type 0
+Knows notes known was =
+    (known ≡ was) ⊎ ((known ≡ None) × (start : ℕ) × (was ≡ Some start) × Each (λ note. start ≤ note.position) notes)
+
+pub record Tells (past : Past) (feed : Feed) : Type 0 where
+  pub climbs : Climbs 0 feed.notes
+  -- One that is gone, and whose account isn't, isn't newer than `forgotten`.
+  pub kept : (note : Note) → In note past.events → is_deleted past.deletions feed.durable note ≡ false
+      → In note feed.notes ⊎ (note.position ≤ feed.forgotten)
+  pub only : (note : Note) → In note feed.notes → In note past.events
+  pub knows : (account : ℕ) → Knows feed.notes (feed.deletions account) (past.deletions account)
+
+-- What somebody gets who has everything up to `position`: if nothing behind that was forgotten, all events that are durable and whose account isn't gone,
+-- and no others.
+abbrev pub IsDue : Past → Feed → (position : ℕ) → Note → Type 0
+IsDue past feed position note =
+    In note past.events × (position < note.position) × (note.position < feed.durable) × (is_deleted past.deletions feed.durable note ≡ false)
+
+abbrev pub GetsAll : Type 0
+GetsAll = (past : Past) (feed : Feed) (position : ℕ) → Tells past feed → feed.forgotten ≤ position
+    → (note : Note) → IsDue past feed position note → In note (waiting feed position)
+
+abbrev pub GetsOnly : Type 0
+GetsOnly = (past : Past) (feed : Feed) (position : ℕ) → Tells past feed → (note : Note) → In note (waiting feed position) → IsDue past feed position note
+
+-- ---- What a consumer is told
+
+abbrev pub positions : List Note → List ℕ
+positions = map λ note. note.position
+
+-- The last of some positions, or `at` if there is none.
+abbrev pub last_or : (at : ℕ) → List ℕ → ℕ
+last_or at [] = at
+last_or at (one ∷ rest) = last_or one rest
+
+-- What is missing in front of what somebody is given: nothing, some that can't be read any more, or some that were forgotten before it came.
+pub data Gap : Type 0 where
+  no_gap : Gap
+  lost_gap : Gap
+  old_gap : Gap
+
+-- If some are missing already, and now one that is lost comes besides.
+abbrev pub with_lost : Gap → Gap
+with_lost no_gap = lost_gap
+with_lost lost_gap = lost_gap
+with_lost old_gap = old_gap
+
+abbrev pub gap_behind : (passed : List Note) → Gap → Gap
+gap_behind [] gap = gap
+gap_behind (_ ∷ _) gap = with_lost gap
+
+-- What is missing for somebody who has everything up to `position`, but for what it has `missed` already.
+abbrev pub gap_before : Feed → (position : ℕ) → (missed : Gap) → Gap
+gap_before feed position missed = cond (ltb position feed.forgotten) old_gap missed
+
+-- What somebody is told who has everything up to `position`, but for what it has `missed` already: the positions of the events that it gets, what is missing in front of
+-- them, and from where it asks next. That it gets nothing doesn't say that there is nothing.
+pub record Answers (feed : Feed) (position : ℕ) (missed : Gap) (given : List ℕ) (gap : Gap) (next : ℕ) : Type 0 where
+  -- The events that it would get next, if they weren't lost.
+  pub passed : List Note
+  pub gone : Each (λ note. is_lost feed.lost note.position ≡ true) passed
+  pub kept : Each (λ at. is_lost feed.lost at ≡ false) given
+  pub tells : gap ≡ gap_behind passed (gap_before feed position missed)
+  -- All that waits for it behind what was forgotten are those, then the ones that it gets, and what waits for it from `next` on.
+  pub first : positions (waiting feed (max position feed.forgotten)) ≡ positions passed ++ (given ++ positions (waiting feed next))
+  -- It goes on where it was, or at an event that is durable. In front of that none comes any more.
+  pub goes_on : (next ≡ max position feed.forgotten) ⊎ (next < feed.durable)
+  -- And if some were lost, behind them. So whoever asks again doesn't hear of them again.
+  pub further : (passed ≡ []) ⊎ (position < next)
+
+-- So no event that is due is passed over without a word.
+abbrev pub PassesNone : Type 0
+PassesNone = (past : Past) (feed : Feed) (position : ℕ) (missed : Gap) (given : List ℕ) (gap : Gap) (next : ℕ)
+    → Tells past feed → Answers feed position missed given gap next
+    → (note : Note) → IsDue past feed position note → (gap ≡ no_gap → ⊥) ⊎ In note.position given ⊎ (next < note.position)
+
+-- ---- What a batch says
+
+-- What a part of a batch in the log says to the feed, if it says anything.
+pub data Told : Type 0 where
+  event : Note → Told
+  deletion : (account start : ℕ) → Told
+
+abbrev pub feed_told : List Told → Feed → Feed
+feed_told [] feed = feed
+feed_told (event note ∷ rest) feed = feed_told rest (pushed note feed)
+feed_told (deletion account start ∷ rest) feed = feed_told rest (hidden account start feed)
+
+abbrev pub past_told : List Told → Past → Past
+past_told [] past = past
+past_told (event note ∷ rest) past = past_told rest (record past { events = past.events ++ [ note ] })
+past_told (deletion account start ∷ rest) past = past_told rest (record past { deletions = put past.deletions account (Some start) })
+
+-- The events stand behind `at`, each behind the one before it, and before `end`. A deletion counts from where its batch starts.
+abbrev pub Within : (start at end : ℕ) → List Told → Type 0
+Within _ _ _ [] = Unit {0}
+Within start at end (event note ∷ rest) = (at < note.position) × (note.position < end) × Within start note.position end rest
+Within start at end (deletion account from ∷ rest) = (from ≡ start) × (start < end) × Within start at end rest
+
+-- An account is deleted once. A start may tell of a deletion that the checkpoint has already, and then it is the same one.
+abbrev pub Once : Past → (account start : ℕ) → Type 0
+Once past account start = (past.deletions account ≡ None) ⊎ (past.deletions account ≡ Some start)
+
+abbrev pub DeletedOnce : List Told → Past → Type 0
+DeletedOnce [] _ = Unit {0}
+DeletedOnce (event note ∷ rest) past = DeletedOnce rest (record past { events = past.events ++ [ note ] })
+DeletedOnce (deletion account start ∷ rest) past =
+    Once past account start × DeletedOnce rest (record past { deletions = put past.deletions account (Some start) })
+
+pub record Batch : Type 0 where
+  pub start : ℕ
+  pub end : ℕ
+  pub says : List Told
+
+abbrev pub batch_told : Batch → Feed → Feed
+batch_told batch feed = feed_told batch.says (record feed { end = batch.end })
+
+-- It stands behind everything that was told before, and before nothing that consumers have passed over.
+pub record Comes (batch : Batch) (past : Past) (feed : Feed) : Type 0 where
+  pub behind : feed.end ≤ batch.start
+  pub long : batch.start ≤ batch.end
+  pub within : Within batch.start batch.start batch.end batch.says
+  pub once : DeletedOnce batch.says past
+
+-- ---- A start
+
+-- What a checkpoint's outline makes, if it was taken when all batches up to `last` had been told, and the log begins at `first` now. Consumers see nothing
+-- until all of the log was read. What was lost before may be read again now, so the start knows of none.
+abbrev pub reopened : (first last : ℕ) → Feed → Feed
+reopened first last feed = record (from_first first (record feed { durable = last; end = last })) { durable = 0; lost = [] }
+
+-- What the log has behind it, one batch after the other.
+abbrev pub all_told : List Batch → Feed → Feed
+all_told [] feed = feed
+all_told (batch ∷ rest) feed = all_told rest (batch_told batch feed)
+
+abbrev pub all_past : List Batch → Past → Past
+all_past [] past = past
+all_past (batch ∷ rest) past = all_past rest (past_told batch.says past)
+
+abbrev pub Come : List Batch → Past → Feed → Type 0
+Come [] _ _ = Unit {0}
+Come (batch ∷ rest) past feed = Comes batch past feed × Come rest (past_told batch.says past) (batch_told batch feed)
+
+-- What the log's bytes say to the feed: each batch of a group that is at `at`, with the position of its first byte. `before`: what the batches before it take.
+abbrev pub placed_in : (at before : ℕ) → Group → List (ℕ × List ℕ)
+placed_in at before [] = []
+placed_in at before (batch ∷ rest) = (place at before, batch) ∷ placed_in at (twin.behind before (length batch)) rest
+
+abbrev pub placed : (at : ℕ) → List Group → List (ℕ × List ℕ)
+placed at [] = []
+placed at (group ∷ rest) = placed_in at 0 group ++ placed (at + page * pages (32 + length (join group))) rest
+
+abbrev pub told_in : (start : ℕ) → Part → List Told
+told_in start (event_part it) =
+    event (record { position = start + it.at; time_ms = it.time_ms; account = it.account; length = it.length }) ∷ []
+told_in start (deletion_part account) = deletion account start ∷ []
+told_in start (account_part _ _) = []
+told_in start (commit_part _) = []
+told_in start (row_part _) = []
+told_in start (blocks_part _) = []
+told_in start (files_part _) = []
+
+-- `batch` is what the bytes `there.1` say, if they stand at `there.0`.
+pub record IsRead (there : ℕ × List ℕ) (batch : Batch) : Type 0 where
+  pub start : batch.start ≡ there.0
+  pub end : batch.end ≡ there.0 + length there.1
+  pub says : (parts : List Part) × StandAll parts 0 there.1 × (batch.says ≡ all_from (told_in there.0) (given parts))
+
+-- The batches that an outline doesn't have. It has everything up to `reached`.
+abbrev pub unreached : (reached : ℕ) → List Batch → List Batch
+unreached reached = filter λ batch. ltb reached batch.end
+
+-- What a start looks at while it tells them: each stands behind the one before. The rest of `Come` is `DeletedOnce`, as accounts.rt has it.
+abbrev pub Follow : List Batch → Feed → Type 0
+Follow [] _ = Unit {0}
+Follow (batch ∷ rest) feed =
+    (feed.end ≤ batch.start) × (batch.start ≤ batch.end) × Within batch.start batch.start batch.end batch.says × Follow rest (batch_told batch feed)
+
+-- ---- The events of a batch in memory
+
+-- What consumers get for them: the bytes that the caller gave, with the position in them. `places` are where `encode` put each event, in the batch's bytes.
+abbrev pub in_memory : (start : ℕ) → (places : List (ℕ × ℕ)) → List NewEvent → List (List ℕ)
+in_memory start [] _ = []
+in_memory start (_ ∷ _) [] = []
+in_memory start (it ∷ places) (wish ∷ events) =
+    (take wish.seq_at wish.bytes ++ (big_endian 8 (start + it.0) ++ drop (wish.seq_at + 8) wish.bytes)) ∷ in_memory start places events
+
+abbrev pub wished_events : List Wish → List NewEvent
+wished_events [] = []
+wished_events (event_wish it ∷ rest) = it ∷ wished_events rest
+wished_events (account_wish _ _ ∷ rest) = wished_events rest
+wished_events (commit_wish _ ∷ rest) = wished_events rest
+wished_events (row_wish _ _ _ ∷ rest) = wished_events rest
+wished_events (deletion_wish _ ∷ rest) = wished_events rest
+wished_events (files_wish _ ∷ rest) = wished_events rest
+
+abbrev pub events_there : List Part → List Event
+events_there [] = []
+events_there (event_part it ∷ rest) = it ∷ events_there rest
+events_there (account_part _ _ ∷ rest) = events_there rest
+events_there (commit_part _ ∷ rest) = events_there rest
+events_there (row_part _ ∷ rest) = events_there rest
+events_there (deletion_part _ ∷ rest) = events_there rest
+events_there (blocks_part _ ∷ rest) = events_there rest
+events_there (files_part _ ∷ rest) = events_there rest
+
+-- The events that a batch says, each with its bytes. A start gives none, as consumers have them read then.
+abbrev pub paired : List Told → List (List ℕ) → List (ℕ × List ℕ)
+paired [] _ = []
+paired (event note ∷ rest) [] = []
+paired (event note ∷ rest) (bytes ∷ others) = (note.position, bytes) ∷ paired rest others
+paired (deletion _ _ ∷ rest) given = paired rest given
+
+-- `left` is the end of `all`.
+abbrev pub Lasts : {A : Type 0} → (left all : List A) → Type 0
+Lasts {A} left all = (gone : List A) × (all ≡ gone ++ left)
+
+-- What `in_memory` gives is the same as the log has at those positions, so nobody sees whether an event came from memory or was read.
+abbrev pub SameAsLog : Type 0
+SameAsLog = (secret start : ℕ) (wishes : List Wish) (places : List (ℕ × ℕ)) (bytes : List ℕ) (it : Written secret wishes places bytes)
+    → in_memory start places (wished_events wishes) ≡ map (λ there. part there.length there.at (filled start places bytes)) (events_there (given it.parts))
+
+-- ---- Whatever happens
+
+-- All events and deletions stand before `last`.
+pub record AllBefore (last : ℕ) (past : Past) : Type 0 where
+  pub told : Each (λ note. note.position < last) past.events
+  pub gone : (account start : ℕ) → past.deletions account ≡ Some start → start < last
+
+-- How a feed comes about: batches that come one behind the other, positions up to which the log was synced, old events that are forgotten, and any number of
+-- starts, each from a checkpoint and what the log has behind it. `past` is what the batches say that the log still has.
+pub data Ran : Past → Feed → Type 0 where
+  begins : Ran (record { events = []; deletions = λ _. None }) Nothing
+  gets : (past : Past) (feed : Feed) (batch : Batch) → Ran past feed → Comes batch past feed → Ran (past_told batch.says past) (batch_told batch feed)
+  announces : (past : Past) (feed : Feed) (position : ℕ) → Ran past feed → Ran past (announced position feed)
+  forgets : (past : Past) (feed : Feed) (last : Note) → Ran past feed → Ran past (given_up (Some last) feed)
+  tidies : (past : Past) (feed now : Feed) → Ran past feed → Tidied feed now → Ran past now
+  loses : (past : Past) (feed now : Feed) → Ran past feed → LosesOnly feed now → Ran past now
+  starts : (past : Past) (feed : Feed) (first last end : ℕ) (later : List Batch) → Ran past feed → AllBefore last past
+      → Come later past (reopened first last feed) → last ≤ end → Ran (all_past later past) (announced end (all_told later (reopened first last feed)))
+
+abbrev pub AlwaysTells : Type 0
+AlwaysTells = (past : Past) (feed : Feed) → Ran past feed → Tells past feed
+
+-- And no event is told at a place that consumers could have passed over.
+abbrev pub NeverLate : Type 0
+NeverLate = (past : Past) (feed : Feed) (batch : Batch) (note : Note) → Ran past feed → Comes batch past feed → In (event note) batch.says → feed.durable < note.position
+
+-- ---- A consumer that asks again and again
+
+-- What it can count on of all that happens between two questions.
+pub record Later (past : Past) (feed : Feed) (then : Past) (now : Feed) : Type 0 where
+  pub sees : feed.durable ≤ now.durable
+  -- No event is told at a place that it could have passed over.
+  pub early : (note : Note) → In note then.events → note.position < feed.durable → In note past.events
+  -- And who was gone stays gone.
+  pub gone : (note : Note) → is_deleted past.deletions feed.durable note ≡ true → is_deleted then.deletions now.durable note ≡ true
+
+-- That is so for each step of the feed.
+abbrev pub TellsLater : Type 0
+TellsLater = (past : Past) (feed : Feed) (batch : Batch) → Ran past feed → Comes batch past feed → Later past feed (past_told batch.says past) (batch_told batch feed)
+
+abbrev pub AnnouncesLater : Type 0
+AnnouncesLater = (past : Past) (feed : Feed) (position : ℕ) → Later past feed past (announced position feed)
+
+abbrev pub ForgetsLater : Type 0
+ForgetsLater = (past : Past) (feed : Feed) (last : Note) → Later past feed past (given_up (Some last) feed)
+
+abbrev pub TidiesLater : Type 0
+TidiesLater = (past : Past) (feed now : Feed) → Tidied feed now → Later past feed past now
+
+abbrev pub LosesLater : Type 0
+LosesLater = (past : Past) (feed now : Feed) → LosesOnly feed now → Later past feed past now
+
+-- And for a start. The batches since the outline was taken are `kept` and `lost`: after a crash the log may have lost the last ones, but only such as weren't
+-- durable, and consumers had seen nothing of them. `now` is the feed before the crash.
+abbrev pub StartsLater : Type 0
+StartsLater = (past : Past) (feed now : Feed) (first last end : ℕ) (kept lost : List Batch) → Come (kept ++ lost) past (reopened first last feed)
+    → Each (λ batch. now.durable ≤ batch.start) lost → now.durable ≤ end
+    → Later (all_past (kept ++ lost) past) now (all_past kept past) (announced end (all_told kept (reopened first last feed)))
+
+-- A consumer that has asked from `first` on, each time from where the answer before it ended, and heard of no gap. `at` is where it asks next, and `has` the
+-- positions of all events that it was given.
+pub data Heard (first : ℕ) : Past → Feed → (at : ℕ) → (has : List ℕ) → Type 0 where
+  comes_in : (past : Past) (feed : Feed) → Ran past feed → Heard first past feed first []
+  waits : (past then : Past) (feed now : Feed) (at : ℕ) (has : List ℕ) → Heard first past feed at has → Ran then now → Later past feed then now
+      → Heard first then now at has
+  asks : (past : Past) (feed : Feed) (at next : ℕ) (missed : Gap) (has given : List ℕ) → Heard first past feed at has → Answers feed at missed given no_gap next
+      → Heard first past feed next (has ++ given)
+
+-- It has every event behind `first` up to where it is, unless the account is gone.
+abbrev pub MissesNone : Type 0
+MissesNone = (first : ℕ) (past : Past) (feed : Feed) (at : ℕ) (has : List ℕ) → Heard first past feed at has
+    → (note : Note) → In note past.events → first < note.position → note.position ≤ at → is_deleted past.deletions feed.durable note ≡ false
+    → In note.position has
+
+-- One who had nothing to give yet asks again from where it stopped, until it has an answer, and others change the feed in between: `events_after` in engine.rt.
+-- The first question was asked at `then` and `before`, from `position`. `at` and `missed` are where the next one goes on.
+pub data Looks (position : ℕ) (then : Past) (before : Feed) : Past → Feed → (at : ℕ) → (missed : Gap) → Type 0 where
+  looks : Looks position then before then before position no_gap
+  others : (past later : Past) (feed now : Feed) (at : ℕ) (missed : Gap) → Looks position then before past feed at missed → Ran later now → Later past feed later now
+      → Looks position then before later now at missed
+  goes_on : (past : Past) (feed : Feed) (at next : ℕ) (missed gap : Gap) → Looks position then before past feed at missed
+      → Answers feed at missed [] gap next → Looks position then before past feed next gap
+
+-- All of that together passes over no event without a word,
+abbrev pub LooksPassNone : Type 0
+LooksPassNone = (position : ℕ) (then past : Past) (before feed : Feed) (at next : ℕ) (missed gap : Gap) (given : List ℕ)
+    → Ran then before → Looks position then before past feed at missed → Answers feed at missed given gap next
+    → (note : Note) → IsDue past feed position note → (gap ≡ no_gap → ⊥) ⊎ In note.position given ⊎ (next < note.position)
+
+-- and to somebody who asks again and again it is one question.
+abbrev pub LooksAreOne : Type 0
+LooksAreOne = (first position : ℕ) (then past : Past) (before feed : Feed) (at next : ℕ) (missed : Gap) (has given : List ℕ)
+    → Heard first then before position has → Looks position then before past feed at missed → Answers feed at missed given no_gap next
+    → Heard first past feed next (has ++ given)
+
+-- What came between two moments, one after the other, is something that came between them.
+abbrev pub LaterStill : Type 0
+LaterStill = (one two three : Past) (first second third : Feed) → Later one first two second → Later two second three third → Later one first three third
+
+-- An event that nobody gets as its account is gone stays so, whatever happens to the feed: `Later` holds for each step (`TellsLater`, `AnnouncesLater`,
+-- `ForgetsLater`, `TidiesLater`, `LosesLater`, `StartsLater`) and so for any number of them. So whoever has passed over it has missed nothing. A batch may do that only if it deletes no
+-- account a second time (`once` in `Comes`), and `OnlyOnce` below says it of those that `check` in accounts.rt lets through.
+abbrev pub StaysHidden : Type 0
+StaysHidden = (past later : Past) (feed now : Feed) → Ran past feed → Ran later now → Later past feed later now
+    → (note : Note) → In note feed.notes → is_deleted feed.deletions feed.durable note ≡ true → (position : ℕ) → In note (waiting now position) → ⊥
+
+-- ---- The model's index
+
+-- An event there is its position and its account.
+abbrev pub event_of : Note → ℕ × ℕ
+event_of note = (note.position, note.account)
+
+abbrev pub fed : {Kept : Type 0} → Feed → Index Kept → Index Kept
+fed feed index = record index { events = map event_of feed.notes; deletions = feed.deletions }
+
+-- `apply` there does to the events and the deletions what `pushed` and `hidden` do here.
+abbrev pub SameEvents : Type 1
+SameEvents = (Kept : Type 0) (new : Kept) (index : Index Kept) (feed : Feed) (note : Note) (start at end : ℕ) → note.position ≡ start + at
+    → apply new (record { start = start; end = end; part = told note.account at }) (fed feed index) ≡ fed (pushed note feed) index
+
+abbrev pub SameDeletions : Type 1
+SameDeletions = (Kept : Type 0) (new : Kept) (index : Index Kept) (feed : Feed) (account start end : ℕ)
+    → let there = apply new (record { start = start; end = end; part = deleted account }) (fed feed index) in
+      (there.events ≡ (fed (hidden account start feed) index).events) × (there.deletions ≡ (fed (hidden account start feed) index).deletions)
+
+-- And once all of it is durable, consumers see the same.
+abbrev pub SeesTheSame : Type 1
+SeesTheSame = (Kept : Type 0) (index : Index Kept) (feed : Feed)
+    → Each (λ note. note.position < feed.durable) feed.notes
+    → ((account start : ℕ) → feed.deletions account ≡ Some start → start < feed.durable)
+    → map event_of (filter (is_shown feed) feed.notes) ≡ visible (fed feed index)
+
+-- What a batch's steps in that model say to the feed. They leave out an event's time and length.
+abbrev pub Says : {Kept : Type 0} → List (Step Kept) → List Told → Type 0
+Says [] [] = Unit {0}
+Says [] (_ ∷ _) = ⊥
+Says {Kept} (step ∷ steps) says = elim step.part [
+  | made _ _ ↦ Says steps says
+  | changed _ _ ↦ Says steps says
+  | deleted number ↦ (rest : List Told) × (says ≡ deletion number step.start ∷ rest) × Says steps rest
+  | told number at ↦ (note : Note) × (rest : List Told) × (says ≡ event note ∷ rest) × (event_of note ≡ (step.start + at, number)) × Says steps rest
+]
+
+-- Who has an account wasn't deleted.
+abbrev pub Living : {Kept : Type 0} → Index Kept → Type 0
+Living {Kept} index = (number : ℕ) (account : Account Kept) → index.accounts number ≡ Some account → index.deletions number ≡ None
+
+-- So of all that `check` in accounts.rt lets through, an account is deleted once.
+abbrev pub OnlyOnce : Type 1
+OnlyOnce = (Kept : Type 0) (new : Kept) (steps : List (Step Kept)) (says : List Told) (at : ℕ) (index : Index Kept) (past : Past)
+    → Accepted new at steps index → Living index → ((number : ℕ) → past.deletions number ≡ index.deletions number) → Says steps says
+    → DeletedOnce says past × Living (run new steps index) × ((number : ℕ) → (past_told says past).deletions number ≡ (run new steps index).deletions number)

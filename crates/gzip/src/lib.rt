@@ -1,0 +1,203 @@
+//! `Content-Encoding: gzip` for answers, and gzip and deflate for the bodies of requests.
+
+#![total]
+#![targets("x86_64-linux")]
+
+mod block;
+mod blocks;
+mod bodies;
+mod codes;
+mod crc32;
+mod frame;
+mod header;
+mod lengths;
+mod ready;
+mod search;
+mod sink;
+mod spelling;
+mod tokens;
+mod why;
+
+use blocks::Blocks;
+use bodies::{Format, decode};
+use ready::Ready;
+use search::{ENTRIES, REACH};
+use sink::{BUFFER, Sink};
+use spelling::Tables;
+
+/// How many tokens a block has at most. More would only make its codes fit worse.
+const TOKENS: usize = 16384;
+
+/// Compresses answers, and keeps what that takes, about 200 KB. One for each thread.
+///
+/// What an answer leaves here can't get into another. Everything but `entries` is written before it is read, and an entry
+/// is only a guess where a match might be, which is compared with the answer's own bytes. So no clause here asks anything
+/// of what these hold, only how long they are.
+#[derive(Drop)]
+pub struct Compressor {
+    entries: Vec<u32>,
+    base: u32,
+    tokens: Vec<u32>,
+    buffer: Vec<u8>,
+    tables: Box<Tables>,
+    ready: Option<Ready>,
+    ghost sized: { (length entries ≡ types.search-ENTRIES) × (length tokens ≡ types.TOKENS) × (length buffer ≡ types.sink-BUFFER) },
+}
+
+/// An answer that is compressed in parts: the CRC's register and the length so far.
+#[derive(Clone, Copy)]
+pub struct Stream {
+    register: u32,
+    len: u32,
+    has_begun: bool,
+}
+
+impl Stream {
+    pub fn new() -> Stream
+        ensures { specs.HasSent result.register result.len result.has_begun [] [] }
+    {
+        Stream {
+            register: crc32::START,
+            len: 0,
+            has_begun: false,
+        }
+    }
+}
+
+impl Compressor {
+    pub fn new() -> Compressor {
+        Compressor {
+            entries: Vec::zeroed(ENTRIES),
+            base: REACH as u32,
+            tokens: Vec::zeroed(TOKENS),
+            buffer: Vec::zeroed(BUFFER),
+            tables: Box::new(Tables::new()),
+            ready: Ready::new(),
+        }
+    }
+
+    /// Appends the bytes as a gzip member.
+    pub fn gzip(&mut self, bytes: &[u8], out: &mut Vec<u8>)
+        ensures { (member : List ℕ) × (out.new ≡ out.old ++ member) × specs.IsMember bytes.now member }
+    {
+        self.part(&mut Stream::new(), bytes, true, out);
+    }
+
+    /// Appends the next part of a gzip member. A reader can decode all of it at once, as it ends with a whole byte.
+    pub fn part(&mut self, stream: &mut Stream, bytes: &[u8], last: bool, out: &mut Vec<u8>)
+        ensures {
+            (more : List ℕ) × (out.new ≡ out.old ++ more)
+            × ((content sent : List ℕ)
+                → specs.HasSent stream.old.register stream.old.len stream.old.has_begun content sent
+                → specs.Goes last
+                    (specs.HasSent stream.new.register stream.new.len stream.new.has_begun)
+                    (content ++ bytes.now)
+                    (sent ++ more))
+        }
+    {
+        if bytes.len() == 0 && !last {
+            return;
+        }
+        out.reserve(bytes.len() / 2 + 64);
+        if !stream.has_begun {
+            out.extend_from_slice(&frame::HEADER);
+            stream.has_begun = true;
+        }
+        stream.register = crc32::update(stream.register, bytes);
+        stream.len = stream.len.wrapping_add((bytes.len() % 0x1_0000_0000) as u32);
+        self.blocks(bytes, last, out);
+        if last {
+            out.extend_from_slice(&(!stream.register).to_le_bytes());
+            out.extend_from_slice(&stream.len.to_le_bytes());
+        }
+    }
+
+    /// Appends the bytes as blocks of a deflate stream.
+    fn blocks(&mut self, bytes: &[u8], last: bool, out: &mut Vec<u8>)
+        ensures {
+            (blocks : List ℕ) × (out.new ≡ out.old ++ blocks) × specs.Finished last (specs.bits blocks) bytes.now
+        }
+    {
+        let mut blocks = Blocks::new(
+            bytes,
+            Sink::new(out, &mut self.buffer),
+            &mut self.tokens,
+            &self.ready,
+            &mut self.tables,
+        );
+        let at = search::search(bytes, &mut self.entries, self.base, &mut blocks);
+        blocks.reserve(at, bytes.len() - at);
+        blocks.literals(at, bytes.len());
+        blocks.finish(last).finish();
+        // The next answer's places are beyond the reach of this one's.
+        self.base = self
+            .base
+            .wrapping_add((bytes.len() % 0x1_0000_0000) as u32)
+            .wrapping_add(REACH as u32);
+    }
+}
+
+/// Why a body wasn't decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflateError {
+    /// The decoded body is longer than the limit.
+    TooLarge,
+    /// The words are zlib's, which the reference returns.
+    Invalid(&'static str),
+}
+
+/// What stopped a decoder.
+#[derive(Clone, Copy)]
+enum Problem {
+    /// The output needs more room.
+    TooLarge,
+    Damaged(&'static str),
+    /// The input ends too soon. The output has so many bytes.
+    Cut(usize),
+}
+
+/// Decodes a body with `Content-Encoding: gzip`, of `limit` bytes at most.
+pub fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, InflateError>
+    ensures {
+        elim result [
+          | Ok out ↦ specs.IsContent (specs.gunzip bytes.now) limit out
+          | Err types.InflateError.TooLarge ↦ specs.IsLonger (specs.gunzip bytes.now) limit
+          | Err (types.InflateError.Invalid _) ↦ specs.IsWrong (specs.gunzip bytes.now)
+        ]
+    }
+{
+    decode(Format::Gzip, bytes, limit)
+}
+
+/// Decodes a body with `Content-Encoding: deflate`, which is zlib's format, of `limit` bytes at most.
+pub fn inflate(bytes: &[u8], limit: usize) -> Result<Vec<u8>, InflateError>
+    ensures {
+        elim result [
+          | Ok out ↦ specs.IsContent (specs.inflate_zlib bytes.now) limit out
+          | Err types.InflateError.TooLarge ↦ specs.IsLonger (specs.inflate_zlib bytes.now) limit
+          | Err (types.InflateError.Invalid _) ↦ specs.IsWrong (specs.inflate_zlib bytes.now)
+        ]
+    }
+{
+    decode(Format::Zlib, bytes, limit)
+}
+
+/// Decodes the deflate stream at the start of `bytes`, of `limit` bytes at most, with neither header nor trailer. What
+/// follows it is ignored. It's for the entries of ZIP files, not for bodies.
+pub fn inflate_raw(bytes: &[u8], limit: usize) -> Result<Vec<u8>, InflateError>
+    ensures {
+        elim result [
+          | Ok out ↦ specs.IsContent (specs.inflate_raw bytes.now) limit out
+          | Err types.InflateError.TooLarge ↦ specs.IsLonger (specs.inflate_raw bytes.now) limit
+          | Err (types.InflateError.Invalid _) ↦ specs.IsWrong (specs.inflate_raw bytes.now)
+        ]
+    }
+{
+    decode(Format::Raw, bytes, limit)
+}
+
+/// How long an encoded body may be if `limit` is the most that it may decode to. No encoder that is any good writes a
+/// longer one: fixed codes take 9 bits for a byte at most.
+pub fn compressed_bound(limit: usize) -> usize {
+    limit.saturating_add(limit / 8).saturating_add(4096)
+}

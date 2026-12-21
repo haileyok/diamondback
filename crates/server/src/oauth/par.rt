@@ -1,0 +1,42 @@
+//! `POST /oauth/par` (RFC 9126): an app says what it will ask a person for, before it sends them here.
+
+use crate::limits;
+use crate::oauth::{answer, check_proof, clients, refuse, sets, signers};
+use crate::obj::Obj;
+use crate::turn::{Done, Stop, Turn};
+use oauth::{LIVES, Params, Refusal};
+
+/// Nothing is stored for it, as a stranger sent it: the answer is the request itself, under our MAC (OAUTH.md, "What is stored").
+pub fn push(turn: &mut Turn) -> Result<Done, Stop> {
+    let params = Params::read(turn.input).map_err(refused)?;
+    clients::may_come(&turn.server.config, &params.client)?;
+    // Before the app's metadata are fetched: a proof needs a nonce of ours, so nobody gets that for one blind request.
+    let key = check_proof(turn, None)?;
+    let client = clients::load(turn, &params.client)?;
+    let signer = signers::check(turn, &client, &key)?;
+    let (limits, address, now) = (&turn.server.limits, turn.client, turn.now);
+    let is_signed = signer.is_some();
+    // Once, however often this runs until it knows the permission sets.
+    let may = turn.drawn("whether an app may push", || {
+        vec![if is_signed { limits.may_push_signed(&client.id, now) } else { limits.may_push(address, &client.id, now) } as u8]
+    });
+    if may != [1] {
+        return Err(limits::exceeded().into());
+    }
+    let mut id = [0; 16];
+    id[..6].copy_from_slice(&turn.now.to_be_bytes()[2..]);
+    id[6..].copy_from_slice(&turn.draw("a request's id", 10));
+    let request = params.check(&client, &key, signer, id).map_err(refused)?;
+    let Some(uri) = request.seal(&turn.server.apps.request_key) else {
+        return Err(refuse("invalid_request", "The request is too long"));
+    };
+    // The app hears at once if one of its sets can't be had, and not the person whom it sends here. What they list is looked up again then.
+    sets::expand(turn, &client.id, &request.scope)?;
+    turn.server.apps.clients.served(&client, turn.now);
+    sets::served(turn, &client.id, &request.scope);
+    Ok(Done::read(answer(turn.server, 201, Obj::new().text("request_uri", &uri).number("expires_in", LIVES / 1000))))
+}
+
+fn refused(refusal: Refusal) -> Stop {
+    refuse(refusal.name, &refusal.why)
+}

@@ -1,0 +1,163 @@
+-- What a few blocks of a tree show to someone who has no others: the value of a key, and what a commit did.
+
+from Rattle.cbor.specs.Data use Cid, IsCid, cid_bytes
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, text_eq
+from Rattle.mst.specs.Blocks use Block, Has, IsSound, blocks, cid, root_of
+from Rattle.mst.specs.Edits use change, get, then_do
+from Rattle.mst.specs.Keys use Key, compare, is_key
+from Rattle.mst.specs.Records use AreRecords, Records, find
+from Rattle.mst.specs.Tree use HasTheShape, Row, Tree, empty, last, node, records_of, stored, upto
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Trees of which only some nodes are kept. `blocks` of such a tree are those that someone needs to have it.
+
+abbrev pub shut : Tree → Tree
+shut empty = empty
+shut (node it) = stored (cid it)
+shut (stored it) = stored it
+
+abbrev pub shut_row : Row → Row
+shut_row (last it) = last (shut it)
+shut_row (upto it next value rest) = upto (shut it) next value (shut_row rest)
+
+-- The nodes on the way to a key, whether or not the tree holds it.
+abbrev mutual
+  pub way : Key → Tree → Tree
+  way _ empty = empty
+  way key (node it) = node (way_in key it)
+  way _ (stored it) = stored it
+
+  pub way_in : Key → Row → Row
+  way_in key (last it) = last (way key it)
+  way_in key (upto it next value rest) = elim (compare key next) [
+      Less ↦ upto (way key it) next value (shut_row rest)
+    | Equal ↦ upto (shut it) next value (shut_row rest)
+    | Greater ↦ upto (shut it) next value (way_in key rest) ]
+
+-- A node's span goes from the key before all that it holds to the key after them, both included. `none` is for no such key.
+abbrev pub is_no_later : Ordering → Bool
+is_no_later Less = true
+is_no_later Equal = true
+is_no_later Greater = false
+
+abbrev pub is_after : (low : Option Key) → Key → Bool
+is_after none _ = true
+is_after (some low) key = is_no_later (compare low key)
+
+abbrev pub is_before : (high : Option Key) → Key → Bool
+is_before none _ = true
+is_before (some high) key = is_no_later (compare key high)
+
+abbrev pub touches : (low high : Option Key) → List Key → Bool
+touches _ _ [] = false
+touches low high (key ∷ rest) = is_after low key && is_before high key || touches low high rest
+
+-- The nodes whose span has one of the keys.
+abbrev mutual
+  pub cover_in : (low high : Option Key) → List Key → Tree → Tree
+  cover_in _ _ _ empty = empty
+  cover_in low high keys (node it) = cond (touches low high keys) (node (cover_row low high keys it)) (stored (cid it))
+  cover_in _ _ _ (stored it) = stored it
+
+  pub cover_row : (low high : Option Key) → List Key → Row → Row
+  cover_row low high keys (last it) = last (cover_in low high keys it)
+  cover_row low high keys (upto it next value rest) =
+      upto (cover_in low (some next) keys it) next value (cover_row (some next) high keys rest)
+
+-- THE COVERING PROOF of a commit, on the tree after it, for the keys that it wrote. The root is always there.
+abbrev pub cover : List Key → Tree → Tree
+cover _ empty = empty
+cover keys (node it) = node (cover_row none none keys it)
+cover _ (stored it) = stored it
+
+-- ---- What a commit says that it did
+
+-- What it did to one key: the value before it and the one after. `none` is for no record.
+pub record Op : Type 0 where
+  pub key : Key
+  pub prev : Option Cid
+  pub cid : Option Cid
+
+abbrev pub is_same : (one other : Option Cid) → Bool
+is_same none none = true
+is_same none (some _) = false
+is_same (some _) none = false
+is_same (some one) (some other) = text_eq (cid_bytes one) (cid_bytes other)
+
+-- The tree before the ops, from the one after them. Each op has to be right about the value after it.
+abbrev pub undo : List Op → Tree → Option Tree
+undo [] it = some it
+undo (op ∷ rest) it =
+    then_do (get op.key it) λ found.
+      cond (is_same found op.cid) (then_do (change op.key op.prev it) (undo rest)) none
+
+abbrev pub HasOp : List Op → Key → Type 0
+HasOp [] _ = ⊥
+HasOp (op ∷ rest) key = (key ≡ op.key) ⊎ HasOp rest key
+
+abbrev pub AreForOneKeyEach : List Op → Type 0
+AreForOneKeyEach [] = Unit {0}
+AreForOneKeyEach (op ∷ rest) = ¬ (HasOp rest op.key) × AreForOneKeyEach rest
+
+abbrev pub Each : (Op → Type 0) → List Op → Type 0
+Each _ [] = Unit {0}
+Each Is (op ∷ rest) = Is op × Each Is rest
+
+abbrev pub IsCidIfAny : Option Cid → Type 0
+IsCidIfAny none = Unit {0}
+IsCidIfAny (some it) = IsCid it
+
+pub record IsOp (op : Op) : Type 0 where
+  pub key : is_key op.key ≡ true
+  pub prev : IsCidIfAny op.prev
+  pub differ : op.prev ≢ op.cid
+
+-- WHAT A RELAY CHECKS THAT TAKES FOR GRANTED THAT THE NEW ROOT IS A MAP'S. It knows the root before a commit, and has only the blocks of
+-- its event. It reads some of a tree from them, whose root is the new one. It undoes the ops in it, which must not need another block, and
+-- gets the old root. `AcceptsStrictly` is without the assumption, and it is what we promise of our own events.
+pub record Accepts (sent : List Block) (old new : Cid) (ops : List Op) : Type 0 where
+  pub part : Tree
+  -- A root is a node, if only one with nothing in it.
+  pub has_root : part ≢ empty
+  pub is_sound : IsSound part
+  pub is_sent : (one : Block) → Has (blocks part) one → Has sent one
+  pub is_new : root_of part ≡ new
+  pub before : Tree
+  pub undone : undo ops part ≡ some before
+  pub is_old : root_of before ≡ old
+  pub are_ops : Each IsOp ops
+  pub one_each : AreForOneKeyEach ops
+
+-- Each shut node's span has none of the keys.
+abbrev mutual
+  pub IsOpenAt : (low high : Option Key) → List Key → Tree → Type 0
+  IsOpenAt _ _ _ empty = Unit {0}
+  IsOpenAt low high keys (node it) = IsRowOpenAt low high keys it
+  IsOpenAt low high keys (stored _) = touches low high keys ≡ false
+
+  pub IsRowOpenAt : (low high : Option Key) → List Key → Row → Type 0
+  IsRowOpenAt low high keys (last it) = IsOpenAt low high keys it
+  IsRowOpenAt low high keys (upto it next _ rest) = IsOpenAt low (some next) keys it × IsRowOpenAt (some next) high keys rest
+
+abbrev pub op_keys : List Op → List Key
+op_keys [] = []
+op_keys (op ∷ rest) = op.key ∷ op_keys rest
+
+-- WHAT IT HAS TO CHECK BESIDES, if it doesn't take for granted that the new root is the root of a map at all: that the nodes it read have
+-- the right shape and their keys in order, and that it read every node next to a key that was written. Without the last, a key that the
+-- commit created may stand on the wrong side of a node that nobody looked into, and undoing the commit shows nothing of it.
+pub record AcceptsStrictly (sent : List Block) (old new : Cid) (ops : List Op) : Type 0 where
+  pub accepts : Accepts sent old new ops
+  pub has_shape : HasTheShape accepts.part
+  pub in_order : AreRecords (records_of accepts.part)
+  pub is_open : IsOpenAt none none (op_keys ops) accepts.part
+
+-- WHAT IT WANTS TO KNOW: the ops are what differs between the two maps, and all of it.
+pub record AreTheDifference (ops : List Op) (old new : Records) : Type 0 where
+  pub one_each : AreForOneKeyEach ops
+  pub right : Each (λ op. (op.prev ≡ find op.key old) × (op.cid ≡ find op.key new) × (op.prev ≢ op.cid)) ops
+  pub all : (key : Key) → find key old ≢ find key new → HasOp ops key

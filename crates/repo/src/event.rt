@@ -1,0 +1,158 @@
+//! The firehose's messages about a repository. Each is a whole WebSocket payload: a header, and then a body.
+//!
+//! A map's members have to be in the canonical order, by length and then by bytes. The members of each map below are
+//! written in that order, one at a time, so that the place of `seq` is known.
+//!
+//! Each buffer starts with room for all that it will hold, since growing would copy the blocks again.
+
+use crate::batch::{Action, Applied, Op};
+use cbor::{Cid, write_array, write_bool, write_bytes, write_int, write_link, write_map, write_null, write_text};
+use store::{Commit, Event};
+use syntax::{Datetime, Did};
+
+ghost { from Rattle.repo.specs.Commit use Commit as AnyCommit };
+
+/// The least number that takes eight bytes. The store puts the event's own in its place.
+const NO_SEQ: i64 = 1 << 32;
+
+/// The commit's #commit event.
+pub fn commit_event(did: &Did, applied: &Applied, time: &Datetime, time_ms: u64) -> Event
+    ensures {
+        (seq : ℕ) (before : Option AnyCommit) (signature : List ℕ) (slice : List specs.Block) (it : _)
+          → it ≡ specs.applied_data applied.now
+          → specs.IsSeq seq
+          → specs.AreOps applied.now.ops
+          → specs.IsSaidBy did.now it before signature slice
+          → specs.with_seq seq result
+            ≡ specs.commit_event seq time.now before (specs.commit_of did.now it.rev it.root) signature it.its_ops slice
+    }
+    ensures same { (result.account ≡ applied.now.commit.account) × (result.time_ms ≡ time_ms) }
+    ensures room { specs.HasRoomAt result.bytes result.seq_at }
+{
+    let commit = &applied.commit;
+    let mut room = applied.car.len();
+    for op in &applied.ops {
+        room = room.saturating_add(op.key.len()).saturating_add(128);
+    }
+    let members = match applied.prev_data {
+        Some(_) => 12,
+        None => 11,
+    };
+    let mut out = start("#commit", members, did, room);
+    write_text("ops", &mut out);
+    write_array(applied.ops.len(), &mut out);
+    for op in &applied.ops {
+        write_op(op, &mut out);
+    }
+    write_member("rev", &commit.rev.to_text(), &mut out);
+    let seq_at = write_seq(&mut out);
+    write_member("repo", did.as_str(), &mut out);
+    write_member("time", time.as_str(), &mut out);
+    write_text("blobs", &mut out);
+    write_array(0, &mut out);
+    match applied.since {
+        Some(rev) => write_member("since", &rev.to_text(), &mut out),
+        None => {
+            write_text("since", &mut out);
+            write_null(&mut out);
+        }
+    }
+    write_text("blocks", &mut out);
+    write_bytes(&applied.car, &mut out);
+    write_text("commit", &mut out);
+    write_link(&commit.cid, &mut out);
+    write_text("rebase", &mut out);
+    write_bool(false, &mut out);
+    write_text("tooBig", &mut out);
+    write_bool(false, &mut out);
+    if let Some(data) = &applied.prev_data {
+        write_text("prevData", &mut out);
+        write_link(data, &mut out);
+    }
+    Event { account: commit.account, bytes: out, seq_at, time_ms }
+}
+
+/// The #sync event that says that the repository is at this commit, whatever it was before. Its CAR has just the commit.
+pub fn sync_event(did: &Did, commit: &Commit, time: &Datetime, time_ms: u64) -> Event
+    ensures {
+        (seq : ℕ) (it : AnyCommit) (signature : List ℕ)
+          → specs.IsSeq seq
+          → it ≡ specs.commit_of did.now (specs.rev_text commit.now.rev) (specs.cid_data commit.now.«data»)
+          → commit.now.commit_block ≡ specs.commit_block it signature
+          → specs.cid_data commit.now.cid ≡ specs.commit_cid it signature
+          → specs.with_seq seq result ≡ specs.sync_event seq time.now it signature
+    }
+    ensures same { (result.account ≡ commit.now.account) × (result.time_ms ≡ time_ms) }
+    ensures room { specs.HasRoomAt result.bytes result.seq_at }
+{
+    let mut car = Vec::with_capacity(commit.commit_block.len() + 128);
+    car::write_header(&commit.cid, &mut car);
+    car::write_block(&commit.cid, &commit.commit_block, &mut car);
+
+    let mut out = start("#sync", 5, did, car.len());
+    write_member("did", did.as_str(), &mut out);
+    write_member("rev", &commit.rev.to_text(), &mut out);
+    let seq_at = write_seq(&mut out);
+    write_member("time", time.as_str(), &mut out);
+    write_text("blocks", &mut out);
+    write_bytes(&car, &mut out);
+    Event { account: commit.account, bytes: out, seq_at, time_ms }
+}
+
+/// The header `{t: kind, op: 1}`, and the head of a map with so many members. They will take `room` bytes, and those that
+/// a DID and what has a fixed size take.
+fn start(kind: &str, members: usize, did: &Did, room: usize) -> Vec<u8>
+    ensures { result ≡ specs.message_start kind.now members }
+{
+    let mut out = Vec::with_capacity(room.saturating_add(did.as_str().len()).saturating_add(512));
+    write_map(2, &mut out);
+    write_member("t", kind, &mut out);
+    write_text("op", &mut out);
+    write_int(1, &mut out);
+    write_map(members, &mut out);
+    out
+}
+
+fn write_member(name: &str, text: &str, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.text_string name.now ++ specs.text_string text.now }
+{
+    write_text(name, out);
+    write_text(text, out);
+}
+
+/// Writes a `seq`, and gives the place of its eight bytes.
+fn write_seq(out: &mut Vec<u8>) -> usize
+    ensures { out.new ≡ out.old ++ specs.seq_member (2 ^ 32) }
+    ensures at { result ≡ length out.new - 8 }
+{
+    write_text("seq", out);
+    write_int(NO_SEQ, out);
+    out.len() - 8
+}
+
+fn write_op(op: &Op, out: &mut Vec<u8>)
+    ensures { specs.AreOps [ op.now ] → out.new ≡ out.old ++ specs.encode (specs.op_value (specs.op_data op.now)) }
+{
+    write_map(if op.prev.is_some() { 4 } else { 3 }, out);
+    write_text("cid", out);
+    match &op.cid {
+        Some(cid) => write_link(cid, out),
+        None => write_null(out),
+    }
+    write_text("path", out);
+    // A key of the tree is ASCII, so it is always text.
+    match str::from_utf8(&op.key) {
+        Ok(path) => write_text(path, out),
+        Err(_) => write_null(out),
+    }
+    if let Some(prev) = &op.prev {
+        write_text("prev", out);
+        write_link(prev, out);
+    }
+    let action = match op.action {
+        Action::Create => "create",
+        Action::Update => "update",
+        Action::Delete => "delete",
+    };
+    write_member("action", action, out);
+}

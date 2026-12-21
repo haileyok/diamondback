@@ -1,0 +1,125 @@
+//! What an account has written that another server hasn't heard of yet.
+
+use crate::account::Found;
+use crate::fault::Fault;
+use crate::links;
+use crate::obj::set;
+use crate::rows;
+use crate::turn::{Stop, Turn};
+use cbor::Limits;
+use json::Json;
+use lexicon::Validity;
+use store::Record;
+use syntax::Tid;
+
+const POSTS: &str = "app.bsky.feed.post/";
+const PROFILE: &str = "app.bsky.actor.profile/self";
+/// So many posts are looked at, from the last key on, which is the newest post's. Whoever writes more than that before the other server hears of
+/// it sees the last ones.
+const LOOKED_AT: usize = 20;
+/// And no more than have so many bytes together, or one that goes beyond.
+const BYTES: usize = 256 * 1024;
+/// Where to look for something old if none of those is, from the first key on.
+const FIRST: usize = 100;
+const RECORD: Limits = Limits { depth: 128, items: 1 << 18 };
+
+/// A record, and when it was written.
+pub struct Written {
+    pub uri: String,
+    pub cid: String,
+    pub at: u64,
+    pub json: Json,
+}
+
+pub struct News {
+    pub profile: Option<Written>,
+    /// The oldest first.
+    pub posts: Vec<Written>,
+}
+
+impl News {
+    /// When the first of it was written.
+    pub fn since(&self) -> u64 {
+        self.posts.iter().chain(&self.profile).map(|written| written.at).min().unwrap_or(0)
+    }
+}
+
+/// What is later than this rev, or `None` if nothing is.
+///
+/// `None` as well if the account has nothing that is as old as the rev. Then it has come from another server with its repository, and
+/// whoever has that rev has it from there, or it is new, and they don't know it at all.
+pub fn after(turn: &Turn, found: &Found, rev: Tid) -> Result<Option<News>, Stop> {
+    let view = &found.view;
+    let mut records = view.list(POSTS.as_bytes(), None, LOOKED_AT, BYTES, true)?.records;
+    if let Some(profile) = view.record(PROFILE.as_bytes())? {
+        records.push((PROFILE.as_bytes().to_vec(), profile));
+    }
+    let count = records.len();
+    records.retain(|(_, record)| record.rev > rev);
+    if records.is_empty() {
+        return Ok(None);
+    }
+    if records.len() == count && !view.list(b"", None, FIRST, BYTES, false)?.records.iter().any(|(_, record)| record.rev <= rev) {
+        return Ok(None);
+    }
+    records.sort_by_key(|(key, record)| (record.rev.as_u64(), key.clone()));
+    let mut news = News { profile: None, posts: Vec::new() };
+    for (key, record) in records {
+        let Some(json) = read(turn, found, &key, &record)? else { continue };
+        let key = String::from_utf8_lossy(&key).into_owned();
+        // An account that has come here may have revs that are ahead of the time.
+        let at = (record.rev.micros() / 1000).min(turn.now);
+        let written = Written { uri: format!("at://{}/{}", found.did, key), cid: record.cid.to_text(), at, json };
+        if key == PROFILE {
+            news.profile = Some(written);
+        } else {
+            news.posts.push(written);
+        }
+    }
+    Ok(if news.profile.is_none() && news.posts.is_empty() { None } else { Some(news) })
+}
+
+/// The account's profile, however old it is.
+pub fn profile(turn: &Turn, found: &Found) -> Result<Option<Json>, Stop> {
+    match found.view.record(PROFILE.as_bytes())? {
+        Some(record) => read(turn, found, PROFILE.as_bytes(), &record),
+        None => Ok(None),
+    }
+}
+
+/// `None` if it is taken down, or isn't what its lexicon says. An AppView shows neither, and only the lexicon sets an end to how long
+/// a name may be.
+fn read(turn: &Turn, found: &Found, key: &[u8], record: &Record) -> Result<Option<Json>, Stop> {
+    if found.view.meta(&rows::taken_key(key))?.is_some() {
+        return Ok(None);
+    }
+    let unreadable = || Fault::internal(&format!("a record of {} can't be read", found.did));
+    let mut text = Vec::new();
+    if json::cbor_to_json(&record.bytes, &mut text).is_err() {
+        return Err(unreadable().into());
+    }
+    let Ok(mut json) = json::parse(&text, &RECORD) else { return Err(unreadable().into()) };
+    if key == PROFILE.as_bytes() {
+        renew_pictures(&mut json);
+    }
+    let key = String::from_utf8_lossy(key);
+    let (collection, rkey) = key.split_once('/').unwrap_or((&key, ""));
+    match turn.server.lexicons.validate_record(collection, rkey, &json, "$") {
+        Validity::Valid => Ok(Some(json)),
+        Validity::Unknown | Validity::Invalid(_) => Ok(None),
+    }
+}
+
+/// Some profiles have had their pictures since before blobs had a type, and no lexicon knows such a one any more. How large it is nobody asks
+/// here.
+fn renew_pictures(profile: &mut Json) {
+    for name in ["avatar", "banner"] {
+        let renewed = match profile.get(name) {
+            Some(picture) => links::old_blob(picture).map(|cid| links::new_blob(picture, cid, 0)),
+            None => None,
+        };
+        if renewed.is_some() {
+            set(profile, name, renewed);
+        }
+    }
+}

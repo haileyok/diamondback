@@ -1,0 +1,315 @@
+//! Who pays for what goes to the disk. This is the only place where a batch goes to the store.
+//!
+//! Every batch that is written for an account costs it at least one point, whatever method made it, so that no method can fill the disk (DESIGN.md, "What an
+//! account writes"). A new one needs no entry anywhere for that. It costs the points for writing, unless it is in `APART`. What costs nobody anything is a
+//! `Free`.
+
+use crate::account::{self, Found};
+use crate::auth::{Auth, Who};
+use crate::fault::Fault;
+use crate::import;
+use crate::large::STRIDE_COSTS;
+use crate::limits::{self, Counted, Purse};
+use crate::oauth::exchange::{REVOKE, TOKEN};
+use crate::oauth::list;
+use crate::route::{Limit, Route};
+use crate::rows::Session;
+use crate::turn::{Server, Stop, Turn};
+use crate::weight::{Weight, weigh};
+use encoding::hex_encode;
+use std::collections::BTreeSet;
+use store::{Batch, SubmitError, Ticket};
+
+/// The reference's, for whoever writes records.
+static WRITING: Purse = Purse { name: "write", hour: 5000, day: 35_000 };
+
+/// An account that moves here writes all that it ever wrote, and has to be able to write afterwards. A million records of the usual kind are some 25,000 points, and
+/// looking at their file 1,000 more. So one of that size comes in one go, and once more on the same day. Only while the account isn't active (`Payer::of_import`).
+static MOVING: Purse = Purse { name: "move", hour: 30_000, day: 60_000 };
+
+/// Methods that have points of their own, by OAuth's paths too. An account that has used up those for writing has to be able to sign in, to stay so, and to
+/// throw somebody out. Each has its own, and all but those of resetPassword begin anew with a new password. So nobody who has an old one, or only a session
+/// or an app password, can use up what the owner needs to get the account back (tests/src/rescue.rs).
+pub static APART: [Purse; 21] = [
+    // `Payer::of_password`. Programs that sign in for each run, from another address each time: one that runs every minute takes 60 an hour, and 1,440 a day.
+    Purse { name: "com.atproto.server.createSession", hour: 200, day: 2000 },
+    // The page on which somebody lets an app in.
+    Purse { name: "/oauth/authorize", hour: 200, day: 2000 },
+    // That on which they see all of them. What ends one there is `of_end`.
+    Purse { name: list::PATH, hour: 200, day: 2000 },
+    // `Payer::of_grant`, and the account's for the first tokens of an app, which take its password. An app needs one an hour, and an
+    // account can have 200, for all of which three times as many are enough.
+    Purse { name: TOKEN, hour: 100, day: 1600 },
+    // An account has two hundred apps at most, and lets in a hundred a day, so there are no more to end. This must never refuse one: whoever has a stolen token
+    // could go on with it.
+    Purse { name: REVOKE, hour: 400, day: 400 },
+    // `Payer::of_session`. A client needs one in two hours, and Bluesky's app takes one more for each start. A program that renews for each run takes as many
+    // as above.
+    Purse { name: "com.atproto.server.refreshSession", hour: 200, day: 2000 },
+    // As many as those by which a session comes.
+    Purse { name: "com.atproto.server.deleteSession", hour: 400, day: 4000 },
+    // Each starts new ones for all others here, so there can't be many. It takes a code from a mail, so nobody but the owner can use them up.
+    Purse { name: "com.atproto.server.resetPassword", hour: 5, day: 10 },
+    // An account can have a hundred, and make a hundred in a day. So in any day there are at most three hundred to revoke, and this never refuses anybody.
+    Purse { name: "com.atproto.server.revokeAppPassword", hour: 300, day: 300 },
+    // A new password ends them all. These are as many as the method's own limit lets through.
+    Purse { name: "com.atproto.server.createAppPassword", hour: 100, day: 100 },
+    // For an owner who wants the account back as it was before a thief had it, or wants to leave. Nearly all of these send a code or take one, and those have
+    // limits of their own that are far below this one: 5 an hour for each method, and one in two minutes for a new password, which strangers can ask for too.
+    // For a new handle it's 50 a day.
+    owners("com.atproto.server.requestPasswordReset"),
+    owners("com.atproto.server.requestEmailConfirmation"),
+    owners("com.atproto.server.confirmEmail"),
+    owners("com.atproto.server.requestEmailUpdate"),
+    owners("com.atproto.server.updateEmail"),
+    owners("com.atproto.server.requestAccountDelete"),
+    owners("com.atproto.server.deleteAccount"),
+    owners("com.atproto.identity.requestPlcOperationSignature"),
+    owners("com.atproto.identity.signPlcOperation"),
+    owners("com.atproto.identity.updateHandle"),
+    owners("com.atproto.server.activateAccount"),
+];
+
+const fn owners(name: &'static str) -> Purse {
+    Purse { name, hour: 100, day: 1000 }
+}
+
+/// For what strangers have written that belongs to no account, which are the keys that they reserve. All of them have it together, as anybody can have any number of
+/// addresses. Whoever uses it up keeps others from that for an hour.
+static STRANGERS: Purse = Purse { name: "strangers", hour: 5000, day: 120_000 };
+const FOR_STRANGERS: [&str; 2] = ["com.atproto.server.reserveKemKey", "com.atproto.server.reserveSigningKey"];
+
+/// What the store takes as one batch, in bytes, at the most.
+const LARGEST: usize = 32 << 20;
+
+/// What is written and costs nobody anything.
+pub enum Free {
+    /// What the server does by itself, whenever it sees fit.
+    Sweep,
+    /// The row of a new DID before the PLC directory hears of it, and its end (orphans.rt). An account comes of it, which writes more than this does. How many
+    /// accounts there may be is for whoever gives out the invite codes.
+    Genesis,
+}
+
+/// Why nothing was written.
+pub enum Unwritten {
+    /// Mostly as too few points are left. The answer.
+    Unpaid(Fault),
+    Store(SubmitError),
+}
+
+/// Whose points a request costs, each time as many as a `Purse` has.
+#[derive(Clone)]
+pub struct Payer {
+    pub name: String,
+    /// With whom it shares an end for all of them.
+    pub others: Option<Others>,
+    /// Which of its points. `None`: those of the method (`purse`).
+    pub purse: Option<&'static Purse>,
+}
+
+/// All of them have so many times as much as each.
+#[derive(Clone)]
+pub struct Others {
+    pub name: String,
+    pub times: u32,
+}
+
+/// The sessions of an account, its app passwords and its apps. So one of them can't use up what all have, and there is an end for all, as there can be any number of
+/// sessions, and a hundred app passwords.
+const TOGETHER: u32 = 3;
+
+/// The passwords that an account has had, for what takes room on the disk: records, files and imports. So an owner with a new one can delete at once what a thief has
+/// posted, and nobody fills the disk by new passwords of their own. And those that it has, for files that no record names yet (staged.rt).
+pub const PASSWORDS: u32 = 2;
+
+/// An account with the password that it has now. What counts by this name begins anew with each new password, a takedown and its end (`epoch`). Otherwise whoever
+/// has a stolen session could use up for the day what the owner needs after ending it: to move the account, to delete it, to give it its name back, or to make app
+/// passwords in the place of those that ended with the old one.
+pub fn by_password(account: u32, epoch: u64) -> String {
+    format!("{} {}", account, epoch)
+}
+
+impl Payer {
+    /// Whatever its password is, for a new account and a new password.
+    pub fn account(number: u32) -> Payer {
+        Payer::named(number.to_string())
+    }
+
+    /// Whoever is signed in to the account since it had this `epoch`.
+    pub fn of_user(route: &Route, account: u32, epoch: u64) -> Payer {
+        let name = by_password(account, epoch);
+        if purse(route).name == WRITING.name { Payer::one_of(name, format!("{} all", account), PASSWORDS) } else { Payer::named(name) }
+    }
+
+    /// Whoever sends a repository. An account that is active has moved in already, and pays with what it writes with.
+    pub fn of_import(route: &Route, account: u32, epoch: u64, is_active: bool) -> Payer {
+        Payer { purse: if is_active { None } else { Some(&MOVING) }, ..Payer::of_user(route, account, epoch) }
+    }
+
+    fn named(name: String) -> Payer {
+        Payer { name, others: None, purse: None }
+    }
+
+    fn one_of(name: String, others: String, times: u32) -> Payer {
+        Payer { name, others: Some(Others { name: others, times }), purse: None }
+    }
+
+    /// A sign-in, once it is clear that the password is right. `app`: the `mark` of the app password that it was.
+    ///
+    /// Whoever knows a password can use up what it has, and then its owner can't sign in either. So a new one of the account's own starts anew, and no program
+    /// can keep the owner out with the one that it has.
+    pub fn of_password(found: &Found, app: Option<String>) -> Payer {
+        let owner = by_password(found.number, found.account.epoch);
+        match app {
+            Some(mark) => Payer::one_of(format!("{} app {}", owner, mark), format!("{} apps", owner), TOGETHER),
+            None => Payer::named(format!("{} own", owner)),
+        }
+    }
+
+    /// What is done with a session. Somebody may have stolen it, and must not use up what the owner's others need.
+    pub fn of_session(found: &Found, jti: &str, session: &Session) -> Payer {
+        if let Some((_, mark)) = &session.app {
+            return Payer::of_password(found, Some(mark.clone()));
+        }
+        let owner = by_password(found.number, found.account.epoch);
+        Payer::one_of(format!("{} session {}", owner, session.first.as_deref().unwrap_or(jti)), format!("{} sessions", owner), TOGETHER)
+    }
+
+    /// What an app does with the tokens that it has of an account.
+    pub fn of_grant(account: u32, epoch: u64, id: &[u8; 8]) -> Payer {
+        let owner = by_password(account, epoch);
+        Payer::one_of(format!("{} grant {}", owner, hex_encode(id)), format!("{} grants", owner), TOGETHER)
+    }
+
+    /// Whose windows these are, and how much each has if one payer has `most`.
+    pub fn windows(&self, most: u32) -> impl Iterator<Item = (&str, u32)> {
+        [(self.name.as_str(), most)].into_iter().chain(self.others.iter().map(move |others: &Others| (others.name.as_str(), others.times * most)))
+    }
+
+    /// The end of one of these, whichever method finds that it has to be. One that has used up its points ends all the same.
+    pub fn of_end(account: u32, epoch: u64) -> Payer {
+        Payer { purse: Some(named(REVOKE)), ..Payer::named(by_password(account, epoch)) }
+    }
+}
+
+const IMPORT: &str = "com.atproto.repo.importRepo";
+
+/// The points that a method costs.
+fn purse(route: &Route) -> &'static Purse {
+    named(route.nsid)
+}
+
+fn named(name: &str) -> &'static Purse {
+    APART.iter().find(|purse| purse.name == name).unwrap_or(&WRITING)
+}
+
+/// The points that a request costs.
+pub fn purse_of(payer: Option<&Payer>, route: &Route) -> &'static Purse {
+    payer.and_then(|payer| payer.purse).unwrap_or_else(|| purse(route))
+}
+
+/// The operator's and the moderators' methods cost nobody anything. Whoever may use them can do worse than to fill the disk.
+fn is_free(route: &Route) -> bool {
+    matches!(route.auth, Auth::Admin | Auth::Moderator)
+}
+
+/// Whose points a request costs, if that is known before it is looked at: those of the account that is signed in. A new account under the same DID has another
+/// number. `who` is of the account's present epoch, or its token would have been refused.
+pub fn asker(turn: &Turn, route: &Route) -> Result<Option<Payer>, Stop> {
+    let Some(did) = turn.who.did() else { return Ok(None) };
+    let Some(number) = turn.server.store.account(did) else { return Ok(Some(Payer::named(did.to_string()))) };
+    let epoch = match &turn.who {
+        Who::User { epoch, .. } => *epoch,
+        // An app, whose grant is of this one (`oauth::grants::find`). Or a service token, which is of the account's present epoch too if we made it (`auth::proven`). One of another
+        // server knows none, and with a window of its own it could use up the other half of what all passwords have.
+        // If the epoch changes right after the look at the token, this one request counts for the new password. That is harmless: it's one, and it writes nothing any more.
+        _ => account::find(turn, did)?.map_or(0, |found| found.account.epoch),
+    };
+    // Whatever an app sends that may write nothing, the handler refuses it. So it pays that by itself, or it could keep its person from writing.
+    if let Who::App(app) = &turn.who
+        && matches!(route.limit, Limit::Write { .. })
+        && !app.may_write()
+    {
+        return Ok(Some(Payer::of_grant(number, epoch, &app.grant)));
+    }
+    if route.nsid == IMPORT {
+        // What the account is when the request begins counts to its end.
+        let is_active = account::find(turn, did)?.is_some_and(|found: Found| found.account.status().is_none());
+        return Ok(Some(Payer::of_import(route, number, epoch, is_active)));
+    }
+    Ok(Some(Payer::of_user(route, number, epoch)))
+}
+
+/// Writes what a request came to, if there are points for it.
+pub fn submit(server: &Server, route: &Route, counted: &mut Counted, batch: Batch) -> Result<Ticket, Unwritten> {
+    let weight = weigh(&batch);
+    write(server, route, counted, &weight, batch)
+}
+
+/// Writes a part of it, and more comes after that. Before the first one this takes as many points as all of them cost, or as any batch can cost if that is
+/// more. Then none that comes after it costs more, and nothing stops halfway because the points are used up. `whole`: what all of them weigh.
+pub fn submit_part(server: &Server, route: &Route, counted: &mut Counted, batch: Batch, whole: usize) -> Result<Ticket, Unwritten> {
+    write(server, route, counted, &Weight { records: 0, rest: LARGEST.max(whole) }, batch)
+}
+
+fn write(server: &Server, route: &Route, counted: &mut Counted, weight: &Weight, batch: Batch) -> Result<Ticket, Unwritten> {
+    charge(server, route, counted, &owners_of(&batch), weight).map_err(Unwritten::Unpaid)?;
+    let ticket = server.store.submit(batch).map_err(Unwritten::Store)?;
+    counted.keep();
+    Ok(ticket)
+}
+
+/// Writes what no request has to pay for.
+pub fn submit_free(server: &Server, _why: Free, batch: Batch) -> Result<Ticket, SubmitError> {
+    server.store.submit(batch)
+}
+
+/// Takes the points for so much, if whoever asked has them. `owners`: who pays if nobody is signed in, and the handler has named nobody.
+pub fn charge(server: &Server, route: &Route, counted: &mut Counted, owners: &[u32], weight: &Weight) -> Result<(), Fault> {
+    if is_free(route) {
+        return Ok(());
+    }
+    let mut purse = purse_of(counted.asker.as_ref(), route);
+    let mut owners: Vec<Payer> = owners.iter().map(|number| Payer::account(*number)).collect();
+    if owners.is_empty() && counted.asker.is_none() {
+        if !FOR_STRANGERS.contains(&route.nsid) {
+            // With the points of all strangers one of them could keep everybody from it. Its handler has to say who pays.
+            return Err(Fault::internal(&format!("nobody pays for what {} writes", route.nsid)));
+        }
+        purse = &STRANGERS;
+        owners.push(Payer::named("all".to_string()));
+    }
+    if server.limits.charge(counted, purse, &owners, weight) { Ok(()) } else { Err(limits::exceeded()) }
+}
+
+/// Takes the points for the next stride of an import that looks at its file, which nothing gives back. `whole`: what the import would write, as far as that is known. If there
+/// aren't the points for that, it ends here, and costs as much as if it had looked at the rest too.
+pub fn look(server: &Server, route: &Route, counted: &mut Counted, whole: usize) -> Result<(), Fault> {
+    let purse = purse_of(counted.asker.as_ref(), route);
+    if !server.limits.charge_work(counted, purse, STRIDE_COSTS) {
+        return Err(limits::exceeded());
+    }
+    let weight = Weight { records: 0, rest: whole };
+    if server.limits.is_over_all(counted, purse, &weight) {
+        return Err(import::too_much(purse.hour));
+    }
+    if server.limits.can_pay(counted, purse, &weight) { Ok(()) } else { charge(server, route, counted, &[], &weight) }
+}
+
+/// Takes the point that everything costs at least, before a request does something that it can't take back, such as a mail or an operation for the PLC
+/// directory. If it had none left after that, the store would never hear of what was done.
+pub fn charge_ahead(server: &Server, route: &Route, counted: &mut Counted) -> bool {
+    is_free(route) || server.limits.pay_ahead(counted, purse_of(counted.asker.as_ref(), route))
+}
+
+/// The accounts that a batch is about.
+fn owners_of(batch: &Batch) -> Vec<u32> {
+    let mut owners: BTreeSet<u32> = batch.commits.iter().map(|commit| commit.account).collect();
+    owners.extend(batch.meta.iter().map(|row| row.0));
+    owners.extend(batch.deletions.iter().copied());
+    owners.extend(batch.events.iter().map(|event| event.account));
+    // The server's own rows.
+    owners.remove(&0);
+    owners.into_iter().collect()
+}

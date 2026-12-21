@@ -1,0 +1,168 @@
+//! The checksum of everything that the store writes: the text as a polynomial, evaluated at the store's secret, modulo
+//! 2^61 - 1. `specs/Sum.antt` says what that promises, and DESIGN.md why it is this one.
+
+#![dialect(Rattle)]
+
+use std::marker::Model;
+
+ghost { use Rattle.store.specs.Sum as twin };
+ghost { from Rattle.store.specs.Lemmas.Steps use ArePowers, word_at };
+ghost { from native.List use get_or };
+
+pub const PRIME: u64 = (1 << 61) - 1;
+
+/// A number that no user may learn, and the powers of it that `Sum` needs.
+#[derive(Clone, Copy)]
+pub struct Secret {
+    powers: [u64; 9],
+    ghost right: { ArePowers (get_or powers 1 0) powers },
+    ghost able: { (2 ≤ get_or powers 1 0) × (get_or powers 1 0 < twin.prime) },
+}
+
+/// Clauses see the number itself.
+impl Model for Secret {
+    ghost Value = { ℕ };
+    ghost Secret = { λ powers. get_or powers 1 0 };
+}
+
+impl Secret {
+    /// Any number makes a secret, and random ones make secrets that are as good as equally likely. It is never 0 or 1: with 0
+    /// only the last word of a text would count, and with 1 the order of the words wouldn't.
+    #[total]
+    pub fn new(random: u64) -> Secret
+        ensures { result ≡ random % (twin.prime - 2) + 2 }
+    {
+        let secret = random % (PRIME - 2) + 2;
+        let mut powers = [1; 9];
+        let mut i = 1;
+        while i < 9 {
+            powers[i] = reduce(powers[i - 1] as u128 * secret as u128);
+            i += 1;
+        }
+        Secret { powers }
+    }
+
+    /// The number itself, to be written down. `Secret::again` takes it back.
+    #[total]
+    pub fn number(&self) -> u64
+        ensures is { result ≡ self.now }
+        ensures able { (2 ≤ result) × (result < twin.prime) }
+    {
+        self.powers[1]
+    }
+
+    /// The secret whose number this is, if it can be one.
+    #[total]
+    pub fn again(number: u64) -> Option<Secret>
+        ensures { result ≡ cond (leb 2 number && ltb number twin.prime) (Some number) None }
+    {
+        if number < 2 || number >= PRIME {
+            return None;
+        }
+        Some(Secret::new(number - 2))
+    }
+}
+
+/// The remainder by the prime.
+#[total]
+#[inline]
+fn reduce(x: u128) -> u64
+    ensures { result ≡ x % twin.prime }
+{
+    // 2^61 leaves a remainder of 1, so the upper part counts as if it stood at the lower end.
+    let x = (x & PRIME as u128) + (x >> 61);
+    let x = (x & PRIME as u128) as u64 + (x >> 61) as u64;
+    if x < PRIME { x } else { x % PRIME }
+}
+
+/// A text's checksum on its way. Every piece that is added has to be a whole number of 4-byte words long, and it doesn't
+/// matter where the text is cut into pieces.
+#[derive(Clone, Copy)]
+pub struct Sum {
+    secret: Secret,
+    state: u64,
+}
+
+impl Sum {
+    #[total]
+    pub fn new(secret: &Secret) -> Sum
+        ensures { (result.secret ≡ secret.now) × (result.state ≡ 0) }
+    {
+        Sum { secret: *secret, state: 0 }
+    }
+
+    /// Goes on from what `finish` gave for the text before.
+    #[total]
+    pub fn resumed(secret: &Secret, state: u64) -> Sum
+        ensures { (result.secret ≡ secret.now) × (result.state ≡ state) }
+    {
+        Sum { secret: *secret, state }
+    }
+
+    #[total]
+    pub fn add(&mut self, bytes: &[u8])
+        requires { length bytes.now % 4 ≡ 0 }
+        ensures sum { self.new.state ≡ twin.fold self.old.secret self.old.state (twin.words (length bytes.now / 4) bytes.now) }
+        ensures same { self.new.secret ≡ self.old.secret }
+    {
+        let powers = self.secret.powers;
+        let mut state = self.state;
+        let mut at = 0;
+        // Eight words with one reduction, which is four times as fast as one by one.
+        'eight: while bytes.len() - at >= 32 {
+            let sum = state as u128 * powers[8] as u128
+                + word(bytes, at) as u128 * powers[7] as u128
+                + word(bytes, at + 4) as u128 * powers[6] as u128
+                + word(bytes, at + 8) as u128 * powers[5] as u128
+                + word(bytes, at + 12) as u128 * powers[4] as u128
+                + word(bytes, at + 16) as u128 * powers[3] as u128
+                + word(bytes, at + 20) as u128 * powers[2] as u128
+                + word(bytes, at + 24) as u128 * powers[1] as u128
+                + word(bytes, at + 28) as u128;
+            state = reduce(sum);
+            at += 32;
+        }
+        'one: while bytes.len() - at >= 4 {
+            state = reduce(state as u128 * powers[1] as u128 + word(bytes, at) as u128);
+            at += 4;
+        }
+        self.state = state;
+    }
+
+    #[total]
+    pub fn finish(&self) -> u64
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+}
+
+/// The sum of a text behind another start: `whole` is what it makes of the state `was`, and this is what it makes of `wanted`. `power` is what
+/// as many zeros make of 1.
+#[total]
+pub fn restarted(whole: u64, was: u64, wanted: u64, power: u64) -> u64
+    requires { (whole < twin.prime) × (was < twin.prime) × (wanted < twin.prime) × (power < twin.prime) }
+    ensures { result ≡ (whole + (wanted + (twin.prime - was)) * power) % twin.prime }
+{
+    reduce(whole as u128 + (wanted + (PRIME - was)) as u128 * power as u128)
+}
+
+#[total]
+#[inline]
+fn word(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ word_at bytes.now at }
+{
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The checksum of one text.
+#[total]
+pub fn checksum(secret: &Secret, bytes: &[u8]) -> u64
+    requires { length bytes.now % 4 ≡ 0 }
+    ensures { result ≡ twin.checksum secret.now bytes.now }
+{
+    let mut sum = Sum::new(secret);
+    sum.add(bytes);
+    sum.finish()
+}

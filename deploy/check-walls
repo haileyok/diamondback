@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Looks from outside whether the running server has every wall that it should have: deploy/attack tests an instance of its
+# own, and this one is the live one. Exit status 1 if one is missing.
+#
+#   deploy/check-walls [PART..]     default: all that run
+. "$(dirname "$0")/common.sh"
+load_settings
+bad=0
+expect() { # what, found, wanted
+	if [[ $2 == "$3" ]]; then printf '  ok    %-40s %s\n' "$1" "$2"; else printf '  WRONG %-40s %s, and not %s\n' "$1" "$2" "$3" && bad=1; fi
+}
+look() { docker inspect -f "$2" "$NAME-$1"; }
+bytes() { numfmt --from=iec "${1^^}"; }
+parts=("$@")
+[[ $# -gt 0 ]] || parts=(server relay egress $(for one in cloudflared cloudflared-door identity identity-cloudflared identity-cloudflared-door; do ! exists "$NAME-$one" || echo "$one"; done))
+for one in "${parts[@]}"; do
+	running "$NAME-$one" || die "$NAME-$one doesn't run"
+	echo "$NAME-$one"
+	init=$(look $one '{{.State.Pid}}')
+	program=$(pgrep -P "$init" | head -1)
+	status() { awk -v name="$1:" '$1 == name {print $2; exit}' "/proc/$program/status"; }
+	limit() { awk -v name="$1" 'index($0, name) == 1 {sub(name, ""); print $2}' "/proc/$program/limits"; }
+	group=/sys/fs/cgroup$(sed 's/^0:://' "/proc/$init/cgroup")
+	expect "published ports" "$(look $one '{{json .HostConfig.PortBindings}}')" "{}"
+	# In a rehearsal the egress proxy gets one certificate, that of the others there (egress_run).
+	expect "mounts from the machine's folders" "$(look $one '{{range .Mounts}}{{if ne .Type "volume"}}{{.Source}}:{{.RW}} {{end}}{{end}}')" \
+		"$([[ $one != egress ]] || ! others_stand_in || echo "$EDGE_STANDIN/ca.pem:false ")"
+	expect "root is read-only, privileged" "$(look $one '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}}')" "true false"
+	expect "effective rights" "$(status CapEff)" 0000000000000000
+	expect "rights that it could ever have" "$(status CapBnd)" 0000000000000000
+	expect "no new privileges" "$(status NoNewPrivs)" 1
+	expect "CPUs" "$(status Cpus_allowed_list)" "$CPU_LIST"
+	expect "core dumps" "$(limit 'Max core file size')" 0
+	case $one in
+	server)
+		expect "user on this machine isn't $(id -un)" "$([[ $(stat -c %u "/proc/$program") != "$(id -u)" ]] && echo yes)" yes
+		expect "filters (Docker's and ours)" "$(status Seccomp_filters)" 2
+		expect "memory" "$(cat "$group/memory.max")" "$(bytes "$MEMORY")"
+		expect "swap" "$(cat "$group/memory.swap.max")" 0
+		expect "processes and threads" "$(cat "$group/pids.max")" "$PIDS"
+		expect "CPU time" "$(cat "$group/cpu.max")" "$((CPUS * 100000)) 100000"
+		expect "descriptors" "$(limit 'Max open files')" "$DESCRIPTORS"
+		expect "size of one file" "$(limit 'Max file size')" "$FILE_LIMIT"
+		expect "network: interfaces" "$(nsenter --preserve-credentials -U -n -t "$program" ip -o link | awk '{print $2}' | paste -sd' ')" "lo:"
+		expect "network: open ports" "$(nsenter --preserve-credentials -U -n -t "$program" ss -ltnH | awk '{print $4}' | sort | paste -sd' ')" "127.0.0.1:2583 127.0.0.1:2584"
+		expect "its volumes" "$(look $one '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' | tr ' ' '\n' | sort | grep . | paste -sd' ')" "/data:true /secrets:false"
+		expect "the header that names the visitor" "$(look $one '{{json .Config.Env}}' | grep -oE 'DIAMONDBACK_CLIENT_HEADER=[^"]*' | paste -sd' ')" "DIAMONDBACK_CLIENT_HEADER=$CLIENT_HEADER"
+		expect "its folder, and what else it has open outside /data" "$(nsenter --preserve-credentials -U -t "$program" find "/proc/$program/cwd" "/proc/$program/fd" -type l -printf '%l\n' |
+			grep -vE '^(/data(/.*)?|/dev/null|(pipe|socket|anon_inode):.*)$' | sort -u | paste -sd' ')" "/"
+		# SIGXFSZ, the 25th. Otherwise a write past that limit ends the server, and with this it only fails.
+		expect "ignores the signal for too long a file" "$(((0x$(status SigIgn) >> 24) & 1))" 1
+		# O_NONBLOCK: then a line is lost, and nobody waits, when Docker doesn't take what the server writes (crates/say).
+		expect "a log that nobody reads holds it up" "$(nsenter --preserve-credentials -U -t "$program" awk '/^flags:/ { print int($2 / 1000) % 10 >= 4 ? "no" : "yes" }' "/proc/$program/fdinfo/2")" no
+		expect "its program, as deploy/build has hashed it" "$(nsenter --preserve-credentials -U -t "$program" sha256sum "/proc/$program/exe" | cut -c1-64)" "$(look $one '{{index .Config.Labels "program"}}')"
+		expect "glibc's settings, for rustc's program" "$(look $one '{{json .Config.Env}}' | grep -oE 'MALLOC_[^"]*' | sort | paste -sd' ')" \
+			"$([[ $(look $one '{{index .Config.Labels "compiler"}}') != rustc ]] || echo "MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144")"
+		places=$(look $one '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^DIAMONDBACK_CONNECTIONS=//p' | tail -1)
+		if [[ -n $places ]]; then
+			for front in relay cloudflared-door; do
+				! exists "$NAME-$front" || expect "$places connections, and the $front lets in more" "$(((places < $(most_of "$front"))) && echo yes || echo no)" yes
+			done
+		fi
+		expect "secrets in the environment that Docker shows" "$(look $one '{{json .Config.Env}}' | grep -oE '(ADMIN_PASSWORD|SESSION_SECRET|ROTATION_KEY)=' || true)" ""
+		;;
+	relay | identity) expect "network: interfaces" "$(nsenter --preserve-credentials -U -n -t "$program" ip -o link | awk '{print $2}' | paste -sd' ')" "lo:" ;;
+	egress)
+		expect "its fence" "$(nsenter --preserve-credentials -U -n -t "$program" nft list table inet fence | grep -c 'policy drop')" 3
+		expect "writes to plc.directory, as in the settings" "$(tr '\0' '\n' <"/proc/$program/cmdline" | grep -qx -e -plc-writes && echo yes || echo no)" "$PLC_WRITES"
+		expect "lets out what the settings say, and that is" "$(check_plc && egress_fits && echo "${#egress_switches[@]}" || echo "something else")" "$(check_plc && echo "${#egress_switches[@]}")"
+		;;
+	*-door) expect "in the network of" "$(look $one '{{.HostConfig.NetworkMode}}')" "container:$(docker inspect -f '{{.Id}}' "$NAME-${one%-door}")" ;;
+	*cloudflared) expect "its fence" "$(nsenter --preserve-credentials -U -n -t "$program" nft list table inet fence | grep -c 'policy drop')" 3 ;;
+	esac
+done
+[[ $bad == 0 ]] && echo "every wall stands"
+exit $bad

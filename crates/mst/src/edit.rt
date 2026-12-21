@@ -1,0 +1,299 @@
+//! Changes to nodes that are in memory. The nodes that a change needs are open already, so nothing here reads or fails.
+//!
+//! Each of these gives the shape that the keys ask for, if it is given that shape. `split` cuts a tree into those of the
+//! keys on either side, `merge` is its inverse, and an insertion or a removal is one of them and a change to one node.
+
+use crate::key::compare;
+use crate::node::{Child, Item, Node, Passed, alone, encode, no_child, relink};
+use cbor::{Cid, Codec};
+use core::cmp::Ordering;
+use core::mem;
+
+ghost { from Rattle.mst.specs.Parts use Store };
+ghost { from Rattle.mst.specs.Tree use Tree };
+
+/// The place of the first item whose key isn't before `key`, and whether it is `key`'s. The keys before it are in the
+/// child with the same index.
+pub fn find(items: &[Item], key: &[u8]) -> (usize, bool)
+    ensures { result ≡ specs.place_in key.now (specs.items_data items.now) }
+{
+    let mut i = 0;
+    while i < items.len() {
+        match compare(&items[i].key, key) {
+            Ordering::Less => i += 1,
+            Ordering::Equal => return (i, true),
+            Ordering::Greater => return (i, false),
+        }
+    }
+    (i, false)
+}
+
+/// The parts of `child` before and after `key`, which it doesn't hold. A part that is the whole keeps its block, so it
+/// isn't written again. All nodes on the way to `key` have to be open.
+pub fn split(child: Child, key: &[u8]) -> (Child, Child)
+    requires { specs.IsOpenTo key.now (specs.child_data child) }
+    ensures {
+        (store : Store) (layers : ℕ) (it : Tree) (halves : specs.Halves Tree)
+          → specs.IsTreeIn layers it
+          → specs.Shows (specs.IsHeld store) (specs.child_data child) it
+          → specs.split key.now it ≡ Some halves
+          → specs.Shows (specs.IsHeld store) (specs.child_data result.0) halves.before
+            × specs.Shows (specs.IsHeld store) (specs.child_data result.1) halves.after
+    }
+    ensures within {
+        (layer : ℕ) → specs.IsWithin layer (specs.child_data child)
+          → specs.IsWithin layer (specs.child_data result.0) × specs.IsWithin layer (specs.child_data result.1)
+    }
+    ensures does { (specs.child_data result.0, specs.child_data result.1) ≡ specs.halve key.now (specs.child_data child) }
+{
+    let node = match child {
+        Child::Empty => return (Child::Empty, Child::Empty),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(_) => unreachable!(),
+        Child::Open(node) => *node,
+    };
+    let Node { mut items, mut children, read } = node;
+    let (at, _) = find(&items, key);
+    let items_after = items.split_off(at);
+    let mut children_after = children.split_off(at + 1);
+    let (before, after) = split(take_last(&mut children), key);
+    children.push(before);
+    children_after.insert(0, after);
+
+    let is_before_bare = items.is_empty() && no_child(&children);
+    let is_after_bare = items_after.is_empty() && no_child(&children_after);
+    let (read, read_after) = if is_after_bare {
+        (read, None)
+    } else if is_before_bare {
+        (None, read)
+    } else {
+        (None, None)
+    };
+    let before = if is_before_bare {
+        Child::Empty
+    } else {
+        Child::Open(Box::new(Node { items, children, read }))
+    };
+    let after = if is_after_bare {
+        Child::Empty
+    } else {
+        Child::Open(Box::new(Node { items: items_after, children: children_after, read: read_after }))
+    };
+    (before, after)
+}
+
+fn take_last(children: &mut Vec<Child>) -> Child
+    ensures { children.old ≢ [] → children.old ≡ children.new ++ [ result ] }
+{
+    match children.pop() {
+        Some(child) => child,
+        None => Child::Empty,
+    }
+}
+
+/// One tree of two at the same layer, if every key of `before` comes before those of `after`. A tree that isn't open
+/// stays as it is if there is nothing to merge it with.
+pub fn merge(before: Child, after: Child) -> Child
+    requires { specs.IsSeamOpen (specs.child_data before) (specs.child_data after) }
+    ensures {
+        (store : Store) (one other it : Tree)
+          → specs.Shows (specs.IsHeld store) (specs.child_data before) one
+          → specs.Shows (specs.IsHeld store) (specs.child_data after) other
+          → specs.merge one other ≡ Some it
+          → specs.Shows (specs.IsHeld store) (specs.child_data result) it
+    }
+    ensures within {
+        (layer : ℕ) → specs.IsWithin layer (specs.child_data before) → specs.IsWithin layer (specs.child_data after)
+          → specs.IsWithin layer (specs.child_data result)
+    }
+    ensures does { specs.child_data result ≡ specs.join (specs.child_data before) (specs.child_data after) }
+{
+    if after.is_empty() {
+        return before;
+    }
+    let first = match before {
+        Child::Empty => return after,
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(_) => unreachable!(),
+        Child::Open(node) => *node,
+    };
+    let second = match after {
+        Child::Empty => unreachable!(),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(_) => unreachable!(),
+        Child::Open(node) => *node,
+    };
+    let Node { mut items, mut children, read: _ } = first;
+    let Node { items: mut items_after, children: mut children_after, read: _ } = second;
+    let last = take_last(&mut children);
+    let next = children_after.remove(0);
+    children.push(merge(last, next));
+    children.append(&mut children_after);
+    items.append(&mut items_after);
+    Child::Open(Box::new(Node { items, children, read: None }))
+}
+
+/// The tree at layer `from`, as one at layer `to`: below a node without keys for each layer between.
+pub fn lift(mut child: Child, from: u8, to: u8) -> Child
+    ensures {
+        (store : Store) (it : Tree) → specs.Shows (specs.IsHeld store) (specs.child_data child) it
+          → specs.Shows (specs.IsHeld store) (specs.child_data result) (specs.lift (to - from) it)
+    }
+    ensures within { from ≤ to → specs.IsWithin from (specs.child_data child) → specs.IsWithin to (specs.child_data result) }
+    ensures does { specs.child_data result ≡ specs.raise (to - from) (specs.child_data child) }
+{
+    if child.is_empty() {
+        return child;
+    }
+    let mut layer = from;
+    while layer < to {
+        let mut children = Vec::with_capacity(1);
+        children.push(child);
+        child = Child::Open(Box::new(Node { items: Vec::new(), children, read: None }));
+        layer += 1;
+    }
+    child
+}
+
+/// Adds an item to a tree whose root is at `layer`, for a key that isn't in it and lies in the layer `own`, no higher.
+pub fn insert(tree: &mut Child, layer: u8, item: Item, own: u8)
+    requires own { (own ≡ specs.layer item.key) × own ≤ layer }
+    requires ready { specs.IsReadyFor own item.key layer (specs.child_data tree.old) }
+    ensures {
+        specs.IsEdited (specs.insert layer item.key (specs.cid_data item.value)) (specs.child_data tree.old) (specs.child_data tree.new)
+    }
+    ensures within { specs.IsWithin layer (specs.child_data tree.old) → specs.IsWithin layer (specs.child_data tree.new) }
+    ensures does { specs.child_data tree.new ≡ specs.enter own layer (specs.item_data item) (specs.child_data tree.old) }
+{
+    match tree {
+        Child::Empty => *tree = lift(alone(item), own, layer),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(node) => {
+            node.cid = None;
+            insert(&mut node.child, layer - 1, item, own);
+        }
+        Child::Open(node) => {
+            node.read = None;
+            let (at, _) = find(&node.items, &item.key);
+            if own < layer {
+                return insert(&mut node.children[at], layer - 1, item, own);
+            }
+            let whole = mem::replace(&mut node.children[at], Child::Empty);
+            let (before, after) = split(whole, &item.key);
+            node.children[at] = before;
+            node.children.insert(at + 1, after);
+            node.items.insert(at, item);
+        }
+    }
+}
+
+/// Gives a key that is in the tree another value.
+pub fn replace(tree: &mut Child, key: &[u8], value: Cid)
+    requires { specs.HasKey key.now (specs.child_data tree.old) }
+    ensures { specs.IsEdited (specs.replace key.now (specs.cid_data value)) (specs.child_data tree.old) (specs.child_data tree.new) }
+    ensures within {
+        (layer : ℕ) → specs.IsWithin layer (specs.child_data tree.old) → specs.IsWithin layer (specs.child_data tree.new)
+    }
+    ensures does { specs.child_data tree.new ≡ specs.renew key.now (specs.cid_data value) (specs.child_data tree.old) }
+{
+    match tree {
+        Child::Empty => unreachable!(),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(node) => {
+            node.cid = None;
+            replace(&mut node.child, key, value);
+        }
+        Child::Open(node) => {
+            node.read = None;
+            let (at, found) = find(&node.items, key);
+            if found {
+                node.items[at].value = value;
+            } else {
+                replace(&mut node.children[at], key, value);
+            }
+        }
+    }
+}
+
+/// Removes a key that is in the tree. Its root may be left without keys.
+pub fn remove(tree: &mut Child, key: &[u8])
+    requires { specs.CanBeRemoved key.now (specs.child_data tree.old) }
+    ensures { specs.IsEdited (specs.take_out key.now) (specs.child_data tree.old) (specs.child_data tree.new) }
+    ensures within {
+        (layer : ℕ) → specs.IsWithin layer (specs.child_data tree.old) → specs.IsWithin layer (specs.child_data tree.new)
+    }
+    ensures does { specs.child_data tree.new ≡ specs.strike key.now (specs.child_data tree.old) }
+{
+    let is_bare = match tree {
+        Child::Empty => unreachable!(),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(node) => {
+            node.cid = None;
+            remove(&mut node.child, key);
+            false
+        }
+        Child::Open(node) => {
+            node.read = None;
+            let (at, found) = find(&node.items, key);
+            if found {
+                node.items.remove(at);
+                let after = node.children.remove(at + 1);
+                let before = mem::replace(&mut node.children[at], Child::Empty);
+                node.children[at] = merge(before, after);
+            } else {
+                remove(&mut node.children[at], key);
+            }
+            node.is_bare()
+        }
+    };
+    if is_bare {
+        *tree = Child::Empty;
+    }
+}
+
+/// It stands in the place of a node's CID until those below the node have theirs.
+const NOT_YET: Cid = Cid { codec: Codec::DagCbor, digest: [0; 32] };
+
+/// Writes each node that changed, before those below it, and gives the tree as it is stored then.
+pub fn write(tree: Child, new_blocks: &mut Vec<(Cid, Vec<u8>)>) -> Child
+    requires { (layer : ℕ) × specs.IsWithin layer (specs.child_data tree) }
+    ensures {
+        (store : Store) (it : Tree) → specs.Shows (specs.IsHeld store) (specs.child_data tree) it
+          → (specs.child_shown result ≡ specs.shut it)
+            × (specs.blocks_data new_blocks.new ≡ specs.blocks_data new_blocks.old ++ specs.changed (specs.child_data tree) it)
+    }
+    ensures shown { specs.IsShown (specs.child_data result) × (result ≡ types.Empty ↔ tree ≡ types.Empty) }
+    ensures does {
+        (specs.child_data result ≡ (specs.stow (specs.child_data tree)).0)
+          × (specs.blocks_data new_blocks.new ≡ specs.blocks_data new_blocks.old ++ (specs.stow (specs.child_data tree)).1)
+    }
+{
+    let at = new_blocks.len();
+    let bytes = match tree {
+        Child::Empty => return Child::Empty,
+        Child::Stored(cid) => return Child::Stored(cid),
+        Child::Passed(node) => {
+            let Passed { bytes, cid, index: _, at: link, child } = *node;
+            if let Some(cid) = cid {
+                return Child::Stored(cid);
+            }
+            new_blocks.push((NOT_YET, Vec::new()));
+            let child = write(child, new_blocks);
+            relink(bytes, link, &child)
+        }
+        Child::Open(node) => {
+            let Node { items, mut children, read } = *node;
+            if let Some(block) = read {
+                return Child::Stored(block.cid);
+            }
+            new_blocks.push((NOT_YET, Vec::new()));
+            for child in &mut children {
+                *child = write(mem::replace(child, Child::Empty), new_blocks);
+            }
+            encode(&items, &children)
+        }
+    };
+    let cid = Cid::of(Codec::DagCbor, &bytes);
+    new_blocks[at] = (cid, bytes);
+    Child::Stored(cid)
+}

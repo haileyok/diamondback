@@ -1,0 +1,67 @@
+//! What the operator and the moderation service see of accounts. What they do with them is where the owner does the same: deletion.rt, address.rt, resets.rt,
+//! directory.rt. Takedowns are in subject.rt, invite codes in invites.rt, and mails in mail.rt.
+
+use crate::account::{self, Found};
+use crate::clock;
+use crate::fault::Fault;
+use crate::invites::Codes;
+use crate::obj::{Obj, json_response, param, text_param};
+use crate::turn::{Done, Stop, Turn};
+use json::Json;
+use std::collections::BTreeSet;
+
+/// How many uses of codes an answer about several accounts may have. If all of them came with the same code, each shows all of its uses.
+const MOST_USES: usize = 100_000;
+
+/// com.atproto.admin.getAccountInfo
+pub fn get_info(turn: &mut Turn) -> Result<Done, Stop> {
+    match account::find(turn, text_param(turn.params, "did").unwrap_or(""))? {
+        Some(found) => Ok(Done::read(json_response(&view(turn, &found, &mut Codes::new(turn))?))),
+        None => Err(Fault::named("NotFound", "Account not found").into()),
+    }
+}
+
+/// com.atproto.admin.getAccountInfos. Whoever isn't here is left out.
+pub fn get_infos(turn: &mut Turn) -> Result<Done, Stop> {
+    let mut codes = Codes::new(turn);
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut infos = Vec::new();
+    let Some(Json::Array(asked)) = param(turn.params, "dids") else { return Err(Fault::invalid("no dids").into()) };
+    for did in asked {
+        let Json::Text(did) = did else { continue };
+        if !seen.insert(did) {
+            continue;
+        }
+        let Some(found) = account::find(turn, did)? else { continue };
+        infos.push(view(turn, &found, &mut codes)?);
+        if infos.len() > 1 && codes.uses > MOST_USES {
+            return Err(Fault::invalid("Too many uses of invite codes for one answer. Ask for fewer accounts at once").into());
+        }
+    }
+    Ok(Done::read(Obj::new().put("infos", Json::Array(infos)).response()))
+}
+
+fn view(turn: &Turn, found: &Found, codes: &mut Codes) -> Result<Json, Stop> {
+    let account = &found.account;
+    let time = |at: Option<u64>| at.map(clock::iso);
+    let mut answer = Obj::new()
+        .text("did", &found.did)
+        .text("handle", &account.handle)
+        .maybe("email", account.email.as_deref())
+        .text("indexedAt", &clock::iso(account.created))
+        .maybe("emailConfirmedAt", time(account.confirmed).as_deref());
+    // Codes are of interest only where nobody gets in without one.
+    if turn.server.config.invite_required {
+        if let Some(code) = &account.invite
+            && let Some(invite) = codes.find(turn, code)?
+        {
+            answer = answer.put("invitedBy", codes.show(turn, code, &invite)?);
+        }
+        let mut own = Vec::new();
+        for (code, invite) in codes.of(turn, &found.did)? {
+            own.push(codes.show(turn, &code, &invite)?);
+        }
+        answer = answer.put("invites", Json::Array(own));
+    }
+    Ok(answer.flag("invitesDisabled", account.no_invites).maybe("deactivatedAt", time(account.deactivated).as_deref()).done())
+}

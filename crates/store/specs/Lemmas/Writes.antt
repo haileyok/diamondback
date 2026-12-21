@@ -1,0 +1,374 @@
+-- `survives` and `reopens`: a log that is written step by step stays one that a start takes, and a start gives one on which the steps go on.
+
+from Prim.Native.Nat use min, suc, zero
+from Rattle.store.specs.Crash use AllFit, Fits, Synced, TellsTorn, all_groups, end_of, files
+from Rattle.store.specs.Disk use AllBehind, AllowsAny, KeepsSynced, RenameKeeps, writes_of
+from Rattle.store.specs.Lemmas.Damage use group-behind
+from Rattle.store.specs.Lemmas.Files use joined-honest, recovers-all
+from Rattle.store.specs.Lemmas.Groups use read-only, read-wanted, whole_pages
+from Rattle.store.specs.Lemmas.Recovery use judge-honest
+from Rattle.store.specs.Lemmas.Scans use end_of-snoc, scan-covers, scan-goes-on, scan-stops
+from Rattle.store.specs.Log use
+    Group, Recovery, Scan, Segment, any_group, damaged, encode, fine, log, page, read, recover,
+    recover_all, scan
+from Rattle.store.specs.Writing use
+    Began, Holds, Leaves, Left, May, MayAll, Reopens, Start, Step, Survives, SurvivesStarts, Written, after,
+    begins, groups_in, groups_of, step, writes
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, false, inl, inr, length, ltb, take, true, ℕ, ◌++◌, ◌+◌, ◌-◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, length-append, length-take, take-append-drop, take-append_of_le, take-take, take_left
+from native.Nat use add-zero
+from std.List use append-nil, append_assoc
+from std.Option use none-ne-some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌
+
+abbrev end_in : Recovery → ℕ
+end_in (fine _ end) = end
+end_in (damaged at) = at
+
+-- ---- a step keeps what is always so
+
+fit-snoc : (groups : List Group) (group : Group)
+    → AllFit groups
+    → Fits group
+    → AllFit (groups ++ [ group ])
+fit-snoc [] group fit one = (one, tt)
+fit-snoc (first ∷ groups) group fit one = (fit.0, fit-snoc groups group fit.1 one)
+
+-- The file that was the last one, behind the older ones.
+synced-snoc :
+    (sum : List ℕ → ℕ) (position first last : ℕ) (older : List (List Group × List ℕ))
+    (groups : List Group) (tail : List ℕ)
+    → Synced sum position older first
+    → AllFit groups
+    → last ≡ end_of sum first groups
+    → TellsTorn sum last None tail
+    → Synced sum position (older ++ [ (groups, tail) ]) last
+synced-snoc sum position first last [] groups tail before fit end tells =
+    let there : last ≡ end_of sum position groups =
+      end ∙ ap (λ p. end_of sum p groups) (sym before) in
+    (fit, subst (λ p. TellsTorn sum p None tail) there tells, sym there)
+synced-snoc sum position first last ((one, zeros) ∷ older) groups tail before fit end tells =
+    (before.0, before.1,
+      synced-snoc sum (end_of sum position one) first last older groups tail before.2 fit end tells)
+
+keeps : (sum : List ℕ → ℕ) (position : ℕ) (it : Written) (one : Step)
+    → Holds sum position it
+    → May sum it one
+    → Holds sum position (step sum it one)
+keeps sum position it (writes group) holds may = record {
+  before = holds.before;
+  fit = fit-snoc it.synced group holds.fit may;
+  end =
+      ap (λ p. p + length (encode sum p group)) holds.end
+      ∙ sym (end_of-snoc sum it.first it.synced group);
+}
+keeps sum position it (begins tail) holds may = record {
+  before =
+      synced-snoc sum position it.first it.at it.older it.synced tail holds.before holds.fit
+        holds.end may;
+  fit = tt;
+  end = sym (add-zero it.at);
+}
+
+keeps-all : (sum : List ℕ → ℕ) (position : ℕ) (steps : List Step) (it : Written)
+    → Holds sum position it
+    → MayAll sum it steps
+    → Holds sum position (after sum it steps)
+keeps-all sum position [] it holds may = holds
+keeps-all sum position (one ∷ rest) it holds may =
+    keeps-all sum position rest (step sum it one) (keeps sum position it one holds may.0) may.1
+
+-- ---- no step loses a group
+
+all_groups-snoc : (older : List (List Group × List ℕ)) (groups : List Group) (tail : List ℕ)
+    → all_groups (older ++ [ (groups, tail) ]) ≡ all_groups older ++ groups
+all_groups-snoc [] groups tail = append-nil groups
+all_groups-snoc ((one, zeros) ∷ older) groups tail =
+    ap (λ rest. one ++ rest) (all_groups-snoc older groups tail)
+    ∙ sym (append_assoc one (all_groups older) groups)
+
+groups-step : (sum : List ℕ → ℕ) (it : Written) (one : Step) (rest : List Step)
+    → groups_in (step sum it one) ++ groups_of rest ≡ groups_in it ++ groups_of (one ∷ rest)
+groups-step sum it (writes group) rest =
+    ap (λ groups. groups ++ groups_of rest)
+      (sym (append_assoc (all_groups it.older) it.synced [ group ]))
+    ∙ append_assoc (groups_in it) [ group ] (groups_of rest)
+groups-step sum it (begins tail) rest =
+    ap (λ groups. groups ++ groups_of rest)
+      (append-nil (all_groups (it.older ++ [ (it.synced, tail) ]))
+        ∙ all_groups-snoc it.older it.synced tail)
+
+groups-after : (sum : List ℕ → ℕ) (steps : List Step) (it : Written)
+    → groups_in (after sum it steps) ≡ groups_in it ++ groups_of steps
+groups-after sum [] it = sym (append-nil (groups_in it))
+groups-after sum (one ∷ rest) it =
+    groups-after sum rest (step sum it one) ∙ groups-step sum it one rest
+
+-- ---- so a crash at any moment
+
+pub allows-any : AllowsAny
+allows-any synced any bytes from inside place short (before, _) =
+    let least : min place from ≡ place = omega in
+    take-append_of_le place (take from synced) any (omega (length-take from synced))
+    ∙ take-take place from synced
+    ∙ ap (λ n. take n synced) least
+
+-- What `DiskKeeps` says of the last file is what recovery needs of it: the groups are at its start, whatever stands behind them.
+pub crashed-of : (sum : List ℕ → ℕ) (first at : ℕ) (synced : List Group) (writing : Option Group) (start more last : List ℕ)
+    → length start ≡ page
+    → at ≡ end_of sum first synced
+    → KeepsSynced (start ++ log sum first synced ++ more) (writes_of sum first at writing) last
+    → drop page last ≡ log sum first synced ++ drop (page + (at - first)) last
+crashed-of sum first at synced writing start more last long end kept =
+    ap (drop page) (sym (take-append-drop place last) ∙ ap (λ it. it ++ drop place last) there)
+    ∙ ap (λ n. drop n (start ++ text ++ drop place last)) (sym long)
+    ∙ ap (drop (length start)) (append_assoc start text (drop place last))
+    ∙ drop_left start (text ++ drop place last)
+  where
+    text : List ℕ
+    text = log sum first synced
+
+    place : ℕ
+    place = page + (at - first)
+
+    place_is : place ≡ length (start ++ text)
+    place_is = omega (length-append start text, long, end)
+
+    behind : (writing : Option Group) → AllBehind place (writes_of sum first at writing)
+    behind None = tt
+    behind (Some group) = (omega, tt)
+
+    there : take place last ≡ start ++ text
+    there =
+        kept place (omega (place_is, length-append (start ++ text) more)) (behind writing)
+        ∙ ap (λ n. take n (start ++ text ++ more)) place_is
+        ∙ take_left (start ++ text) more
+
+pub survives : (sum : List ℕ → ℕ) → Survives sum
+survives sum position floor it steps writing left holds may disk tells reached = go (
+    subst (λ it. Ends it) (sym disk.names)
+      (recovers-all sum position now.first floor now.older now.synced writing (drop page disk.last) good.before good.fit
+        (record {
+          tail = drop (page + (now.at - now.first)) disk.last;
+          is =
+              crashed-of sum now.first now.at now.synced writing disk.start disk.more disk.last disk.is_page good.end disk.kept;
+        })
+        (subst (λ p. TellsTorn sum p writing (drop (page + (now.at - now.first)) disk.last)) good.end tells)
+        (omega (reached, good.end))))
+  where
+    now : Written
+    now = after sum it steps
+
+    good : Holds sum position now
+    good = keeps-all sum position steps it holds may
+
+    there : List Group
+    there = groups_in it ++ groups_of steps
+
+    same : groups_in now ≡ there
+    same = groups-after sum steps it
+
+    result : List ℕ × List Segment → Recovery
+    result it = recover_all sum floor position it.0 it.1
+
+    -- What `recovers-all` says of some files.
+    Ends : List ℕ × List Segment → Type 0
+    Ends it =
+        (result it ≡ fine (groups_in now) (end_of sum now.first now.synced))
+        ⊎ ((group : Group) × (writing ≡ Some group)
+            × (result it ≡ fine
+                  (groups_in now ++ [ group ])
+                  (end_of sum now.first (now.synced ++ [ group ]))))
+
+    behind : (group : Group)
+        → end_of sum now.first (now.synced ++ [ group ]) ≡ now.at + length (encode sum now.at group)
+    behind group =
+        end_of-snoc sum now.first now.synced group
+        ∙ ap (λ p. p + length (encode sum p group)) (sym good.end)
+
+    go :
+        Ends left
+        → (result left ≡ fine there now.at)
+          ⊎ ((group : Group) × (writing ≡ Some group)
+              × (result left ≡ fine (there ++ [ group ]) (now.at + length (encode sum now.at group))))
+    go (inl is) = inl (is ∙ ap₂ fine same (sym good.end))
+    go (inr (group, was, is)) =
+        inr (group, was, is ∙ ap₂ fine (ap (λ all. all ++ [ group ]) same) (behind group))
+
+-- ---- what a scan stops at
+
+-- All groups that it found could have been written, and no other one follows on them.
+abbrev Settled : (sum : List ℕ → ℕ) → Scan → Type 0
+Settled sum found = AllFit found.groups × (read sum found.end found.rest ≡ None)
+
+read-nothing : (sum : List ℕ → ℕ) (position : ℕ) → read sum position [] ≡ None
+read-nothing sum position = refl
+
+settles-step :
+    (sum : List ℕ → ℕ) (fuel position : ℕ) (bytes : List ℕ) (found : Option (Group × List ℕ))
+    → ((next : ℕ) (rest : List ℕ) → length rest ≤ fuel → Settled sum (scan sum fuel next rest))
+    → length bytes ≤ suc fuel
+    → read sum position bytes ≡ found
+    → Settled sum (scan sum (suc fuel) position bytes)
+settles-step sum fuel position bytes None later enough is =
+    subst⁻¹ (Settled sum) (scan-stops sum (suc fuel) position bytes is) (tt, is)
+settles-step sum fuel position bytes (Some (group, rest)) later enough is =
+    let text : List ℕ = encode sum position group in
+    let all : bytes ≡ text ++ rest = read-only sum position bytes group rest is in
+    let short : length rest ≤ fuel =
+      omega (enough, ap length all, length-append text rest, (whole_pages sum position group).1) in
+    let behind = later (position + length text) rest short in
+    subst⁻¹ (Settled sum) (scan-goes-on sum fuel position group bytes rest is)
+      (((read-wanted sum position bytes group rest is).1, behind.0), behind.1)
+
+scan-settles : (sum : List ℕ → ℕ) (fuel position : ℕ) (bytes : List ℕ)
+    → length bytes ≤ fuel
+    → Settled sum (scan sum fuel position bytes)
+scan-settles sum zero position [] enough = (tt, read-nothing sum position)
+scan-settles sum zero position (byte ∷ bytes) enough = absurd omega
+scan-settles sum (suc fuel) position bytes enough =
+    settles-step sum fuel position bytes (read sum position bytes) (scan-settles sum fuel) enough
+      refl
+
+judge-quiet : (floor end : ℕ) (behind : Bool) (found : Scan) (groups : List Group)
+    → cond (ltb found.end floor || behind) (damaged found.end) (fine found.groups found.end)
+      ≡ fine groups end
+    → behind ≡ false
+judge-quiet floor end behind found groups e = grind_qf
+
+-- What passes for a group behind the end is no group, if there is none at the end and `any_group` sees none further on.
+nothing-behind : (sum : List ℕ → ℕ) (end : ℕ) (tail : List ℕ)
+    → read sum end tail ≡ None
+    → any_group sum (length tail) (end + page) (drop page tail) ≡ false
+    → TellsTorn sum end None tail
+nothing-behind sum end tail here later zero group rest there =
+    absurd (
+      none-ne-some (group, rest)
+        (sym here ∙ ap (λ p. read sum p tail) (sym (add-zero end)) ∙ there))
+nothing-behind sum end tail here later (suc skipped) group rest there =
+    absurd (cc (later, group-behind sum end skipped tail group rest there))
+
+-- What `recover` takes of one file.
+taken : (sum : List ℕ → ℕ) (position floor : ℕ) (disk : List ℕ) (groups : List Group) (end : ℕ)
+    → recover sum floor position disk ≡ fine groups end
+    → (tail : List ℕ) × (disk ≡ log sum position groups ++ tail)
+      × (end ≡ end_of sum position groups)
+      × AllFit groups
+      × TellsTorn sum end None tail
+      × (floor ≤ end)
+taken sum position floor disk groups end e =
+    let found : Scan = scan sum (length disk) position disk in
+    let there = scan-covers sum (length disk) position disk in
+    let settled = scan-settles sum (length disk) position disk omega in
+    let behind : Bool =
+      any_group sum (length found.rest) (found.end + page) (drop page found.rest) in
+    let says = judge-honest floor end behind found groups e in
+    let quiet : behind ≡ false = judge-quiet floor end behind found groups e in
+    (found.rest, there.0 ∙ ap (λ g. log sum position g ++ found.rest) says.0,
+      sym says.1 ∙ there.1 ∙ ap (end_of sum position) says.0, subst AllFit says.0 settled.0,
+      subst (λ p. TellsTorn sum p None found.rest) says.1
+        (nothing-behind sum found.end found.rest settled.1 quiet),
+      omega (says.1, says.2))
+
+-- ---- so what a start takes
+
+pub reopens : (sum : List ℕ → ℕ) → Reopens sum
+reopens sum position floor disk [] groups end e =
+    let (tail, is, stops, fit, tells, reached) = taken sum position floor disk groups end e in
+    let it : Written = record { older = []; synced = groups; first = position; at = end } in
+    (it, tail, record { before = refl; fit = fit; end = stops }, ap (λ bytes. (bytes, [])) is,
+      tells, refl, refl, reached)
+reopens sum position floor disk ((next, more) ∷ others) groups end e =
+    let (first, later, here, behind, all) =
+      joined-honest next (recover_all sum floor next more others) (recover sum next position disk)
+        groups end e in
+    let (zeros, is, stops, fit, tells, _) = taken sum position next disk first next here in
+    let (it, tail, holds, files_are, quiet, groups_are, end_is, reached) =
+      reopens sum next floor more others later end behind in
+    let last : List ℕ = log sum it.first it.synced ++ tail in
+    let full : Written = record {
+      older = (first, zeros) ∷ it.older;
+      synced = it.synced;
+      first = it.first;
+      at = it.at;
+    } in
+    (full, tail,
+      record {
+        before = (fit, subst (λ p. TellsTorn sum p None zeros) stops tells,
+            subst (λ p. Synced sum p it.older it.first) stops holds.before);
+        fit = holds.fit;
+        end = holds.end;
+      },
+      ap (λ behind. (disk, (next, behind.0) ∷ behind.1)) files_are
+        ∙ ap₂ {A = List ℕ} {B = ℕ} {C = List ℕ × List Segment}
+            (λ bytes p. (bytes, (p, (files sum p it.older last).0) ∷ (files sum p it.older last).1))
+            is stops,
+      quiet,
+      all
+        ∙ ap (λ rest. first ++ rest) groups_are
+        ∙ sym (append_assoc first (all_groups it.older) it.synced),
+      end_is, reached)
+
+-- ---- and a start that a crash ends changes nothing about it
+
+-- Where nobody writes, a crash leaves all of it.
+pub all-is-there : (sum : List ℕ → ℕ) (position floor : ℕ) (it : Written) (left : List ℕ × List Segment)
+    → Holds sum position it
+    → Left sum position it None left
+    → floor ≤ it.at
+    → recover_all sum floor position left.0 left.1 ≡ fine (groups_in it) it.at
+all-is-there sum position floor it left holds kept less =
+    elim (survives sum position floor it [] None left holds tt kept.disk kept.tells less) [
+      | inl is ↦ is ∙ ap (λ groups. fine groups it.at) (append-nil (groups_in it))
+      | inr (_, none, _) ↦ absurd (cc none)
+    ]
+
+pub survives-starts : (sum : List ℕ → ℕ) → SurvivesStarts sum
+survives-starts sum position floor it steps writing starts left holds may = go starts left floor
+  where
+    now : Written
+    now = after sum it steps
+
+    there : List Group
+    there = groups_in it ++ groups_of steps
+
+    Finds : (floor : ℕ) → List ℕ × List Segment → Type 0
+    Finds floor left =
+        (recover_all sum floor position left.0 left.1 ≡ fine there now.at)
+        ⊎ ((group : Group) × (writing ≡ Some group)
+            × (recover_all sum floor position left.0 left.1 ≡ fine (there ++ [ group ]) (now.at + length (encode sum now.at group))))
+
+    -- The new file has what this start took, and that is one of the two.
+    new : (one : Start) (earlier : List Start) (left : List ℕ × List Segment) (floor : ℕ)
+        → Began sum position now.at one (Leaves sum position now writing earlier) left
+        → Finds one.floor one.found
+        → floor ≤ now.at
+        → Left sum position one.it None left
+        → Finds floor left
+    new one earlier left floor began (inl is) less kept =
+        let same : fine (groups_in one.it) one.it.at ≡ fine there now.at = sym began.took ∙ is in
+        inl (all-is-there sum position floor one.it left began.holds kept (omega (less, ap end_in same)) ∙ same)
+    new one earlier left floor began (inr (group, was, is)) less kept =
+        let same : fine (groups_in one.it) one.it.at ≡ fine (there ++ [ group ]) (now.at + length (encode sum now.at group)) = sym began.took ∙ is in
+        inr (group, was, all-is-there sum position floor one.it left began.holds kept (omega (less, ap end_in same)) ∙ same)
+
+    -- Until the folder is synced it is the old one or the new one.
+    either : (one : Start) (earlier : List Start) (left : List ℕ × List Segment) (floor : ℕ) (is_synced : Bool)
+        → (Left sum position one.it None left → Finds floor left)
+        → (Leaves sum position now writing earlier left → Finds floor left)
+        → RenameKeeps is_synced (Leaves sum position now writing earlier) (Left sum position one.it None) left
+        → Finds floor left
+    either one earlier left floor true if_new if_old kept = if_new kept
+    either one earlier left floor false if_new if_old (inl old) = if_old old
+    either one earlier left floor false if_new if_old (inr kept) = if_new kept
+
+    go : (starts : List Start) (left : List ℕ × List Segment) (floor : ℕ)
+        → Leaves sum position now writing starts left
+        → floor ≤ now.at
+        → Finds floor left
+    go [] left floor kept less = survives sum position floor it steps writing left holds may kept.disk kept.tells less
+    go (one ∷ earlier) left floor began less =
+        either one earlier left floor one.is_synced (new one earlier left floor began (go earlier one.found one.floor began.before began.claimed) less)
+          (λ old. go earlier left floor old less) began.rename

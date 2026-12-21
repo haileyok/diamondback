@@ -1,0 +1,677 @@
+//! What a connection with a client does: requests, answers, and WebSockets.
+
+use std::mem;
+use std::sync::{Arc, OnceLock};
+
+use crate::body::{Incoming, Pipe};
+use crate::client::ClientError;
+use crate::clients::{UNKNOWN, named_by_proxy};
+use crate::connection::{Closing, Connection, Goal, Sending, Stage, Taken, Taking, UNWANTED};
+use crate::date::push_number;
+use crate::event_loop::{Loop, Step, pull_from};
+use crate::headers::Headers;
+use crate::mailbox::{Id, Lent, Reply, Waker};
+use crate::message::{Admit, Body, Handler, Head, Request, RequestBody, Response, Source, reason};
+use crate::sys;
+use crate::websocket::{Handshake, handshake};
+use http_wire::{BodyReader, FrameStart, Framing, Inbox, Method, Opcode, Refusal, RequestHead, RequestStart, Span, parse_request};
+use http_wire::frames::{is_control, parse_frame, unmask};
+use http_wire::head::may_end;
+use http_wire::target::{decode_percent, decode_query, next_pair, split_target};
+
+/// A body up to this length goes out in one piece with its head.
+const SMALL: usize = 32 * 1024;
+
+/// How much room is made at once for a body that is only promised. A promise costs a client nothing.
+const PROMISED: u64 = 4 * 1024;
+
+/// A request with a longer body, or one of unknown length, is the first to be refused when memory is short.
+const LARGE: u64 = 64 * 1024;
+
+/// Each takes some 100 bytes of memory. A head has no room for so many that aren't `a&a&a`.
+const PARAMETERS: usize = 1000;
+
+/// How long a connection waits for the client to close, once we have said our last word: so long after whatever still comes, and
+/// in all.
+const LINGER: u64 = 5_000;
+const LINGER_IN_ALL: u64 = 30_000;
+pub(crate) const CLOSING: u64 = 5_000;
+
+/// If more memory than this waits for a WebSocket's reader, its pings get no pong.
+const PONGS: usize = 64 * 1024;
+
+fn piece(bytes: &[u8], span: Span) -> &[u8] {
+    &bytes[span.start..span.end]
+}
+
+/// What a part of a query stands for, as JavaScript's `URLSearchParams` has it: U+FFFD stands for what isn't UTF-8.
+fn decode_part(part: &[u8]) -> String {
+    let mut bytes = Vec::with_capacity(part.len());
+    decode_query(part, &mut bytes);
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
+    }
+}
+
+/// `None` if the target isn't UTF-8 or its path has wrong `%` codes.
+fn read_target(target: &[u8]) -> Option<(String, String, Vec<(String, String)>)> {
+    let whole = String::from_utf8(target.to_vec()).ok()?;
+    let (path, query) = split_target(target);
+    let mut bytes = Vec::with_capacity(path.end);
+    if !decode_percent(piece(target, path), &mut bytes) {
+        return None;
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    let query = piece(target, query);
+    let mut pairs = Vec::new();
+    let mut at = 0;
+    while pairs.len() < PARAMETERS {
+        let Some((name, value, next)) = next_pair(query, at) else {
+            break;
+        };
+        pairs.push((decode_part(piece(query, name)), decode_part(piece(query, value))));
+        at = next;
+    }
+    Some((whole, path, pairs))
+}
+
+impl<H: Handler> Loop<H> {
+    // ---- Requests
+
+    pub fn start_request(&mut self, connection: &mut Connection, id: Id, bytes: &[u8], at: &mut usize) -> Step {
+        let rest = &bytes[*at..];
+        let limit = self.options.head.bytes;
+        // It may be refused before all of its head is there.
+        connection.to_head = rest.starts_with(b"HEAD ");
+        if connection.scanned > 0 && rest.len() < limit && !may_end(rest, connection.scanned) {
+            connection.scanned = rest.len();
+            return Step::Wait;
+        }
+        match parse_request(rest, &self.options.head) {
+            RequestStart::More => {
+                if connection.scanned == 0 {
+                    connection.deadline = self.now + self.options.head_ms;
+                    connection.begin_transfer(self.now);
+                }
+                connection.scanned = rest.len();
+                Step::Wait
+            }
+            RequestStart::Refused(refusal) => {
+                let status = match refusal {
+                    Refusal::TooLarge => 431,
+                    Refusal::Version => 505,
+                    Refusal::Coding => 501,
+                    Refusal::Expectation => 417,
+                    Refusal::Line | Refusal::Field | Refusal::Host | Refusal::Length => 400,
+                };
+                if self.refuse(connection, id, status) { Step::Again } else { Step::Close }
+            }
+            RequestStart::Whole(request) => {
+                *at += request.size;
+                connection.scanned = 0;
+                connection.to_head = request.method == Method::Head;
+                let Some((target, path, query)) = read_target(piece(rest, request.target)) else {
+                    return if self.refuse(connection, id, 400) { Step::Again } else { Step::Close };
+                };
+                let RequestHead { size, method, minor, fields, framing, keeps_alive, waits, upgrades, .. } = request;
+                let headers = Headers::from_head(&rest[..size], fields);
+                let here = bytes.len() - *at;
+                connection.minor = minor;
+                connection.keeps_alive = keeps_alive && self.ends_at == 0;
+                connection.handshake = if upgrades { Some(Box::new(handshake(&headers))) } else { None };
+                connection.begin_transfer(self.now);
+                let client = match &self.options.client_header {
+                    Some(header) => named_by_proxy(&headers, header),
+                    None => connection.client,
+                };
+                let has_room = self.assign(connection, Some(client.unwrap_or(UNKNOWN)));
+                let head = Head { method, target, path, query, headers, peer: connection.peer, client, upgrades, note: OnceLock::new() };
+                self.admit(connection, id, head, framing, waits, here, has_room)
+            }
+        }
+    }
+
+    fn admit(
+        &mut self,
+        connection: &mut Connection,
+        id: Id,
+        head: Head,
+        framing: Framing,
+        waits: bool,
+        here: usize,
+        has_room: bool,
+    ) -> Step {
+        let has_body = framing != Framing::Empty && framing != Framing::Length(0);
+        let is_large = match framing {
+            Framing::Length(length) => length > LARGE,
+            Framing::Chunked => true,
+            _ => false,
+        };
+        let refusal = if has_room { self.refusal(&head.client.unwrap_or(UNKNOWN), is_large) } else { Some(429) };
+        let admit = match refusal {
+            Some(429) => Admit::Answer(Response::text(429, "429 Too Many Requests")),
+            Some(_) => Admit::Answer(Response::text(503, "503 Service Unavailable")),
+            None => self.handler.admit(&head),
+        };
+        // Here, so that it counts what `admit` has left in the head
+        connection.lent = head.held();
+        let max = match admit {
+            Admit::Answer(response) => return self.answer_early(connection, id, response, framing, waits, 0),
+            Admit::Refuse { max, response } => return self.answer_early(connection, id, response, framing, waits, max as u64),
+            Admit::Body { max } => {
+                if let Framing::Length(length) = framing {
+                    if length > max as u64 {
+                        let response = self.handler.too_large(&head);
+                        return self.answer_early(connection, id, response, framing, waits, 0);
+                    }
+                }
+                if !has_body {
+                    let request = Request { head, body: RequestBody::Bytes(Vec::new()) };
+                    self.hand_over(connection, id, request);
+                    return Step::Again;
+                }
+                max
+            }
+            Admit::Stream => 0,
+        };
+        if waits {
+            connection.output.push(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
+        }
+        let reader = BodyReader::new(framing);
+        if let Admit::Stream = admit {
+            let pipe = Pipe::new(Waker::connection(self.mailbox.clone(), id), true);
+            let body = RequestBody::Stream(Incoming::new(pipe.clone()));
+            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Pipe(pipe, false) }));
+            self.hand_over(connection, id, Request { head, body });
+        } else {
+            let room = match framing {
+                Framing::Length(length) => length.min(PROMISED.max(here as u64)) as usize,
+                _ => 0,
+            };
+            connection.head = Some(Box::new(head));
+            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Gather(Vec::with_capacity(room), max) }));
+            connection.stage = Stage::Body;
+        }
+        if self.progress(connection, id) { Step::Again } else { Step::Close }
+    }
+
+    fn hand_over(&mut self, connection: &mut Connection, id: Id, request: Request) {
+        connection.stage = Stage::Handling;
+        let lent = Lent { client: connection.client, size: mem::take(&mut connection.lent) };
+        self.lend(&lent);
+        self.handler.handle(request, Reply::new(self.mailbox.clone(), id, lent));
+    }
+
+    /// Answers before a body was read. A short one is read past, for the sake of the next request. After another one the connection ends, and then the
+    /// client has the time for as much as its head says, if that is no more than `most`.
+    fn answer_early(
+        &mut self,
+        connection: &mut Connection,
+        id: Id,
+        response: Response,
+        framing: Framing,
+        waits: bool,
+        most: u64,
+    ) -> Step {
+        let is_short = match framing {
+            Framing::Empty => true,
+            // A client that asked first may now send its body or not, and we couldn't tell.
+            Framing::Length(length) => length == 0 || (length <= UNWANTED && !waits),
+            _ => false,
+        };
+        if is_short {
+            if framing != Framing::Empty {
+                let to = Goal::Nowhere(UNWANTED);
+                connection.incoming = Some(Box::new(Taking { reader: BodyReader::new(framing), to }));
+            }
+        } else {
+            connection.keeps_alive = false;
+            if let Framing::Length(length) = framing {
+                if length <= most {
+                    // As `set_deadline` has it for a body that is wanted. But this goes by what was announced, and not by what comes, or it might never end.
+                    connection.allowed = self.options.pause_ms + length.saturating_mul(1000) / self.options.bytes_per_second.max(1);
+                }
+            }
+        }
+        if self.start_answer(connection, id, response) { Step::Again } else { Step::Close }
+    }
+
+    /// The body has been read to its end.
+    pub fn end_request_body(&mut self, connection: &mut Connection, id: Id, taking: Taking) -> Step {
+        match taking.to {
+            Goal::Gather(bytes, _) => {
+                if let Some(head) = connection.head.take() {
+                    connection.lent += bytes.capacity();
+                    self.hand_over(connection, id, Request { head: *head, body: RequestBody::Bytes(bytes) });
+                }
+            }
+            Goal::Pipe(pipe, _) => {
+                pipe.end();
+                if connection.stage == Stage::Handling {
+                    connection.passed_on = Some(pipe);
+                }
+            }
+            // It was only in the way of the next request.
+            Goal::Nowhere(_) => if connection.stage == Stage::Body && !self.start_over(connection) {
+                return Step::Close;
+            },
+        }
+        Step::Again
+    }
+
+    /// The body is too long, or isn't one, or nobody wants it.
+    pub fn break_body(&mut self, connection: &mut Connection, id: Id, taken: Taken) -> Step {
+        connection.drop_body(ClientError::Broken);
+        let head = connection.head.take();
+        connection.keeps_alive = false;
+        // If the handler has the request, its answer is still to come.
+        if connection.stage != Stage::Body {
+            return Step::Again;
+        }
+        let is_kept = match (taken, head) {
+            (Taken::TooLarge, Some(head)) => {
+                let response = self.handler.too_large(&head);
+                self.start_answer(connection, id, response)
+            }
+            (Taken::Refused, Some(_)) => self.refuse(connection, id, 400),
+            // The answer has gone out already.
+            _ => self.linger(connection),
+        };
+        if is_kept { Step::Again } else { Step::Close }
+    }
+
+    /// Whoever was to read the body has dropped it.
+    pub fn forget_body(&mut self, connection: &mut Connection) {
+        if let Some(taking) = &mut connection.incoming {
+            taking.to = Goal::Nowhere(UNWANTED);
+        }
+    }
+
+    /// Ready for the next request.
+    fn start_over(&mut self, connection: &mut Connection) -> bool {
+        connection.stage = Stage::Head;
+        connection.scanned = 0;
+        connection.deadline = self.now + self.options.idle_ms;
+        connection.handshake = None;
+        if self.options.client_header.is_some() {
+            self.assign(connection, None);
+        }
+        self.ends_at == 0 && !connection.has_ended
+    }
+
+    // ---- Answers
+
+    /// Answers what isn't a request, or not one in time.
+    pub fn refuse(&mut self, connection: &mut Connection, id: Id, status: u16) -> bool {
+        connection.keeps_alive = false;
+        connection.drop_body(ClientError::Broken);
+        connection.head = None;
+        let mut text = Vec::new();
+        push_number(status as u64, &mut text);
+        text.push(b' ');
+        text.extend_from_slice(reason(status).as_bytes());
+        let mut response = Response::new(status, Body::Bytes(text));
+        response.headers.add("Content-Type", "text/plain; charset=utf-8");
+        self.start_answer(connection, id, response)
+    }
+
+    /// Sends a response, or as much of it as goes out now. `false` closes the connection.
+    pub fn start_answer(&mut self, connection: &mut Connection, id: Id, response: Response) -> bool {
+        let Response { status, headers, body } = response;
+        let mut out = mem::take(&mut self.scratch);
+        out.clear();
+        connection.stage = Stage::Answering;
+        connection.lent = 0;
+        connection.give_over();
+        connection.begin_transfer(self.now);
+        // While places are short nobody keeps one from one request to the next. Whoever sent a small one now and then would never be idle for long enough to have to go.
+        if self.ends_at != 0 || has_close(&headers) || self.places.lacks() > 0 {
+            connection.keeps_alive = false;
+        }
+        // The rest of a body stands before the next request. If it may be too much to read past, this answer has to say that it is
+        // the last one here, or the client sends its next request to nobody.
+        if let Some(taking) = &connection.incoming {
+            let is_short = match taking.reader.left() {
+                Some(left) => left <= UNWANTED,
+                None => false,
+            };
+            if !is_short {
+                connection.keeps_alive = false;
+            }
+        }
+
+        out.extend_from_slice(b"HTTP/1.1 ");
+        push_number(status as u64, &mut out);
+        out.push(b' ');
+        out.extend_from_slice(reason(status).as_bytes());
+        out.extend_from_slice(b"\r\n");
+        headers.write(&mut out);
+        if headers.bytes("date").is_none() {
+            out.extend_from_slice(&self.date);
+        }
+
+        // An answer to HEAD says how long the body would be. These statuses have none at all.
+        let is_bodiless = status < 200 || status == 204 || status == 304;
+        let promised = match headers.bytes("content-length") {
+            Some(text) => http_wire::head::read_length(text),
+            None => None,
+        };
+        let length = match &body {
+            Body::Empty => if connection.to_head || is_bodiless { promised } else { Some(0) },
+            Body::Bytes(bytes) => Some(bytes.len() as u64),
+            Body::Shared(bytes) => Some(bytes.len() as u64),
+            Body::File { length, .. } => Some(*length),
+            Body::Stream(_) => promised,
+        };
+        let mut framing = Sending::Raw;
+        match length {
+            Some(length) => {
+                framing = Sending::Counted(length);
+                if status >= 200 && status != 204 {
+                    out.extend_from_slice(b"Content-Length: ");
+                    push_number(length, &mut out);
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
+            None => if let Body::Stream(_) = &body {
+                if connection.minor == 1 {
+                    framing = Sending::Chunked;
+                    if !is_bodiless {
+                        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+                    }
+                } else if !connection.to_head && !is_bodiless {
+                    connection.keeps_alive = false;
+                }
+            },
+        }
+        if status == 426 {
+            out.extend_from_slice(if connection.keeps_alive { b"Connection: Upgrade\r\n" } else { b"Connection: Upgrade, close\r\n" });
+            out.extend_from_slice(b"Upgrade: websocket\r\n");
+        } else if !connection.keeps_alive {
+            out.extend_from_slice(b"Connection: close\r\n");
+        } else if connection.minor == 0 {
+            out.extend_from_slice(b"Connection: keep-alive\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+
+        if !(connection.to_head || is_bodiless) {
+            match body {
+                Body::Empty => {}
+                Body::Bytes(bytes) => if bytes.len() <= SMALL {
+                    out.extend_from_slice(&bytes);
+                } else {
+                    push_head(connection, &mut out);
+                    connection.output.push(bytes);
+                },
+                Body::Shared(bytes) => if bytes.len() <= SMALL {
+                    out.extend_from_slice(&bytes);
+                } else {
+                    push_head(connection, &mut out);
+                    connection.output.push_shared(bytes);
+                },
+                Body::File { file, offset, length } => {
+                    push_head(connection, &mut out);
+                    connection.output.push_file(file, offset, length);
+                }
+                Body::Stream(source) => {
+                    push_head(connection, &mut out);
+                    connection.ends_by_closing = match framing {
+                        Sending::Raw => true,
+                        _ => false,
+                    };
+                    self.pull(connection, id, source, framing);
+                }
+            }
+        }
+        if !out.is_empty() {
+            send_now(connection, &out);
+        }
+        self.scratch = out;
+        self.progress(connection, id)
+    }
+
+    /// Has a connection send what a source gives.
+    pub fn pull(&mut self, connection: &mut Connection, id: Id, source: Box<dyn Source + Send>, framing: Sending) {
+        let mut source = source;
+        source.start(Waker::connection(self.mailbox.clone(), id));
+        connection.pull = Some(pull_from(source, framing));
+    }
+
+    /// An answer has gone out whole.
+    pub fn end_answer(&mut self, connection: &mut Connection, _id: Id) -> bool {
+        connection.ends_by_closing = false;
+        if !connection.keeps_alive {
+            return self.linger(connection);
+        }
+        if let Some(taking) = &mut connection.incoming {
+            // The rest of the body, a short one, stands before the next request.
+            if let Goal::Pipe(pipe, _) = &taking.to {
+                pipe.discard(ClientError::Broken);
+            }
+            taking.to = Goal::Nowhere(UNWANTED);
+            connection.stage = Stage::Body;
+            return true;
+        }
+        self.start_over(connection)
+    }
+
+    /// Says that nothing more will be sent, and waits for the client to close. A close at once would be a reset if the client has
+    /// sent anything that was never read, or still does, and it could then lose the answers that it hasn't read yet.
+    pub fn linger(&mut self, connection: &mut Connection) -> bool {
+        if connection.has_ended {
+            return false;
+        }
+        sys::finish(connection.descriptor());
+        connection.drop_body(ClientError::Broken);
+        connection.inbox = Inbox::new();
+        connection.breaks = false;
+        connection.stage = Stage::Lingering;
+        connection.began = self.now;
+        connection.deadline = self.now + LINGER;
+        true
+    }
+
+    /// The client goes on, though all that it still sends is thrown away.
+    pub fn linger_on(&self, connection: &mut Connection) {
+        if !connection.ends_by_closing {
+            connection.deadline = (self.now + LINGER).min(connection.began + LINGER_IN_ALL.max(connection.allowed));
+        }
+    }
+
+    /// After an answer whose cut only a reset can tell. A reset throws away what our kernel still has for the client, which may be whole answers from before. So it waits until the
+    /// client's kernel has taken all of it, but for no longer than `LINGER_IN_ALL`. Nobody tells us when that is, so this looks again each second. `false` resets.
+    ///
+    /// It has no limit for a pause. A kernel takes more only when a good part of its buffer is free again, so a client that reads 10 KB in a second may take nothing for longer than 5 s.
+    pub fn reset_when_taken(&mut self, connection: &mut Connection) -> bool {
+        let left = connection.sent.saturating_sub(sys::tcp_info(connection.descriptor()).map_or(0, |it| it.acknowledged));
+        if connection.stage != Stage::Lingering {
+            connection.drop_body(ClientError::Broken);
+            connection.inbox = Inbox::new();
+            connection.breaks = false;
+            connection.stage = Stage::Lingering;
+            connection.begin_transfer(self.now);
+        } else if left < connection.left {
+            // Its pace says whom to end first when memory is short.
+            connection.moved += connection.left - left;
+            connection.moved_at = self.now;
+        }
+        connection.left = left;
+        connection.deadline = self.now + 1000;
+        left > 0 && self.now < connection.began + LINGER_IN_ALL
+    }
+
+    // ---- WebSockets
+
+    pub fn upgrade(&mut self, connection: &mut Connection, id: Id, source: Box<dyn Source + Send>) -> bool {
+        let Some(handshake) = connection.handshake.take() else {
+            return self.start_answer(connection, id, Response::text(426, "426 Upgrade Required"));
+        };
+        let Handshake::Accept(key) = *handshake else {
+            let mut response = Response::text(400, "400 Bad Request");
+            response.headers.add("Sec-WebSocket-Version", "13");
+            return self.start_answer(connection, id, response);
+        };
+        let mut out = Vec::with_capacity(192);
+        out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+        out.extend_from_slice(b"Sec-WebSocket-Accept: ");
+        out.extend_from_slice(&key);
+        out.extend_from_slice(b"\r\n\r\n");
+        connection.stage = Stage::WebSocket;
+        connection.lent = 0;
+        connection.begin_transfer(self.now);
+        connection.heard_at = self.now;
+        connection.deadline = self.now + self.options.ping_ms;
+        send_now(connection, &out);
+        self.pull(connection, id, source, Sending::Messages);
+        if self.ends_at != 0 {
+            connection.send_close(1001, "");
+        }
+        self.progress(connection, id)
+    }
+
+    /// Reads what a WebSocket's client says. We ask for nothing, so its messages are only checked and thrown away.
+    pub fn use_frames(&mut self, connection: &mut Connection, id: Id, bytes: &[u8], at: &mut usize) -> Step {
+        connection.heard_at = self.now;
+        while *at < bytes.len() {
+            let rest = &bytes[*at..];
+            if connection.unread > 0 {
+                let here = connection.unread.min(rest.len() as u64);
+                connection.unread -= here;
+                *at += here as usize;
+                continue;
+            }
+            let frame = match parse_frame(rest) {
+                FrameStart::More => break,
+                FrameStart::Refused => return self.break_messages(connection, id, at, bytes.len()),
+                FrameStart::Whole(frame) => frame,
+            };
+            if !is_control(frame.opcode) {
+                if (frame.opcode == Opcode::Continuation) != connection.in_message {
+                    return self.break_messages(connection, id, at, bytes.len());
+                }
+                connection.in_message = !frame.is_last;
+                connection.unread = frame.length;
+                *at += frame.size;
+                continue;
+            }
+            // A control frame has at most 125 bytes.
+            let size = frame.size + frame.length as usize;
+            if rest.len() < size {
+                break;
+            }
+            let mut payload = rest[frame.size..size].to_vec();
+            unmask(&mut payload, &frame.mask, 0);
+            *at += size;
+            match frame.opcode {
+                Opcode::Ping => if connection.closing == Closing::No && connection.output.held() < PONGS {
+                    connection.output.push_frame(Opcode::Pong, Arc::new(payload));
+                },
+                Opcode::Close => {
+                    if connection.closing == Closing::No {
+                        // The answer has the same code. A payload of one byte is wrong, and so are the codes that RFC 6455
+                        // keeps out of frames or gives to nobody.
+                        let code = if payload.len() >= 2 { u16::from_be_bytes([payload[0], payload[1]]) } else { 1000 };
+                        let is_right = match code {
+                            1000..=1003 | 1007..=1014 | 3000..=4999 => payload.len() != 1,
+                            _ => false,
+                        };
+                        connection.send_close(if is_right { code } else { 1002 }, "");
+                    }
+                    connection.closing = Closing::Both;
+                    *at = bytes.len();
+                }
+                _ => {}
+            }
+        }
+        if self.progress(connection, id) { Step::Wait } else { Step::Close }
+    }
+
+    fn break_messages(&mut self, connection: &mut Connection, id: Id, at: &mut usize, end: usize) -> Step {
+        connection.send_close(1002, "");
+        connection.closing = Closing::Both;
+        connection.lingers = true;
+        *at = end;
+        if self.progress(connection, id) { Step::Again } else { Step::Close }
+    }
+
+    /// All that a WebSocket had to send is out.
+    pub fn end_messages(&mut self, connection: &mut Connection) -> bool {
+        match connection.closing {
+            Closing::No => true,
+            Closing::Sent => {
+                connection.deadline = self.now + CLOSING;
+                connection.closing = Closing::Waits;
+                true
+            }
+            // Whatever else the client says gives it no more time.
+            Closing::Waits => true,
+            Closing::Both => connection.lingers && self.linger(connection),
+        }
+    }
+
+    /// A WebSocket's reader is too slow. All that it still gets is the rest of a frame that has begun and what the source says
+    /// to this, if it takes that soon.
+    pub fn end_slow_socket(&mut self, connection: &mut Connection, id: Id) -> bool {
+        if connection.closing != Closing::No {
+            return false;
+        }
+        connection.output.keep_begun();
+        if let Some(pull) = &mut connection.pull {
+            if pull.source.too_slow() {
+                pull.waits = false;
+                connection.pull_more();
+            }
+        }
+        connection.send_close(1008, "");
+        connection.moved_at = self.now;
+        connection.deadline = self.now + CLOSING;
+        self.progress(connection, id)
+    }
+
+    /// Sends a ping to a WebSocket that has been silent, or gives it up.
+    pub fn check_silence(&mut self, connection: &mut Connection, id: Id, stall: u64) -> bool {
+        if connection.closing != Closing::No || self.now >= connection.heard_at + self.options.pong_ms {
+            return false;
+        }
+        if connection.is_blocked && self.now >= connection.moved_at + stall {
+            return self.end_slow_socket(connection, id);
+        }
+        connection.deadline = self.now + self.options.ping_ms;
+        if self.now < connection.heard_at + self.options.ping_ms {
+            connection.deadline = connection.heard_at + self.options.ping_ms;
+        } else if !connection.is_blocked {
+            connection.output.push_frame(Opcode::Ping, Arc::new(Vec::new()));
+        }
+        self.progress(connection, id)
+    }
+}
+
+fn has_close(headers: &Headers) -> bool {
+    match headers.bytes("connection") {
+        Some(value) => http_wire::same_name(value, b"close"),
+        None => false,
+    }
+}
+
+/// Puts a head in front of a body that goes out from its own place.
+fn push_head(connection: &mut Connection, out: &mut Vec<u8>) {
+    connection.output.push(mem::take(out));
+}
+
+/// Sends right from the shared buffer, and keeps only what the socket doesn't take.
+fn send_now(connection: &mut Connection, bytes: &[u8]) {
+    let mut start = 0;
+    if connection.output.is_empty() {
+        let sent = sys::send(connection.descriptor(), bytes, false);
+        if sent > 0 {
+            start = sent as usize;
+            connection.sent += sent as u64;
+            connection.moved += sent as u64;
+        }
+    }
+    // If the connection is broken, the next flush finds out.
+    if start < bytes.len() {
+        connection.output.push(bytes[start..].to_vec());
+    }
+}

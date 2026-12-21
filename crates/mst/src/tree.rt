@@ -1,0 +1,602 @@
+//! A tree of which only the nodes that were needed are in memory.
+//!
+//! An edit first reads the nodes that it needs, which is all that can fail and changes nothing of what the tree holds.
+//! Then it changes them. So a tree still holds what it did if an edit gives an error.
+
+use crate::edit;
+use crate::edit::find;
+use crate::key::{append, compare, is_key, layer_of};
+use crate::node::{Child, Item, Node, alone};
+use crate::read::{Blocks, MstError, approach, fetch, leads, open, parse_root, pass, root_layer};
+use cbor::Cid;
+use core::cmp::Ordering;
+use core::mem;
+
+ghost { from Rattle.mst.specs.Keys use Key };
+ghost { from Rattle.mst.specs.Parts use Store };
+ghost { from Rattle.mst.specs.Records use Records };
+ghost { from Rattle.mst.specs.Tree use Tree as AnyTree };
+
+/// `specs/Memory.antt` says what the functions promise. `specs.IsTreeOf store tree records` ties a tree to the map that it
+/// holds and to a store that has what isn't in memory. An error leaves the tree as it was. If the tree is a map's, it is
+/// the store's own, or it is that a key isn't allowed: no block of such a tree is malformed or misplaced.
+#[derive(Drop)]
+pub struct Tree {
+    /// `Empty` only while an edit has the tree. The root of a tree without keys has no items.
+    root: Child,
+    /// The root's, once it is in memory.
+    layer: u8,
+    ghost within: { specs.IsWithin layer (specs.child_data root) },
+}
+
+impl Tree {
+    /// A tree without keys.
+    pub fn empty() -> Tree
+        ensures { (store : Store) → specs.IsTreeOf store (specs.tree_data result) [] }
+    {
+        Tree { root: bare(), layer: 0 }
+    }
+
+    /// The tree at `root`, which we wrote or have checked.
+    pub fn open(root: Cid) -> Tree
+        ensures {
+            (store : Store) (records : Records)
+              → specs.AreRecords records
+              → specs.cid_data root ≡ specs.root records
+              → specs.Holds store (specs.tree records)
+              → specs.IsTreeOf store (specs.tree_data result) records
+        }
+    {
+        Tree { root: Child::Stored(root), layer: 0 }
+    }
+
+    /// Reads the root if it isn't in memory, as `approach` does the others.
+    fn approach_root<B: Blocks>(&mut self, blocks: &B, key: &[u8], own: u8) -> Result<(), MstError>
+        ensures {
+            (store : Store) (records : Records)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.AreRecords records
+              → specs.IsTreeOf store (specs.tree_data self.old) records
+              → specs.IsTreeOf store (specs.tree_data self.new) records × specs.IsNoFault (specs.tree records) (specs.ended result)
+        }
+        ensures there { elim result [ Ok _ ↦ specs.IsThere (specs.child_data self.new.root) | Err _ ↦ ⊤ ] }
+        ensures idle {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Rests store (specs.tree_data self.old) (specs.tree_data self.new)
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        let Child::Stored(cid) = self.root else { return Ok(()) };
+        let bytes = fetch(blocks, cid)?;
+        let layer = root_layer(&bytes);
+        let root = if layer > own {
+            pass(cid, bytes, key)?
+        } else {
+            Child::Open(Box::new(parse_root(cid, bytes, layer)?))
+        };
+        self.layer = layer;
+        self.root = root;
+        Ok(())
+    }
+
+    /// The value at `key`.
+    pub fn get<B: Blocks>(&mut self, blocks: &B, key: &[u8]) -> Result<Option<Cid>, MstError>
+        ensures {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Gets store key.now (specs.tree_data self.old) (specs.tree_data self.new) (specs.outcome_data (specs.optional specs.cid_data) result)
+        }
+        ensures idle {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Rests store (specs.tree_data self.old) (specs.tree_data self.new)
+        }
+        ensures has { (found : _) → result ≡ Ok (Some found) → specs.HasKey key.now (specs.child_data self.new.root) }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        self.search(blocks, key, layer_of(key))
+    }
+
+    fn search<B: Blocks>(&mut self, blocks: &B, key: &[u8], own: u8) -> Result<Option<Cid>, MstError>
+        requires { own ≡ specs.layer key.now }
+        ensures {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Gets store key.now (specs.tree_data self.old) (specs.tree_data self.new) (specs.outcome_data (specs.optional specs.cid_data) result)
+        }
+        ensures ready {
+            elim result [
+              | Ok None ↦ specs.IsReadyFor own key.now self.new.layer (specs.child_data self.new.root)
+              | Ok (Some _) ↦ specs.HasKey key.now (specs.child_data self.new.root)
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures idle {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Rests store (specs.tree_data self.old) (specs.tree_data self.new)
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        self.approach_root(blocks, key, own)?;
+        search(blocks, &mut self.root, self.layer, key, own)
+    }
+
+    /// Puts `value` at `key`, and gives the value that was there.
+    pub fn put<B: Blocks>(&mut self, blocks: &B, key: &[u8], value: Cid) -> Result<Option<Cid>, MstError>
+        ensures {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Changes store key.now (Some (specs.cid_data value)) (specs.tree_data self.old) (specs.tree_data self.new)
+                  (specs.outcome_data (specs.optional specs.cid_data) result)
+        }
+        ensures idle {
+            result ≡ Ok (Some value) → (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Rests store (specs.tree_data self.old) (specs.tree_data self.new)
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        if !is_key(key) {
+            return Err(MstError::Key);
+        }
+        let own = layer_of(key);
+        let old = self.search(blocks, key, own)?;
+        match old {
+            None => {
+                let mut copy = Vec::with_capacity(key.len());
+                append(&mut copy, key);
+                self.insert(Item { key: copy, value }, own);
+            }
+            Some(cid) => {
+                if cid != value {
+                    edit::replace(&mut self.root, key, value);
+                }
+            }
+        }
+        Ok(old)
+    }
+
+    /// Adds an item whose key isn't in the tree and lies in the layer `own`. The way to its place is in memory.
+    fn insert(&mut self, item: Item, own: u8)
+        requires own { own ≡ specs.layer item.key }
+        requires ready { specs.IsReadyFor own item.key self.old.layer (specs.child_data self.old.root) }
+        ensures {
+            (store : Store) (records : Records)
+              → specs.AreRecords records
+              → specs.find item.key records ≡ None
+              → specs.is_key item.key ≡ true
+              → specs.IsCid (specs.cid_data item.value)
+              → specs.IsTreeOf store (specs.tree_data self.old) records
+              → specs.IsTreeOf store (specs.tree_data self.new) (specs.put item.key (specs.cid_data item.value) records)
+        }
+    {
+        if let Child::Open(node) = &self.root
+            && node.items.is_empty()
+        {
+            self.root = alone(item);
+            self.layer = own;
+            return;
+        }
+        let from = self.layer;
+        if own <= from {
+            edit::insert(&mut self.root, from, item, own);
+            return;
+        }
+        let whole = mem::replace(&mut self.root, Child::Empty);
+        let (before, after) = edit::split(whole, &item.key);
+        let mut items = Vec::with_capacity(1);
+        items.push(item);
+        let mut children = Vec::with_capacity(2);
+        children.push(edit::lift(before, from, own - 1));
+        children.push(edit::lift(after, from, own - 1));
+        self.layer = own;
+        self.root = Child::Open(Box::new(Node { items, children, read: None }));
+    }
+
+    /// Removes `key`, and gives the value that was there.
+    pub fn remove<B: Blocks>(&mut self, blocks: &B, key: &[u8]) -> Result<Option<Cid>, MstError>
+        ensures {
+            (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Changes store key.now None (specs.tree_data self.old) (specs.tree_data self.new)
+                  (specs.outcome_data (specs.optional specs.cid_data) result)
+        }
+        ensures idle {
+            result ≡ Ok None → (store : Store)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Rests store (specs.tree_data self.old) (specs.tree_data self.new)
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        let old = self.get(blocks, key)?;
+        if old.is_none() {
+            return Ok(None);
+        }
+        open_beside(blocks, &mut self.root, self.layer, key)?;
+        edit::remove(&mut self.root, key);
+        self.trim();
+        Ok(old)
+    }
+
+    /// Drops the nodes at the top that hold no key, down to the first that does.
+    fn trim(&mut self)
+        ensures {
+            (store : Store) (it new : AnyTree)
+              → specs.IsTreeIn (1 + self.old.layer) it
+              → specs.Shows (specs.IsHeld store) (specs.child_data self.old.root) it
+              → specs.trim it ≡ Some new
+              → specs.Shows (specs.IsHeld store) (specs.child_data self.new.root) new × (self.new.layer ≡ specs.top new)
+        }
+        ensures clean { specs.IsClean (specs.child_data self.old.root) → specs.IsClean (specs.child_data self.new.root) }
+    {
+        while self.layer > 0 {
+            let Child::Open(node) = &mut self.root else { break };
+            if !node.items.is_empty() {
+                return;
+            }
+            self.root = mem::replace(&mut node.children[0], Child::Empty);
+            self.layer -= 1;
+        }
+        if self.root.is_empty() {
+            self.root = bare();
+            self.layer = 0;
+        }
+    }
+
+    /// Adds the nodes that changed to `new_blocks`, each before those below it, and gives the root. An empty tree has a
+    /// node too. From then on the tree reads its nodes from the store again, which has to have the new ones by then.
+    pub fn finish(&mut self, new_blocks: &mut Vec<(Cid, Vec<u8>)>) -> Cid
+        ensures {
+            (added : List specs.Block)
+              × (specs.blocks_data new_blocks.new ≡ specs.blocks_data new_blocks.old ++ added)
+              × specs.Finishes (specs.tree_data self.old) (specs.tree_data self.new) added (specs.cid_data result)
+        }
+    {
+        let mut root = mem::replace(&mut self.root, Child::Empty);
+        if root.is_empty() {
+            root = bare();
+        }
+        let Child::Stored(cid) = edit::write(root, new_blocks) else { unreachable!() };
+        self.root = Child::Stored(cid);
+        cid
+    }
+
+    /// Adds the nodes on the way to `key` to `out`, from the root. They show whether the tree holds it, and its value.
+    /// Those that changed are left out, since `finish` gives them. The contract says which they are, not in which order.
+    pub fn proof<B: Blocks>(
+        &mut self,
+        blocks: &B,
+        key: &[u8],
+        out: &mut Vec<(Cid, Vec<u8>)>,
+    ) -> Result<(), MstError>
+        ensures {
+            (added : List specs.Block)
+              × (specs.blocks_data out.new ≡ specs.blocks_data out.old ++ added)
+              × ((store : Store)
+                  → specs.Answers (B-Blocks.holds blocks.now) store
+                  → specs.Proves key.now store (specs.tree_data self.old) (specs.tree_data self.new) added (specs.ended result))
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        let own = layer_of(key);
+        self.approach_root(blocks, key, own)?;
+        give_path(blocks, &mut self.root, self.layer, key, own, out)
+    }
+
+    /// Adds the nodes to `out` with which someone can undo writes to `keys`, which are sorted. They are those whose span
+    /// has one of them. A node's span is from the key before all that it holds to the key after them, both included. So
+    /// they are the nodes on the way to each key and to the keys next to it, each node before those below it. The root is
+    /// always one of them. Those that changed are left out, since `finish` gives them. The contract says which they are, not
+    /// in which order.
+    pub fn covering<B: Blocks>(
+        &mut self,
+        blocks: &B,
+        keys: &[Vec<u8>],
+        out: &mut Vec<(Cid, Vec<u8>)>,
+    ) -> Result<(), MstError>
+        ensures {
+            (added : List specs.Block)
+              × (specs.blocks_data out.new ≡ specs.blocks_data out.old ++ added)
+              × ((store : Store)
+                  → specs.Answers (B-Blocks.holds blocks.now) store
+                  → specs.AreSortedKeys keys.now
+                  → specs.Covers keys.now store (specs.tree_data self.old) (specs.tree_data self.new) added (specs.ended result))
+        }
+        ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+    {
+        self.approach_root(blocks, &[], u8::MAX)?;
+        give_spans(blocks, &mut self.root, self.layer, keys, out)
+    }
+}
+
+/// The root of a tree without keys.
+fn bare() -> Child
+    ensures { (store : Store) → specs.Shows (specs.IsHeld store) (specs.child_data result) (specs.tree []) }
+    ensures within { (layer : ℕ) → specs.IsWithin layer (specs.child_data result) }
+    ensures does { specs.child_data result ≡ specs.bare }
+{
+    let mut children = Vec::with_capacity(1);
+    children.push(Child::Empty);
+    Child::Open(Box::new(Node { items: Vec::new(), children, read: None }))
+}
+
+/// Reads the nodes on the way to `key`, and gives its value. `layer` is that of a node at `child`.
+fn search<B: Blocks>(
+    blocks: &B,
+    child: &mut Child,
+    layer: u8,
+    key: &[u8],
+    own: u8,
+) -> Result<Option<Cid>, MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures { specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result) }
+    ensures found {
+        elim result [
+          | Ok found ↦ (it : AnyTree) → specs.Shows specs.Any (specs.child_data child.new) it
+              → specs.Edits.get key.now it ≡ Some (specs.optional specs.cid_data found)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ready {
+        elim result [
+          | Ok None ↦ specs.IsReadyFor own key.now layer (specs.child_data child.new)
+          | Ok (Some _) ↦ specs.HasKey key.now (specs.child_data child.new)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    approach(blocks, child, layer, key, own)?;
+    match child {
+        Child::Empty => Ok(None),
+        Child::Stored(_) => unreachable!(),
+        Child::Passed(node) => search(blocks, &mut node.child, layer - 1, key, own),
+        Child::Open(node) => {
+            let (at, found) = find(&node.items, key);
+            if found {
+                return Ok(Some(node.items[at].value));
+            }
+            if layer == 0 {
+                return Ok(None);
+            }
+            search(blocks, &mut node.children[at], layer - 1, key, own)
+        }
+    }
+}
+
+/// Opens the nodes that removing `key` merges. The way to it is in memory. If there is nothing to merge, it opens those that
+/// may become the root, in case `key` is the only one of the root. The covering proof of `key` has them all anyway.
+fn open_beside<B: Blocks>(
+    blocks: &B,
+    child: &mut Child,
+    layer: u8,
+    key: &[u8],
+) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures { specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result) }
+    ensures ready {
+        specs.HasKey key.now (specs.child_data child.old)
+          → elim result [ Ok _ ↦ specs.CanBeRemoved key.now (specs.child_data child.new) | Err _ ↦ ⊤ ]
+    }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    if layer == 0 {
+        return Ok(());
+    }
+    match child {
+        Child::Empty => Ok(()),
+        Child::Stored(_) => Ok(()),
+        Child::Passed(node) => open_beside(blocks, &mut node.child, layer - 1, key),
+        Child::Open(node) => {
+            let (at, found) = find(&node.items, key);
+            if !found {
+                return open_beside(blocks, &mut node.children[at], layer - 1, key);
+            }
+            let (front, back) = node.children.split_at_mut(at + 1);
+            let (before, after) = (&mut front[at], &mut back[0]);
+            if !before.is_empty() && !after.is_empty() {
+                return open_seam(blocks, before, after, layer - 1);
+            }
+            open_top(blocks, if before.is_empty() { after } else { before }, layer - 1)
+        }
+    }
+}
+
+/// Opens two trees at `layer` as far down as merging them needs. A node without keys has a child, so this is also as far
+/// as the first layer with a key.
+fn open_seam<B: Blocks>(
+    blocks: &B,
+    before: &mut Child,
+    after: &mut Child,
+    layer: u8,
+) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data before.old) × specs.IsWithin layer (specs.child_data after.old) }
+    ensures {
+        specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data before.old) (specs.child_data before.new) (specs.done tt)
+          × specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data after.old) (specs.child_data after.new) (specs.done tt)
+          × ((store : Store) (it its : AnyTree)
+              → specs.Answers (B-Blocks.holds blocks.now) store
+              → specs.Stands store (specs.child_data before.old) it
+              → specs.Stands store (specs.child_data after.old) its
+              → specs.IsWhole layer it → specs.IsWhole layer its
+              → specs.IsNoFault it (specs.ended result) ⊎ specs.IsNoFault its (specs.ended result))
+    }
+    ensures still {
+        (specs.is_empty (specs.child_data before.new) ≡ specs.is_empty (specs.child_data before.old))
+          × (specs.is_empty (specs.child_data after.new) ≡ specs.is_empty (specs.child_data after.old))
+    }
+    ensures ready { elim result [ Ok _ ↦ specs.IsSeamOpen (specs.child_data before.new) (specs.child_data after.new) | Err _ ↦ ⊤ ] }
+    ensures within { specs.IsWithin layer (specs.child_data before.new) × specs.IsWithin layer (specs.child_data after.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    if before.is_empty() || after.is_empty() {
+        return Ok(());
+    }
+    let Some(first) = open(blocks, before, layer)? else { return Ok(()) };
+    let Some(second) = open(blocks, after, layer)? else { return Ok(()) };
+    if layer == 0 {
+        return Ok(());
+    }
+    let last = first.children.len() - 1;
+    open_seam(blocks, &mut first.children[last], &mut second.children[0], layer - 1)
+}
+
+/// Opens the nodes from `child` down to the first that has a key.
+fn open_top<B: Blocks>(blocks: &B, child: &mut Child, layer: u8) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures { specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result) }
+    ensures ready { elim result [ Ok _ ↦ specs.IsOpenAtTop (specs.child_data child.new) | Err _ ↦ ⊤ ] }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    let Some(node) = open(blocks, child, layer)? else { return Ok(()) };
+    if layer == 0 || !node.items.is_empty() {
+        return Ok(());
+    }
+    open_top(blocks, &mut node.children[0], layer - 1)
+}
+
+/// Gives the block of the node at `child`, unless it changed.
+fn give(child: &Child, out: &mut Vec<(Cid, Vec<u8>)>)
+    ensures { specs.blocks_data out.new ≡ specs.blocks_data out.old ++ specs.own_block (specs.child_data child.now) }
+{
+    match child {
+        Child::Empty => {}
+        Child::Stored(_) => {}
+        Child::Passed(node) => {
+            if let Some(cid) = node.cid {
+                out.push((cid, node.bytes.clone()));
+            }
+        }
+        Child::Open(node) => {
+            if let Some(block) = &node.read {
+                out.push((block.cid, block.bytes.clone()));
+            }
+        }
+    }
+}
+
+fn give_path<B: Blocks>(
+    blocks: &B,
+    child: &mut Child,
+    layer: u8,
+    key: &[u8],
+    own: u8,
+    out: &mut Vec<(Cid, Vec<u8>)>,
+) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures {
+        (added : List specs.Block)
+          × (specs.blocks_data out.new ≡ specs.blocks_data out.old ++ added)
+          × specs.GivesOf (specs.way key.now) (B-Blocks.holds blocks.now) (specs.child_data child.old) (specs.child_data child.new) added
+              (specs.ended result)
+    }
+    ensures read { specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result) }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    approach(blocks, child, layer, key, own)?;
+    give(child, out);
+    match child {
+        Child::Empty => Ok(()),
+        Child::Stored(_) => Ok(()),
+        Child::Passed(node) => give_path(blocks, &mut node.child, layer - 1, key, own, out),
+        Child::Open(node) => {
+            let (at, found) = find(&node.items, key);
+            if found || layer == 0 {
+                return Ok(());
+            }
+            give_path(blocks, &mut node.children[at], layer - 1, key, own, out)
+        }
+    }
+}
+
+/// Gives the node at `child`, and those below it whose span has one of `keys`. All of `keys` are in its own.
+fn give_spans<B: Blocks>(
+    blocks: &B,
+    child: &mut Child,
+    layer: u8,
+    keys: &[Vec<u8>],
+    out: &mut Vec<(Cid, Vec<u8>)>,
+) -> Result<(), MstError>
+    requires { specs.IsWithin layer (specs.child_data child.old) }
+    ensures {
+        (added : List specs.Block)
+          × (specs.blocks_data out.new ≡ specs.blocks_data out.old ++ added)
+          × ((low high : Option Key)
+              → specs.AreSortedKeys keys.now
+              → specs.AreInSpan low high keys.now
+              → specs.GivesOf (specs.cover_here low high keys.now) (B-Blocks.holds blocks.now) (specs.child_data child.old) (specs.child_data child.new)
+                  added (specs.ended result))
+    }
+    ensures read { specs.ReadsMore (B-Blocks.holds blocks.now) layer (specs.child_data child.old) (specs.child_data child.new) (specs.ended result) }
+    ensures within { specs.IsWithin layer (specs.child_data child.new) }
+    ensures fault { specs.Blames (B-Blocks.fails blocks.now) result }
+{
+    if !passes_to_all(child, keys) {
+        open(blocks, child, layer)?;
+    }
+    give(child, out);
+    let node = match child {
+        Child::Empty => return Ok(()),
+        Child::Stored(_) => return Ok(()),
+        Child::Passed(node) => return give_spans(blocks, &mut node.child, layer - 1, keys, out),
+        Child::Open(node) => node,
+    };
+    if layer == 0 {
+        return Ok(());
+    }
+    let mut start = 0;
+    let mut i = 0;
+    while i < node.children.len() && start < keys.len() {
+        // `keys[start..end]` are in this child's span. If the last of them is the next item's, it is in the next child's too.
+        let (mut end, mut next) = (keys.len(), keys.len());
+        if i < node.items.len() {
+            let (first, found) = position(keys, start, &node.items[i].key);
+            next = first;
+            end = if found { first + 1 } else { first };
+        }
+        if start < end {
+            give_spans(blocks, &mut node.children[i], layer - 1, &keys[start..end], out)?;
+        }
+        start = next;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Whether `child` is a node that was passed on the way to where all of the sorted `keys` belong.
+/// The contract promises only what `true` says. After `false`, `give_spans` opens the child, which is right too and only takes longer.
+fn passes_to_all(child: &Child, keys: &[Vec<u8>]) -> bool
+    requires { (it : AnyTree) × specs.Shows specs.Any (specs.child_data child.now) it }
+    ensures { result ≡ true → specs.AreSortedKeys keys.now → (keys.now ≢ []) × specs.LeadsToAll keys.now (specs.child_data child.now) }
+{
+    match (child, keys.first(), keys.last()) {
+        (Child::Passed(node), Some(first), Some(last)) => leads(node, first) && (keys.len() == 1 || leads(node, last)),
+        _ => false,
+    }
+}
+
+/// The place of the first of `keys`, from `start` on, that isn't before `key`, and whether it is `key`.
+fn position(keys: &[Vec<u8>], start: usize, key: &[u8]) -> (usize, bool)
+    requires { start ≤ length keys.now }
+    ensures {
+        (result.0 ≡ start + specs.count_before key.now (drop start keys.now))
+          × (result.1 ≡ specs.starts_with key.now (drop result.0 keys.now))
+    }
+    ensures fits { (start ≤ result.0) × (result.0 + cond result.1 1 0 ≤ length keys.now) }
+{
+    let mut i = start;
+    while i < keys.len() {
+        match compare(&keys[i], key) {
+            Ordering::Less => i += 1,
+            Ordering::Equal => return (i, true),
+            Ordering::Greater => return (i, false),
+        }
+    }
+    (i, false)
+}

@@ -1,0 +1,163 @@
+//! Uploads and downloads of blobs.
+
+use crate::account;
+use crate::answer;
+use crate::fault::Fault;
+use crate::obj::{Obj, text_param};
+use crate::rows::{self, Blob};
+use crate::sniff::sniff;
+use crate::staged;
+use crate::turn::{self, Done, Stop, Turn};
+use cbor::{Cid, Codec};
+use http::{Body, Method, Response};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use store::{Reads, View};
+
+/// Hashing more than this takes too long for an event loop.
+const LARGE: usize = 256 * 1024;
+
+/// The `f/` row of a blob
+pub fn row_of(view: &View, cid: &Cid) -> Result<Option<Blob>, Stop> {
+    let Some(row) = view.meta(&rows::blob_key(cid))? else { return Ok(None) };
+    match Blob::read(&row) {
+        Some(blob) => Ok(Some(blob)),
+        None => Err(Fault::internal(&format!("the row of the blob {} can't be read", cid.to_text())).into()),
+    }
+}
+
+/// Whether a record names it.
+pub fn is_used(view: &View, cid: &Cid) -> Result<bool, Stop> {
+    Ok(use_of(view, cid)?.is_some())
+}
+
+/// The first of the rows that say so.
+fn use_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
+    Ok(view.scan_meta(&rows::blob_uses(cid), None, 1)?.pop().map(|row| row.0))
+}
+
+/// com.atproto.repo.uploadBlob
+pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
+    let bytes: &[u8] = turn.bytes;
+    if bytes.len() > LARGE && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let did = turn.who.did().unwrap_or("").to_string();
+    let found = account::usable(turn, &did, false)?;
+    let cid = match &turn.facts.file {
+        // An earlier run has worked it out.
+        Some((number, cid, _)) if *number == found.number => *cid,
+        _ => Cid::of(Codec::Raw, bytes),
+    };
+    let known = row_of(&found.view, &cid)?;
+    if let Some(known) = &known
+        && known.takedown.is_some()
+    {
+        return Err(Fault::invalid("Blob has been takendown, cannot re-upload").into());
+    }
+    let first_use = use_of(&found.view, &cid)?;
+    let is_used = first_use.is_some();
+    // An older program may have ended a takedown of one that has no file. If it has one all the same, as it was uploaded there, nobody has counted it yet.
+    let known = known.filter(Blob::is_counted);
+    let by = if is_used { None } else { staged::keeper(turn, &found, known.as_ref()) };
+    let staged = match &known {
+        // It is counted, and for whom it has to be.
+        Some(known) if !known.is_temporary || !is_used && known.by == by => None,
+        _ => Some(staged::with_one_more(turn, &found, bytes.len() as u64, known.as_ref(), &by)?),
+    };
+    // This ends the run, until one that has the file. Nobody removes that while such a run reads the rows. So if the blob's row is there now, or
+    // once we write it, its file is too.
+    turn.keep(found.number, &cid)?;
+    let mime = match sniff(bytes) {
+        Some(mime) => mime,
+        None => turn.mime,
+    };
+    let mut batch = turn::batch();
+    let number = found.number;
+    if let Some(staged) = &staged {
+        staged::put(&found.view, number, staged, &mut batch);
+    }
+    let blob = match known {
+        Some(known) if !known.is_temporary => known,
+        known => {
+            let before = known.as_ref().map(|known| known.created);
+            staged::note(number, &cid, before, if is_used { None } else { Some(turn.now) }, &mut batch);
+            let blob = match known {
+                // It keeps the type that it had at first, whatever this upload is said to be.
+                Some(known) => known,
+                None => {
+                    // An imported repository's records are there before their blobs. If that record goes at this moment, it leaves no sign of that at the blob's row, as there
+                    // is none yet. And if no other one names the blob, it has to wait for one, or it would stay for good.
+                    if let Some(key) = first_use {
+                        batch.expect.push((number, key, found.version()));
+                    }
+                    Blob { mime: mime.to_string(), size: bytes.len() as u64, is_temporary: true, by: None, created: turn.now, takedown: None, is_gone: false }
+                }
+            };
+            if is_used { blob.named() } else { Blob { by, created: turn.now, ..blob } }
+        }
+    };
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.expect.push((found.number, rows::blob_key(&cid), found.version()));
+    batch.meta.push((found.number, rows::blob_key(&cid), Some(blob.write())));
+    let answer = Obj::new()
+        .text("$type", "blob")
+        .put("ref", Obj::new().text("$link", &cid.to_text()).done())
+        .text("mimeType", mime)
+        .number("size", bytes.len() as u64);
+    found.write(turn, Obj::new().put("blob", answer.done()).response(), batch)
+}
+
+/// The blob's file, if it has the size that its row says.
+fn open(turn: &Turn, account: u32, cid: &Cid, size: u64) -> io::Result<Option<File>> {
+    let file = match turn.server.files.open(account, cid) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() == size { Ok(Some(file)) } else { Err(io::Error::from(ErrorKind::InvalidData)) }
+}
+
+/// The type as express writes it: any text is said to be UTF-8. Whoever uploaded it may have named another charset, but that isn't
+/// kept.
+fn with_charset(mime: &str) -> String {
+    let is_text = ["text/", "application/json", "application/javascript"].iter().any(|start| mime.starts_with(start));
+    if is_text { format!("{}; charset=utf-8", mime) } else { mime.to_string() }
+}
+
+/// com.atproto.sync.getBlob
+pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::available(turn, text_param(turn.params, "did").unwrap_or(""))?;
+    // The lexicon knows more kinds of CIDs than blobs have.
+    let cid = match Cid::from_text(text_param(turn.params, "cid").unwrap_or("")) {
+        Some(cid) if is_used(&found.view, &cid)? => cid,
+        _ => return Err(Fault::named("BlobNotFound", "Blob not found").into()),
+    };
+    let gone = Fault::invalid("Blob not found");
+    let blob = match row_of(&found.view, &cid)? {
+        Some(blob) if blob.takedown.is_none() => blob,
+        _ => return Err(gone.into()),
+    };
+    let body = if turn.head.method == Method::Head {
+        Body::Empty
+    } else if turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    } else {
+        match open(turn, found.number, &cid, blob.size) {
+            Ok(Some(file)) => Body::File { file: file.into(), offset: 0, length: blob.size },
+            Ok(None) => return Err(gone.into()),
+            Err(error) => return Err(Fault::internal(&format!("a blob's file can't be read: {}", error)).into()),
+        }
+    };
+    let mut response = Response::new(200, body);
+    if blob.mime.is_empty() || !response.headers.add("Content-Type", &with_charset(&blob.mime)) {
+        response.headers.add("Content-Type", "application/octet-stream");
+    }
+    response.headers.add("Content-Length", &blob.size.to_string());
+    // A browser is to save it, and not to show or run what somebody has uploaded.
+    response.headers.add("X-Content-Type-Options", "nosniff");
+    response.headers.add("Content-Disposition", &format!("attachment; filename=\"{}\"", cid.to_text()));
+    response.headers.add("Content-Security-Policy", "default-src 'none'; sandbox");
+    answer::keep_as_is(&mut response);
+    Ok(Done::read(response))
+}

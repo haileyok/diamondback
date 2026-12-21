@@ -1,0 +1,111 @@
+//! One node of an account's tree, as far as the store needs it: to walk through a repo, and to find the way to a key. `mst`
+//! makes the trees, and says what a node's block looks like.
+
+#![dialect(Rattle)]
+
+use cbor::{Cid, Codec, Cursor, Item};
+use mst::MAX_KEY;
+
+#[derive(Drop)]
+pub struct Node {
+    /// The node before the first key.
+    pub left: Option<Cid>,
+    /// In the order of their keys.
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Drop)]
+pub struct Entry {
+    /// All of it, also what it shares with the key before it.
+    pub key: Vec<u8>,
+    pub value: Cid,
+    /// The node between this key and the next.
+    pub right: Option<Cid>,
+}
+
+/// The fewest bytes that an entry takes, so that the count in a block can't ask for more room than the block has reason to.
+const LEAST: usize = 53;
+
+/// The node whose block this is. It takes just the blocks that `mst` writes: the keys are in order, and each says of how
+/// many bytes it shares with the one before it what is true.
+#[total]
+pub fn read(block: &[u8]) -> Option<Node> {
+    let mut cursor = Cursor::new(block);
+    pass(&mut cursor, Item::Map(2))?;
+    pass(&mut cursor, Item::Text("e"))?;
+    let Item::Array(count) = cursor.next().ok()? else { return None };
+    let mut entries: Vec<Entry> = Vec::with_capacity(count.min(block.len() / LEAST));
+    'entries: while entries.len() < count {
+        let entry = match entries.last() {
+            Some(before) => next_entry(&mut cursor, &before.key)?,
+            None => next_entry(&mut cursor, &[])?,
+        };
+        entries.push(entry);
+    }
+    pass(&mut cursor, Item::Text("l"))?;
+    let left = child(&mut cursor)?;
+    if !cursor.rest().is_empty() {
+        return None;
+    }
+    Some(Node { left, entries })
+}
+
+/// The next item has to be this one.
+#[total]
+fn pass(cursor: &mut Cursor<'_>, item: Item<'_>) -> Option<()> {
+    if cursor.next().ok()? == item { Some(()) } else { None }
+}
+
+/// The next entry. `before` is the key before it, or empty.
+#[total]
+fn next_entry(cursor: &mut Cursor<'_>, before: &[u8]) -> Option<Entry> {
+    pass(cursor, Item::Map(4))?;
+    pass(cursor, Item::Text("k"))?;
+    let Item::Bytes(rest) = cursor.next().ok()? else { return None };
+    pass(cursor, Item::Text("p"))?;
+    let Item::Int(shared) = cursor.next().ok()? else { return None };
+    if shared < 0 || shared > before.len() as i64 {
+        return None;
+    }
+    let shared = shared as usize;
+    if !follows(before, shared, rest) {
+        return None;
+    }
+    pass(cursor, Item::Text("t"))?;
+    let right = child(cursor)?;
+    pass(cursor, Item::Text("v"))?;
+    let Item::Link(value) = cursor.next().ok()? else { return None };
+    let mut key = Vec::with_capacity(shared + rest.len());
+    key.extend_from_slice(&before[..shared]);
+    key.extend_from_slice(rest);
+    Some(Entry { key, value, right })
+}
+
+/// Whether the first `shared` bytes of `before`, of which there are at least so many, and then `rest` make a key that comes
+/// after `before`, shares just those bytes with it, and isn't too long.
+#[total]
+fn follows(before: &[u8], shared: usize, rest: &[u8]) -> bool
+    requires { shared ≤ length before.now }
+    ensures { result ≡ true → shared + length rest.now ≤ 1024 }
+{
+    if shared > MAX_KEY || rest.len() > MAX_KEY - shared || rest.is_empty() {
+        return false;
+    }
+    shared == before.len() || before[shared] < rest[0]
+}
+
+/// The next item as the link to a node, or as null where there is none.
+#[total]
+fn child(cursor: &mut Cursor<'_>) -> Option<Option<Cid>> {
+    match cursor.next().ok()? {
+        Item::Null => Some(None),
+        Item::Link(cid) => {
+            if cid.codec == Codec::DagCbor {
+                Some(Some(cid))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

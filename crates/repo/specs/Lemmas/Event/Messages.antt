@@ -1,0 +1,176 @@
+-- `commit_event` and `sync_event`: the messages, with the number that the store puts in them.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.car.specs use block, file, header
+from Rattle.cbor.specs.Data use Cid, byte_string, encode, encode_values, head, link, text_string, value_count
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.mst.specs.Covering use Op
+from Rattle.mst.specs.Blocks use Block
+from Rattle.repo.specs.Batch use Applied, commit_of
+from Rattle.repo.specs.Commit use Commit, commit_block, commit_cid
+from Rattle.repo.specs.Event use commit_event, op_value, op_values, sync_event
+from Rattle.repo.specs.Lemmas.Event.Parts use seq_has_room, seq_replaced, written
+from Rattle.repo.specs.Steps use HasRoomAt, IsSaidBy, IsSeq, message_start, seq_member
+from native.List use drop, length, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- What the store does to a message: it puts a number in its place.
+abbrev pub numbered : (seq : ℕ) (it : List ℕ) (at : ℕ) → List ℕ
+numbered seq it at = take at it ++ big_endian 8 seq ++ drop (at + 8) it
+
+written_after : (out : List ℕ) (pieces : List (List ℕ)) → written out pieces ≡ out ++ written [] pieces
+written_after out [] = sym (append-nil out)
+written_after out (piece ∷ pieces) =
+    written_after (out ++ piece) pieces
+    ∙ append_assoc out piece (written [] pieces)
+    ∙ ap (λ it. out ++ it) (sym (written_after piece pieces))
+
+-- The message with any number, when all before the number and all after it are right.
+numbered_is : (front : List ℕ) (pieces : List (List ℕ)) (seq at : ℕ)
+    → IsSeq seq
+    → at ≡ length (front ++ seq_member (2 ^ 32)) - 8
+    → numbered seq (written (front ++ seq_member (2 ^ 32)) pieces) at ≡ front ++ seq_member seq ++ written [] pieces
+numbered_is front pieces seq at is is_at =
+    ap (λ it. numbered seq it at) (written_after (front ++ seq_member (2 ^ 32)) pieces)
+    ∙ seq_replaced front (written [] pieces) seq at is is_at
+
+room_is : (front : List ℕ) (pieces : List (List ℕ)) (at : ℕ)
+    → at ≡ length (front ++ seq_member (2 ^ 32)) - 8
+    → HasRoomAt (written (front ++ seq_member (2 ^ 32)) pieces) at
+room_is front pieces at is_at =
+    subst (λ it. HasRoomAt it at) (sym (written_after (front ++ seq_member (2 ^ 32)) pieces))
+      (seq_has_room front (written [] pieces) at is_at)
+
+-- ---- The loop over the ops
+
+pub ops_start : (out : List ℕ) → out ≡ out ++ encode_values (op_values [])
+ops_start out = sym (append-nil out)
+
+pub ops_turn : (start out new : List ℕ) (passed : List Op) (op : Op)
+    → out ≡ start ++ encode_values (op_values passed)
+    → new ≡ out ++ encode (op_value op)
+    → new ≡ start ++ encode_values (op_values (passed ++ [ op ]))
+ops_turn start out new passed op is adds =
+    adds ∙ ap (λ it. it ++ encode (op_value op)) is ∙ append_assoc start (encode_values (op_values passed)) (encode (op_value op))
+    ∙ ap (λ it. start ++ it) (sym (more passed))
+  where
+    more : (passed : List Op) → encode_values (op_values (passed ++ [ op ])) ≡ encode_values (op_values passed) ++ encode (op_value op)
+    more [] = append-nil (encode (op_value op))
+    more (one ∷ passed) =
+        ap (λ it. encode (op_value one) ++ it) (more passed)
+        ∙ sym (append_assoc (encode (op_value one)) (encode_values (op_values passed)) (encode (op_value op)))
+
+all_counted : (its_ops : List Op) → value_count (op_values its_ops) ≡ length its_ops
+all_counted [] = refl
+all_counted (_ ∷ rest) = let more = all_counted rest in omega (more)
+
+-- ---- `commit_event`
+
+abbrev pub members_for : (prev_root : Option Cid) → ℕ
+members_for none = 11
+members_for (some _) = 12
+
+abbrev pub since_bytes : Option (List ℕ) → List ℕ
+since_bytes none = [ 0xf6 ]
+since_bytes (some rev) = text_string rev
+
+abbrev pub prev_data_bytes : Option Cid → List (List ℕ)
+prev_data_bytes none = []
+prev_data_bytes (some root) = [ text_string (bytes "prevData"), link root ]
+
+-- What it writes before the number, and after it.
+abbrev pub commit_front : (prev_root : Option Cid) (count : ℕ) (its_ops : List Op) (rev : List ℕ) → List ℕ
+commit_front prev_root count its_ops rev =
+    written [] [
+      message_start (bytes "#commit") (members_for prev_root),
+      text_string (bytes "ops"), head 4 count, encode_values (op_values its_ops),
+      text_string (bytes "rev"), text_string rev ]
+
+abbrev pub commit_back : (did time : List ℕ) (since : Option (List ℕ)) (car : List ℕ) (its_cid : Cid) (prev_root : Option Cid)
+    → List (List ℕ)
+commit_back did time since car its_cid prev_root =
+    [ text_string (bytes "repo"), text_string did,
+      text_string (bytes "time"), text_string time,
+      text_string (bytes "blobs"), head 4 0,
+      text_string (bytes "since"), since_bytes since,
+      text_string (bytes "blocks"), byte_string car,
+      text_string (bytes "commit"), link its_cid,
+      text_string (bytes "rebase"), [ 0xf4 ],
+      text_string (bytes "tooBig"), [ 0xf4 ] ]
+    ++ prev_data_bytes prev_root
+
+abbrev pub front_of : Applied → List ℕ
+front_of it = commit_front it.prev_root (length it.its_ops) it.its_ops it.rev
+
+abbrev pub back_of : (did time : List ℕ) → Applied → List (List ℕ)
+back_of did time it = commit_back did time it.since it.car it.its_cid it.prev_root
+
+pub commit_event_is : (did time : List ℕ) (before : Option Commit) (it : Applied) (signature : List ℕ) (slice : List Block) (seq at : ℕ)
+    → IsSeq seq
+    → IsSaidBy did it before signature slice
+    → at ≡ length (front_of it ++ seq_member (2 ^ 32)) - 8
+    → numbered seq (written (front_of it ++ seq_member (2 ^ 32)) (back_of did time it)) at
+      ≡ commit_event seq time before (commit_of did it.rev it.root) signature it.its_ops slice
+commit_event_is did time before it signature slice seq at is said is_at =
+    numbered_is (front_of it) (back_of did time it) seq at is is_at
+    ∙ (λ i. whole (said.prev_root i) (sym (all_counted it.its_ops) i) (said.since i) (car_is i) (said.cid i))
+    ∙ by before
+  where
+    whole : (prev_root : Option Cid) (count : ℕ) (since : Option (List ℕ)) (car : List ℕ) (its_cid : Cid) → List ℕ
+    whole prev_root count since car its_cid =
+        commit_front prev_root count it.its_ops it.rev ++ seq_member seq ++ written [] (commit_back did time since car its_cid prev_root)
+    its_cid : Cid
+    its_cid = commit_cid (commit_of did it.rev it.root) signature
+    car_is : it.car ≡ file [ its_cid ] slice
+    car_is = said.car ∙ ap (λ cid. file [ cid ] slice) said.cid
+    by : (before : Option Commit)
+        → whole (elim before [ none ↦ none | some one ↦ some one.root ]) (value_count (op_values it.its_ops))
+            (elim before [ none ↦ none | some one ↦ some one.rev ]) (file [ its_cid ] slice) its_cid
+          ≡ commit_event seq time before (commit_of did it.rev it.root) signature it.its_ops slice
+    by none = simp (append_assoc, append-nil) refl
+    by (some one) = simp (append_assoc, append-nil) refl
+
+pub commit_event_has_room : (did time : List ℕ) (it : Applied) (at : ℕ)
+    → at ≡ length (front_of it ++ seq_member (2 ^ 32)) - 8
+    → HasRoomAt (written (front_of it ++ seq_member (2 ^ 32)) (back_of did time it)) at
+commit_event_has_room did time it at is_at = room_is (front_of it) (back_of did time it) at is_at
+
+-- ---- `sync_event`
+
+-- Its CAR: a header, and the commit's block.
+pub sync_car_is : (cid : Cid) (its_block : List ℕ) → written [] [ header [ cid ], block cid its_block ] ≡ file [ cid ] [ (cid, its_block) ]
+sync_car_is cid its_block = simp (append_assoc, append-nil) refl
+
+abbrev pub sync_front : (did rev : List ℕ) → List ℕ
+sync_front did rev =
+    written [] [
+      message_start (bytes "#sync") 5,
+      text_string (bytes "did"), text_string did,
+      text_string (bytes "rev"), text_string rev ]
+
+abbrev pub sync_back : (time car : List ℕ) → List (List ℕ)
+sync_back time car = [ text_string (bytes "time"), text_string time, text_string (bytes "blocks"), byte_string car ]
+
+pub sync_event_is : (time : List ℕ) (it : Commit) (signature : List ℕ) (its_cid : Cid) (its_block : List ℕ) (seq at : ℕ)
+    → IsSeq seq
+    → its_block ≡ commit_block it signature
+    → its_cid ≡ commit_cid it signature
+    → at ≡ length (sync_front it.did it.rev ++ seq_member (2 ^ 32)) - 8
+    → numbered seq
+        (written (sync_front it.did it.rev ++ seq_member (2 ^ 32)) (sync_back time (file [ its_cid ] [ (its_cid, its_block) ]))) at
+      ≡ sync_event seq time it signature
+sync_event_is time it signature its_cid its_block seq at is is_block is_cid is_at =
+    numbered_is (sync_front it.did it.rev) (sync_back time (file [ its_cid ] [ (its_cid, its_block) ])) seq at is is_at
+    ∙ (λ i. whole (file [ is_cid i ] [ (is_cid i, is_block i) ]))
+    ∙ simp (append_assoc, append-nil) refl
+  where
+    whole : (car : List ℕ) → List ℕ
+    whole car = sync_front it.did it.rev ++ seq_member seq ++ written [] (sync_back time car)
+
+pub sync_event_has_room : (did rev time car : List ℕ) (at : ℕ)
+    → at ≡ length (sync_front did rev ++ seq_member (2 ^ 32)) - 8
+    → HasRoomAt (written (sync_front did rev ++ seq_member (2 ^ 32)) (sync_back time car)) at
+sync_event_has_room did rev time car at is_at = room_is (sync_front did rev) (sync_back time car) at is_at

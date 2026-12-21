@@ -1,0 +1,22 @@
+//! What the handlers do, without a socket. `world` has the server and everybody whom it asks.
+
+#![cfg(test)]
+
+mod accounts;
+mod blobs;
+mod expected;
+mod hose;
+mod moving;
+mod next_file;
+mod oauth;
+mod pay;
+mod points;
+mod records;
+mod requests;
+mod rescue;
+mod runs;
+mod sequences;
+mod sync;
+mod trees;
+mod waiting;
+mod world;

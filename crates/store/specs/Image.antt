@@ -1,0 +1,317 @@
+-- A checkpoint as bytes: which images and which outline they are. checkpoint.rt has at its top what the fields are, and this says the same.
+--
+-- `file secret time images outline` is the one text that a checkpoint of these is. `read` promises that it takes nothing else, and that it gives just these for it. A
+-- `Writer` promises what each of its calls does. `ReadsBack` at the end joins the two, for any caller that makes the calls in their order.
+
+from Rattle.cbor.specs use Cid, IsCid, cid_bytes
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.store.specs.Log use little
+from Rattle.store.specs.Sum use checksum, fold, words
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, false, length, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use ltb
+from native.List use replicate
+from std.List use map
+
+-- ---- What is in one
+
+-- The newest entry of a key, with its stamp.
+pub record Key : Type 0 where
+  pub key : List ℕ
+  pub stamp : ℕ
+  pub at : ℕ
+  pub rev : ℕ
+  pub sum : ℕ
+  pub length : ℕ
+
+pub record Copy : Type 0 where
+  pub prefix : ℕ
+  pub at : ℕ
+  pub key_at : ℕ
+  pub rev : ℕ
+  pub sum : ℕ
+  pub length : ℕ
+  pub key_length : ℕ
+
+pub record Head : Type 0 where
+  pub commit : Cid
+  pub root : Cid
+  pub rev : ℕ
+
+-- One account.
+pub record Image : Type 0 where
+  pub account : ℕ
+  pub seen : ℕ
+  pub top : ℕ
+  pub base : ℕ
+  pub forget : ℕ
+  pub oldest : ℕ
+  pub head : Option Head
+  pub did : List ℕ
+  pub keys : List Key
+  pub copies : List Copy
+
+pub record Note : Type 0 where
+  pub position : ℕ
+  pub time_ms : ℕ
+  pub account : ℕ
+  pub length : ℕ
+
+-- All that isn't about one account.
+pub record Outline : Type 0 where
+  pub start : ℕ
+  pub end : ℕ
+  pub next_account : ℕ
+  pub last_event : Option ℕ
+  pub forgotten : ℕ
+  pub notes : List Note
+  -- Each account that is gone, and the position of the batch that deleted it.
+  pub deletions : List (ℕ × ℕ)
+
+-- ---- Its bytes
+
+-- One field after the other.
+abbrev pub together : List (List ℕ) → List ℕ
+together [] = []
+together (field ∷ rest) = field ++ together rest
+
+abbrev pub key_bytes : Key → List ℕ
+key_bytes it =
+    together (little 8 it.stamp ∷ little 8 it.at ∷ little 8 it.rev ∷ little 8 it.sum ∷ little 4 it.length ∷ little 2 (length it.key) ∷ it.key ∷ [])
+
+abbrev pub copy_bytes : Copy → List ℕ
+copy_bytes it =
+    together
+      (little 8 it.prefix ∷ little 8 it.at ∷ little 8 it.key_at ∷ little 8 it.rev ∷ little 8 it.sum ∷ little 4 it.length ∷ little 2 it.key_length ∷ [])
+
+abbrev pub head_bytes : Option Head → List ℕ
+head_bytes None = little 4 0
+head_bytes (Some it) = together (little 4 1 ∷ cid_bytes it.commit ∷ cid_bytes it.root ∷ little 8 it.rev ∷ [])
+
+-- What stands before an image's entries, behind its mark.
+abbrev pub image_front : Image → List ℕ
+image_front it =
+    together
+      (little 4 it.account ∷ little 8 it.seen ∷ little 8 it.top ∷ little 8 it.base ∷ little 8 it.forget ∷ little 8 it.oldest ∷ head_bytes it.head
+        ∷ little 4 (length it.did) ∷ it.did ∷ little 4 (length it.keys) ∷ little 4 (length it.copies) ∷ [])
+
+abbrev pub image_entries : Image → List (List ℕ)
+image_entries it = map key_bytes it.keys ++ map copy_bytes it.copies
+
+abbrev pub image_bytes : Image → List ℕ
+image_bytes it = (little 4 1 ++ image_front it) ++ together (image_entries it)
+
+abbrev pub note_bytes : Note → List ℕ
+note_bytes it = together (little 8 it.position ∷ little 8 it.time_ms ∷ little 4 it.account ∷ little 4 it.length ∷ [])
+
+abbrev pub deletion_bytes : ℕ × ℕ → List ℕ
+deletion_bytes it = together (little 4 it.0 ∷ little 8 it.1 ∷ [])
+
+abbrev pub event_bytes : Option ℕ → List ℕ
+event_bytes None = little 4 0
+event_bytes (Some position) = little 4 1 ++ little 8 position
+
+abbrev pub outline_front : Outline → List ℕ
+outline_front it =
+    together
+      (little 8 it.start ∷ little 8 it.end ∷ little 4 it.next_account ∷ event_bytes it.last_event ∷ little 8 it.forgotten ∷ little 4 (length it.notes)
+        ∷ little 4 (length it.deletions) ∷ [])
+
+abbrev pub outline_entries : Outline → List (List ℕ)
+outline_entries it = map note_bytes it.notes ++ map deletion_bytes it.deletions
+
+abbrev pub outline_bytes : Outline → List ℕ
+outline_bytes it = (little 4 2 ++ outline_front it) ++ together (outline_entries it)
+
+abbrev pub magic : ℕ
+magic = 0x3278_6564_6e69_6264  -- "dbindex2"
+
+-- The first 32 bytes, which have a sum of their own.
+abbrev pub before_sum : (start time : ℕ) → List ℕ
+before_sum start time = (little 8 magic ++ little 8 start) ++ little 8 time
+
+abbrev pub front : (secret start time : ℕ) → List ℕ
+front secret start time = before_sum start time ++ little 8 (checksum secret (before_sum start time))
+
+-- With as many zeros as it needs to be a multiple of 4 long, and those with the sum of all before it.
+abbrev pub filled_up : List ℕ → List ℕ
+filled_up text = text ++ replicate ((length text + 3) / 4 * 4 - length text) 0
+
+abbrev pub sealed : (secret : ℕ) → List ℕ → List ℕ
+sealed secret text = text ++ little 8 (checksum secret text)
+
+abbrev pub text_of : (secret time : ℕ) (images : List Image) → Outline → List ℕ
+text_of secret time images outline = (front secret outline.start time ++ together (map image_bytes images)) ++ outline_bytes outline
+
+abbrev pub file : (secret time : ℕ) (images : List Image) → Outline → List ℕ
+file secret time images outline = sealed secret (filled_up (text_of secret time images outline))
+
+-- ---- Step by step
+
+-- A `Writer` writes this many entries at a time, and what stands before them in its first step.
+abbrev pub in_step : (entries : List (List ℕ)) (step : ℕ) → List ℕ
+in_step entries step = together (take 512 (drop (step * 512) entries))
+
+abbrev pub image_step : Image → (step : ℕ) → List ℕ
+image_step it zero = (little 4 1 ++ image_front it) ++ in_step (image_entries it) zero
+image_step it (suc step) = in_step (image_entries it) (suc step)
+
+abbrev pub outline_step : Outline → (step : ℕ) → List ℕ
+outline_step it zero = (little 4 2 ++ outline_front it) ++ in_step (outline_entries it) zero
+outline_step it (suc step) = in_step (outline_entries it) (suc step)
+
+-- ---- Which ones have a file
+
+-- A number has to fit into its field, a count and a length as well. For the numbers in a program's values their types see to that.
+
+pub record KeyFits (it : Key) : Type 0 where
+  pub stamp : it.stamp < 2 ^ 64
+  pub at : it.at < 2 ^ 64
+  pub rev : it.rev < 2 ^ 64
+  pub sum : it.sum < 2 ^ 64
+  pub long : length it.key < 2 ^ 16
+  pub length : it.length < 2 ^ 32
+
+pub record CopyFits (it : Copy) : Type 0 where
+  pub prefix : it.prefix < 2 ^ 64
+  pub at : it.at < 2 ^ 64
+  pub key_at : it.key_at < 2 ^ 64
+  pub rev : it.rev < 2 ^ 64
+  pub sum : it.sum < 2 ^ 64
+  pub length : it.length < 2 ^ 32
+  pub key_length : it.key_length < 2 ^ 16
+
+abbrev pub HeadFits : Option Head → Type 0
+HeadFits None = Unit {0}
+HeadFits (Some it) = IsCid it.commit × IsCid it.root × (it.rev < 2 ^ 64)
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each Is [] = Unit {0}
+Each Is (it ∷ rest) = Is it × Each Is rest
+
+pub record ImageFits (it : Image) : Type 0 where
+  pub account : it.account < 2 ^ 32
+  pub seen : it.seen < 2 ^ 64
+  pub top : it.top < 2 ^ 64
+  pub base : it.base < 2 ^ 64
+  pub forget : it.forget < 2 ^ 64
+  pub oldest : it.oldest < 2 ^ 64
+  pub head : HeadFits it.head
+  pub did : length it.did < 2 ^ 32
+  pub is_utf8 : IsUtf8 it.did
+  pub key_count : length it.keys < 2 ^ 32
+  pub copy_count : length it.copies < 2 ^ 32
+  pub keys : Each KeyFits it.keys
+  pub copies : Each CopyFits it.copies
+
+abbrev pub NoteFits : Note → Type 0
+NoteFits it = (it.position < 2 ^ 64) × (it.time_ms < 2 ^ 64) × (it.account < 2 ^ 32) × (it.length < 2 ^ 32)
+
+abbrev pub DeletionFits : ℕ × ℕ → Type 0
+DeletionFits it = (it.0 < 2 ^ 32) × (it.1 < 2 ^ 64)
+
+abbrev pub EventFits : Option ℕ → Type 0
+EventFits None = Unit {0}
+EventFits (Some position) = position < 2 ^ 64
+
+pub record OutlineFits (it : Outline) : Type 0 where
+  pub start : it.start < 2 ^ 64
+  pub end : it.end < 2 ^ 64
+  pub next_account : it.next_account < 2 ^ 32
+  pub last_event : EventFits it.last_event
+  pub forgotten : it.forgotten < 2 ^ 64
+  pub note_count : length it.notes < 2 ^ 32
+  pub deletion_count : length it.deletions < 2 ^ 32
+  pub notes : Each NoteFits it.notes
+  pub deletions : Each DeletionFits it.deletions
+
+pub record Fits (time : ℕ) (images : List Image) (outline : Outline) : Type 0 where
+  pub time_ms : time < 2 ^ 64
+  pub each : Each ImageFits images
+  pub others : OutlineFits outline
+
+-- What a `Writer` needs, so that it writes the lengths that there are: a count that is as large as this would be written as another, and so would a key's length.
+pub record ImageWritable (it : Image) : Type 0 where
+  pub did : length it.did < 2 ^ 32
+  pub key_count : length it.keys < 2 ^ 32
+  pub copy_count : length it.copies < 2 ^ 32
+  pub keys : Each (λ key. length key.key ≤ 1025) it.keys
+
+abbrev pub OutlineWritable : Outline → Type 0
+OutlineWritable it = (length it.notes < 2 ^ 32) × (length it.deletions < 2 ^ 32)
+
+-- ---- One caller's calls
+
+-- What a caller has yet to write: from a step of an image on, or of the outline, or only the last bytes.
+pub data Todo : Type 0 where
+  image_todo : (it : Image) (step : ℕ) (rest : List Image) (outline : Outline) → Todo
+  outline_todo : (it : Outline) (step : ℕ) → Todo
+  last_todo : Todo
+
+abbrev pub todo_from : List Image → Outline → Todo
+todo_from [] outline = outline_todo outline 0
+todo_from (it ∷ rest) outline = image_todo it 0 rest outline
+
+-- `image` and `outline` say whether there is more. If so the caller asks for the next step, and else it goes on with what comes behind.
+abbrev pub goes_on : (more : Bool) (again behind : Todo) → Todo
+goes_on true again behind = again
+goes_on false again behind = behind
+
+-- All of a caller's calls to a `Writer`, from where `todo` is left to write, `state` is that of its sum and `out` is what nobody has taken. `bytes` is what the caller
+-- gets from here on, one piece behind the other. What each call does is what its contract promises. The caller may take as often as it likes, also never.
+pub data Calls (secret : ℕ) : Todo → (state : ℕ) → (out bytes : List ℕ) → Type 0 where
+  calls_image : {it : Image} {step : ℕ} {rest : List Image} {outline : Outline} {state : ℕ} {out next bytes : List ℕ}
+      → (ImageWritable it → next ≡ out ++ image_step it step)
+      → Calls secret (goes_on (ltb ((step + 1) * 512) (length it.keys + length it.copies)) (image_todo it (step + 1) rest outline) (todo_from rest outline)) state next bytes
+      → Calls secret (image_todo it step rest outline) state out bytes
+  calls_outline : {it : Outline} {step state : ℕ} {out next bytes : List ℕ}
+      → (OutlineWritable it → next ≡ out ++ outline_step it step)
+      → Calls secret (goes_on (ltb ((step + 1) * 512) (length it.notes + length it.deletions)) (outline_todo it (step + 1)) last_todo) state next bytes
+      → Calls secret (outline_todo it step) state out bytes
+  calls_take : {todo : Todo} {state : ℕ} {out taken next bytes : List ℕ}
+      → taken ++ next ≡ out
+      → length taken % 4 ≡ 0
+      → Calls secret todo (fold secret state (words (length taken / 4) taken)) next bytes
+      → Calls secret todo state out (taken ++ bytes)
+  calls_finish : {state : ℕ} {out bytes : List ℕ}
+      → bytes ≡ filled_up out ++ little 8 (fold secret state (words (length (filled_up out) / 4) (filled_up out)))
+      → Calls secret last_todo state out bytes
+
+-- `submit` takes no key that is longer.
+abbrev pub ShortKeys : Image → Type 0
+ShortKeys it = Each (λ key. length key.key ≤ 1025) it.keys
+
+-- What a `Writer` is given and one caller gets from it, is the one text that a checkpoint of these is.
+abbrev pub WritesFile : Type 0
+WritesFile =
+    (secret time : ℕ) (images : List Image) (outline : Outline) (bytes : List ℕ)
+    → Fits time images outline
+    → Each ShortKeys images
+    → Calls secret (todo_from images outline) 0 (front secret outline.start time) bytes
+    → bytes ≡ file secret time images outline
+
+-- THE PAIR. What a caller got from a `Writer`, `read` gives back: the same images in the same order, and the same outline. The third premise is what `new`, `image`,
+-- `outline`, `take` and `finish` promise, and the last what `read` does.
+abbrev pub ReadsBack : Type 0
+ReadsBack =
+    (secret time : ℕ) (images : List Image) (outline : Outline) (bytes : List ℕ) (result : Option (List Image × Outline))
+    → Fits time images outline
+    → Each ShortKeys images
+    → Calls secret (todo_from images outline) 0 (front secret outline.start time) bytes
+    → ((time : ℕ) (images : List Image) (outline : Outline) → Fits time images outline → bytes ≡ file secret time images outline → result ≡ Some (images, outline))
+    → result ≡ Some (images, outline)
+
+-- Of a checkpoint's first 32 bytes, for `read_head`: they begin one, or none does whose numbers fit.
+abbrev pub IsHeadOf : (secret : ℕ) (text : List ℕ) → Option (ℕ × ℕ) → Type 0
+IsHeadOf secret text (Some it) = (it.0 < 2 ^ 64) × (it.1 < 2 ^ 64) × (text ≡ front secret it.0 it.1)
+IsHeadOf secret text None = (start time : ℕ) → start < 2 ^ 64 → time < 2 ^ 64 → text ≢ front secret start time
+
+-- And `read_head` gives back where it starts and when it was begun.
+abbrev pub HeadReadsBack : Type 0
+HeadReadsBack =
+    (secret time : ℕ) (images : List Image) (outline : Outline) (bytes : List ℕ) (result : Option (ℕ × ℕ))
+    → Fits time images outline
+    → Each ShortKeys images
+    → Calls secret (todo_from images outline) 0 (front secret outline.start time) bytes
+    → IsHeadOf secret (take 32 bytes) result
+    → result ≡ Some (outline.start, time)

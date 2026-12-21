@@ -1,0 +1,219 @@
+//! An app's access token at a method: whose it is, and what the app may do there. OAUTH.md, "At each method", says why it is so.
+
+use crate::auth;
+use crate::clock;
+use crate::fault::Fault;
+use crate::input;
+use crate::oauth::{Bound, check_proof, grants, next_nonce, prove};
+use crate::proxy;
+use crate::turn::{Server, Stop, Turn};
+use http::Head;
+use oauth::{Access, Need, Part, Permissions};
+use std::cell::Cell;
+use store::Reads;
+
+/// An app that an account has let in. It may do what it was allowed, and nothing beside that.
+pub struct App {
+    /// The account.
+    pub did: String,
+    /// The ID of what it was allowed: the row is `rows::grant_key`.
+    pub grant: [u8; 8],
+    permissions: Permissions,
+    /// Whether anybody has looked at the permissions. job.rt gives no answer that went well before that.
+    is_asked: Cell<bool>,
+}
+
+impl App {
+    pub fn may(&self, need: &Need) -> bool {
+        self.is_asked.set(true);
+        self.permissions.allow(need)
+    }
+
+    /// Refuses it if it wasn't allowed this, in the reference's words.
+    pub fn ask(&self, need: &Need) -> Result<(), Fault> {
+        if self.may(need) {
+            return Ok(());
+        }
+        Err(Fault::new(403, "ScopeMissingError", &format!("Missing required scope \"{}\"", need.scope())))
+    }
+
+    /// Whether there is any record that it may write or delete.
+    pub fn may_write(&self) -> bool {
+        self.permissions.allow_writes()
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.is_asked.get()
+    }
+}
+
+/// What a method wants of an app.
+enum Rule {
+    /// None gets in, and this is what it hears.
+    No(&'static str),
+    /// Any does. It learns nothing that would need a permission.
+    Any,
+    Needs(Need<'static>),
+    /// A permission for files of the type that the head names.
+    Uploads,
+    /// One for this method at the service that the head names, or the settings.
+    Asks,
+    /// What it needs depends on the rest of the request, so the handler asks (`Who::ask`). That is after somebody has paid for it (`pay::asker`).
+    Handler,
+}
+
+const UNSUPPORTED: &str = "OAuth credentials are not supported for this endpoint";
+const NOT_THE_ADDRESS: &str = "Use the account manager interface to update email address associated with an account";
+const NOT_ON_AGAIN: &str =
+    "Account reactivation is not available with OAuth credentials. Sign in to your account management page to reactivate.";
+
+/// Of the methods that take a session. One that isn't here takes no app: whoever adds a method has to say so if it's to be otherwise.
+fn rule_of(method: &str) -> Rule {
+    match method {
+        // Of the name of a method that isn't ours: it goes on to another server, or nowhere.
+        "" => Rule::Handler,
+        "app.bsky.actor.getPreferences"
+        | "app.bsky.actor.getProfile"
+        | "app.bsky.actor.getProfiles"
+        | "app.bsky.feed.getActorLikes"
+        | "app.bsky.feed.getAuthorFeed"
+        | "app.bsky.feed.getFeed"
+        | "app.bsky.feed.getPostThread"
+        | "app.bsky.feed.getTimeline"
+        | "app.bsky.notification.registerPush"
+        | "app.bsky.notification.unregisterPush"
+        | "com.atproto.moderation.createReport"
+        | "com.atproto.repo.applyWrites"
+        | "com.atproto.repo.createRecord"
+        | "com.atproto.repo.deleteRecord"
+        | "com.atproto.repo.putRecord"
+        | "com.atproto.server.getServiceAuth" => Rule::Handler,
+        "app.bsky.actor.putPreferences" => Rule::Asks,
+        "com.atproto.repo.uploadBlob" => Rule::Uploads,
+
+        "com.atproto.identity.getRecommendedDidCredentials"
+        // These two take anybody, and look at who it is only if others would have to be asked (`auth::may_look_elsewhere`).
+        | "com.atproto.identity.resolveHandle"
+        | "com.atproto.repo.getRecord"
+        | "com.atproto.repo.listMissingBlobs"
+        | "com.atproto.server.checkAccountStatus"
+        // The handler leaves the address out.
+        | "com.atproto.server.getSession"
+        | "com.atproto.sync.getBlob"
+        | "com.atproto.sync.getBlocks"
+        | "com.atproto.sync.getCheckout"
+        | "com.atproto.sync.getHead"
+        | "com.atproto.sync.getLatestCommit"
+        | "com.atproto.sync.getRecord"
+        | "com.atproto.sync.getRepo"
+        | "com.atproto.sync.listBlobs" => Rule::Any,
+
+        "com.atproto.identity.requestPlcOperationSignature"
+        | "com.atproto.identity.signPlcOperation"
+        | "com.atproto.identity.submitPlcOperation" => Rule::Needs(Need::Identity { is_all: true }),
+        "com.atproto.identity.updateHandle" => Rule::Needs(Need::Identity { is_all: false }),
+        "com.atproto.repo.importRepo" => Rule::Needs(Need::Account { part: Part::Repo, manages: true }),
+        "com.atproto.server.confirmEmail" | "com.atproto.server.requestEmailConfirmation" => {
+            Rule::Needs(Need::Account { part: Part::Email, manages: true })
+        }
+        "com.atproto.server.deactivateAccount" => Rule::Needs(Need::Account { part: Part::Status, manages: true }),
+
+        "com.atproto.server.activateAccount" => Rule::No(NOT_ON_AGAIN),
+        "com.atproto.server.requestEmailUpdate" | "com.atproto.server.updateEmail" => Rule::No(NOT_THE_ADDRESS),
+        _ => Rule::No(UNSUPPORTED),
+    }
+}
+
+/// Whose token this is, if it is good, came with a proof by the key that it is for, and gets the app into this method. What costs the least
+/// comes first, so a stranger makes us check no signature.
+pub fn verify(turn: &mut Turn, method: &str, token: &str) -> Result<App, Stop> {
+    let apps = &turn.server.apps;
+    // Every answer has the next one, or an app would have to ask twice each time. A request with a file may have begun long ago, and `turn.now` is that moment then.
+    turn.facts.nonce = Some(next_nonce(turn.server));
+    let Some(token_of) = Access::read(token, &apps.access_key) else { return Err(auth::not_oauths(turn, token).into()) };
+    // It is good for whatever began while it was good. A request may take minutes, such as an import, and an app that refreshes meanwhile, for another one, mustn't lose
+    // the second half of it. What ends the app's access ends this request too.
+    if turn.facts.proof.is_none() && turn.now >= token_of.ends {
+        return Err(ended().into());
+    }
+    let held = match turn.server.store.account(&token_of.did) {
+        Some(account) => grants::find(turn, account, token_of.grant)?,
+        None => None,
+    };
+    // The one from before the last refresh is good no more.
+    let Some(held) = held.filter(|held| turn.facts.was_newest || held.grant.part == token_of.part) else { return Err(over().into()) };
+    let grant = &held.grant;
+    check_proof(turn, Some(Bound { token, key: &grant.key }))?;
+    turn.facts.was_newest = true;
+    held.signs_in(turn);
+
+    let app = App { did: grant.did.clone(), grant: held.id, permissions: Permissions::read(&grant.scope), is_asked: Cell::new(false) };
+    match rule_of(method) {
+        Rule::No(why) => return Err(Fault::new(403, "Forbidden", why).into()),
+        Rule::Any => app.is_asked.set(true),
+        Rule::Needs(need) => app.ask(&need)?,
+        Rule::Uploads => app.ask(&Need::Blob { mime: &input::mime_of(turn.head)? })?,
+        Rule::Asks => app.ask(&Need::Rpc { method, service: &proxy::service_of(turn, method)? })?,
+        Rule::Handler => {}
+    }
+    Ok(app)
+}
+
+/// For an app's request whose body is still to come: looks at all that counts for some minutes only, or once, since a body can take longer. What it has found stays in the
+/// head (`seen`), and the job that gets the whole request looks only for what may have ended meanwhile. If this finds nothing wrong and leaves nothing, the job looks at all.
+///
+/// It runs on an event loop, so it doesn't wait for a grant that isn't in memory. Then the job compares the key, and the token has to be the newest when the body is here.
+pub fn greet(server: &Server, head: &Head, token: &str) -> Result<(), Fault> {
+    let now = clock::now_ms();
+    // What this is instead, the job says.
+    let Some(token_of) = Access::read(token, &server.apps.access_key) else { return Ok(()) };
+    if now >= token_of.ends {
+        return Err(ended());
+    }
+    let place = server.store.account(&token_of.did).and_then(|account| Some((account, server.store.view(account, Reads::Cached)?)));
+    let held = match place {
+        Some((account, view)) => grants::find_in(&server.config, &view, account, token_of.grant, now),
+        None => Ok(None),
+    };
+    let key = match held {
+        Ok(Some(held)) if held.grant.part == token_of.part => Some(held.grant.key),
+        Ok(_) => return Err(over()),
+        Err(Stop::Fault(fault)) => return Err(fault),
+        Err(_) => None,
+    };
+    match prove(server, head, now, Some(token), key.as_deref()) {
+        Ok(proof) => {
+            // The proof is used up, so nothing may come in between.
+            head.note.set(format!("{}{}", if key.is_some() { NEWEST } else { UNKNOWN }, proof)).ok();
+            Ok(())
+        }
+        Err(Stop::Fault(fault)) => Err(fault),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Before the thumbprint of the key that made the proof: whether the token was its grant's newest, or nobody could say.
+const NEWEST: char = '+';
+const UNKNOWN: char = '?';
+
+/// What `greet` has found in this head, for `Facts::proof` and `Facts::was_newest`.
+pub fn seen(head: &Head) -> (Option<String>, bool) {
+    match head.note.get() {
+        Some(note) => (Some(note[1..].to_string()), note.starts_with(NEWEST)),
+        None => (None, false),
+    }
+}
+
+fn ended() -> Fault {
+    Fault::denied("invalid_token", "\"exp\" claim timestamp check failed")
+}
+
+/// What an app hears whose access has ended, or that has a newer token.
+pub fn over() -> Fault {
+    Fault::denied("invalid_token", "Invalid token")
+}
+
+/// Whether we made this token. It may have ended.
+pub fn is_ours(server: &Server, token: &str) -> bool {
+    Access::read(token, &server.apps.access_key).is_some()
+}

@@ -1,0 +1,271 @@
+-- A tree of which only the nodes that were needed are in memory: what the program has of it, which tree that stands for, and what the
+-- functions of `src/tree.rt` promise.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.cbor.specs.Data use Cid, encode
+from Rattle.mst.specs.Blocks use Block, Has, Holds, IsRowSound, block, blocks, cid, link, root, root_of
+from Rattle.mst.specs.Covering use IsCidIfAny, cover, way
+from Rattle.mst.specs.Edits use top
+from Rattle.mst.specs.Keys use Key, is_key
+from Rattle.mst.specs.Parts use IsLoaded, Store
+from Rattle.mst.specs.Records use AreRecords, ComesFirst, Records, change, find
+from Rattle.mst.specs.Tree use Row, Tree, empty, last, node, stored, tree, upto
+from native.List use length, set
+from std.Bool use false
+from std.List use List, Perm, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What is in memory. `Types` reads the program's values as these.
+
+mutual
+  -- What a node has between two of its keys.
+  pub data Child : Type 0 where
+    Empty : Child
+    Stored : Cid → Child
+    -- `read` is the block that it was read from, unless it changed since then.
+    Open : (items : Records) → (children : Children) → (read : Option Block) → Child
+    -- Of this node only the block is there, and one child, number `index`, whose link is at `at` in the block. `its_cid` is the block's
+    -- CID, unless the child changed since then.
+    Passed : (bytes : List ℕ) → (its_cid : Option Cid) → (index at : ℕ) → (child : Child) → Child
+
+  pub data Children : Type 0 where
+    no_children : Children
+    child_then : Child → Children → Children
+
+-- The program's `Tree`. `layer` is the root's, once that is in memory.
+pub record Loaded : Type 0 where
+  pub root : Child
+  pub layer : ℕ
+
+-- ---- A node's block, as `decode` and `locate` read it
+
+-- A node's row, of its keys and the trees between them, of which there is one more.
+abbrev pub row_of : Records → List Tree → Row
+row_of [] [] = last empty
+row_of [] (it ∷ _) = last it
+row_of (one ∷ rest) [] = upto empty one.0 one.1 (row_of rest [])
+row_of (one ∷ rest) (it ∷ others) = upto it one.0 one.1 (row_of rest others)
+
+abbrev pub AreSorted : Records → Type 0
+AreSorted [] = Unit {0}
+AreSorted (it ∷ rest) = ComesFirst it.0 rest × AreSorted rest
+
+-- Below it there are only CIDs.
+abbrev pub AreShut : List Tree → Type 0
+AreShut [] = Unit {0}
+AreShut (empty ∷ rest) = AreShut rest
+AreShut (node _ ∷ _) = ⊥
+AreShut (stored _ ∷ rest) = AreShut rest
+
+pub record IsNode (items : Records) (kids : List Tree) : Type 0 where
+  pub is_full : length kids ≡ suc (length items)
+  pub are_shut : AreShut kids
+  -- No key is empty.
+  pub are_sorted : ComesFirst [] items × AreSorted items
+  pub is_sound : IsRowSound (row_of items kids)
+
+-- Where the link to a child is: whatever tree stands there, only the link differs.
+pub record IsLinkAt (items : Records) (kids : List Tree) (index at : ℕ) : Type 0 where
+  pub front : List ℕ
+  pub back : List ℕ
+  pub is_at : length front ≡ at
+  pub is : (child : Tree) → block (row_of items (set kids index child)) ≡ front ++ (encode (link child) ++ back)
+
+-- ---- The tree that it stands for. `Kept` says what the block that a node was read from has to do with it, unless it changed since then.
+
+-- It is still its block, and the store has it, with all those below it.
+abbrev pub IsHeld : Store → Block → Row → Type 0
+IsHeld store read it = (read ≡ (cid it, block it)) × Holds store (node it)
+
+-- For what is true whatever the store gave.
+abbrev pub Any : Block → Row → Type 0
+Any _ _ = Unit {0}
+
+abbrev pub WasRead : (Kept : Block → Row → Type 0) → Option Block → Row → Type 0
+WasRead _ none _ = Unit {0}
+WasRead Kept (some read) it = Kept read it
+
+-- `it` is the node, and `child` is what stands at `index` now.
+pub record IsPassed (Kept : Block → Row → Type 0) (bytes : List ℕ) (its_cid : Option Cid) (index at : ℕ) (child it : Tree) : Type 0 where
+  pub items : Records
+  pub kids : List Tree
+  pub is_node : IsNode items kids
+  pub is_block : bytes ≡ block (row_of items kids)
+  pub has_keys : items ≢ []
+  pub is_among : index ≤ length items
+  pub is_link : IsLinkAt items kids index at
+  pub is : it ≡ node (row_of items (set kids index child))
+  pub was_read : elim its_cid [ none ↦ Unit {0} | some name ↦ Kept (name, bytes) (row_of items (set kids index child)) ]
+
+abbrev mutual
+  pub Shows : (Kept : Block → Row → Type 0) → Child → Tree → Type 0
+  Shows _ Empty it = it ≡ empty
+  Shows _ (Stored name) it = it ≡ stored name
+  Shows Kept (Open items children read) it =
+      (kids : List Tree)
+      × Show Kept children kids
+      × (length kids ≡ suc (length items))
+      × (it ≡ node (row_of items kids))
+      × WasRead Kept read (row_of items kids)
+  Shows Kept (Passed bytes its_cid index at child) it =
+      (under : Tree) × Shows Kept child under × IsPassed Kept bytes its_cid index at under it
+
+  pub Show : (Kept : Block → Row → Type 0) → Children → List Tree → Type 0
+  Show _ no_children [] = Unit {0}
+  Show _ no_children (_ ∷ _) = ⊥
+  Show _ (child_then _ _) [] = ⊥
+  Show Kept (child_then child others) (kid ∷ kids) = Shows Kept child kid × Show Kept others kids
+
+-- The nodes that changed since they were read, or were made since: their blocks, each before those below it.
+abbrev pub child_at : ℕ → Row → Tree
+child_at zero (last it) = it
+child_at zero (upto it _ _ _) = it
+child_at (suc _) (last _) = empty
+child_at (suc index) (upto _ _ _ rest) = child_at index rest
+
+abbrev mutual
+  pub changed : Child → Tree → List Block
+  changed (Open _ children none) (node it) = (cid it, block it) ∷ changed_below children it
+  changed (Passed _ none index _ child) (node it) = (cid it, block it) ∷ changed child (child_at index it)
+  changed _ _ = []
+
+  pub changed_below : Children → Row → List Block
+  changed_below (child_then child _) (last it) = changed child it
+  changed_below (child_then child rest) (upto it _ _ row) = changed child it ++ changed_below rest row
+  changed_below no_children _ = []
+
+-- No node below one that is still its block changed.
+abbrev mutual
+  pub IsUnchanged : Child → Type 0
+  IsUnchanged Empty = Unit {0}
+  IsUnchanged (Stored _) = Unit {0}
+  IsUnchanged (Open _ _ none) = ⊥
+  IsUnchanged (Open _ children (some _)) = AreUnchanged children
+  IsUnchanged (Passed _ none _ _ _) = ⊥
+  IsUnchanged (Passed _ (some _) _ _ child) = IsUnchanged child
+
+  pub AreUnchanged : Children → Type 0
+  AreUnchanged no_children = Unit {0}
+  AreUnchanged (child_then child rest) = IsUnchanged child × AreUnchanged rest
+
+abbrev mutual
+  pub IsClean : Child → Type 0
+  IsClean Empty = Unit {0}
+  IsClean (Stored _) = Unit {0}
+  IsClean (Open _ children none) = AreClean children
+  IsClean (Open _ children (some _)) = AreUnchanged children
+  IsClean (Passed _ none _ _ child) = IsClean child
+  IsClean (Passed _ (some _) _ _ child) = IsUnchanged child
+
+  pub AreClean : Children → Type 0
+  AreClean no_children = Unit {0}
+  AreClean (child_then child rest) = IsClean child × AreClean rest
+
+-- ---- What always holds of a `Tree`, whatever the store gave
+
+-- No node at layer 0 has one below it.
+abbrev mutual
+  pub IsNoDeeper : (layer : ℕ) → Child → Type 0
+  IsNoDeeper _ Empty = Unit {0}
+  IsNoDeeper _ (Stored _) = Unit {0}
+  IsNoDeeper zero (Open _ children _) = AreAllEmpty children
+  IsNoDeeper (suc layer) (Open _ children _) = AreNoDeeper layer children
+  IsNoDeeper zero (Passed _ _ _ _ _) = ⊥
+  IsNoDeeper (suc layer) (Passed _ _ _ _ child) = IsNoDeeper layer child
+
+  pub AreNoDeeper : (layer : ℕ) → Children → Type 0
+  AreNoDeeper _ no_children = Unit {0}
+  AreNoDeeper layer (child_then child rest) = IsNoDeeper layer child × AreNoDeeper layer rest
+
+  pub AreAllEmpty : Children → Type 0
+  AreAllEmpty no_children = Unit {0}
+  AreAllEmpty (child_then child rest) = (child ≡ Empty) × AreAllEmpty rest
+
+-- ---- What holds of it if it is a map's: `tree records`, as far as it is in memory, and the store has the rest
+
+abbrev pub IsStored : Child → Type 0
+IsStored it = (name : Cid) × (it ≡ Stored name)
+
+pub record IsTreeOf (store : Store) (it : Loaded) (records : Records) : Type 0 where
+  pub shown : Tree
+  pub is_shown : Shows (IsHeld store) it.root shown
+  pub is_part : IsLoaded store shown (tree records)
+  pub is_clean : IsClean it.root
+  pub is_layer : IsStored it.root ⊎ (it.layer ≡ top shown)
+
+-- ---- THE PROMISES of `Tree`'s functions, if it is a map's. `old` is the tree before a call, and `new` the one after it.
+
+-- What a call gives. An error is the caller's fault, or the store's, or it is that what the store has is no tree.
+pub data Outcome (A : Type 0) : Type 0 where
+  done : A → Outcome A
+  no_key : Outcome A
+  -- The store failed when it was asked for this block.
+  not_given : Cid → Outcome A
+  no_tree : Outcome A
+
+-- A node of the tree has this CID.
+abbrev pub IsNodeOf : Tree → Cid → Type 0
+IsNodeOf it name = (one : Block) × Has (blocks it) one × (one.0 ≡ name)
+
+abbrev pub Gets : (store : Store) (key : Key) (old new : Loaded) → Outcome (Option Cid) → Type 0
+Gets store key old new outcome =
+  (records : Records)
+  → AreRecords records
+  → IsTreeOf store old records
+  → IsTreeOf store new records
+    × elim outcome [ done found ↦ found ≡ find key records | no_key ↦ ⊥ | not_given name ↦ IsNodeOf (tree records) name | no_tree ↦ ⊥ ]
+
+-- `put` and `remove`: the value is `none` for the latter. It gives the value that was there. An error leaves the map as it was.
+abbrev pub Changes : (store : Store) (key : Key) (value : Option Cid) (old new : Loaded) → Outcome (Option Cid) → Type 0
+Changes store key value old new outcome =
+  (records : Records)
+  → AreRecords records
+  → IsCidIfAny value
+  → IsTreeOf store old records
+  → elim outcome [
+      done found ↦ (found ≡ find key records) × AreRecords (change key value records) × IsTreeOf store new (change key value records)
+    | no_key ↦ (value ≢ none) × (is_key key ≡ false) × IsTreeOf store new records
+    | not_given name ↦ IsNodeOf (tree records) name × IsTreeOf store new records
+    | no_tree ↦ ⊥ ]
+
+-- What reads and changes nothing leaves the same nodes to write.
+abbrev pub Rests : (store : Store) (old new : Loaded) → Type 0
+Rests store old new =
+  (records : Records)
+  → AreRecords records
+  → (its : IsTreeOf store old records)
+  → (still : IsTreeOf store new records) × (changed new.root still.shown ≡ changed old.root its.shown)
+
+-- `finish` gives the root, and adds the blocks that a store still needs to have the whole tree.
+abbrev pub Finishes : (old new : Loaded) (added : List Block) → Cid → Type 0
+Finishes old new added result =
+  (store : Store) (records : Records)
+  → AreRecords records
+  → (its : IsTreeOf store old records)
+  → (result ≡ root records)
+    × (new.root ≡ Stored result)
+    × (added ≡ changed old.root its.shown)
+    × ((one : Block) → Has (blocks (tree records)) one → (store one.0 ≡ some one.1) ⊎ Has added one)
+
+-- `proof` and `covering` add blocks. Together with those that `finish` would add now, they are all of the wanted part, each once.
+abbrev pub Gives : (wanted : Tree → Tree) (store : Store) (old new : Loaded) (added : List Block) → Outcome (Unit {0}) → Type 0
+Gives wanted store old new added outcome =
+  (records : Records)
+  → AreRecords records
+  → IsTreeOf store old records
+  → (its : IsTreeOf store new records)
+    × elim outcome [
+        done _ ↦
+          (blocks (wanted its.shown) ≡ blocks (wanted (tree records)))
+          × Perm (blocks (wanted (tree records))) (added ++ changed new.root (wanted its.shown))
+      | no_key ↦ ⊥
+      | not_given name ↦ IsNodeOf (tree records) name
+      | no_tree ↦ ⊥ ]
+
+abbrev pub Proves : (key : Key) → (store : Store) (old new : Loaded) (added : List Block) → Outcome (Unit {0}) → Type 0
+Proves key = Gives (way key)
+
+abbrev pub Covers : (keys : List Key) → (store : Store) (old new : Loaded) (added : List Block) → Outcome (Unit {0}) → Type 0
+Covers keys = Gives (cover keys)

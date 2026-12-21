@@ -1,0 +1,208 @@
+//! `/oauth/authorize`: a person sees what an app wants, and allows it with their password, or denies it. OAUTH.md has the page and its threats.
+//!
+//! Nobody is ever signed in here already. So there is no cookie, and nothing that a page elsewhere could use in somebody's name.
+
+use crate::fault::Fault;
+use crate::oauth::grants;
+use crate::oauth::page::{self, Form, Note};
+use crate::oauth::sets;
+use crate::obj::text_of;
+use crate::rows::{self, Allowed};
+use crate::session::{self, Entry, Login};
+use crate::turn::{Done, Stop, Turn};
+use encoding::hex_encode;
+use hash::sha256;
+use http::Head;
+use oauth::{ANSWERED_WITHIN, Code, LIVES, Request};
+
+/// How long an app has to come for what it was allowed.
+pub const CODE_LIVES: u64 = 5 * 60_000;
+
+/// `GET`: the form.
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    stands_alone(turn.head)?;
+    let (client, uri) = (only(turn.head, "client_id")?, only(turn.head, "request_uri")?);
+    let request = open(turn, client, uri, LIVES)?;
+    if turn.root.meta(&rows::allowed_key(&request.id))?.is_some() {
+        return Err(answered().into());
+    }
+    if request.is_silent {
+        // It wants to know whether somebody is signed in already.
+        let answer = [("error", "login_required"), ("error_description", "Nobody is signed in here")];
+        return Ok(Done::read(page::send_back(turn.server, &request, &answer)));
+    }
+    let scope = match allows(turn, client, &request)? {
+        Ok(scope) => scope,
+        Err(back) => return Ok(back),
+    };
+    let identifier = request.hint.as_deref().unwrap_or("");
+    let form = Form { client, uri, request: &request, scope: &scope, identifier, wants_code: false, note: None };
+    Ok(Done::read(page::ask(turn.server, 200, &form)))
+}
+
+/// `POST`: what they answered. `oauth::read_body` has seen to it that the form is ours.
+pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = turn.input;
+    let sent = |name: &str| text_of(input, name).unwrap_or_default();
+    let (client, uri, identifier, password) = (sent("client_id"), sent("request_uri"), sent("identifier"), sent("password"));
+    let field = text_of(input, "code");
+    let answer = sent("answer");
+    let request = open(turn, &client, &uri, ANSWERED_WITHIN)?;
+    if answer == "deny" {
+        let answer = [("error", "access_denied"), ("error_description", "The user rejected the request")];
+        return Ok(Done::read(page::send_back(turn.server, &request, &answer)));
+    }
+    if answer != "allow" || request.is_silent {
+        return Err(Fault::invalid("This isn't an answer that our page gives. Go back to the app and start again.").into());
+    }
+    let key = rows::allowed_key(&request.id);
+    let before = match turn.root.meta(&key)? {
+        Some(row) => Some(Allowed::read(&row).filter(|row| turn.now < row.at + CODE_LIVES).ok_or_else(answered)?),
+        None => None,
+    };
+    // `Limit::SignIn` has counted by what the form says. If the password of another account were looked at, that would be a way around it.
+    if request.hint.as_ref().is_some_and(|hint| hint.to_lowercase() != identifier) {
+        return Err(Fault::invalid("The app has asked for another account. Go back to it and start again.").into());
+    }
+
+    let scope = match allows(turn, &client, &request)? {
+        Ok(scope) => scope,
+        Err(back) => return Ok(back),
+    };
+    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| {
+        let note = Some(Note { is_bad, text: text.to_string() });
+        page::ask(turn.server, status, &Form { client: &client, uri: &uri, request: &request, scope: &scope, identifier: &identifier, wants_code, note })
+    };
+    let code = field.as_deref().map(|code| code.trim()).filter(|code| !code.is_empty());
+    let mark = code.map(|code| hex_encode(&sha256(code.as_bytes())));
+    // Whoever presses the button twice sends the same code from a mail twice, and the first time has used it up.
+    let had_code = before.as_ref().filter(|before| before.mailed.is_some() && before.mailed == mark).map(|before| before.did.as_str());
+    let login = Login { identifier: &identifier, password: &password, code, had_code };
+    let (found, app, mut batch) = match session::sign_in(turn, &login) {
+        Ok(Entry::Open { found, app, batch }) => (found, app, batch),
+        Ok(Entry::Code { hint, batch }) => {
+            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint)));
+            done.batch = batch;
+            return Ok(done);
+        }
+        Err(Stop::Fault(fault)) if fault.status < 500 => {
+            let (status, text) = why_not(&fault);
+            return Ok(Done::read(again(turn, status, field.is_some(), true, text)));
+        }
+        Err(stop) => return Err(stop),
+    };
+    if app.is_some() {
+        // It was made for one app, to do less than all, and can't let in another one.
+        return Ok(Done::read(again(turn, 400, false, true, NO_APP)));
+    }
+    if found.account.takedown.is_some() {
+        return Ok(finish(again(turn, 400, false, true, TAKEN_DOWN), batch));
+    }
+
+    match &before {
+        // Whoever presses the button twice gets the same answer twice, since their browser goes by the last one only.
+        Some(before) if before.account == found.number && found.account.still_has(before.epoch) => {}
+        Some(_) => return Err(answered().into()),
+        None => {
+            let (server, now) = (turn.server, turn.now);
+            let count = || {
+                let (may, is_many) = server.limits.let_in(found.number, found.account.epoch, now);
+                if is_many {
+                    server.refusals.name_account(&found.did);
+                }
+                vec![may as u8]
+            };
+            if turn.drawn("whether an app may be let in", count) != [1] {
+                return Ok(Done::read(again(turn, 429, field.is_some(), true, "This account has let in as many apps as it may within a day.")));
+            }
+            let allowed = Allowed {
+                at: turn.now,
+                did: found.did.clone(),
+                account: found.number,
+                epoch: found.account.epoch,
+                client: hex_encode(&request.client),
+                redirect: request.redirect.clone(),
+                scope: scope.clone(),
+                asked: if scope == request.scope { None } else { Some(request.scope.clone()) },
+                challenge: request.challenge.clone(),
+                key: request.key.clone(),
+                signer: request.signer.clone(),
+                refreshes: request.refreshes,
+                mailed: mark,
+            };
+            // Of two at once only one is the first.
+            batch.expect.push((0, key.clone(), turn.root.version()));
+            batch.meta.push((0, key, Some(allowed.write())));
+            grants::expect(&found, &request.id, &client, now, &mut batch)?;
+        }
+    }
+    let code = Code::of(request.id, &found.did, &turn.server.apps.code_key).text();
+    Ok(finish(page::send_back(turn.server, &request, &[("code", &code)]), batch))
+}
+
+/// All that the app would get, by what its permission sets list now. If one of them can't be had any more, the app hears that.
+fn allows(turn: &mut Turn, client: &str, request: &Request) -> Result<Result<String, Done>, Stop> {
+    match sets::expand(turn, client, &request.scope) {
+        Ok(scope) => Ok(Ok(scope)),
+        Err(Stop::Fault(fault)) if fault.name == "invalid_scope" => {
+            let answer = [("error", "invalid_scope"), ("error_description", fault.message.as_str())];
+            Ok(Err(Done::read(page::send_back(turn.server, request, &answer))))
+        }
+        Err(stop) => Err(stop),
+    }
+}
+
+/// What somebody reads whose sign-in didn't go well, and the status that it has.
+pub fn why_not(fault: &Fault) -> (u16, &str) {
+    let text = match fault.name.as_str() {
+        "InvalidToken" => "That isn't the code from the last mail. Leave the field empty if you need another mail.",
+        "ExpiredToken" => "That code doesn't work any more. Leave the field empty to have another one mailed.",
+        _ => fault.message.as_str(),
+    };
+    // A 401 would be a browser's cue to ask by itself.
+    (if fault.status == 401 { 400 } else { fault.status }, text)
+}
+
+pub fn was_mailed(hint: &str) -> String {
+    format!("A code was mailed to {}. Enter it, and your password once more.", hint)
+}
+
+pub const NO_APP: &str = "App passwords don't work here. Use the password of your account.";
+pub const TAKEN_DOWN: &str = "This account has been taken down";
+
+/// The answer, once what there is to write is written.
+pub fn finish(response: http::Response, batch: store::Batch) -> Done {
+    if batch.meta.is_empty() { Done::read(response) } else { Done::write(response, batch) }
+}
+
+fn open(turn: &Turn, client: &str, uri: &str, lives: u64) -> Result<Request, Stop> {
+    // `par` has let in no other, but that may have been before a start with other settings.
+    if !turn.server.config.lets_in(client) {
+        return Err(Fault::invalid("The operator of this server doesn't let that app in.").into());
+    }
+    let request = Request::open(uri, client, &turn.server.apps.request_key, lives, turn.now);
+    request.ok_or_else(|| Fault::invalid("This link has run out, or isn't whole. Go back to the app and start again.").into())
+}
+
+fn answered() -> Fault {
+    Fault::invalid("This has been answered already. Go back to the app, and start again if you still need to.")
+}
+
+/// A parameter of the URL that has to be there, once.
+fn only<'a>(head: &'a Head, name: &str) -> Result<&'a str, Stop> {
+    let mut values = head.query.iter().filter(|pair| pair.0 == name);
+    match (values.next(), values.next()) {
+        (Some((_, value)), None) => Ok(value),
+        _ => Err(Fault::invalid(&format!("The link needs one {}. Go back to the app and start again.", name)).into()),
+    }
+}
+
+/// Whether the browser opens it as a page of its own. `frame-ancestors` says so too, but only once we have answered.
+pub fn stands_alone(head: &Head) -> Result<(), Fault> {
+    let headers = &head.headers;
+    if headers.count("sec-fetch-dest") == 0 || headers.get("sec-fetch-dest") == Some("document") {
+        Ok(())
+    } else {
+        Err(Fault::new(403, "InvalidRequest", "This page can't be part of another one."))
+    }
+}

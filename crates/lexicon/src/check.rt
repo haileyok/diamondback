@@ -1,0 +1,475 @@
+//! Checking a value against a schema.
+
+use crate::graphemes::count_graphemes;
+use crate::issue::{Issue, Step, text_value};
+use crate::load::has;
+use crate::schema::{Property, Schema, Schemas, TextRules};
+use crate::shape::{Shape, link_text, shape_of};
+use json::{Json, Special, integer, is_whole, special, utf16_len};
+
+/// Records are only checked. Input and parameters are read: a missing value may have a default, and a link can be a text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Check,
+    Read,
+}
+
+/// How many schemas and values may be in each other. A value takes three steps for each of its containers at most, and
+/// `json::parse` gives containers a limit that is far below this.
+pub const MOST_STEPS: usize = 2_000;
+
+const ANY_VALUE: &str = "one of null, boolean, integer, string, cid, bytes, array or object";
+const TYPED: &str = "an object which includes the \"$type\" property";
+
+impl Schemas {
+    /// Whether a value follows the schema at `place`. If it isn't the same once it is read, this gives the new value.
+    pub fn check(&self, json: &Json, place: usize, mode: Mode, steps: usize) -> Result<Option<Json>, Issue>
+        ensures read {
+            specs.is_quotable (specs.json_data json.now) ≡ true
+            → specs.schema.are_sound (specs.schemas_data self.now) ≡ true
+            → specs.answer (specs.json_data json.now) result
+                ≡ specs.check.checked (specs.schemas_data self.now).all (specs.mode_data mode) steps place (specs.json_data json.now)
+        }
+        ensures same { specs.mode_data mode ≡ specs.check.Check → elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+    {
+        if steps == 0 {
+            return Err(Issue::other("Input is too deeply nested"));
+        }
+        match self.at(place) {
+            Schema::Text(rules) => check_text(json, rules, mode),
+            Schema::Integer { minimum, maximum } => check_integer(json, *minimum, *maximum),
+            Schema::Boolean => match json {
+                Json::Bool(_) => Ok(None),
+                _ => Err(Issue::wrong_type("boolean", json)),
+            },
+            Schema::OneOf(values) => {
+                if is_one_of(json, values.as_slice()) { Ok(None) } else { Err(Issue::wrong_value(values.as_slice(), json)) }
+            }
+            Schema::Token(name) => match json {
+                Json::Text(text) => {
+                    if text == name {
+                        return Ok(None);
+                    }
+                    Err(Issue::wrong_value(&[text_value(name.as_str())], json))
+                }
+                Json::Surrogates(_) => Err(Issue::wrong_value(&[text_value(name.as_str())], json)),
+                _ => Err(Issue::wrong_type("token", json)),
+            },
+            Schema::Bytes { minimum, maximum } => match shape_of(json) {
+                Shape::Bytes(length) => {
+                    check_size("bytes", length, *minimum, *maximum)?;
+                    Ok(None)
+                }
+                _ => Err(Issue::wrong_type("bytes", json)),
+            },
+            Schema::Link => match shape_of(json) {
+                Shape::Link(_) => Ok(None),
+                _ => Err(Issue::wrong_type("cid", json)),
+            },
+            Schema::Blob { accept, max_size } => check_blob(json, accept.as_ref(), *max_size),
+            Schema::Array { items, minimum, maximum } => {
+                let Json::Array(values) = json else { return Err(Issue::wrong_type("array", json)) };
+                check_size("array", values.len(), *minimum, *maximum)?;
+                self.check_items(values.as_slice(), *items, mode, steps - 1)
+            }
+            Schema::Object { name, properties } => {
+                let Shape::Object(members) = shape_of(json) else { return Err(Issue::wrong_type("object", json)) };
+                if let Some(name) = name
+                    && let Some(kind) = member(members, "$type")
+                    && !is_text(kind, name.as_str())
+                {
+                    return Err(Issue::wrong_value(&[text_value(name.as_str())], kind).in_key("$type"));
+                }
+                self.check_properties(members, properties.as_slice(), mode, steps - 1)
+            }
+            Schema::Record { name, object, .. } => {
+                let new = self.check(json, *object, mode, steps - 1)?;
+                match json.get("$type") {
+                    Some(kind) => {
+                        if is_text(kind, name.as_str()) {
+                            return Ok(new);
+                        }
+                        Err(Issue::wrong_value(&[text_value(name.as_str())], kind).in_key("$type"))
+                    }
+                    None => Err(Issue::wrong_value_of_missing(name.as_str()).in_key("$type")),
+                }
+            }
+            Schema::Union { choices, is_closed } => {
+                let Shape::Object(members) = shape_of(json) else { return Err(Issue::wrong_type(TYPED, json)) };
+                let Some(kind) = member(members, "$type") else { return Err(Issue::wrong_type(TYPED, json)) };
+                if let Json::Text(kind) = kind
+                    && let Some(at) = place_of(choices.as_slice(), kind.as_str())
+                {
+                    return self.check(json, choices[at].1, mode, steps - 1);
+                }
+                if *is_closed {
+                    return Err(wrong_kind(choices.as_slice(), kind).in_key("$type"));
+                }
+                match kind {
+                    Json::Text(_) | Json::Surrogates(_) => Ok(None),
+                    _ => Err(Issue::wrong_type("string", kind).in_key("$type")),
+                }
+            }
+            Schema::Unknown => {
+                let Shape::Object(_) = shape_of(json) else { return Err(Issue::wrong_type("object", json)) };
+                check_any(json, steps - 1)?;
+                Ok(None)
+            }
+            Schema::Default(_, inner) => self.check(json, *inner, mode, steps - 1),
+            Schema::Never => Err(Issue::wrong_type("never", json)),
+        }
+    }
+
+    fn check_items(&self, values: &[Json], place: usize, mode: Mode, steps: usize) -> Result<Option<Json>, Issue>
+        ensures read {
+            specs.are_quotable (specs.items_data values.now) ≡ true
+            → specs.schema.are_sound (specs.schemas_data self.now) ≡ true
+            → specs.answer (specs.array_data values.now) result
+                ≡ specs.check.as_array
+                    (specs.check.read_items (specs.check.checked (specs.schemas_data self.now).all (specs.mode_data mode) steps place) 0
+                      (specs.items_data values.now))
+        }
+        ensures same { specs.mode_data mode ≡ specs.check.Check → elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+    {
+        let mut read: Option<Vec<Json>> = None;
+        let mut i = 0;
+        while i < values.len() {
+            match self.check(&values[i], place, mode, steps) {
+                Ok(None) => {}
+                Ok(Some(new)) => {
+                    let mut items = read.unwrap_or_else(|| values.to_vec());
+                    items[i] = new;
+                    read = Some(items);
+                }
+                Err(issue) => return Err(issue.inside(Step::Index(i))),
+            }
+            i += 1;
+        }
+        Ok(read.map(|items| Json::Array(items)))
+    }
+
+    fn check_properties(&self, members: &[(String, Json)], properties: &[Property], mode: Mode, steps: usize) -> Result<Option<Json>, Issue>
+        ensures read {
+            specs.are_quotable_members (specs.members_data members.now) ≡ true
+            → specs.schema.are_sound (specs.schemas_data self.now) ≡ true
+            → specs.schema.are_distinct (specs.properties_data properties.now) ≡ true
+            → specs.answer (specs.object_data members.now) result
+                ≡ specs.check.as_object
+                    (specs.check.read_members (specs.check.default_in (specs.schemas_data self.now).all (specs.mode_data mode))
+                      (specs.check.checked (specs.schemas_data self.now).all (specs.mode_data mode) steps)
+                      (specs.properties_data properties.now) (specs.pairs_data members.now) (specs.pairs_data members.now))
+        }
+        ensures same { specs.mode_data mode ≡ specs.check.Check → elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+    {
+        let mut read: Option<Vec<(String, Json)>> = None;
+        for property in properties {
+            let name = property.name.as_str();
+            let Some(at) = place_of(members, name) else {
+                if mode == Mode::Read
+                    && let Some(value) = self.default_of(property.schema)
+                {
+                    let mut all = read.unwrap_or_else(|| members.to_vec());
+                    all.push((property.name.clone(), value.clone()));
+                    read = Some(all);
+                } else if property.is_required {
+                    return Err(Issue::missing(name));
+                }
+                continue;
+            };
+            let value = &members[at].1;
+            if property.is_nullable && matches!(value, Json::Null) {
+                continue;
+            }
+            match self.check(value, property.schema, mode, steps) {
+                Ok(None) => {}
+                Ok(Some(new)) => {
+                    // What is added comes after the others, so the member is still there.
+                    let mut all = read.unwrap_or_else(|| members.to_vec());
+                    all[at].1 = new;
+                    read = Some(all);
+                }
+                Err(issue) => return Err(issue.in_key(name)),
+            }
+        }
+        Ok(read.map(|members| Json::Object(members)))
+    }
+}
+
+fn check_text(json: &Json, rules: &TextRules, mode: Mode) -> Result<Option<Json>, Issue>
+    ensures read {
+        specs.is_quotable (specs.json_data json.now) ≡ true
+        → specs.answer (specs.json_data json.now) result
+            ≡ specs.check.read_text (specs.mode_data mode) (specs.rules_data rules.now) (specs.json_data json.now)
+    }
+    ensures same { specs.mode_data mode ≡ specs.check.Check → elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+{
+    match json {
+        Json::Text(text) => {
+            check_rules(text.as_str(), rules)?;
+            Ok(None)
+        }
+        Json::Surrogates(_) => Err(Issue::other("String contains a lone surrogate")),
+        Json::Object(_) => {
+            if mode == Mode::Read
+                && let Shape::Link(link) = shape_of(json)
+            {
+                let text = link_text(link);
+                check_rules(text.as_str(), rules)?;
+                return Ok(Some(Json::Text(text)));
+            }
+            Err(Issue::wrong_type("string", json))
+        }
+        _ => Err(Issue::wrong_type("string", json)),
+    }
+}
+
+fn check_rules(text: &str, rules: &TextRules) -> Result<(), Issue>
+    ensures { specs.issue_of result ≡ specs.check.text_issue (specs.rules_data rules.now) text.now }
+{
+    check_size("string", text.len(), rules.min_length, rules.max_length)?;
+    // A cluster has at least one unit of UTF-16, and such a unit at least one byte. The reference counts units first, and gives
+    // their number if it is too small.
+    let most = rules.max_graphemes.unwrap_or(usize::MAX);
+    if rules.min_graphemes.is_some() || text.len() > most {
+        let units = utf16_len(text.as_bytes());
+        check_size("grapheme", units, rules.min_graphemes, None)?;
+        if rules.min_graphemes.is_some() || units > most {
+            check_size("grapheme", count_graphemes(text), rules.min_graphemes, rules.max_graphemes)?;
+        }
+    }
+    if let Some(format) = rules.format
+        && !format.fits(text.as_bytes())
+    {
+        return Err(Issue::wrong_format(format.description(), text));
+    }
+    Ok(())
+}
+
+fn check_size(what: &str, size: usize, minimum: Option<usize>, maximum: Option<usize>) -> Result<(), Issue>
+    ensures { specs.issue_of result ≡ specs.check.count_issue what.now minimum maximum size }
+{
+    if let Some(minimum) = minimum
+        && size < minimum
+    {
+        return Err(Issue::too_small(what, minimum.to_string(), size.to_string()));
+    }
+    if let Some(maximum) = maximum
+        && size > maximum
+    {
+        return Err(Issue::too_big(what, maximum.to_string(), size.to_string()));
+    }
+    Ok(())
+}
+
+fn check_integer(json: &Json, minimum: Option<i64>, maximum: Option<i64>) -> Result<Option<Json>, Issue>
+    ensures read {
+        specs.is_quotable (specs.json_data json.now) ≡ true
+        → specs.answer (specs.json_data json.now) result ≡ specs.check.whole minimum maximum (specs.json_data json.now)
+    }
+    ensures same { elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+{
+    let Json::Number(number) = json else { return Err(Issue::wrong_type("integer", json)) };
+    let Some(value) = integer(number.as_str()) else { return Err(Issue::wrong_type("integer", json)) };
+    if let Some(minimum) = minimum
+        && value < minimum
+    {
+        return Err(Issue::too_small("integer", minimum.to_string(), value.to_string()));
+    }
+    if let Some(maximum) = maximum
+        && value > maximum
+    {
+        return Err(Issue::too_big("integer", maximum.to_string(), value.to_string()));
+    }
+    Ok(None)
+}
+
+fn check_blob(json: &Json, accept: Option<&Vec<String>>, max_size: Option<i64>) -> Result<Option<Json>, Issue>
+    ensures read {
+        specs.is_quotable (specs.json_data json.now) ≡ true
+        → specs.answer (specs.json_data json.now) result
+            ≡ specs.check.blob (specs.optional specs.borrowed accept) max_size (specs.json_data json.now)
+    }
+    ensures same { elim result [ Ok new ↦ new ≡ None | Err _ ↦ ⊤ ] }
+{
+    let Json::Object(members) = json else { return Err(Issue::wrong_type("blob", json)) };
+    let members = members.as_slice();
+    let Special::Blob = special(members) else { return Err(Issue::wrong_type("blob", json)) };
+    if let Some(accept) = accept
+        && let Some(mime) = member(members, "mimeType")
+        && !accepts(accept.as_slice(), mime)
+    {
+        return Err(Issue::wrong_text(accept.as_slice(), mime).in_key("mimeType"));
+    }
+    if let Some(max_size) = max_size
+        && let Some(Json::Number(size)) = member(members, "size")
+        && let Some(size) = integer(size.as_str())
+        && size > max_size
+    {
+        return Err(Issue::too_big("blob", max_size.to_string(), size.to_string()));
+    }
+    Ok(None)
+}
+
+/// Whether one of the patterns is this type, or its first part followed by `/*`, or `*/*`
+fn accepts(patterns: &[String], mime: &Json) -> bool
+    ensures { result ≡ specs.check.is_accepted patterns.now (Some (specs.json_data mime.now)) }
+{
+    let mime = match mime {
+        Json::Text(mime) => mime.as_bytes(),
+        Json::Surrogates(mime) => mime.as_slice(),
+        _ => return false,
+    };
+    if has(patterns, "*/*") {
+        return true;
+    }
+    for pattern in patterns {
+        let pattern = pattern.as_bytes();
+        if pattern == mime {
+            return true;
+        }
+        if let Some(start) = pattern.strip_suffix(b"*")
+            && start.ends_with(b"/")
+            && mime.starts_with(start)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether everything in it is atproto data. Numbers have to be whole, but not small.
+fn check_any(json: &Json, steps: usize) -> Result<(), Issue>
+    ensures {
+        specs.is_quotable (specs.json_data json.now) ≡ true
+        → specs.issue_of result ≡ specs.check.data_issue steps (specs.json_data json.now)
+    }
+{
+    if steps == 0 {
+        return Err(Issue::other("Input is too deeply nested"));
+    }
+    match json {
+        Json::Number(number) => {
+            if is_whole(number.as_str()) { Ok(()) } else { Err(Issue::wrong_type(ANY_VALUE, json)) }
+        }
+        Json::Array(items) => {
+            let mut i = 0;
+            while i < items.len() {
+                if let Err(issue) = check_any(&items[i], steps - 1) {
+                    return Err(issue.inside(Step::Index(i)));
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        Json::Object(members) => {
+            // The text in a `$link` or `$bytes` is always fine, so they need no case of their own.
+            for (key, value) in members.as_slice() {
+                if let Err(issue) = check_any(value, steps - 1) {
+                    return Err(issue.in_key(key.as_str()));
+                }
+            }
+            Ok(())
+        }
+        Json::Null | Json::Bool(_) | Json::Text(_) | Json::Surrogates(_) => Ok(()),
+    }
+}
+
+/// Whether an object in it has the one key that the reference refuses anywhere, as it means something else in JavaScript.
+pub fn has_forbidden_key(json: &Json, steps: usize) -> bool
+    ensures { result ≡ specs.lexicons.is_forbidden steps (specs.json_data json.now) }
+{
+    if steps == 0 {
+        return true;
+    }
+    match json {
+        Json::Array(items) => {
+            for item in items.as_slice() {
+                if has_forbidden_key(item, steps - 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        Json::Object(members) => {
+            for (key, value) in members.as_slice() {
+                if key.as_str() == "__proto__" || has_forbidden_key(value, steps - 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_one_of(json: &Json, values: &[Json]) -> bool
+    ensures { result ≡ specs.check.is_one_of (specs.json_data json.now) (specs.map specs.json_data values.now) }
+{
+    let mut i = 0;
+    while i < values.len() {
+        if is_same_value(json, &values[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// As JavaScript's `===` has it. Numbers are the same if they are as integers, however they are written, and two arrays or objects
+/// never are.
+fn is_same_value(one: &Json, other: &Json) -> bool
+    ensures { result ≡ specs.check.is_same_value (specs.json_data one.now) (specs.json_data other.now) }
+{
+    match (one, other) {
+        (Json::Text(one), Json::Text(other)) => one == other,
+        (Json::Surrogates(one), Json::Surrogates(other)) => one == other,
+        (Json::Bool(one), Json::Bool(other)) => one == other,
+        (Json::Number(one), Json::Number(other)) => match (integer(one.as_str()), integer(other.as_str())) {
+            (Some(one), Some(other)) => one == other,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_text(json: &Json, text: &str) -> bool
+    ensures { result ≡ specs.check.is_text text.now (specs.json_data json.now) }
+{
+    match json {
+        Json::Text(it) => it.as_str() == text,
+        _ => false,
+    }
+}
+
+/// `choices` are the names that would be right, and their schemas.
+fn wrong_kind(choices: &[(String, usize)], got: &Json) -> Issue
+    ensures {
+        specs.is_quotable (specs.json_data got.now) ≡ true
+        → specs.issue_data result ≡ specs.words.wrong_text (specs.check.names_of choices.now) (specs.json_data got.now)
+    }
+{
+    let mut names = Vec::with_capacity(choices.len());
+    for choice in choices {
+        names.push(text_value(choice.0.as_str()));
+    }
+    Issue::wrong_value(names.as_slice(), got)
+}
+
+fn place_of<T>(pairs: &[(String, T)], name: &str) -> Option<usize>
+    ensures { result ≡ specs.parts.place_in name.now (specs.check.names_of pairs.now) }
+{
+    let mut i = 0;
+    while i < pairs.len() {
+        if pairs[i].0.as_str() == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn member<'a>(members: &'a [(String, Json)], key: &str) -> Option<&'a Json>
+    ensures { specs.optional specs.borrowed_json result ≡ specs.member_of key.now (specs.pairs_data members.now) }
+{
+    Some(&members[place_of(members, key)?].1)
+}

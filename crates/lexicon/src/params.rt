@@ -1,0 +1,156 @@
+//! A method's parameters, from the texts of a query string.
+
+use crate::check::{MOST_STEPS, Mode};
+use crate::issue::{Issue, text_value};
+use crate::schema::{Method, Property, Schema, Schemas};
+use json::{Json, number_text};
+
+/// The parameters with their types, and with defaults for those that are missing. They come in the order in which they are in the
+/// query, defaults last. One that the method doesn't have is left out: the reference takes any, and no handler asks for them.
+pub fn read_params(schemas: &Schemas, method: &Method, query: &[(String, String)]) -> Result<Vec<(String, Json)>, Issue>
+    ensures {
+        specs.schema.are_sound (specs.schemas_data schemas.now) ≡ true
+        → specs.schema.are_distinct (specs.properties_data method.now.parameters) ≡ true
+        → specs.pairs_answer result
+            ≡ specs.params.params (specs.schemas_data schemas.now).all specs.lexicons.most_steps (specs.method_data method.now) query.now
+    }
+{
+    let properties = method.parameters.as_slice();
+    // For each of the method's parameters, what the query has for it
+    let mut values: Vec<Option<Json>> = Vec::with_capacity(properties.len());
+    let mut order: Vec<usize> = Vec::with_capacity(properties.len());
+    values.resize_with(properties.len(), || None);
+
+    for (name, text) in query {
+        if text.len() == 0 {
+            continue;
+        }
+        let Some(at) = place_of(properties, name.as_str()) else { continue };
+        let schema = schemas.inner(properties[at].schema);
+        let new = match schema {
+            Schema::Array { items, .. } => {
+                let item = coerced(text.as_str(), schemas.inner(*items))?;
+                match values[at].take() {
+                    Some(Json::Array(mut items)) => {
+                        items.push(item);
+                        Json::Array(items)
+                    }
+                    _ => Json::Array(vec![item]),
+                }
+            }
+            _ => {
+                let item = coerced(text.as_str(), schema)?;
+                // Several values for what takes one are an array, whose type is wrong then.
+                match values[at].take() {
+                    None => item,
+                    Some(Json::Array(mut items)) => {
+                        items.push(item);
+                        Json::Array(items)
+                    }
+                    Some(first) => Json::Array(vec![first, item]),
+                }
+            }
+        };
+        if !order.contains(&at) {
+            order.push(at);
+        }
+        values[at] = Some(new);
+    }
+
+    let mut i = 0;
+    while i < properties.len() {
+        let property = &properties[i];
+        match &values[i] {
+            Some(value) => {
+                if let Some(new) = schemas.check(value, property.schema, Mode::Read, MOST_STEPS)? {
+                    values[i] = Some(new);
+                }
+            }
+            None => {
+                if let Some(value) = schemas.default_of(property.schema) {
+                    values[i] = Some(value.clone());
+                    order.push(i);
+                } else if property.is_required {
+                    return Err(Issue::missing(property.name.as_str()));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut read = Vec::with_capacity(order.len());
+    for &at in order.as_slice() {
+        if let Some(value) = values[at].take() {
+            read.push((properties[at].name.clone(), value));
+        }
+    }
+    Ok(read)
+}
+
+fn place_of(properties: &[Property], name: &str) -> Option<usize>
+    ensures { result ≡ specs.parts.place_in name.now (specs.parts.property_names (specs.properties_data properties.now)) }
+{
+    let mut i = 0;
+    while i < properties.len() {
+        if properties[i].name.as_str() == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The value that a text stands for where the schema expects this.
+fn coerced(text: &str, schema: &Schema) -> Result<Json, Issue>
+    ensures {
+        specs.schema.is_sound_schema (specs.schema_data schema.now) ≡ true
+        → specs.value_answer result ≡ specs.params.coerced (specs.schema_data schema.now) text.now
+    }
+{
+    let given = || text_value(text);
+    match schema {
+        Schema::Integer { .. } => {
+            if is_digits(text.as_bytes()) {
+                // Leading zeros are no JSON, and any number of digits is fine.
+                Ok(Json::Number(number_text(text)))
+            } else {
+                Err(Issue::wrong_type("integer", &given()))
+            }
+        }
+        Schema::Boolean => match text {
+            "true" => Ok(Json::Bool(true)),
+            "false" => Ok(Json::Bool(false)),
+            _ => Err(Issue::wrong_type("boolean", &given())),
+        },
+        Schema::OneOf(values) => {
+            for value in values.as_slice() {
+                let is_same = match value {
+                    Json::Text(value) => value.as_str() == text,
+                    Json::Number(number) => number_text(number.as_str()).as_str() == text,
+                    Json::Bool(value) => text == (if *value { "true" } else { "false" }),
+                    _ => false,
+                };
+                if is_same {
+                    return Ok(value.clone());
+                }
+            }
+            Err(Issue::wrong_value(values.as_slice(), &given()))
+        }
+        _ => Ok(given()),
+    }
+}
+
+/// `-?[0-9]+`
+fn is_digits(text: &[u8]) -> bool
+    ensures { result ≡ specs.params.is_integer_text text.now }
+{
+    let first = if text.len() > 0 && text[0] == b'-' { 1 } else { 0 };
+    let mut at = first;
+    while at < text.len() {
+        if !text[at].is_ascii_digit() {
+            return false;
+        }
+        at += 1;
+    }
+    at > first
+}

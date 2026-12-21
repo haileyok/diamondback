@@ -1,0 +1,440 @@
+//! Mail to the owner of an account, by way of the egress proxy, which knows the mail server and its password, and the codes in it.
+//! `DESIGN.md` says why nobody guesses one.
+
+use crate::account::{self, Found};
+use crate::clock::{HOUR, MINUTE, SECOND};
+use crate::fault::Fault;
+use crate::limits;
+use crate::markup;
+use crate::obj::{Obj, text_of};
+use crate::pauses::PAUSE;
+use crate::rows::{self, Account, Mailed, Seed};
+use crate::turn::{Done, Failure, Question, Server, Stop, Turn, batch};
+use encoding::{base32_encode, hex_encode};
+use say::say;
+use std::sync::atomic::Ordering;
+use store::Batch;
+
+/// How long a code works after the last mail with it.
+const AGE: u64 = 15 * MINUTE;
+/// And after the first one, however many follow. The wrong guesses at it count for as long, so another mail doesn't make them forgotten.
+const LIFE: u64 = HOUR;
+/// A mail server may take its time before it says anything, to keep off those who send junk.
+const PATIENCE: u64 = 20 * SECOND;
+/// The codes that one account can have. There are at most a few, as there is a pause between any two.
+const ALL: usize = 100;
+
+/// A code such as `ABC23-567XY`, from random bytes or what looks like it.
+fn code_of(bytes: &[u8; 32]) -> String {
+    let letters = base32_encode(&bytes[..7]).to_uppercase();
+    format!("{}-{}", &letters[..5], &letters[5..10])
+}
+
+/// The code that comes of these random bytes. If the account has another address by the time that a job runs again, it is another one: whoever got the mail
+/// at the old address mustn't know what goes to the new one. One for a new password is also another one if somebody has set one meanwhile, which ends all that were
+/// mailed before.
+fn code_from(turn: &Turn, found: &Found, purpose: &str, seed: &Seed) -> String {
+    let mut text = format!("a code to mail\0{}\0{}", address_of(found), seed.random);
+    if purpose == RESET {
+        text.push_str(&format!("\0{}", found.account.epoch));
+    }
+    code_of(&turn.server.session_key.mac(text.as_bytes()))
+}
+
+/// What is stored of a code, so that a copy of the rows is no key to an account. There are few enough codes to try all of them, so this
+/// takes our secret too, which isn't among the rows.
+fn digest(turn: &Turn, purpose: &str, address: &str, code: &str) -> String {
+    let text = format!("a mailed code\0{}\0{}\0{}", purpose, address, code.to_uppercase());
+    hex_encode(&turn.server.session_key.mac(text.as_bytes()))
+}
+
+/// A code is only good for the address that it was sent to. So one that is on its way while the account gets another address is worth
+/// nothing after that.
+fn digest_for(turn: &Turn, found: &Found, purpose: &str, code: &str) -> String {
+    digest(turn, purpose, address_of(found), code)
+}
+
+fn address_of(found: &Found) -> &str {
+    found.account.email.as_deref().unwrap_or("")
+}
+
+/// Keeps a code that was mailed, in the place of the last one for the same purpose.
+fn keep(turn: &Turn, found: &Found, purpose: &str, code: &str, seed: Seed, batch: &mut Batch) {
+    let mailed = Mailed { digest: digest_for(turn, found, purpose, code), created: turn.now, seed: Some(seed) };
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    // If this one was there already, it may have been used meanwhile, and that ends it.
+    batch.expect.push((found.number, rows::mailed_key(purpose), found.version()));
+    batch.meta.push((found.number, rows::mailed_key(purpose), Some(mailed.write())));
+}
+
+/// Whether this is the code that was mailed for that purpose. Only for somebody with a session or the right password: anybody else
+/// could use up the ten guesses that there are at one code.
+pub fn check(turn: &Turn, found: &Found, purpose: &str, code: &str) -> Result<(), Stop> {
+    let mailed = match found.view.meta(&rows::mailed_key(purpose))? {
+        Some(row) => Mailed::read(&row),
+        None => None,
+    };
+    let Some(mailed) = mailed else { return Err(wrong().into()) };
+    let is_right = mailed.digest == digest_for(turn, found, purpose, code);
+    if !turn.server.limits.may_learn(&mailed.digest, is_right, LIFE, turn.now) {
+        return Err(too_old().into());
+    }
+    if !is_right {
+        return Err(wrong().into());
+    }
+    if turn.now >= mailed.created + AGE {
+        return Err(too_old().into());
+    }
+    end_pause(turn, found, purpose);
+    Ok(())
+}
+
+/// Uses a code up, once `check` said that it is right. Of many requests that have it at once only one gets through.
+pub fn spend(found: &Found, purpose: &str, batch: &mut Batch) {
+    batch.expect.push((found.number, rows::mailed_key(purpose), found.version()));
+    batch.meta.push((found.number, rows::mailed_key(purpose), None));
+}
+
+fn wrong() -> Fault {
+    Fault::named("InvalidToken", "Token is invalid")
+}
+
+fn too_old() -> Fault {
+    Fault::named("ExpiredToken", "Token is expired")
+}
+
+/// What there is already when a code is asked for.
+enum Known {
+    /// A mail with a good one went out a moment ago, or somebody else's request is about to send one.
+    UnderWay,
+    /// One that still works, made from this, and that may work for another 15 minutes. The next mail has the same one.
+    Good(Seed),
+    Nothing,
+}
+
+/// Whoever has a session can ask for codes too. If each mail had a new one, the owner's would never be good for longer than the pause between two.
+fn known(turn: &mut Turn, found: &Found, purpose: &str) -> Result<Known, Stop> {
+    // By the address too: a mail that is still on its way to the one before is no reason to send none to this one.
+    if !turn.hold(format!("mail/{}/{}/{}", purpose, found.number, address_of(found)).into_bytes()) {
+        return Ok(Known::UnderWay);
+    }
+    let mut known = Known::Nothing;
+    // As it is now: the one who had the hold before us has written its row. But if the account isn't the same any more, what this run writes won't count, and there is another one after
+    // it. Then its codes may be gone too, and a new one now would be a second mail for one request, to the address from before.
+    let newest = turn.view(found.number);
+    let view = match &newest {
+        Some(view) if view.meta(rows::ACCOUNT)? == found.view.meta(rows::ACCOUNT)? => view,
+        _ => &found.view,
+    };
+    for (_, row) in view.scan_meta(&rows::mailed_key(purpose), None, ALL)? {
+        let Some(mailed) = Mailed::read(&row) else { continue };
+        // The mail went to the address before this one: it was on its way while that changed, so its row is still here.
+        if let Some(seed) = &mailed.seed
+            && mailed.digest != digest_for(turn, found, purpose, &code_from(turn, found, purpose, seed))
+        {
+            continue;
+        }
+        // One that was guessed at too often is good for nothing.
+        if turn.now >= mailed.created + AGE || !turn.server.limits.may_learn(&mailed.digest, true, LIFE, turn.now) {
+            continue;
+        }
+        if turn.now < mailed.created + PAUSE {
+            return Ok(Known::UnderWay);
+        }
+        if let Some(seed) = mailed.seed
+            && turn.now + AGE <= seed.first + LIFE
+        {
+            known = Known::Good(seed);
+        }
+    }
+    Ok(known)
+}
+
+/// What has a pause after a mail for this purpose. It is by the purpose too, or whoever keeps asking for a new password for somebody
+/// would keep them from signing in with a code.
+fn paused(found: &Found, purpose: &str) -> Vec<String> {
+    let mut names = vec![format!("{} {}", purpose, address_of(found))];
+    // Asking for a new password takes no session, so it has no limit for each account. Without this, one account that is given one address
+    // after the other would do for a mail to each.
+    if purpose == RESET {
+        names.push(format!("{} of {}", purpose, found.number));
+    }
+    names
+}
+
+/// Only one mail for the same purpose goes to an address in two minutes.
+fn begin_pause(turn: &mut Turn, found: &Found, purpose: &str) -> Result<(), Fault> {
+    let job = turn.draw("a mail", 8).iter().fold(0, |number, byte| number << 8 | *byte as u64);
+    if turn.server.pauses.lock().unwrap().begin(&paused(found, purpose), job, turn.now) {
+        return Ok(());
+    }
+    Err(Fault::new(429, "RateLimitExceeded", "A mail went to this address a moment ago. Wait two minutes before you ask for another"))
+}
+
+fn end_pause(turn: &Turn, found: &Found, purpose: &str) {
+    turn.server.pauses.lock().unwrap().end(&paused(found, purpose));
+}
+
+// ---- Codes for a new password
+
+/// The purpose of a code for a new password. It is the only one that has to say whose it is, so it has a row of owner 0 too.
+pub const RESET: &str = "reset";
+
+/// Keeps a code for a new password. The others that the account has stay good for their time: anybody can ask for one, and nobody
+/// should lose the code that they are about to type because a stranger did.
+fn keep_reset(turn: &Turn, found: &Found, code: &str, batch: &mut Batch) -> Result<(), Stop> {
+    for (key, row) in found.view.scan_meta(rows::MAILED_RESETS, None, ALL)? {
+        if Mailed::read(&row).is_none_or(|mailed| turn.now >= mailed.created + AGE) {
+            forget_one(found, key, batch);
+        }
+    }
+    let name = digest(turn, RESET, "", code);
+    let mailed = Mailed { digest: digest_for(turn, found, RESET, code), created: turn.now, seed: None };
+    // The account stays as it is, but this counts as a change of it. So a batch that deletes it, or gives it another address, and that
+    // doesn't know of this code yet has to look again.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::ACCOUNT.to_vec(), Some(found.account.write())));
+    batch.meta.push((found.number, rows::mailed_reset_key(&name), Some(mailed.write())));
+    batch.meta.push((0, rows::reset_key(&name), Some(rows::owner_value(found.number, &found.did))));
+    Ok(())
+}
+
+/// The account that a code for a new password is for. Wrong ones aren't counted, but for the limit of each client: they are at nobody's
+/// code in particular.
+pub fn check_reset(turn: &Turn, code: &str) -> Result<Found, Stop> {
+    let name = digest(turn, RESET, "", code);
+    let Some(found) = account::by_row(turn, &rows::reset_key(&name))? else { return Err(wrong().into()) };
+    let mailed = match found.view.meta(&rows::mailed_reset_key(&name))? {
+        Some(row) => Mailed::read(&row),
+        None => None,
+    };
+    match mailed {
+        Some(mailed) if mailed.digest == digest_for(turn, &found, RESET, code) => {
+            if turn.now >= mailed.created + AGE {
+                return Err(too_old().into());
+            }
+            end_pause(turn, &found, RESET);
+            Ok(found)
+        }
+        _ => Err(wrong().into()),
+    }
+}
+
+/// Uses up all of an account's codes for a new password.
+pub fn spend_resets(found: &Found, batch: &mut Batch) -> Result<(), Stop> {
+    forget(found, rows::MAILED_RESETS, batch)
+}
+
+/// Removes all of an account's codes.
+pub fn forget_all(found: &Found, batch: &mut Batch) -> Result<(), Stop> {
+    forget(found, &rows::mailed_key(""), batch)
+}
+
+fn forget(found: &Found, start: &[u8], batch: &mut Batch) -> Result<(), Stop> {
+    for (key, _) in found.view.scan_meta(start, None, ALL)? {
+        batch.expect.push((found.number, key.clone(), found.version()));
+        forget_one(found, key, batch);
+    }
+    Ok(())
+}
+
+fn forget_one(found: &Found, key: Vec<u8>, batch: &mut Batch) {
+    if let Some(name) = rows::reset_of(&key) {
+        batch.meta.push((0, rows::reset_key(name), None));
+    }
+    batch.meta.push((found.number, key, None));
+}
+
+/// Removes what owner 0 knows of an account's codes. For a batch that deletes the account, which takes the account's own rows along.
+pub fn forget_names(found: &Found, batch: &mut Batch) -> Result<(), Stop> {
+    for (key, _) in found.view.scan_meta(rows::MAILED_RESETS, None, ALL)? {
+        if let Some(name) = rows::reset_of(&key) {
+            batch.meta.push((0, rows::reset_key(name), None));
+        }
+    }
+    Ok(())
+}
+
+// ---- An address that changed without a code
+
+/// The address from before, which is held, and the code that puts it back. The code comes from the account's row and our secret, so the mail
+/// with it can go out at any time and more than once, and a copy of the rows is no key.
+fn way_back(server: &Server, account: &Account, now: u64) -> Option<(String, String)> {
+    let before = account.held_address(now)?;
+    let undo = account.readdressed.as_ref()?.undo.as_ref()?;
+    let text = format!("the way back\0{}\0{}", before, undo);
+    Some((before.to_string(), code_of(&server.session_key.mac(text.as_bytes()))))
+}
+
+/// The address that this code puts back. **It needs a session too.** The address wasn't confirmed, so it may be a stranger's by mistake: with
+/// the code alone nobody may get anywhere. Wrong ones aren't counted. Whoever has a session and no code could use the guesses up, and
+/// the right one would only give them the owner's address.
+pub fn goes_back_to(turn: &Turn, found: &Found, code: &str) -> Option<String> {
+    let (before, right) = way_back(turn.server, &found.account, turn.now)?;
+    // Not the codes themselves, or the time would say how much of a guess is right.
+    let of = |code: &str| digest(turn, "the way back", &before, code);
+    if of(code) == of(&right) { Some(before) } else { None }
+}
+
+/// The mail to the address that an account had before, which `is_due`. `None`: this server sends no mail.
+///
+/// Whoever changed the address may have changed the name first, or have done it since, so the owner may read one that they have never heard
+/// of. Then the mail must not sound like one for somebody else: only who has never had an account here may put it aside.
+pub fn warning(server: &Server, account: &Account, handle: &str, address: &str, now: u64) -> Option<Question> {
+    let config = &server.config;
+    let from = config.mail_from.as_ref()?;
+    let name = &config.hostname;
+    let help = config.contact_email.clone().unwrap_or(format!("whoever runs {}", name));
+    let steps = match way_back(server, account, now) {
+        Some((before, code)) if before == address => format!(
+            "do this at once, in this order:\n\n\
+             1. Sign in, with this email address and your password.\n\
+             2. In the settings, change the email address back to this one. The app asks for a code, and this is it:\n\n\
+             {}\n\n\
+             3. Ask for a new password, as if you had forgotten yours. That ends all sessions, also theirs, and removes all app passwords, \
+             also one that they may have made.\n\n\
+             The code works for 72 hours, once, and only for somebody who is signed in to the account. In that time nobody else can have this \
+             address, and nobody can take the account with a code from another one. If this doesn't help, write to {} before the time is over.",
+            code, help
+        ),
+        _ => format!(
+            "act at once. If another address of yours had a mail like this one lately, it says how you get the account back. Otherwise write to {} \
+             within 72 hours. In that time nobody can take the account with a code from another address.",
+            help
+        ),
+    };
+    let text = format!(
+        "You get this mail because this was the email address of the account {} on {} until somebody changed it. They were signed in, and had no \
+         code from here, as nobody had confirmed this address.\n\nThat name may be new to you, as whoever did this can have changed it too. If you \
+         have an account on {} with this address, this is about yours.\n\nIf it was you who changed the address, there is nothing to do.\n\nIf it wasn't, \
+         somebody else is signed in to your account. Then {}\n\nIf you have never had an account on {}, somebody gave your address by mistake, and \
+         there is nothing to do.\n",
+        handle, name, name, steps, name
+    );
+    Some(letter(from, address, &format!("Your account on {} has another email address", name), &text))
+}
+
+/// Whether a mail for this may go to the address now. It has a pause of its own, so other mails don't keep a warning from going out.
+pub fn may_warn(server: &Server, address: &str, job: u64, now: u64) -> bool {
+    server.pauses.lock().unwrap().begin(&[format!("warning {}", address)], job, now)
+}
+
+// ---- Sending
+
+/// For the end of a mail that only somebody with a session can cause.
+pub const NOT_YOU: &str =
+    "If it wasn't you who asked for it, somebody else is signed in to your account, and you should change your password.";
+
+/// Mails a code for this purpose to the account's address. `what` it is for goes into the subject, and `before` and `after` stand around the
+/// code in the text. The batch keeps the code. `None`: a good one went out a moment ago or is under way, so nothing is sent, and the answer is the same.
+pub fn send_code(turn: &mut Turn, found: &Found, purpose: &str, what: &str, before: &str, after: &str) -> Result<Option<Batch>, Stop> {
+    *turn.about = found.did.clone();
+    let (seed, is_same) = match known(turn, found, purpose)? {
+        Known::UnderWay => return Ok(None),
+        Known::Good(seed) => (seed, true),
+        Known::Nothing => (Seed { random: hex_encode(&turn.draw("a mailed code", 32)), first: turn.now }, false),
+    };
+    if let Err(fault) = begin_pause(turn, found, purpose) {
+        // The last mail came of a request that ended otherwise, and so wrote nothing. But the code in it is the one from before, which still works. If it had a new
+        // one, that is good for nothing, and whoever opens the newest mail has to hear that they should ask again.
+        return if is_same { Ok(None) } else { Err(fault.into()) };
+    }
+    let code = code_from(turn, found, purpose, &seed);
+    // As the first run has them. What they say may change while the mail is on its way, such as the account's name, and other words would be another mail: whoever has
+    // a session could cause one after the other, until we give up.
+    let words = turn.drawn("the words of a mail", || format!("{}\0{}", before, after).into_bytes());
+    let words = String::from_utf8_lossy(&words);
+    let (before, after) = words.split_once('\0').unwrap_or((before, after));
+    // Mail programs find a code in a subject of this form, and offer to copy it.
+    let subject = format!("Your {} {} code is {}", turn.server.config.hostname, what, code);
+    let text = format!("{}\n\n{}\n\nIt works for 15 minutes. {}\n", before, code, after);
+    send(turn, found, purpose, &subject, &text)?;
+    let mut batch = batch();
+    if purpose == RESET {
+        keep_reset(turn, found, &code, &mut batch)?;
+    } else {
+        keep(turn, found, purpose, &code, seed, &mut batch);
+    }
+    Ok(Some(batch))
+}
+
+/// What the moderation service writes to the owner of an account.
+const MESSAGE: &str = "message";
+/// The longest subject, in UTF-16.
+const LONGEST_SUBJECT: usize = 250;
+/// The egress proxy takes a mail of 64 KB, as JSON.
+const LONGEST_LETTER: usize = 60_000;
+
+/// com.atproto.admin.sendEmail
+///
+/// The words come from outside, and nothing but the subject and the text of the mail is made of them. A line end in the subject would begin another header, so
+/// it becomes a space, as in the reference. The egress proxy looks for that once more.
+pub fn send_message(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let Some(mut found) = account::find(turn, &input("recipientDid"))? else { return Err(Fault::invalid("Recipient not found").into()) };
+    if found.account.email.is_none() {
+        return Err(Fault::invalid("account does not have an email address").into());
+    }
+    // As the first run has it. Whoever has a session can change it while the mail is on its way, and with another one it would be another mail.
+    let address = turn.drawn("a message's address", || address_of(&found).as_bytes().to_vec());
+    found.account.email = Some(String::from_utf8_lossy(&address).into_owned());
+    let line: String = input("subject").chars().map(|letter: char| if letter.is_control() { ' ' } else { letter }).collect();
+    let subject = if line.trim().is_empty() { "Message via your PDS" } else { line.trim() };
+    if json::utf16_len(subject.as_bytes()) > LONGEST_SUBJECT {
+        return Err(Fault::invalid(&format!("The subject is too long. Maximum is {} characters", LONGEST_SUBJECT)).into());
+    }
+    let text = markup::to_text(&input("content"));
+    if letter("", "", subject, &text).body.len() > LONGEST_LETTER {
+        return Err(Fault::invalid(&format!("The mail is too long. Maximum is {} bytes", LONGEST_LETTER)).into());
+    }
+    let is_sent = turn.server.config.mail_from.is_some();
+    if is_sent {
+        let (limits, now) = (&turn.server.limits, turn.now);
+        if turn.drawn("a message", || vec![limits.may_mail("message", found.number, 0, now) as u8]) != [1] {
+            return Err(limits::exceeded().into());
+        }
+        begin_pause(turn, &found, MESSAGE)?;
+        send(turn, &found, MESSAGE, subject, &text)?;
+    }
+    Ok(Done::read(Obj::new().flag("sent", is_sent).response()))
+}
+
+/// Sends a mail to an account's address, once for each job, after its pause began. If it can't have gone out there is no pause, so whoever asks again needn't
+/// wait. A server that sends none says nothing about it to the client, as in the reference.
+fn send(turn: &Turn, found: &Found, purpose: &str, subject: &str, text: &str) -> Result<(), Stop> {
+    let Some(from) = &turn.server.config.mail_from else {
+        say!("a mail wasn't sent, as no sender is set (DIAMONDBACK_MAIL_FROM)");
+        return Ok(());
+    };
+    let unsent = match turn.fetch(letter(from, address_of(found), subject, text))? {
+        Ok(answer) if answer.status == 204 => {
+            turn.server.sends_mail.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        Err(Failure::NoRoom) => Fault::busy(),
+        Err(Failure::Unsent) => Fault::internal("the egress proxy can't be reached, so a mail wasn't sent"),
+        // The proxy's log has the reason.
+        Ok(answer) => return Err(Fault::internal(&format!("the egress proxy answered {} to a mail", answer.status)).into()),
+        Err(_) => return Err(Fault::internal("a mail couldn't be sent").into()),
+    };
+    end_pause(turn, found, purpose);
+    Err(unsent.into())
+}
+
+/// Where the egress proxy takes mails.
+pub const OUT: &str = "http://egress/mail";
+
+/// To the egress proxy, which answers 204 once the mail server has it.
+fn letter(from: &str, to: &str, subject: &str, text: &str) -> Question {
+    let mut body = Vec::new();
+    json::write(&Obj::new().text("from", from).text("to", to).text("subject", subject).text("text", text).done(), &mut body);
+    Question {
+        is_post: true,
+        url: OUT.to_string(),
+        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        body,
+        most: 4096,
+        redirects: 0,
+        timeout_ms: PATIENCE,
+    }
+}

@@ -1,0 +1,164 @@
+-- What a header and claims have to be, by json's spec, and the keys that service tokens are signed with, by curve's.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.curve.specs.Ecdsa use IsSignature
+from Rattle.curve.specs.Keys use Public, Secret, jwt_algorithm, parameters, verifies_either_way
+from Rattle.encoding.specs use AreBytes, base64url
+from Rattle.hash.specs.Sha256 use sha256
+from Rattle.json.specs.Data use Bool, Json, Null, Number, Object, Surrogates, Text, member, members
+from Rattle.json.specs.Grammar use parsed
+from Rattle.json.specs.Number use integer
+from Rattle.syntax.specs.Characters use is_same, is_upper, starts_with
+from Rattle.token.specs.Keys use Accepts, Key, signed, token
+from RattleIntegers.Integer use pos
+from native.List use drop, length
+from std.Bool use Bool as Truth, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, map, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Headers and claims
+
+-- The most bytes of a token
+abbrev pub longest : ℕ
+longest = 16384
+
+abbrev pub if_object : Option Json → Option Json
+if_object (some (Object it)) = some (Object it)
+if_object _ = none
+
+-- `parsed` takes two levels more than 32.
+abbrev pub read_claims : (part : List ℕ) → Option Json
+read_claims part = if_object (parsed 32 longest part)
+
+abbrev pub if_not_critical : Option Json → Option Json
+if_not_critical (some header) = elim (member (bytes "crit") header) [ some _ ↦ none | none ↦ some header ]
+if_not_critical none = none
+
+-- Whoever doesn't know what `crit` lists has to refuse the token (RFC 7515, section 4.1.11). We know nothing that could be in it.
+abbrev pub read_header : (part : List ℕ) → Option Json
+read_header part = if_not_critical (read_claims part)
+
+abbrev pub if_text : Option Json → Option (List ℕ)
+if_text (some (Text it)) = some it
+if_text _ = none
+
+abbrev pub algorithm_in : (header : Option Json) → Option (List ℕ)
+algorithm_in (some header) = if_text (member (bytes "alg") header)
+algorithm_in none = none
+
+abbrev pub named : (header_part : List ℕ) → Option (List ℕ)
+named part = algorithm_in (read_header part)
+
+-- The header of a session token, whose `typ` is `at+jwt` or `refresh+jwt`
+abbrev pub session_header : (kind : List ℕ) → Json
+session_header kind = Object (members [ (bytes "typ", Text kind), (bytes "alg", Text (bytes "HS256")) ])
+
+-- What comes of reading a part. If nothing does, then it isn't base64url of anything that `read` takes.
+abbrev pub IsRead : (read : List ℕ → Option Json) (part : List ℕ) → Option Json → Type 0
+IsRead read part (some it) = (bytes : List ℕ) × AreBytes bytes × (part ≡ base64url bytes) × (read bytes ≡ some it)
+IsRead read part none = (bytes : List ℕ) → AreBytes bytes → part ≡ base64url bytes → read bytes ≡ none
+
+-- What `verify_hs256` says yes to. For a service token, there is `Passes` below too.
+pub record Takes (key : Key) (text : List ℕ) (header claims : Json) : Type 0 where
+  pub header_part : List ℕ
+  pub claims_part : List ℕ
+  pub is_short : length text ≤ longest
+  pub accepts : Accepts named key text header_part claims_part
+  pub header_says : read_header header_part ≡ some header
+  pub claims_say : read_claims claims_part ≡ some claims
+
+-- ---- `typ` (RFC 7515, section 4.1.9): a media type, whose `application/` may be left out and whose case doesn't matter
+
+abbrev pub lowered : List ℕ → List ℕ
+lowered = map λ c. cond (is_upper c) (c + 32) c
+
+abbrev pub media_type : List ℕ → List ℕ
+media_type name =
+    cond (starts_with (bytes "application/") (lowered name)) (drop 12 (lowered name)) (lowered name)
+
+abbrev pub is_type : (name : List ℕ) → Option Json → Truth
+is_type name (some (Text it)) = is_same (media_type it) (media_type name)
+is_type _ _ = false
+
+abbrev pub has_type : (header : Json) (name : List ℕ) → Truth
+has_type header name = is_type name (member (bytes "typ") header)
+
+-- An access token, a refresh token or a DPoP proof is no service token.
+abbrev pub has_other_type : (header : Json) → Truth
+has_other_type header =
+    has_type header (bytes "at+jwt") || has_type header (bytes "refresh+jwt") || has_type header (bytes "dpop+jwt")
+
+-- ---- Service tokens
+
+-- RFC 8812 and RFC 7518, section 3.4. But like the reference, this takes signatures in DER and those with the higher s too.
+abbrev pub es256 : Public → Key
+es256 key = record {
+    algorithm = jwt_algorithm key.curve;
+    Right = λ message signature. verifies_either_way key (sha256 message) signature ≡ true }
+
+abbrev pub is_text : Option Json → Truth
+is_text (some (Text _)) = true
+is_text (some (Surrogates _)) = true
+is_text _ = false
+
+-- Null, false and 0 are as good as nothing for the reference, and the empty text is.
+abbrev pub is_text_or_nothing : Option Json → Truth
+is_text_or_nothing none = true
+is_text_or_nothing (some Null) = true
+is_text_or_nothing (some (Bool it)) = not it
+is_text_or_nothing (some (Number it)) = elim (integer it) [ some (pos zero) ↦ true | _ ↦ false ]
+is_text_or_nothing it = is_text it
+
+abbrev pub is_whole_text : Option Json → Truth
+is_whole_text (some (Text _)) = true
+is_whole_text _ = false
+
+abbrev pub is_number : Option Json → Truth
+is_number (some (Number _)) = true
+is_number _ = false
+
+abbrev pub has_service_claims : (claims : Json) → Truth
+has_service_claims claims =
+    is_whole_text (member (bytes "iss") claims)
+    && is_text (member (bytes "aud") claims)
+    && is_number (member (bytes "exp") claims)
+    && is_text_or_nothing (member (bytes "lxm") claims)
+    && is_text_or_nothing (member (bytes "nonce") claims)
+
+abbrev pub issuer_in : (claims : Json) → Option (List ℕ)
+issuer_in claims = if_text (member (bytes "iss") claims)
+
+-- What `ServiceToken` keeps
+pub record Service : Type 0 where
+  pub header : Json
+  pub claims : Json
+  pub digest : List ℕ
+  pub signature : List ℕ
+
+pub record IsParsed (text : List ℕ) (it : Service) : Type 0 where
+  pub header_part : List ℕ
+  pub claims_part : List ℕ
+  pub is_short : length text ≤ longest
+  pub is_token : text ≡ token header_part claims_part it.signature
+  pub are_bytes : AreBytes header_part × AreBytes claims_part × AreBytes it.signature
+  pub is_digest : it.digest ≡ sha256 (signed header_part claims_part)
+  pub header_says : read_header header_part ≡ some it.header
+  pub claims_say : read_claims claims_part ≡ some it.claims
+
+-- What `verify` says yes to. `Lemmas.Service.parsed_and_passed` puts the two together.
+pub record Passes (key : Public) (it : Service) : Type 0 where
+  pub names_it : if_text (member (bytes "alg") it.header) ≡ some (jwt_algorithm key.curve)
+  pub is_right : verifies_either_way key it.digest it.signature ≡ true
+  pub has_usual_type : has_other_type it.header ≡ false
+  pub has_claims : has_service_claims it.claims ≡ true
+
+-- What `sign_service` writes: the signature is RFC 6979's, with the lower s.
+pub record IsMade (key : Secret) (claims_part text : List ℕ) : Type 0 where
+  pub header_part : List ℕ
+  pub signature : List ℕ
+  pub is_token : text ≡ token header_part claims_part signature
+  pub names_it : named header_part ≡ some (jwt_algorithm key.curve)
+  pub is_signature :
+    IsSignature (parameters key.curve) key.bytes (sha256 (signed header_part claims_part)) signature

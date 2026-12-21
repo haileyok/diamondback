@@ -1,0 +1,112 @@
+//! ECDSA (FIPS 186-5, sections 6.4.1 and 6.4.2) over a digest of 32 bytes, with a low S.
+
+use crate::group::{Affine, Group, base_x, multiply_both};
+use crate::limbs::{self, Limbs, from_bytes, select, to_bytes};
+use crate::nonce::Nonces;
+use std::marker::Model;
+
+/// A signature's two numbers. Nothing is known of them yet.
+#[derive(Clone, Copy)]
+pub(crate) struct Signature {
+    pub(crate) r: Limbs,
+    pub(crate) s: Limbs,
+}
+
+impl Model for Signature {
+    ghost Value = { ℕ × ℕ };
+    ghost Signature = { λ r s. (specs.value r, specs.value s) };
+}
+
+/// The digest as a number modulo the order.
+#[inline]
+fn number_of<G: Group>(digest: &[u8; 32]) -> Limbs
+    ensures value { specs.value result ≡ specs.of_big_endian digest.now % G-Group.curve.n }
+    // `sign` has no `Modulus` of its own, whose invariant says this of the order.
+    ensures below { specs.value result < G-Group.curve.n }
+    ensures undoes {
+        specs.power_mod (2 ^ 256) (G-Group.curve.n - 2) (G-Group.curve.n) * 2 ^ 256 % G-Group.curve.n ≡ 1
+    }
+{
+    G::order().below(from_bytes(digest))
+}
+
+/// `secret` is the key in Montgomery form, and `z` the digest as a number. `None` if the nonce is out of range, or leads to a 0:
+/// then another has to be tried.
+pub(crate) fn sign_with<G: Group>(secret: Limbs, z: Limbs, nonce: Limbs) -> Option<Signature>
+    requires secret { specs.value secret < G-Group.curve.n }
+    requires digest { specs.value z < G-Group.curve.n }
+    ensures {
+        result
+        ≡ specs.ecdsa.sign_with G-Group.curve (specs.from_montgomery (G-Group.curve.n) (specs.value secret))
+            (specs.value z) (specs.value nonce)
+    }
+{
+    let order = &G::order();
+    if !order.is_unit(nonce) {
+        return None;
+    }
+    let r = order.below(base_x::<G>(nonce)?);
+    let inverse = order.invert(order.to_montgomery(nonce));
+    let s = order.mul(order.add(z, order.mul(r, secret)), inverse);
+    if limbs::is_zero(r) | limbs::is_zero(s) {
+        return None;
+    }
+    let s = select(limbs::mask(order.is_high(s)), order.negate(s), s);
+    Some(Signature { r, s })
+}
+
+/// Tries RFC 6979's nonces in turn. The first is refused once in 2 ^ 32 times for P-256 and once in 2 ^ 128 for secp256k1.
+///
+/// Nobody can prove that the search ends, so this is the one function here that isn't total. It never panics.
+#[partial]
+#[never_panics]
+pub(crate) fn sign<G: Group>(secret: Limbs, secret_bytes: &[u8; 32], digest: &[u8; 32]) -> [u8; 64]
+    requires { specs.value secret ≡ specs.of_big_endian secret_bytes.now * 2 ^ 256 % G-Group.curve.n }
+    ensures { specs.ecdsa.IsSignature G-Group.curve secret_bytes.now digest.now result }
+{
+    let z = number_of::<G>(digest);
+    let mut nonces = Nonces::new(secret_bytes, &to_bytes(z));
+    loop {
+        if let Some(signature) = sign_with::<G>(secret, z, from_bytes(&nonces.next())) {
+            return to_compact(&signature);
+        }
+    }
+}
+
+/// Whether the signature is the key's, for either S. All of this is public.
+pub(crate) fn verify<G: Group>(key: &Affine, digest: &[u8; 32], signature: &Signature) -> bool
+    requires { G-Group.IsKept key.now }
+    ensures { result ≡ specs.ecdsa.verifies G-Group.curve (G-Group.at key.now) digest.now signature.now }
+{
+    let order = &G::order();
+    let Signature { r, s } = *signature;
+    if !order.is_unit(r) | !order.is_unit(s) {
+        return false;
+    }
+    let inverse = order.invert(order.to_montgomery(s));
+    let z = number_of::<G>(digest);
+    let point: G = multiply_both(order.mul(z, inverse), order.mul(r, inverse), key);
+
+    // The point's x-coordinate is below p, which is above the order. So it is r modulo the order if it is r or r + n.
+    let (next, over) = limbs::add(r, order.limbs);
+    point.has_x(r) || (!over && point.has_x(next))
+}
+
+/// r and s, 32 bytes each.
+pub(crate) fn from_compact(bytes: &[u8; 64]) -> Signature
+    ensures { result ≡ (specs.of_big_endian (take 32 bytes.now), specs.of_big_endian (drop 32 bytes.now)) }
+{
+    let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+    r.copy_from_slice(&bytes[..32]);
+    s.copy_from_slice(&bytes[32..]);
+    Signature { r: from_bytes(&r), s: from_bytes(&s) }
+}
+
+fn to_compact(signature: &Signature) -> [u8; 64]
+    ensures { result ≡ specs.ecdsa.compact signature.now }
+{
+    let mut bytes = [0u8; 64];
+    bytes[..32].copy_from_slice(&to_bytes(signature.r));
+    bytes[32..].copy_from_slice(&to_bytes(signature.s));
+    bytes
+}

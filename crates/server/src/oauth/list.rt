@@ -1,0 +1,123 @@
+//! `/account`: somebody sees which apps may use their account, and ends what they don't want any more (OAUTH.md, "The list of apps").
+//!
+//! Nobody is ever signed in here either. The password is given once for the list. With that comes a ticket, in the page and nowhere else, that is good for some
+//! minutes and for nothing but this list, so that each button needn't ask for the password again.
+
+use crate::clock::MINUTE;
+use crate::fault::Fault;
+use crate::limits;
+use crate::oauth::authorize::{self, finish, stands_alone, was_mailed, why_not};
+use crate::oauth::grants::{self, Fate};
+use crate::oauth::page::{self, Note, Who};
+use crate::obj::text_of;
+use crate::pay::Payer;
+use crate::rows::{self, Account};
+use crate::session::{self, Entry, Login};
+use crate::turn::{Done, Stop, Turn};
+use encoding::hex_decode;
+use http::Response;
+use oauth::Ticket;
+use store::View;
+
+pub const PATH: &str = "/account";
+pub const END: &str = "/account/end";
+/// How long somebody may look at the list before they have to give their password again.
+const LIVES: u64 = 10 * MINUTE;
+
+/// `GET`: who is it?
+pub fn ask(turn: &mut Turn) -> Result<Done, Stop> {
+    stands_alone(turn.head)?;
+    Ok(Done::read(page::who(turn.server, 200, &Who { identifier: "", wants_code: false, note: None })))
+}
+
+/// `POST`: the list, for whoever has the password.
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = turn.input;
+    let sent = |name: &str| text_of(input, name).unwrap_or_default();
+    let (identifier, password, field) = (sent("identifier"), sent("password"), text_of(input, "code"));
+    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| {
+        page::who(turn.server, status, &Who { identifier: &identifier, wants_code, note: Some(Note { is_bad, text: text.to_string() }) })
+    };
+    let code = field.as_deref().map(|code| code.trim()).filter(|code| !code.is_empty());
+    let login = Login { identifier: &identifier, password: &password, code, had_code: None };
+    let (found, app, batch) = match session::sign_in(turn, &login) {
+        Ok(Entry::Open { found, app, batch }) => (found, app, batch),
+        Ok(Entry::Code { hint, batch }) => {
+            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint)));
+            done.batch = batch;
+            return Ok(done);
+        }
+        Err(Stop::Fault(fault)) if fault.status < 500 => {
+            let (status, text) = why_not(&fault);
+            return Ok(Done::read(again(turn, status, field.is_some(), true, text)));
+        }
+        Err(stop) => return Err(stop),
+    };
+    if app.is_some() {
+        return Ok(Done::read(again(turn, 400, false, true, authorize::NO_APP)));
+    }
+    if found.account.takedown.is_some() {
+        return Ok(finish(again(turn, 400, false, true, authorize::TAKEN_DOWN), batch));
+    }
+    let ticket = Ticket { account: found.number, epoch: found.account.epoch, made: turn.now }.text(&turn.server.apps.list_key);
+    Ok(finish(list(turn, &found.view, found.number, &found.account, &ticket, None)?, batch))
+}
+
+/// `POST`: ends what one app has, and gives the list without it.
+pub fn end(turn: &mut Turn) -> Result<Done, Stop> {
+    let sent = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let text = sent("ticket");
+    let over = || Stop::from(Fault::invalid("This list is too old. Open the page again."));
+    let ticket = Ticket::read(&text, &turn.server.apps.list_key, LIVES, turn.now).ok_or_else(over)?;
+    let view = turn.view(ticket.account).ok_or_else(over)?;
+    let account = view.meta(rows::ACCOUNT)?.and_then(|row| Account::read(&row)).filter(|account| account.still_has(ticket.epoch)).ok_or_else(over)?;
+    let name = hex_decode(&sent("grant")).unwrap_or_default();
+    let (mut id, request) = (<[u8; 8]>::try_from(name.as_slice()).ok(), <[u8; 16]>::try_from(name.as_slice()).ok());
+    if id.is_none() && request.is_none() {
+        return Err(Fault::invalid("This isn't an answer that our page gives. Open the page again.").into());
+    }
+    let see = |turn: &Turn, ended: Ended| list(turn, &view, ticket.account, &account, &text, Some(ended));
+    // One that hadn't come yet when the list was made. If it has come meanwhile, what it got ends.
+    if let Some(request) = request {
+        match grants::fate(turn, &request, ticket.account, &account)? {
+            Fate::Waits(allowed) => {
+                *turn.payer = Some(Payer::of_end(ticket.account, ticket.epoch));
+                let response = see(turn, Ended { grant: None, request: Some(request) })?;
+                return Ok(grants::turn_away(turn, &view, &request, &allowed, response));
+            }
+            Fate::Used(grant) => id = Some(grant),
+            Fate::Over => {}
+        }
+    }
+    let ended = Ended { grant: id, request };
+    // By the same look at the account as the ticket. It may have ended by itself meanwhile, and whoever presses the button twice gets the answer of the second time.
+    let held = match id {
+        Some(id) => grants::find_any_in(&view, ticket.account, id, turn.now)?,
+        None => None,
+    };
+    if let Some(held) = held {
+        *turn.payer = Some(Payer::of_end(ticket.account, ticket.epoch));
+        return Ok(held.end(see(turn, ended)?));
+    }
+    let (server, now) = (turn.server, turn.now);
+    if turn.drawn("whether the list may be seen again", || vec![server.limits.may_see_again(ticket.account, ticket.epoch, now) as u8]) != [1] {
+        return Err(limits::exceeded().into());
+    }
+    Ok(Done::read(see(turn, ended)?))
+}
+
+/// What has just been ended, though no view knows that yet.
+struct Ended {
+    grant: Option<[u8; 8]>,
+    request: Option<[u8; 16]>,
+}
+
+fn list(turn: &Turn, view: &View, number: u32, account: &Account, ticket: &str, ended: Option<Ended>) -> Result<Response, Stop> {
+    let mut living = grants::living(view, account, turn.now)?;
+    let mut coming = grants::coming(turn, view, number, account)?;
+    if let Some(ended) = &ended {
+        living.retain(|(id, _)| Some(*id) != ended.grant);
+        coming.retain(|one| Some(one.request) != ended.request);
+    }
+    Ok(page::apps(turn.server, &account.handle, ticket, &coming, &living, ended.is_some()))
+}

@@ -1,0 +1,309 @@
+//! Why a deflate stream isn't one, in zlib's words. `inflate` only says that it isn't, and the reference returns zlib's
+//! words to its clients. It reads the stream once more, one bit at a time, and needs no room, since of the output only the
+//! length matters.
+
+use common::{distance_base, distance_extra, length_base, length_extra, order};
+use crate::Problem::{self, Cut, Damaged, TooLarge};
+
+/// The bits of the input from the one numbered `at` on, and how long the output so far would be.
+#[derive(Drop)]
+struct Reader<'a> {
+    input: &'a [u8],
+    at: usize,
+    made: usize,
+    room: usize,
+    ghost inside: { at ≤ 8 * length input.now },
+}
+
+/// How many symbols have a code of each length, and the symbols in the order of their codes.
+#[derive(Drop)]
+struct Code {
+    counts: [u16; 16],
+    symbols: [u16; 288],
+}
+
+/// How the lengths fill the space of codes.
+#[derive(Drop)]
+enum Fill {
+    Whole,
+    /// Some codes are not used.
+    Partly,
+    TooFull,
+}
+
+impl Code {
+    fn new(lengths: &[u8]) -> (Code, Fill)
+        requires { length lengths.now ≤ 288 }
+    {
+        let (mut counts, mut symbols) = ([0u16; 16], [0u16; 288]);
+        let mut i = 0;
+        'counts: while i < lengths.len() {
+            counts[(lengths[i] % 16) as usize] += 1;
+            i += 1;
+        }
+        counts[0] = 0;
+        let (mut left, mut len, mut starts) = (1i32, 1, [0u16; 17]);
+        'lengths: while len < 16 {
+            left = left * 2 - counts[len] as i32;
+            if left < 0 {
+                return (Code { counts, symbols }, Fill::TooFull);
+            }
+            starts[len + 1] = starts[len] + counts[len];
+            len += 1;
+        }
+        i = 0;
+        'symbols: while i < lengths.len() {
+            let len = (lengths[i] % 16) as usize;
+            if len > 0 {
+                symbols[(starts[len] % 288) as usize] = i as u16;
+                starts[len] += 1;
+            }
+            i += 1;
+        }
+        let fill = if left == 0 { Fill::Whole } else { Fill::Partly };
+        (Code { counts, symbols }, fill)
+    }
+
+    /// Whether it is one code of one bit, or none at all. zlib takes such codes though they aren't whole.
+    fn is_small(&self) -> bool {
+        let mut len = 2;
+        'lengths: while len < 16 {
+            if self.counts[len] > 0 {
+                return false;
+            }
+            len += 1;
+        }
+        true
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// The input ends too soon.
+    fn cut<T>(&self) -> Result<T, Problem> {
+        Err(Cut(self.made))
+    }
+
+    fn number(&mut self, bits: usize) -> Result<usize, Problem>
+        requires { bits ≤ 16 }
+    {
+        if self.input.len() * 8 - self.at < bits {
+            return self.cut();
+        }
+        let (mut value, mut k) = (0, 0);
+        'bits: while k < bits {
+            value += ((self.input[self.at / 8] >> (self.at % 8)) as usize % 2) << k;
+            self.at += 1;
+            k += 1;
+        }
+        Ok(value)
+    }
+
+    /// The next symbol, or `None` if its code isn't used.
+    fn symbol(&mut self, code: &Code) -> Result<Option<usize>, Problem>
+        ensures { elim result [ Ok found ↦ specs.IfSome found (λ symbol. symbol < 288) | Err _ ↦ ⊤ ] }
+    {
+        // The code so far, the first of its length, and how many shorter ones there are.
+        let (mut value, mut first, mut index, mut len) = (0i32, 0i32, 0i32, 1);
+        'lengths: while len < 16 {
+            value += self.number(1)? as i32;
+            let count = code.counts[len] as i32;
+            if value - first < count {
+                let symbol = code.symbols[((index + value - first) as usize).min(287)];
+                return Ok(Some((symbol as usize).min(287)));
+            }
+            if len == 1 && code.is_small() {
+                return Ok(None);
+            }
+            index += count;
+            first = (first + count) * 2;
+            value *= 2;
+            len += 1;
+        }
+        Ok(None)
+    }
+
+    /// The output gets longer.
+    fn make(&mut self, len: usize) -> Result<(), Problem>
+        requires { len ≤ 65535 }
+    {
+        if self.room - self.made < len {
+            return Err(TooLarge);
+        }
+        self.made += len;
+        Ok(())
+    }
+
+    fn stored(&mut self) -> Result<(), Problem> {
+        self.at = (self.at + 7) / 8 * 8;
+        let len = self.number(16)?;
+        if self.number(16)? != 65535 - len {
+            return Err(Damaged("invalid stored block lengths"));
+        }
+        let there = len.min(self.input.len() - self.at / 8);
+        self.make(there)?;
+        self.at += there * 8;
+        if there < len { self.cut() } else { Ok(()) }
+    }
+
+    /// The two codes that a block brings.
+    fn codes(&mut self) -> Result<(Code, Code), Problem> {
+        let (near, far, sent) = (
+            self.number(5)? + 257,
+            self.number(5)? + 1,
+            self.number(4)? + 4,
+        );
+        if near > 286 || far > 30 {
+            return Err(Damaged("too many length or distance symbols"));
+        }
+        assert!(sent <= 19);
+        let (mut lengths, mut i) = ([0u8; 19], 0);
+        'given: while i < sent {
+            lengths[order(i)] = self.number(3)? as u8;
+            i += 1;
+        }
+        let (code, fill) = Code::new(&lengths);
+        let is_empty = is_zero(&lengths);
+        if !is_empty && !matches!(fill, Fill::Whole) {
+            return Err(Damaged("invalid code lengths set"));
+        }
+        let (mut lengths, mut n) = ([0u8; 286 + 30], 0);
+        'runs: while n < near + far {
+            // zlib reads each bit as a length of 0 if the code has no symbols.
+            let symbol = self.symbol(&code)?.unwrap_or(0);
+            if symbol < 16 {
+                lengths[n] = symbol as u8;
+                n += 1;
+                continue;
+            }
+            let (value, times) = if symbol == 16 {
+                let times = 3 + self.number(2)?;
+                if n == 0 {
+                    return Err(Damaged("invalid bit length repeat"));
+                }
+                (lengths[n - 1], times)
+            } else if symbol == 17 {
+                (0, 3 + self.number(3)?)
+            } else {
+                (0, 11 + self.number(7)?)
+            };
+            if times > near + far - n {
+                return Err(Damaged("invalid bit length repeat"));
+            }
+            let end = n + times;
+            'copies: while n < end {
+                lengths[n] = value;
+                n += 1;
+            }
+        }
+        if lengths[256] == 0 {
+            return Err(Damaged("invalid code -- missing end-of-block"));
+        }
+        let (literals, fill) = Code::new(&lengths[..near]);
+        if !(matches!(fill, Fill::Whole) || matches!(fill, Fill::Partly) && literals.is_small()) {
+            return Err(Damaged("invalid literal/lengths set"));
+        }
+        let (distances, fill) = Code::new(&lengths[near..near + far]);
+        if !(matches!(fill, Fill::Whole) || matches!(fill, Fill::Partly) && distances.is_small()) {
+            return Err(Damaged("invalid distances set"));
+        }
+        Ok((literals, distances))
+    }
+
+    fn symbols(&mut self, literals: &Code, distances: &Code) -> Result<(), Problem> {
+        // Each turn takes a bit at least.
+        'symbols: while self.at < self.input.len() * 8 {
+            let symbol = match self.symbol(literals)? {
+                Some(symbol) if symbol < 286 => symbol,
+                _ => return Err(Damaged("invalid literal/length code")),
+            };
+            if symbol == 256 {
+                return Ok(());
+            }
+            if symbol < 256 {
+                self.make(1)?;
+                continue;
+            }
+            let len = length_base(symbol - 257) + self.number(length_extra(symbol - 257))?;
+            let far = match self.symbol(distances)? {
+                Some(far) if far < 30 => far,
+                _ => return Err(Damaged("invalid distance code")),
+            };
+            let distance = distance_base(far) + self.number(distance_extra(far))?;
+            // zlib looks at the distance only when there is room.
+            if self.made < self.room && distance > self.made {
+                return Err(Damaged("invalid distance too far back"));
+            }
+            self.make(len)?;
+        }
+        self.cut()
+    }
+}
+
+fn is_zero(lengths: &[u8; 19]) -> bool {
+    let mut i = 0;
+    'lengths: while i < 19 {
+        if lengths[i] > 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The lengths of the fixed codes (RFC 1951, 3.2.6), with the symbols that mustn't occur.
+fn fixed() -> (Code, Code) {
+    let (mut near, mut i) = ([8u8; 288], 144);
+    'nines: while i < 256 {
+        near[i] = 9;
+        i += 1;
+    }
+    'sevens: while i < 280 {
+        near[i] = 7;
+        i += 1;
+    }
+    (Code::new(&near).0, Code::new(&[5; 32]).0)
+}
+
+/// What is wrong with a stream that isn't one, or whose output is longer than `room`.
+pub(crate) fn why(input: &[u8], room: usize) -> Problem {
+    let mut reader = Reader {
+        input,
+        at: 0,
+        made: 0,
+        room,
+    };
+    // Made once, since a stream may have a block in ten bits.
+    let (mut fixed_codes, mut is_last) = (None, false);
+    'blocks: while !is_last {
+        let result = match reader.head() {
+            Ok((last, kind)) => {
+                is_last = last;
+                match kind {
+                    0 => reader.stored(),
+                    1 => {
+                        let (literals, distances) = fixed_codes.get_or_insert_with(fixed);
+                        reader.symbols(literals, distances)
+                    }
+                    2 => match reader.codes() {
+                        Ok((literals, distances)) => reader.symbols(&literals, &distances),
+                        Err(problem) => Err(problem),
+                    },
+                    _ => Err(Damaged("invalid block type")),
+                }
+            }
+            Err(problem) => Err(problem),
+        };
+        if let Err(problem) = result {
+            return problem;
+        }
+    }
+    // Only if `inflate` refused a stream that is right.
+    Damaged("incorrect data check")
+}
+
+impl<'a> Reader<'a> {
+    /// Whether the block is the last, and its kind.
+    fn head(&mut self) -> Result<(bool, usize), Problem> {
+        Ok((self.number(1)? == 1, self.number(2)?))
+    }
+}

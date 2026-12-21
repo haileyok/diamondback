@@ -1,0 +1,1195 @@
+//! One thread's event loop, and how a connection goes through it.
+//!
+//! A turn does what others asked for by the mailbox, waits, and then looks at each connection that something happened to.
+//! `serving.rt` is what a connection with a client does, and `upstream.rt` one with the proxy.
+
+use std::io;
+use std::mem;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::thread;
+
+use crate::connection::{Closing, Connection, Goal, Pull, Stage, Taken, Taking};
+use crate::client::ClientError;
+use crate::clients::{Clients, one_of};
+use crate::body::Room;
+use crate::date::date_line;
+use crate::mailbox::{Id, Lent, Mailbox, Message, Reply, enter, leave};
+use crate::message::{Admit, Body, Handler, Head, Request, Response};
+use crate::options::ServerOptions;
+use crate::output::Flush;
+use crate::places::{Candidate, Kind, LOOKS, Places};
+use crate::serving::CLOSING;
+use crate::sys;
+use crate::wheel::Wheel;
+use http_wire::Inbox;
+
+/// How many events one wait gives.
+const EVENTS: usize = 512;
+
+/// How many bytes are read at once. All connections share the buffer.
+const INPUT: usize = 64 * 1024;
+
+const LISTENER: u64 = u64::MAX;
+const MAILBOX: u64 = u64::MAX - 1;
+
+/// How many connections are accepted before the others have their turn.
+const ACCEPTS: usize = 64;
+
+/// After so many events the mailbox is emptied, since each may have been a request that was answered at once.
+const EVENTS_BETWEEN: usize = 16;
+
+/// How long a connection has waited for a request before it may have to go for a new one.
+const IDLE: u64 = 1_000;
+
+/// The same for its client's close. By then the last answer has come to most clients, and whoever still sends may see a reset instead of it. For so long nobody else gets
+/// the place, so with one in 16 kept free it also says how many new clients find one each second if none of the others ever closes: a fifth of all places.
+const FAREWELL: u64 = 300;
+
+/// How often the mailbox is emptied before the sockets have their turn.
+const ROUNDS: usize = 64;
+
+/// How long a WebSocket may take nothing while something waits for it.
+const STALL: u64 = 30_000;
+
+/// How often an answer that waits for its client is looked at if there is something from him that we don't read.
+const LOOK_AGAIN: u64 = 1_000;
+
+/// How often is read in one such look, at most. So much our kernel holds for a connection.
+const READS_AHEAD: usize = 4;
+
+/// A response that is gathered may take a second more for each so many bytes.
+const GATHERED_PER_SECOND: u64 = 16 * 1024;
+
+struct Slot {
+    generation: u32,
+    connection: Option<Box<Connection>>,
+}
+
+pub(crate) struct Loop<H: Handler> {
+    pub mailbox: Arc<Mailbox>,
+    pub handler: Arc<H>,
+    pub options: ServerOptions,
+    epoll: OwnedFd,
+    listener: Option<Arc<TcpListener>>,
+    is_listening: bool,
+    /// Those of all loops, and which of them this one is.
+    pub places: Arc<Places>,
+    index: usize,
+    /// The round in which another loop has asked who may go.
+    asked: Option<u64>,
+    /// So many have to go for want of descriptors.
+    least: usize,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    input: Vec<u8>,
+    /// Where a message's head is written.
+    pub scratch: Vec<u8>,
+    wheel: Wheel,
+    /// In milliseconds. Read once a turn.
+    pub now: u64,
+    pub date: Vec<u8>,
+    date_second: u64,
+    /// The connections that have more to do at once, but let others go first.
+    pub again: Vec<Id>,
+    /// Connections to a proxy that wait for a request.
+    pub idle: Vec<(SocketAddr, Id)>,
+    /// The memory that all connections hold.
+    pub held: usize,
+    /// When the connections were last looked through for memory, and how much they held after it.
+    searched_at: u64,
+    searched_held: usize,
+    /// When this loop last said who may go.
+    looked_at: u64,
+    clients: Clients,
+    /// A client that holds too much.
+    greedy: Option<IpAddr>,
+    /// How many connections are with clients.
+    served: usize,
+    /// When all that is left is cut. 0 while the loop isn't to end.
+    pub ends_at: u64,
+}
+
+/// What a connection has to fear while places are short.
+enum Standing {
+    Stays,
+    /// It is about to close.
+    Leaves,
+    /// It may have to go, for this reason. The number is `Candidate::order`.
+    May(Kind, u64),
+}
+
+/// What a connection does next with the bytes that it has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Look at the rest of them.
+    Again,
+    /// Nothing before something else happens.
+    Wait,
+    Close,
+}
+
+/// The handler of a loop that has only a client.
+pub(crate) struct Idle;
+
+impl Handler for Idle {
+    fn admit(&self, _head: &Head) -> Admit {
+        Admit::Answer(Response::new(503, Body::Empty))
+    }
+
+    fn handle(&self, _request: Request, _reply: Reply) {}
+}
+
+/// Serves until `options.stop` says otherwise. The calling thread runs one of the loops.
+pub fn serve<H: Handler>(listener: TcpListener, handler: Arc<H>, options: &ServerOptions) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let socket = listener.as_raw_fd() as u32;
+    sys::listen_more(socket);
+    // Linux hands this on to each connection that it accepts.
+    sys::set_nodelay(socket);
+
+    let listener = Arc::new(listener);
+    let mut mailboxes = Vec::new();
+    for _ in 0..options.loops.max(1) {
+        let mailbox = Arc::new(Mailbox::new()?);
+        if let Some(stop) = &options.stop {
+            stop.add(&mailbox);
+        }
+        mailboxes.push(mailbox);
+    }
+    let places = &Arc::new(Places::new(options.connections, mailboxes.clone()));
+    let all = &mailboxes;
+    // The loops alone hold the listener, so it closes once the last of them stops, and new clients are refused at once.
+    thread::scope(move |scope| {
+        let mut others = Vec::new();
+        for index in 1..all.len() {
+            let (listener, handler) = (listener.clone(), handler.clone());
+            others.push(scope.spawn(move || run_with_others(index, all, places, listener, handler, options)));
+        }
+        let mut result = run_with_others(0, all, places, listener, handler, options);
+        for other in others {
+            let ended = other.join().unwrap();
+            if result.is_ok() {
+                result = ended;
+            }
+        }
+        result
+    })
+}
+
+/// If one of the loops can't start, such as for want of descriptors, none goes on.
+fn run_with_others<H: Handler>(
+    index: usize,
+    all: &[Arc<Mailbox>],
+    places: &Arc<Places>,
+    listener: Arc<TcpListener>,
+    handler: Arc<H>,
+    options: &ServerOptions,
+) -> io::Result<()> {
+    let result = run(all[index].clone(), Some(listener), (places.clone(), index), handler, options);
+    if result.is_err() {
+        for one in all {
+            one.post(Message::Stop);
+        }
+    }
+    result
+}
+
+/// Runs a loop on this thread until it is stopped.
+pub(crate) fn run<H: Handler>(
+    mailbox: Arc<Mailbox>,
+    listener: Option<Arc<TcpListener>>,
+    (places, index): (Arc<Places>, usize),
+    handler: Arc<H>,
+    options: &ServerOptions,
+) -> io::Result<()> {
+    let epoll = sys::epoll()?;
+    sys::watch(sys::number(&epoll), mailbox.descriptor(), sys::READABLE, MAILBOX)?;
+    let now = sys::milliseconds();
+    let mut it = Loop {
+        mailbox: mailbox.clone(),
+        handler,
+        options: options.clone(),
+        epoll,
+        listener,
+        is_listening: false,
+        places,
+        index,
+        asked: None,
+        least: 0,
+        slots: Vec::new(),
+        free: Vec::new(),
+        input: vec![0; INPUT],
+        scratch: Vec::new(),
+        wheel: Wheel::new(now / 1000),
+        now,
+        date: date_line(sys::unix_time()),
+        date_second: now / 1000,
+        again: Vec::new(),
+        idle: Vec::new(),
+        held: 0,
+        searched_at: 0,
+        searched_held: 0,
+        looked_at: 0,
+        clients: Clients::new(options.client_memory),
+        greedy: None,
+        served: 0,
+        ends_at: 0,
+    };
+    it.listen()?;
+    enter(&mailbox);
+    it.turn_until_stopped();
+    it.end();
+    leave(&mailbox);
+    Ok(())
+}
+
+impl<H: Handler> Loop<H> {
+    // ---- The loop
+
+    fn turn_until_stopped(&mut self) {
+        let mut messages = Vec::new();
+        let mut wakes = Vec::new();
+        let mut events = vec![0; EVENTS * sys::EVENT_SIZE];
+        let mut due = Vec::new();
+        loop {
+            let mut rounds = 0;
+            let mut is_idle = false;
+            while rounds < ROUNDS && !is_idle {
+                rounds += 1;
+                if self.mailbox.take(&mut messages, &mut wakes, self.again.is_empty()) {
+                    self.deliver_all(&mut messages, &mut wakes);
+                } else {
+                    is_idle = true;
+                }
+            }
+
+            if self.ends_at != 0 && (self.served == 0 || self.now >= self.ends_at) {
+                return;
+            }
+            let timeout = if !self.again.is_empty() || !is_idle || self.asked.is_some() {
+                0
+            } else if self.listener.is_some() && self.places.are_all_taken() {
+                // Nobody tells us of the clients that wait for a place.
+                LOOKS as u32
+            } else if !self.wheel.is_empty() || self.ends_at != 0 || self.is_resting() {
+                1000 - (self.now % 1000) as u32
+            } else {
+                u32::MAX
+            };
+            let count = sys::wait(sys::number(&self.epoll), &mut events, timeout);
+
+            let mut rang = false;
+            for index in 0..count {
+                if sys::event_at(&events, index).1 == MAILBOX {
+                    rang = true;
+                }
+            }
+            self.mailbox.awake(rang);
+            self.read_clock();
+
+            for index in 0..count {
+                let (what, key) = sys::event_at(&events, index);
+                match key {
+                    MAILBOX => {}
+                    LISTENER => self.accept(),
+                    _ => self.look_at(Id { slot: key as u32, generation: (key >> 32) as u32 }, what),
+                }
+                self.make_room();
+                // Answers wait here, too, and no connection has counted them yet.
+                let is_time = index % EVENTS_BETWEEN == EVENTS_BETWEEN - 1 || self.mailbox.is_heavy();
+                if is_time && self.mailbox.take(&mut messages, &mut wakes, false) {
+                    self.deliver_all(&mut messages, &mut wakes);
+                }
+            }
+            for id in mem::take(&mut self.again) {
+                // This is no wake: a source that waits is left alone.
+                if let Some(mut connection) = self.take(id) {
+                    let is_kept = self.progress(&mut connection, id) && self.use_inbox(&mut connection, id);
+                    self.settle(id, connection, is_kept);
+                }
+            }
+            // Last, since what came in time may have waited here for longer than its limit.
+            self.expire_due(&mut due);
+            self.make_room();
+            // Neither is anybody's fault that we haven't read what they sent. If there was more than one wait gives, somebody's may still be there.
+            if count < EVENTS || self.now >= self.looked_at + 1000 {
+                self.keep_places_free();
+            }
+        }
+    }
+
+    fn deliver_all(&mut self, messages: &mut Vec<Message>, wakes: &mut Vec<Id>) {
+        for message in messages.drain(..) {
+            self.deliver(message);
+            self.make_room();
+        }
+        for id in wakes.drain(..) {
+            self.look_at(id, 0);
+        }
+    }
+
+    fn read_clock(&mut self) {
+        self.now = sys::milliseconds();
+        let second = self.now / 1000;
+        if second != self.date_second {
+            self.date_second = second;
+            self.date = date_line(sys::unix_time());
+            // A listener that was paused for want of places or descriptors tries again.
+            let _ = self.listen();
+        }
+    }
+
+    fn expire_due(&mut self, due: &mut Vec<Id>) {
+        self.wheel.advance(self.now / 1000, due);
+        for id in due.drain(..) {
+            let Some(mut connection) = self.take(id) else {
+                continue;
+            };
+            if self.wheel.is_later(connection.turn) {
+                self.put_back(id, connection);
+                continue;
+            }
+            connection.turn = 0;
+            let is_kept = connection.deadline == 0
+                || connection.deadline > self.now
+                || self.expire(&mut connection, id);
+            self.settle(id, connection, is_kept);
+            // Thousands may read ahead in the same second.
+            self.make_room();
+        }
+    }
+
+    fn deliver(&mut self, message: Message) {
+        match message {
+            Message::Answer(id, response, lent) => {
+                self.take_back(&lent);
+                let Some(mut connection) = self.take(id) else {
+                    return;
+                };
+                let is_kept = connection.stage != Stage::Handling
+                    || (self.start_answer(&mut connection, id, response) && self.use_inbox(&mut connection, id));
+                self.settle(id, connection, is_kept);
+            }
+            Message::Upgrade(id, source, lent) => {
+                self.take_back(&lent);
+                let Some(mut connection) = self.take(id) else {
+                    return;
+                };
+                let is_kept = connection.stage != Stage::Handling
+                    || (self.upgrade(&mut connection, id, source) && self.use_inbox(&mut connection, id));
+                self.settle(id, connection, is_kept);
+            }
+            Message::Fetch(fetch) => self.fetch(*fetch),
+            Message::Look(round) => self.asked = Some(round),
+            Message::End(chosen) => self.end_chosen(chosen),
+            Message::Stop => self.stop(),
+        }
+    }
+
+    // ---- Memory
+
+    /// The status with which a client's request is refused for want of memory. For one that needs little an eighth is left on top,
+    /// and it doesn't matter how much its client has: others may have the same address.
+    pub fn refusal(&mut self, client: &IpAddr, needs_much: bool) -> Option<u16> {
+        let most = if needs_much { self.options.memory } else { self.options.memory + self.options.memory / 8 };
+        // Answers that wait in the mailbox will be some connection's.
+        if self.held + self.mailbox.held() > most {
+            self.make_room();
+            if self.held + self.mailbox.held() > most {
+                return Some(503);
+            }
+        }
+        if needs_much && self.clients.held(client) > self.options.client_memory { Some(429) } else { None }
+    }
+
+    /// Puts a connection into a client's account, or takes it out of all. `false` if the client then has too many.
+    pub fn assign(&mut self, connection: &mut Connection, client: Option<IpAddr>) -> bool {
+        if connection.client == client {
+            return true;
+        }
+        if let Some(client) = &connection.client {
+            self.clients.leave(client, connection.held);
+        }
+        connection.client = client;
+        let Some(client) = client else {
+            return true;
+        };
+        self.clients.enter(client, connection.held);
+        self.clients.connections(&client) <= self.options.client_connections
+    }
+
+    /// Ends connections of a client that holds too much, the slowest first, until an eighth of what it may have is free.
+    fn trim(&mut self, client: IpAddr) {
+        let most = self.options.client_memory;
+        let mut found = self.search(Some(client));
+        if self.clients.held(&client) > most {
+            found.sort_unstable_by(|(one, _), (other, _)| other.cmp(one));
+            // The last one stays: if it alone holds too much, answers are that large here.
+            found.pop();
+            for (_, id) in found {
+                if self.clients.held(&client) <= most - most / 8 {
+                    break;
+                }
+                self.end_for_room(id);
+            }
+        }
+        self.clients.has_searched(&client);
+    }
+
+    /// The connections, of one client or of all, that would give memory back, whether we wait for one that doesn't keep up `least_per_second`, and how much is won by each.
+    /// The highest go first. They are counted anew, since whoever reads a pipe has taken from it meanwhile.
+    fn search(&mut self, client: Option<IpAddr>) -> Vec<((bool, u64), Id)> {
+        let mut found = Vec::new();
+        for id in self.ids() {
+            if let Some(mut connection) = self.take(id) {
+                if client.is_none() || connection.client == client {
+                    self.count(&mut connection);
+                    let cost = connection.cost(self.now);
+                    if cost > 0 {
+                        found.push(((connection.is_behind(self.now, self.options.least_per_second), cost), id));
+                    }
+                }
+                self.put_back(id, connection);
+            }
+        }
+        found
+    }
+
+    fn end_for_room(&mut self, id: Id) {
+        if let Some(mut connection) = self.take(id) {
+            let is_kept = self.give_up(&mut connection, id);
+            self.settle(id, connection, is_kept);
+        }
+    }
+
+    /// If the connections hold too much, ends the slowest until an eighth of the memory is free.
+    fn make_room(&mut self) {
+        if let Some(client) = self.greedy.take() {
+            self.trim(client);
+        }
+        let most = self.options.memory;
+        // It takes a look at every connection, so not again before something has changed.
+        if self.held <= most || (self.held < self.searched_held + most / 64 && self.now < self.searched_at + 100) {
+            return;
+        }
+        let mut found = self.search(None);
+        if self.held > most {
+            found.sort_unstable_by(|(one, _), (other, _)| other.cmp(one));
+            for (_, id) in found {
+                if self.held <= most - most / 8 {
+                    break;
+                }
+                self.end_for_room(id);
+            }
+        }
+        self.searched_at = self.now;
+        self.searched_held = self.held;
+    }
+
+    fn count(&mut self, connection: &mut Connection) {
+        let held = connection.memory();
+        if held == connection.held {
+            return;
+        }
+        self.held = self.held + held - connection.held;
+        if let Some(client) = &connection.client {
+            if self.clients.change(client, connection.held, held) {
+                self.greedy = Some(*client);
+            }
+        }
+        connection.held = held;
+    }
+
+    /// A handler gets a request. It has its memory until its answer, whatever becomes of the connection.
+    pub fn lend(&mut self, lent: &Lent) {
+        self.change_lent(&lent.client, 0, lent.size);
+    }
+
+    fn take_back(&mut self, lent: &Lent) {
+        self.change_lent(&lent.client, lent.size, 0);
+    }
+
+    fn change_lent(&mut self, client: &Option<IpAddr>, before: usize, now: usize) {
+        self.held = self.held + now - before;
+        if let Some(client) = client {
+            if self.clients.change(client, before, now) {
+                self.greedy = Some(*client);
+            }
+        }
+    }
+
+    /// Ends a connection to have its memory back. `false` closes it at once.
+    fn give_up(&mut self, connection: &mut Connection, id: Id) -> bool {
+        if let Some(taking) = &connection.incoming {
+            if let Goal::Pipe(pipe, _) = &taking.to {
+                pipe.discard(ClientError::Broken);
+            }
+        }
+        match connection.stage {
+            // Nobody has asked for anything here.
+            Stage::Head if connection.inbox.is_empty() => false,
+            // It has its answer, and only the rest of its body is missing.
+            Stage::Body if connection.head.is_none() => self.linger(connection),
+            Stage::Lingering => false,
+            // No answer has begun. If a handler has the request, nobody will wait for its answer.
+            Stage::Head | Stage::Body | Stage::Handling => self.refuse(connection, id, 503),
+            Stage::WebSocket => self.end_slow_socket(connection, id),
+            _ => {
+                sys::reset_on_close(connection.descriptor());
+                false
+            }
+        }
+    }
+
+    // ---- Connections
+
+    /// Takes a connection out, to work on it beside the loop. `settle` puts it back.
+    pub fn take(&mut self, id: Id) -> Option<Box<Connection>> {
+        let slot = self.slots.get_mut(id.slot as usize)?;
+        if slot.generation != id.generation { None } else { slot.connection.take() }
+    }
+
+    fn put_back(&mut self, id: Id, connection: Box<Connection>) {
+        self.slots[id.slot as usize].connection = Some(connection);
+    }
+
+    /// Gives a new connection its place. It isn't watched before `settle`.
+    pub fn place(&mut self) -> Id {
+        match self.free.pop() {
+            Some(slot) => Id { slot, generation: self.slots[slot as usize].generation },
+            None => {
+                let slot = self.slots.len() as u32;
+                self.slots.push(Slot { generation: 0, connection: None });
+                Id { slot, generation: 0 }
+            }
+        }
+    }
+
+    /// Puts a connection back, and has epoll and the wheel watch it as it needs. Or closes it.
+    pub fn settle(&mut self, id: Id, mut connection: Box<Connection>, is_kept: bool) {
+        if !is_kept {
+            return self.close(id, connection);
+        }
+        self.count(&mut connection);
+
+        let is_watched = connection.interest & sys::READABLE != 0;
+        let mut interest = 0;
+        if connection.wants_input() || (is_watched && !connection.is_overfull && !connection.has_ended) {
+            interest |= sys::READABLE;
+        }
+        if connection.is_blocked {
+            interest |= sys::WRITABLE;
+        }
+        connection.note_unread(self.now);
+        connection.is_overfull = false;
+        if interest != connection.interest || !connection.is_watched {
+            let key = id.slot as u64 | (id.generation as u64) << 32;
+            let (epoll, socket) = (sys::number(&self.epoll), connection.descriptor());
+            if connection.is_watched {
+                sys::watch_again(epoll, socket, interest, key);
+            } else if sys::watch(epoll, socket, interest, key).is_err() {
+                return self.close(id, connection);
+            }
+            connection.is_watched = true;
+            connection.interest = interest;
+        }
+
+        self.set_deadline(&mut connection);
+        if connection.deadline != 0 {
+            connection.turn = self.wheel.add(id, connection.deadline, connection.turn);
+        }
+        self.put_back(id, connection);
+    }
+
+    fn close(&mut self, id: Id, mut connection: Box<Connection>) {
+        self.held -= connection.held;
+        // From now on nothing that was meant for this connection reaches the slot's next one.
+        self.slots[id.slot as usize].generation = id.generation.wrapping_add(1);
+        self.free.push(id.slot);
+        connection.drop_body(ClientError::Broken);
+        connection.give_over();
+        if connection.is_served {
+            if connection.ends_by_closing {
+                sys::reset_on_close(connection.descriptor());
+            }
+            self.assign(&mut connection, None);
+            self.served -= 1;
+            self.places.leave();
+            // If it doesn't listen, that was for want of what this one had.
+            let _ = self.listen();
+            return;
+        }
+        if connection.stage == Stage::Idle {
+            self.idle.retain(|(_, other)| *other != id);
+        }
+        self.fail_job(&mut connection, ClientError::Broken);
+    }
+
+    /// Until when a request's body or its answer has to move on.
+    fn limit(&self, connection: &Connection) -> u64 {
+        let slowest = connection.moved * 1000 / self.options.bytes_per_second.max(1);
+        self.options.pause_ms + (connection.began + slowest).min(connection.moved_at)
+    }
+
+    /// Has the time limit fit what the connection now waits for. Some stages set their own.
+    fn set_deadline(&self, connection: &mut Connection) {
+        let is_receiving = connection.is_receiving();
+        match connection.stage {
+            Stage::Body | Stage::Handling | Stage::Answering => {
+                connection.deadline = if connection.is_blocked || is_receiving { self.limit(connection) } else { 0 };
+                if connection.may_be_stuck() {
+                    connection.deadline = connection.deadline.min(self.now + LOOK_AGAIN);
+                }
+            }
+            Stage::WebSocket => if connection.is_blocked {
+                let longest = if connection.closing == Closing::No { STALL } else { CLOSING };
+                connection.deadline = connection.deadline.min(connection.moved_at + longest);
+            },
+            Stage::Waiting | Stage::Receiving => if let Some(job) = &connection.job {
+                if connection.is_blocked || is_receiving {
+                    let mut since = connection.moved_at;
+                    // Whoever has a response passed on gives up when it wants. This one waits for all of it.
+                    if connection.stage == Stage::Receiving && connection.is_gathered() {
+                        since = since.min(connection.began + connection.moved * 1000 / GATHERED_PER_SECOND);
+                    }
+                    connection.deadline = since + job.limits.pause_ms;
+                } else if connection.pull.is_some() || connection.incoming.is_some() {
+                    connection.deadline = 0;
+                }
+            },
+            Stage::Head | Stage::Lingering | Stage::Connecting | Stage::Idle => {}
+        }
+        if let (Some(job), Stage::Connecting | Stage::Waiting | Stage::Receiving) = (&connection.job, connection.stage) {
+            if job.ends_at != 0 && (connection.deadline == 0 || connection.deadline > job.ends_at) {
+                connection.deadline = job.ends_at;
+            }
+        }
+    }
+
+    /// A connection's time is up. `false` closes it.
+    fn expire(&mut self, connection: &mut Connection, id: Id) -> bool {
+        if connection.may_be_stuck() && self.limit(connection) > self.now {
+            return self.read_ahead(connection, id);
+        }
+        connection.drop_body(ClientError::Timeout);
+        match connection.stage {
+            Stage::Head if connection.inbox.is_empty() => false,
+            // It has its answer, and only the rest of its body is missing.
+            Stage::Body if connection.head.is_none() => self.linger(connection),
+            Stage::Head | Stage::Body => self.refuse(connection, id, 408),
+            Stage::WebSocket => self.check_silence(connection, id, STALL),
+            Stage::Connecting => {
+                let is_over = match &connection.job {
+                    Some(job) => job.ends_at != 0 && self.now >= job.ends_at,
+                    None => false,
+                };
+                self.fail_job(connection, if is_over { ClientError::Timeout } else { ClientError::Connect });
+                false
+            }
+            Stage::Waiting | Stage::Receiving => {
+                self.fail_job(connection, ClientError::Timeout);
+                false
+            }
+            Stage::Lingering if connection.ends_by_closing => self.reset_when_taken(connection),
+            Stage::Handling | Stage::Answering | Stage::Lingering | Stage::Idle => false,
+        }
+    }
+
+    /// Something happened to a connection, or it was woken, which is `what` = 0.
+    fn look_at(&mut self, id: Id, what: u32) {
+        let Some(mut connection) = self.take(id) else {
+            return;
+        };
+        let is_kept = if what == 0 { self.wake(&mut connection, id) } else { self.react(&mut connection, id, what) };
+        self.settle(id, connection, is_kept);
+    }
+
+    /// A source or a pipe has something, or there was more to do.
+    fn wake(&mut self, connection: &mut Connection, id: Id) -> bool {
+        if let Some(pull) = &mut connection.pull {
+            // All was sent, so it was the source that took so long, and not the other side.
+            if mem::replace(&mut pull.waits, false) && !connection.is_blocked && connection.incoming.is_none() {
+                connection.forgive(self.now);
+            }
+        }
+        let mut is_unread = false;
+        let mut goes_on = false;
+        if let Some(taking) = &mut connection.incoming {
+            if let Goal::Pipe(pipe, is_full) = &mut taking.to {
+                match pipe.room() {
+                    Room::Open => goes_on = mem::replace(is_full, false),
+                    Room::Full => *is_full = true,
+                    Room::Dropped => is_unread = true,
+                }
+            }
+        }
+        if goes_on {
+            connection.forgive(self.now);
+        }
+        if is_unread {
+            if !connection.is_served {
+                return false;
+            }
+            self.forget_body(connection);
+        }
+        if connection.stage == Stage::Connecting || connection.stage == Stage::Handling {
+            return self.use_inbox(connection, id);
+        }
+        self.progress(connection, id) && self.use_inbox(connection, id)
+    }
+
+    fn react(&mut self, connection: &mut Connection, id: Id, what: u32) -> bool {
+        if connection.stage == Stage::Connecting {
+            if !sys::has_connected(connection.descriptor()) {
+                self.fail_job(connection, ClientError::Connect);
+                return false;
+            }
+            connection.stage = Stage::Waiting;
+            connection.moved_at = self.now;
+        }
+        if what & (sys::WRITABLE | sys::BROKEN) != 0 && connection.is_blocked {
+            connection.is_blocked = false;
+            if !(self.progress(connection, id) && self.use_inbox(connection, id)) {
+                return false;
+            }
+        }
+        if what & (sys::READABLE | sys::BROKEN) == 0 {
+            return true;
+        }
+        if connection.wants_input() {
+            return self.receive(connection, id);
+        }
+        connection.is_overfull = true;
+        what & sys::BROKEN == 0
+    }
+
+    // ---- Bytes that come
+
+    fn receive(&mut self, connection: &mut Connection, id: Id) -> bool {
+        let mut input = mem::take(&mut self.input);
+        let size = sys::receive(connection.descriptor(), &mut input);
+        let is_kept = if size > 0 {
+            let is_kept = self.use_input(connection, id, &input[..size as usize]);
+            connection.pay(size as u64, self.now, self.now, self.options.least_per_second);
+            is_kept
+        } else if size == 0 && !connection.inbox.is_empty() && connection.may_be_stuck() {
+            // The end is still there when the requests in the inbox have had their answers.
+            true
+        } else if size == 0 {
+            connection.has_ended = true;
+            self.end_input(connection, id)
+        } else if size == sys::AGAIN || size == sys::INTERRUPTED {
+            true
+        } else {
+            // A reset isn't the end of a body that goes on until the connection's.
+            connection.has_ended = true;
+            connection.drop_body(ClientError::Broken);
+            !connection.is_served && self.end_input(connection, id)
+        };
+        self.input = input;
+        is_kept
+    }
+
+    /// An answer waits for its client, and there is something from him that we don't read. If our kernel has no more room for that, it throws away what else comes, and with it the word that
+    /// the client has some of the answer. Then neither side gets on. So this reads until there is room again, for the next request. Whoever is only slow isn't touched, since his kernel is heard.
+    fn read_ahead(&mut self, connection: &mut Connection, id: Id) -> bool {
+        for _ in 0..READS_AHEAD {
+            let is_shut_out = match sys::tcp_info(connection.descriptor()) {
+                Some(info) => info.window == 0 && info.silence >= LOOK_AGAIN as u32,
+                None => false,
+            };
+            if !is_shut_out || !connection.has_room_ahead() {
+                return true;
+            }
+            if !self.receive(connection, id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Goes on with what came earlier.
+    fn use_inbox(&mut self, connection: &mut Connection, id: Id) -> bool {
+        self.use_input(connection, id, &[])
+    }
+
+    /// Goes on with what came earlier and what came now.
+    fn use_input(&mut self, connection: &mut Connection, id: Id, new: &[u8]) -> bool {
+        let mut inbox = mem::replace(&mut connection.inbox, Inbox::new());
+        let bytes = inbox.show(new);
+        if bytes.is_empty() {
+            return true;
+        }
+        let Some(used) = self.use_bytes(connection, id, bytes) else {
+            return false;
+        };
+        inbox.keep(new, used);
+        if inbox.is_empty() && connection.has_ended && connection.stage == Stage::Head {
+            return false;
+        }
+        connection.inbox = inbox;
+        true
+    }
+
+    /// Gives how many of the bytes were used, or `None` if the connection is to be closed.
+    fn use_bytes(&mut self, connection: &mut Connection, id: Id, bytes: &[u8]) -> Option<usize> {
+        let mut at = 0;
+        loop {
+            let step = if connection.stage == Stage::Lingering {
+                if at < bytes.len() {
+                    self.linger_on(connection);
+                    at = bytes.len();
+                }
+                Step::Wait
+            } else if connection.incoming.is_some() {
+                self.use_body(connection, id, bytes, &mut at)
+            } else if at == bytes.len() {
+                Step::Wait
+            } else {
+                match connection.stage {
+                    Stage::Head => self.start_request(connection, id, bytes, &mut at),
+                    Stage::WebSocket => self.use_frames(connection, id, bytes, &mut at),
+                    Stage::Waiting => self.start_response(connection, id, bytes, &mut at),
+                    // A proxy has nothing to say unasked.
+                    Stage::Idle => Step::Close,
+                    _ => Step::Wait,
+                }
+            };
+            match step {
+                Step::Again => {}
+                Step::Wait => return Some(at),
+                Step::Close => return None,
+            }
+        }
+    }
+
+    fn use_body(&mut self, connection: &mut Connection, id: Id, bytes: &[u8], at: &mut usize) -> Step {
+        let before = connection.moved;
+        let taken = connection.take_body(bytes, at);
+        if connection.moved > before {
+            connection.moved_at = self.now;
+        }
+        match taken {
+            Taken::More | Taken::Full => Step::Wait,
+            Taken::Done => match connection.incoming.take() {
+                Some(taking) => self.end_body(connection, id, *taking),
+                None => Step::Again,
+            },
+            Taken::TooLarge | Taken::Refused | Taken::Unwanted => if connection.is_served {
+                self.break_body(connection, id, taken)
+            } else {
+                let error = if taken == Taken::TooLarge { ClientError::TooLarge } else { ClientError::Malformed };
+                self.fail_job(connection, error);
+                connection.drop_body(error);
+                Step::Close
+            },
+        }
+    }
+
+    fn end_body(&mut self, connection: &mut Connection, id: Id, taking: Taking) -> Step {
+        if connection.is_served {
+            self.end_request_body(connection, id, taking)
+        } else {
+            self.end_response(connection, id, taking)
+        }
+    }
+
+    /// The other side sends no more.
+    fn end_input(&mut self, connection: &mut Connection, id: Id) -> bool {
+        match connection.stage {
+            // A client that has closed only its sending side still wants its answer.
+            Stage::Handling | Stage::Answering => {
+                connection.drop_body(ClientError::Broken);
+                connection.keeps_alive = false;
+                true
+            }
+            Stage::Waiting | Stage::Receiving => self.end_upstream(connection, id),
+            // And what was sent before the reset.
+            Stage::Lingering => connection.ends_by_closing,
+            _ => false,
+        }
+    }
+
+    // ---- Bytes that go
+
+    /// Sends what there is, and pulls more as it goes. `false` closes the connection.
+    pub fn progress(&mut self, connection: &mut Connection, id: Id) -> bool {
+        let mut total = 0;
+        while !connection.is_blocked {
+            connection.pull_more();
+            if connection.output.is_empty() {
+                if connection.breaks {
+                    return connection.is_served && if connection.ends_by_closing { self.reset_when_taken(connection) } else { self.linger(connection) };
+                }
+                // Either all is sent, or the source has nothing for now.
+                return connection.pull.is_some() || self.end_output(connection, id);
+            }
+            let (flush, sent) = connection.output.flush(&connection.stream);
+            if sent > 0 {
+                connection.sent += sent;
+                connection.moved += sent;
+                connection.moved_at = self.now;
+                total += sent;
+            }
+            match flush {
+                Flush::Done => {}
+                Flush::Full => connection.block(self.now),
+                Flush::Paused => {
+                    self.again.push(id);
+                    return true;
+                }
+                // The proxy may have answered before it closed.
+                Flush::Broken => return !connection.is_served && self.stop_sending(connection),
+            }
+            if total >= 1 << 20 && !connection.is_blocked {
+                self.again.push(id);
+                return true;
+            }
+        }
+        true
+    }
+
+    fn end_output(&mut self, connection: &mut Connection, id: Id) -> bool {
+        match connection.stage {
+            Stage::Answering => self.end_answer(connection, id),
+            Stage::WebSocket => self.end_messages(connection),
+            Stage::Waiting => {
+                if let Some(job) = &mut connection.job {
+                    if !job.is_sent {
+                        job.is_sent = true;
+                        connection.deadline = self.now + job.limits.head_ms;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    // ---- New connections
+
+    fn listen(&mut self) -> io::Result<()> {
+        if self.is_listening || self.ends_at != 0 || self.places.are_all_taken() {
+            return Ok(());
+        }
+        let Some(listener) = &self.listener else {
+            return Ok(());
+        };
+        let what = sys::READABLE | if self.options.loops > 1 { sys::EXCLUSIVE } else { 0 };
+        sys::watch(sys::number(&self.epoll), listener.as_raw_fd() as u32, what, LISTENER)?;
+        self.is_listening = true;
+        Ok(())
+    }
+
+    /// Whether the listener waits for the next second, after `accept` failed. The loop then has to wake up for it, though it
+    /// may have no connection at all.
+    fn is_resting(&self) -> bool {
+        self.listener.is_some() && !self.is_listening && !self.places.are_all_taken()
+    }
+
+    fn stop_listening(&mut self) {
+        if let Some(listener) = &self.listener {
+            if self.is_listening {
+                sys::unwatch(sys::number(&self.epoll), listener.as_raw_fd() as u32);
+                self.is_listening = false;
+            }
+        }
+    }
+
+    /// Has some connections end if places are short, or descriptors, or says who of its own may go if another loop asks. Who has to go comes with the next messages.
+    fn keep_places_free(&mut self) {
+        let round = match self.asked.take() {
+            Some(round) => round,
+            None => {
+                if self.listener.is_none() || (self.least == 0 && self.places.lacks() == 0) {
+                    return;
+                }
+                let Some(round) = self.places.begin(self.now, self.index, self.least) else {
+                    return;
+                };
+                round
+            }
+        };
+        self.least = 0;
+        self.looked_at = self.now;
+        let mut found = Vec::new();
+        let mut leaving = 0;
+        for (slot, it) in self.slots.iter_mut().enumerate() {
+            let Some(connection) = &mut it.connection else {
+                continue;
+            };
+            match standing(connection, self.now, self.options.least_per_second) {
+                Standing::Stays => {}
+                Standing::Leaves => leaving += 1,
+                Standing::May(kind, order) => {
+                    let places = match &connection.client {
+                        Some(client) => self.clients.connections(client),
+                        None => 0,
+                    };
+                    let id = Id { slot: slot as u32, generation: it.generation };
+                    found.push(Candidate { kind, client: connection.client, places, order, id, at: self.index });
+                }
+            }
+        }
+        self.places.say(round, found, leaving);
+    }
+
+    fn end_chosen(&mut self, chosen: Vec<(Id, Kind)>) {
+        for (id, why) in chosen {
+            let Some(mut connection) = self.take(id) else {
+                continue;
+            };
+            let is_so = match standing(&mut connection, self.now, self.options.least_per_second) {
+                Standing::May(kind, _) => kind == why,
+                _ => false,
+            };
+            if is_so {
+                let is_kept = self.give_up(&mut connection, id);
+                self.settle(id, connection, is_kept);
+            } else {
+                self.put_back(id, connection);
+            }
+        }
+    }
+
+    fn accept(&mut self) {
+        let Some(listener) = self.listener.clone() else {
+            return;
+        };
+        for _ in 0..ACCEPTS {
+            if !self.places.enter() {
+                // New ones wait in the kernel's queue until one of these closes.
+                return self.stop_listening();
+            }
+            match sys::accept(listener.as_raw_fd() as u32) {
+                Ok((socket, peer)) => {
+                    sys::set_buffers(sys::number(&socket), self.options.send_buffer, self.options.receive_buffer);
+                    let mut connection = Box::new(Connection::new(TcpStream::from(socket), peer, true, self.now));
+                    connection.deadline = self.now + self.options.head_ms;
+                    connection.kernel = (2 * self.options.send_buffer as usize, 2 * self.options.receive_buffer as usize);
+                    if self.options.client_header.is_none() && !self.assign(&mut connection, Some(one_of(peer.ip()))) {
+                        // It closes as it goes out of scope.
+                        self.assign(&mut connection, None);
+                        self.places.leave();
+                        continue;
+                    }
+                    self.served += 1;
+                    let id = self.place();
+                    self.settle(id, connection, true);
+                }
+                Err(error) => {
+                    self.places.leave();
+                    match error {
+                        sys::AGAIN => return,
+                        // The client left while it waited.
+                        sys::INTERRUPTED | sys::ABORTED => {}
+                        // No descriptors or no memory are left. The listener is asked again once a connection has closed, or in the next second.
+                        _ => {
+                            self.least = self.places.some();
+                            return self.stop_listening();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The end
+
+    fn ids(&self) -> Vec<Id> {
+        let mut ids = Vec::new();
+        for (slot, it) in self.slots.iter().enumerate() {
+            if it.connection.is_some() {
+                ids.push(Id { slot: slot as u32, generation: it.generation });
+            }
+        }
+        ids
+    }
+
+    fn stop(&mut self) {
+        if self.ends_at != 0 {
+            return;
+        }
+        self.stop_listening();
+        self.listener = None;
+        self.ends_at = self.now + self.options.grace_ms.max(1);
+        for id in self.ids() {
+            let Some(mut connection) = self.take(id) else {
+                continue;
+            };
+            connection.keeps_alive = false;
+            let is_kept = match connection.stage {
+                Stage::Head => !connection.inbox.is_empty(),
+                Stage::Idle => false,
+                Stage::WebSocket => {
+                    connection.send_close(1001, "");
+                    self.progress(&mut connection, id)
+                }
+                _ => true,
+            };
+            self.settle(id, connection, is_kept);
+        }
+    }
+
+    /// Closes everything, and tells whoever still waits for something.
+    fn end(&mut self) {
+        let mut messages = Vec::new();
+        self.mailbox.close(&mut messages);
+        for id in self.ids() {
+            if let Some(mut connection) = self.take(id) {
+                self.fail_job(&mut connection, ClientError::Stopped);
+                self.settle(id, connection, false);
+            }
+        }
+        refuse_all(messages);
+    }
+}
+
+/// Whether a connection may have to go when places are short: if it has waited for a second for its next request, or for a moment for its client's close, or if its
+/// request or its answer hasn't kept up so many bytes a second. What is left of a request that has its answer goes before those that have none.
+///
+/// Nobody has to who waits for us, nor a WebSocket.
+fn standing(connection: &mut Connection, now: u64, least: u64) -> Standing {
+    if !connection.is_served {
+        return Standing::Stays;
+    }
+    let kind = match connection.stage {
+        Stage::Head if connection.inbox.is_empty() => {
+            let since = connection.moved_at;
+            return if since + IDLE <= now && connection.excused_until <= now { Standing::May(Kind::Idle, since) } else { Standing::Stays };
+        }
+        Stage::Lingering => {
+            // Before a reset it still takes what was sent, as in an answer.
+            if connection.ends_by_closing && !connection.is_behind(now, least) {
+                return Standing::Stays;
+            }
+            let since = connection.began;
+            return if since + FAREWELL <= now { Standing::May(Kind::Lingering, since) } else { Standing::Leaves };
+        }
+        Stage::Body if connection.head.is_none() => Kind::Rest,
+        Stage::Head | Stage::Body | Stage::Handling => Kind::Request,
+        Stage::Answering => Kind::Answer,
+        _ => return Standing::Stays,
+    };
+    if !connection.is_behind(now, least) {
+        return Standing::Stays;
+    }
+    Standing::May(kind, if kind == Kind::Rest { connection.began } else { connection.pace(now) })
+}
+
+/// Tells whoever still wanted something of a loop that isn't there any more.
+pub(crate) fn refuse_all(messages: Vec<Message>) {
+    for message in messages {
+        if let Message::Fetch(fetch) = message {
+            let fetch = *fetch;
+            (fetch.done)(Err(ClientError::Stopped));
+        }
+    }
+}
+
+/// What a source needs to be pulled from.
+pub(crate) fn pull_from(source: Box<dyn crate::message::Source + Send>, framing: crate::connection::Sending) -> Pull {
+    Pull { source, waits: false, framing }
+}

@@ -1,0 +1,1734 @@
+#!/usr/bin/env python3
+"""Rehearses an instance that is connected to the network: deploy/quick open --connected, both kinds of first account, and how each ends (docs/PUBLIC.md, section 9).
+
+    deploy/edge/build; deploy/check-connected        the last build of deploy/build: all of these, each with an instance of its own
+    deploy/check-connected --only web                the first one: an account with a did:web, and no directory that the server could ask
+    deploy/check-connected --only plc                the second one: an account with a did:plc
+    deploy/check-connected --only late               the account's end while the relay is away, and how it hears of it later
+    deploy/check-connected --only apps               not one of all of these: OAuth for any app, with some refused, and for a list (OAUTH_APPS). Without it `quick apps` lets none in
+    deploy/check-connected --only writes             nor this: whoever has an invite code gets a DID in the directory, on an instance that isn't connected. Without it `quick plc --write` refuses
+    deploy/check-connected --only joins              nor this: such an instance, open and with accounts, is connected to an AppView and a relay, and taken back. Without it `quick connect` refuses
+
+Nothing here can reach anybody. The egress proxy, the relay and the AppView run in networks with loopback and nothing else, where deploy/world stands for all others under names below
+.rehearsal.trycloudflare.com. Those exist nowhere, as Cloudflare gives away names with one part before its own. (Our server takes no name below .internal or .test for an app's, and the
+reference's library asks nobody below example.com.) But what stands there is real where that counts: the PLC directory is the reference's own server, so it refuses what the real one would, and the
+relay is Bluesky's (indigo). The AppView is a small one, with the reference's code for tokens, DIDs and commits. cloudflared is real, and deploy/edge has Cloudflare's place. The app is the one that tools/rig/crash.py uses.
+
+    REFERENCE   a built checkout of github.com/bluesky-social/atproto (default: atproto beside this checkout), only read
+    INDIGO      a checkout of github.com/bluesky-social/indigo (default: indigo beside this checkout), only read
+
+If all of it has passed, the build's folder gets the file `connected`, without which `quick open --connected` refuses, and an update of such an instance too, after `--only apps` the file `apps`, after `--only writes` the file `writes`, and after `--only joins` the file `joins`. Exit status 0 only if nothing that was asked for failed."""
+
+import asyncio
+import base64
+import collections
+import concurrent.futures
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+import paths  # noqa: E402
+
+REAL = pathlib.Path(os.environ.get("DIAMONDBACK_STATE", paths.WORK / "public/live")).resolve()
+REFERENCE, GENTLY = paths.REFERENCE, paths.GENTLY
+INDIGO = pathlib.Path(os.environ.get("INDIGO") or paths.ROOT.parent / "indigo")
+STANDS = ".rehearsal.trycloudflare.com"
+DIRECTORY, RELAY, VIEW = f"directory{STANDS}", f"relay{STANDS}", f"view{STANDS}"
+# Where apps are.
+APP, OTHER_APP = f"app{STANDS}", f"other{STANDS}"
+# Whoever comes there is sent on to the AppView.
+LEADS, FORGES = f"leads{STANDS}", f"leads9{STANDS}"
+APPS_DOCUMENT = f"https://{APP}/client.json"
+# At the same host, one with a server that signs. So the settings have to name the address of its keys as well.
+SIGNS_DOCUMENT, SIGNS_KEYS = f"https://{APP}/signs.json", f"https://{APP}/keys.json"
+TAG = (REAL / "tag").read_text().strip()
+# A server from before this setting can't ask a relay to come. Then somebody has to do it by hand, as here.
+CAN_ASK = b"CRAWLERS" in (REAL / "context/diamondback").read_bytes()
+
+# The same build in a folder of its own, since its settings are other ones.
+BUILD = REAL / "connected-try"
+shutil.rmtree(BUILD, ignore_errors=True)
+BUILD.mkdir()
+for one in ("context", "edge"):
+    (BUILD / one).symlink_to(REAL / one)
+for one in ("tag", "tag.whole"):
+    (BUILD / one).write_text(TAG + "\n")
+shutil.copy(REAL / "settings", BUILD / "settings")
+os.environ["DIAMONDBACK_STATE"] = str(BUILD)
+
+loader = importlib.machinery.SourceFileLoader("quick", str(HERE / "check-quick"))
+quick = importlib.util.module_from_spec(importlib.util.spec_from_loader("quick", loader))
+loader.exec_module(quick)
+EDGE, NAME, STATE = quick.EDGE, quick.NAME, quick.STATE
+# The usual patience of the watcher: six hours, for one that is connected.
+quick.ENV.pop("QUICK_PATIENCE")
+ask, docker, name, report, script, until = quick.ask, quick.docker, quick.name, quick.report, quick.script, quick.until
+KEYS = EDGE / "keys"
+NETWORK = {"PLC_URL": f"https://{DIRECTORY}", "APPVIEW": f"did:web:{VIEW}", "CRAWLERS": f"https://{RELAY}" if CAN_ASK else ""}
+# With an account that has a did:web nobody has a did:plc, so the server gets no directory that exists.
+NOWHERE = "https://plc.invalid"
+# The container whose network the others are in. Its name is none of the instance's.
+OTHERS = NAME.replace("diamondback-", "diamondback-others-", 1)
+POST, PROFILE = "app.bsky.feed.post", "app.bsky.actor.profile"
+# Whose account isn't here (world/network.mjs).
+ELSEWHERE = "did:plc:" + "e" * 24
+# What nobody outside may find anywhere, but for the server's own name where it says that already: what it is made with, and who runs it (unwanted.sh).
+OPERATOR = subprocess.run(["bash", "-c", '. "$0/common.sh" && load_settings && . "$0/unwanted.sh" && echo "$names"', HERE], stdout=subprocess.PIPE, check=True).stdout.strip()
+WORDS = re.compile(b"|".join(filter(None, (b"rattle|anthropic", OPERATOR))), re.IGNORECASE)
+OURS = re.compile(rb"diamondback", re.IGNORECASE)
+
+
+# ---- The others
+
+
+def build_them():
+    work = REAL / "world"
+    work.mkdir(exist_ok=True)
+    subprocess.run([*GENTLY, "go", "build", "-trimpath", "-o", work / "world", "./world"], cwd=HERE, env=os.environ | {"CGO_ENABLED": "0"}, check=True)
+    subprocess.run([*GENTLY, "go", "build", "-p", "4", "-trimpath", "-o", work / "relay", "./cmd/relay"], cwd=INDIGO, env=os.environ | {"GOFLAGS": "-mod=readonly"}, check=True, stderr=subprocess.DEVNULL)
+    return work
+
+
+def world_begins():
+    work = build_them()
+    # common.sh runs this for each egress proxy, before that does anything.
+    (EDGE / "world").write_text(f"""#!/bin/bash
+set -euo pipefail
+pid=$(docker inspect -f '{{{{.State.Pid}}}}' "$1")
+in=(nsenter --preserve-credentials -U -n -t "$pid")
+"${{in[@]}}" ip addr add 104.16.0.1/32 dev lo
+if [[ $2 == egress ]]; then
+	# The name server, the home's own address, and a private one.
+	for one in 1.1.1.1 198.17.0.7 10.0.0.1; do "${{in[@]}}" ip addr add $one/32 dev lo; done
+fi
+"${{in[@]}}" {work}/world gate {EDGE}/$2.sock </dev/null >{EDGE}/gate-$2.log 2>&1 &
+echo $! >>{EDGE}/pids
+for _ in $(seq 100); do grep -q ready {EDGE}/gate-$2.log && exit; sleep 0.1; done
+exit 1
+""".replace('"$1")\nin', '"$1")\nset -- "$1" "${2:-egress}"\nin'))
+    (EDGE / "world").chmod(0o700)
+    (EDGE / "places").write_text(f"{DIRECTORY} tcp:127.0.0.1:2582\n{RELAY} tcp:127.0.0.1:2470\n{VIEW} tcp:127.0.0.1:2584\n{APP} tcp:127.0.0.1:2585\n{OTHER_APP} tcp:127.0.0.1:2585\n{LEADS} tcp:127.0.0.1:2585\n{FORGES} tcp:127.0.0.1:2585\n")
+    docker("run", "--detach", "--name", OTHERS, "--cap-drop", "ALL", "--read-only", "--network", "none", "--entrypoint", "/tools", f"diamondback.invalid/diamondback-tools:{TAG}", "listen", "127.0.0.1:1", "x")
+    subprocess.run([EDGE / "world", OTHERS, "others"], check=True)
+    inside = ["nsenter", "--preserve-credentials", "-U", "-n", "-t", docker("inspect", "-f", "{{.State.Pid}}", OTHERS), *GENTLY]
+    trusts = {key: value for key, value in os.environ.items() if key in ("PATH", "HOME", "TMPDIR")} | {"SSL_CERT_FILE": f"{EDGE}/ca.pem", "NODE_EXTRA_CA_CERTS": f"{EDGE}/ca.pem", "GODEBUG": "netdns=go"}
+    (EDGE / "relay").mkdir()
+
+    def starts(what, command, more={}):
+        with open(EDGE / f"{what}.log", "w") as out:
+            quick.programs.append(subprocess.Popen([*inside, *command], env=trusts | more, stdout=out, stderr=subprocess.STDOUT, cwd=EDGE))
+
+    starts("world-serve", [work / "world", "serve", EDGE])
+    starts("network", ["node", HERE / "world/network.mjs", REFERENCE, EDGE])
+    starts("relay", [work / "relay", "serve"], {
+        "RELAY_PLC_HOST": f"https://{DIRECTORY}", "DATABASE_URL": f"sqlite://{EDGE}/relay/relay.sqlite", "RELAY_PERSIST_DIR": f"{EDGE}/relay/events", "RELAY_API_BIND": "127.0.0.1:2470",
+        "RELAY_METRICS_LISTEN": "127.0.0.1:2471", "RELAY_ADMIN_PASSWORD": "rehearsal"})  # fmt: skip
+    ready = until(lambda: world(RELAY, "GET", "/xrpc/com.atproto.sync.listHosts")[0] == 200 and world(DIRECTORY, "GET", "/_health")[0] == 200 and (EDGE / "view.json").exists(), 60)
+    report("a directory, a relay and an AppView are there, and nobody else", ready, f"{(EDGE / 'network.log').read_text()[-300:]}" if not ready else "")
+    if not ready:
+        raise RuntimeError("nobody is there")
+
+
+def world(host, method, path, body=None, more={}):
+    """A request from this machine, as whoever runs the server would send it by hand."""
+    c = http.client.HTTPConnection(host, timeout=60)
+    try:
+        raw = socket.socket(socket.AF_UNIX)
+        raw.connect(f"{EDGE}/world.sock")
+        c.sock = ssl.create_default_context(cafile=EDGE / "ca.pem").wrap_socket(raw, server_hostname=host)
+        c.request(method, path, None if body is None else json.dumps(body), ({"Content-Type": "application/json"} if body is not None else {}) | more)
+        answer = c.getresponse()
+        return answer.status, answer.read()
+    except (OSError, http.client.HTTPException) as problem:
+        return 0, repr(problem).encode()
+    finally:
+        c.close()
+
+
+def seen():
+    """All requests that the others got."""
+    return [json.loads(line) for line in (EDGE / "world.log").read_text().splitlines()] if (EDGE / "world.log").exists() else []
+
+
+def view():
+    return json.loads((EDGE / "view.json").read_text())
+
+
+def in_directory(did):
+    status, text = world(DIRECTORY, "GET", f"/{did}/log/audit")
+    return [entry["operation"]["type"] for entry in json.loads(text)] if status == 200 else []
+
+
+def written():
+    return [f"{one['method']} by {one['by']}" for one in seen() if one["host"] == DIRECTORY and one["method"] not in ("GET", "HEAD")]
+
+
+# ---- The instance
+
+
+def place(host, socket_name):
+    with open(EDGE / "places", "a") as places:
+        places.write(f"{host} unix:{EDGE}/{NAME}-{socket_name}.sock\n")
+
+
+def names_it():
+    """The second tunnel has a name only when first-account has made it, and that asks for it soon after."""
+    identity = until(lambda: (STATE / "identity").exists() and (STATE / "identity").read_text().strip())
+    place(identity, "identity-cloudflared")
+
+
+def first_account(*arguments, names=False):
+    run = subprocess.Popen([HERE / "first-account", *arguments], env=quick.ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if names:
+        names_it()
+    text = run.communicate()[0]
+    return run.returncode, text
+
+
+def settings_of(part):
+    return docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}{{range .Args}}{{println .}}{{end}}", f"{NAME}-{part}").splitlines()
+
+
+def network(change={}, more=""):
+    """The file for --connected."""
+    path = EDGE / "network"
+    path.write_text("# who is there\n" + "".join(f"{key}={value}\n" for key, value in (NETWORK | change).items() if value is not None) + more)
+    return path
+
+
+def without_the_word():
+    settings = quick.BUILD / "settings"
+    whole = settings.read_text()
+    # What somebody may write there: it is of no use.
+    settings.write_text(whole + "\nCONNECTED=yes\n" + "".join(f"{key}={value}\n" for key, value in NETWORK.items()))
+    code, text = script("quick", "open")
+    told, lets_out = settings_of("server"), settings_of("egress")
+    report("`quick open` without --connected connects nothing, though the settings of the build name all of them", code == 0 and "DIAMONDBACK_PLC_URL=https://plc.invalid" in told
+           and not any("APPVIEW" in one or "CRAWLERS" in one or "rehearsal" in one for one in told + lets_out) and "-only" not in lets_out, text[-200:] if code else "")  # fmt: skip
+    script("quick", "end", "--now")
+    script("quick", "forget")
+    code, text = script("start", env={"NAME": NAME})
+    report("  and `start` refuses such settings", code != 0 and not quick.left_over(), text.splitlines()[-1][:160] if text else "")
+    settings.write_text(whole)
+    for what, change, more in (
+        ("no directory", {"PLC_URL": ""}, ""), ("nobody to connect to", {"PLC_URL": NOWHERE, "APPVIEW": "", "CRAWLERS": ""}, ""), ("a directory over http", {"PLC_URL": f"http://{DIRECTORY}"}, ""), ("a relay with a path", {"CRAWLERS": f"https://{RELAY}/xrpc"}, ""),
+        ("an AppView by its URL", {"APPVIEW": f"https://{VIEW}"}, ""), ("a line missing", {"APPVIEW": None}, ""), ("a line twice", {}, "APPVIEW=\n"), ("another setting", {}, "PLC_WRITES=yes\n"),
+        ("a command in it", {"APPVIEW": "$(id)"}, ""), ("all below an app's path", {"OAUTH_APPS": f"https://{APP}/"}, ""), ("an app without a path", {"OAUTH_APPS": f"https://{APP}"}, ""),
+        ("an app over http", {"OAUTH_APPS": f"http://{APP}/client.json"}, ""), ("a second app that is none", {"OAUTH_APPS": f"{APPS_DOCUMENT},{OTHER_APP}"}, ""), ("an app with dots in its path", {"OAUTH_APPS": f"https://{APP}/../x"}, ""),
+        ("an app at the directory", {"OAUTH_APPS": f"https://{DIRECTORY}/did"}, ""), ("an app at the AppView", {"OAUTH_APPS": f"https://{VIEW}/xrpc/x"}, ""), ("an app at the relay", {"OAUTH_APPS": f"{APPS_DOCUMENT},https://{RELAY}/x"}, ""),
+        ("an app with a query", {"OAUTH_APPS": f"{APPS_DOCUMENT}?a=b"}, ""), ("an app on somebody's own computer", {"OAUTH_APPS": "http://localhost"}, ""), ("an app whose name has an accent", {"OAUTH_APPS": f"https://\u00e9{APP}/x"}, ""),
+        ("keys and no app", {"OAUTH_KEYS": SIGNS_KEYS}, ""), ("keys at the directory", {"OAUTH_APPS": SIGNS_DOCUMENT, "OAUTH_KEYS": f"https://{DIRECTORY}/keys"}, ""), ("apps by another word", {"OAUTH_APPS": "true"}, ""), ("any app and keys", {"OAUTH_APPS": "any", "OAUTH_KEYS": SIGNS_KEYS}, ""),
+    ):  # fmt: skip
+        code, text = script("quick", "open", "--connected", str(network(change, more)))
+        report(f"  --connected is refused with {what}", code != 0 and not quick.left_over() and not STATE.exists(), text.splitlines()[-1][:160] if text else "")
+        if STATE.exists():
+            script("quick", "end", "--now")
+            script("quick", "forget")
+    for what, line in (("moderation", "DIAMONDBACK_MODERATION=did:web:x.rehearsal.trycloudflare.com"), ("OAuth", "DIAMONDBACK_OAUTH=true"), ("OAuth on a line of its own", "\nDIAMONDBACK_OAUTH=true"),
+                       ("lookups for strangers", "DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY=false")):  # fmt: skip
+        settings.write_text(f'{whole}\nSERVER_ENV="$SERVER_ENV {line}"\n')
+        code, text = script("quick", "open", "--connected", str(network()))
+        report(f"  --connected is refused with {what}", code != 0 and not quick.left_over() and not STATE.exists(), text.splitlines()[-1][:160] if text else "")
+    settings.write_text(whole)
+
+
+def ranges_are_plain():
+    """In the language of most shells [a-z] takes letters with accents too, and all of common.sh's comparisons have such ranges."""
+    ask_it = "[[ \u00e9 =~ ^[a-z]$ ]] && echo yes || echo no"
+    said = [subprocess.run(["bash", "-c", first + ask_it], capture_output=True, text=True, env=os.environ | {"LC_ALL": "en_US.UTF-8"}).stdout.strip() for first in ("", f". {HERE}/common.sh; ")]
+    report("a letter with an accent is none of [a-z] in our scripts", said[1] == "no", f"without common.sh: {said[0]}, with it: {said[1]}")
+
+
+def update_wants(apps):
+    """An update of an instance that is connected, to a build that has passed all of the list and wasn't tried with others around it. `--despite` doesn't stand for that."""
+    new, now = pathlib.Path(tempfile.mkdtemp(dir=EDGE)), (STATE / "tag").read_text().strip()
+    to = "0000000000-0000000000"
+    for folder in ("context", "checks"):
+        (new / folder).mkdir()
+    for file, text in (("tag", to), ("tag.whole", to), ("checks/tag", to), ("checks/failed", "17e"), (f"upgrade-from-{now}", f"{now} -> {to}: the newer one takes over the data, with usual and with small limits")):
+        (new / file).write_text(text + "\n")
+    steps = [("connected", "with others around it"), *([("apps", "with an app")] if apps else []), (None, "an image of")]
+    said = []
+    for file, wants in steps:
+        code, text = script("quick", "update", str(new), "--despite", "17e")
+        said.append((code != 0 and wants in text, text.splitlines()[-1][:120]))
+        if file:
+            (new / file).write_text(to + "\n")
+    report("  an update to a build that wasn't tried " + ("with others and with an app" if apps else "with others") + " is refused, whatever --despite says", all(good for good, _ in said) and not (STATE / "update").exists(), "; ".join(text for _, text in said))
+
+
+def opens(directory, apps=None):
+    """A new instance. What the others got before is about the one before it."""
+    global began
+    began = len(seen())
+    code, text = script("quick", "open", "--connected", str(network({"PLC_URL": directory, "OAUTH_APPS": apps})))
+    if code:
+        print(text)
+        raise RuntimeError("no instance")
+    place(name(), "cloudflared")
+    # One is enough: the next instance's tunnel comes out at the same place.
+    if not (EDGE / "visitors.log").exists():
+        quick.visitors_come_in()
+    told = settings_of("server")
+    good = f"DIAMONDBACK_PLC_URL={directory}" in told and "DIAMONDBACK_PLC_WRITES=false" in told and f"DIAMONDBACK_APPVIEW=did:web:{VIEW}" in told and "DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY=true" in told
+    report("open --connected", good and docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", f"{NAME}-egress") == "none", name())
+    time.sleep(3)
+    report("  and nobody hears of it before there is an account", not [one for one in seen()[began:] if one["by"] == "egress" or one["host"] == name()], f"{len(seen()) - began} requests")
+
+
+def out(method, url):
+    """What the egress proxy says to whoever sits where the server does. Nothing in it if it was the other side that answered."""
+    text = docker("run", "--rm", "--cap-drop", "ALL", "--network", "none", "--user", "10001:10013", "--mount", f"type=volume,src={NAME}-out,dst=/out", "--entrypoint", "/tools", f"diamondback.invalid/diamondback-tools:{TAG}",
+                  "ask", "-H", "Rehearsal: a try", "-proxy", "/out/egress.sock", method, url, *(["{}"] if method == "POST" else []))  # fmt: skip
+    found = re.search(r"bad-target|forbidden-address", text)
+    return found[0] if found else ""
+
+
+def lets_out(names, directory):
+    did = "did:plc:" + "a" * 24
+    good = [("GET", f"https://{VIEW}/xrpc/app.bsky.actor.getProfile")] + [("GET", f"https://{one}/.well-known/{path}") for one in names for path in ("did.json", "atproto-did")]
+    bad = [("POST", f"https://{DIRECTORY}/{did}"), ("PUT", f"https://{DIRECTORY}/{did}"), ("POST", "https://plc.directory/" + did), ("GET", "https://plc.directory/" + did), ("GET", f"https://{VIEW}/"),
+           ("GET", f"https://{RELAY}/xrpc/com.atproto.sync.listHosts"), ("POST", f"https://{RELAY}/xrpc/com.atproto.admin.pds.takeDown"), ("GET", f"https://{name()}/"), ("GET", "https://example.com/"),
+           ("GET", "https://other.trycloudflare.com/.well-known/did.json"), *(("GET", f"https://{one}/.well-known/{path}") for one in names for path in ("", "oauth-authorization-server", "did.json/more"))]  # fmt: skip
+    (good if directory != NOWHERE else bad).append(("GET", f"https://{DIRECTORY}/{did}"))
+    if CAN_ASK:
+        good.append(("POST", f"https://{RELAY}/xrpc/com.atproto.sync.requestCrawl"))
+    through = [f"{method} {url}" for method, url in bad if not out(method, url)]
+    kept = [f"{method} {url}" for method, url in good if out(method, url)]
+    report(f"the way out is open for {len(good)} kinds of request, and closed for {len(bad)} others", not through and not kept, "; ".join([f"goes through: {one}" for one in through] + [f"doesn't: {one}" for one in kept]))
+
+
+def account_of(file):
+    return dict(line.split(None, 1) for line in (STATE / file).read_text().splitlines())
+
+
+def by_command(method, path, body=None):
+    """The account's own request, as section 9 has it. What it printed, or None if it failed."""
+    code, text = script("first-account", "--ask", method, path, *([] if body is None else [json.dumps(body)]))
+    return json.loads(text.strip().splitlines()[-1]) if code == 0 else print(f"      {text[-300:]}")
+
+
+def under_way():
+    """By `quick state`: nobody else is here, so it is whoever reads the firehose."""
+    found = re.search(r"(\d+) requests under way", script("quick", "state")[1])
+    return int(found[1]) if found else -1
+
+
+def relay_takes(whether):
+    """The relay's own way to refuse all names below a domain."""
+    status, _ = world(RELAY, "POST", f"/admin/subs/{'unbanDomain' if whether else 'banDomain'}", {"Domain": name().split(".", 1)[1]}, {"Authorization": "Basic " + base64.b64encode(b"admin:rehearsal").decode()})
+    assert status == 200, status
+
+
+def said_of_relays():
+    log = subprocess.run(["docker", "logs", f"{NAME}-server"], capture_output=True, text=True)
+    return [line for line in (log.stdout + log.stderr).splitlines() if "to crawl" in line]
+
+
+def sign_in(account):
+    return json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": account["handle"], "password": account["password"]})[1])["accessJwt"]
+
+
+def profile(**has):
+    """With the time, as the same record again changes nothing, so that no event would come of it."""
+    return by_command("POST", "/xrpc/com.atproto.repo.putRecord", {"repo": "DID", "collection": PROFILE, "rkey": "self", "record": {"$type": PROFILE, **has, "createdAt": "NOW"}})
+
+
+def crawl(file="account", *arguments):
+    """By the server itself if it can, and else by hand. The relay refused the first time."""
+    if not CAN_ASK:
+        relay_takes(True)
+        status, body = world(RELAY, "POST", "/xrpc/com.atproto.sync.requestCrawl", {"hostname": name()})
+        report("this build's server can't ask a relay to come, and by hand it does", status == 200, f"{status} {body[:200]}")
+        return
+    asked = lambda: len([one for one in seen()[began:] if one["path"].endswith("requestCrawl") and one["by"] == "egress"])  # noqa: E731
+    refused = until(lambda: any("didn't take our request" in line for line in said_of_relays()), 40)
+    report("the account's own beginning has the server ask the relay to come, and if that refuses, the log says why", bool(refused) and asked() == 1 and under_way() == 0, f"{under_way()} read; {'; '.join(said_of_relays())}"[:420])
+    relay_takes(True)
+    code, text = first_account("--gone", *arguments)
+    report("  as long as nobody reads, the account can't be ended, as nobody would hear it", code != 0 and "nobody reads" in text and (STATE / file).exists(), text.splitlines()[-1][:200])
+    first = profile()
+    time.sleep(3)
+    report("  the next event has nobody asked again so soon", bool(first) and asked() == 1 and under_way() == 0, f"asked {asked()} times")
+    docker("restart", f"{NAME}-server")
+    until(lambda: ask("GET", "/xrpc/_health")[0] == 200, 60)
+    second = until(lambda: profile(), 30)
+    reads = until(lambda: under_way() == 1, 40)
+    host = json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getHostStatus?hostname={name()}")[1] or "{}")
+    report("  after `docker restart` it does, the relay reads, and `quick state` and the relay itself say so", bool(second and reads) and asked() == 2 and host.get("status") == "active", f"asked {asked()} times, {under_way()} read; {host}")
+    report("  the instance is as before", docker("inspect", "-f", "{{.State.Running}}", f"{NAME}-server") == "true" and not (STATE / "over").exists() and script("check-walls", env=quick.instance())[0] == 0, "")
+
+
+def is_seen(account, what):
+    """From the app's side: a post goes to the server, the relay fetches it there, the AppView hears it from the relay, and the app asks for it at the server, which asks the AppView."""
+    token = sign_in(account)
+    named = profile(displayName="test")
+    made = by_command("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": "DID", "collection": POST, "record": {"$type": POST, "text": f"a test, {what}", "createdAt": "NOW"}})
+    uri = made["uri"] if made and named else None
+
+    def there():
+        status, body = ask("GET", f"/xrpc/app.bsky.feed.getAuthorFeed?actor={account['did']}", token=token)
+        return status == 200 and uri in [one["post"]["uri"] for one in json.loads(body)["feed"]]
+
+    arrived = until(there, 60)
+    seen_as = by_command("GET", "/xrpc/app.bsky.actor.getProfile?actor=DID") or {}
+    report(f"{what}: profile and post come back from the AppView, by the relay", arrived and seen_as.get("handle") == account["handle"] and seen_as.get("displayName") == "test", f"{uri}, {seen_as}"[:300])
+    host = json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getHostStatus?hostname={name()}")[1] or "{}")
+    repo = json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getRepoStatus?did={account['did']}")[1] or "{}")
+    report("  the relay has the host and the account", host.get("status") == "active" and repo.get("active") is True, f"{host} {repo}")
+    status, body = ask("GET", f"/xrpc/com.atproto.identity.resolveHandle?handle={account['handle']}")
+    report("  the AppView found nothing wrong with any event", view()["wrong"] == [] and view()["actors"][account["did"]]["handle"] == account["handle"], "; ".join(view()["wrong"])[:300])
+    return token
+
+
+def strangers_ask(account, token):
+    """Whoever isn't signed in can't have the server ask the AppView or anybody else for what isn't here, and the account can. The AppView would answer both."""
+    ways = {
+        "a record from elsewhere": ("GET", f"/xrpc/com.atproto.repo.getRecord?repo={ELSEWHERE}&collection={POST}&rkey=one"),
+        "a handle from elsewhere": ("GET", "/xrpc/com.atproto.identity.resolveHandle?handle=elsewhere.rehearsal.trycloudflare.com"),
+    }
+    others = {
+        "a handle at its own server": ("GET", "/xrpc/com.atproto.identity.resolveHandle?handle=other.trycloudflare.com"),
+        "a profile": ("GET", f"/xrpc/app.bsky.actor.getProfile?actor={account['did']}"),
+        "a feed": ("GET", f"/xrpc/app.bsky.feed.getFeed?feed=at://{ELSEWHERE}/app.bsky.feed.generator/one"),
+        "a method that nobody knows": ("GET", "/xrpc/app.bsky.nothing.getNothing"),
+        "a report": ("POST", "/xrpc/com.atproto.moderation.createReport"),
+        "an OAuth app": ("GET", f"/oauth/authorize?client_id=https%3A%2F%2F{VIEW}%2Fxrpc%2Fapp.bsky.actor.getProfile&request_uri=x"),
+    }
+    sent = lambda: [f"{one['method']} {one['host']}{one['path']}" for one in seen() if one["by"] == "egress"]  # noqa: E731
+    before, answers = len(sent()), {}
+    for what, (method, path) in (ways | others).items():
+        for which, more in (("", {}), (" with atproto-proxy", {"atproto-proxy": f"did:web:{VIEW}#bsky_appview"})):
+            answers[what + which] = ask(method, path, {} if method == "POST" else None, more={"Test-Visitor": "203.0.113.99"} | more)
+        answers[f"{what} with a token that isn't good"] = ask(method, path, {} if method == "POST" else None, token="nothing", more={"Test-Visitor": "203.0.113.99"})
+    time.sleep(1)
+    asked = sent()[before:]
+    report("whoever isn't signed in can have nobody asked for what isn't here", not asked and all(status >= 400 for status, _ in answers.values()),
+           f"asked: {asked}; {'; '.join(f'{what}: {status}' for what, (status, _) in answers.items())}")  # fmt: skip
+    before = len(sent())
+    answers = {what: ask(method, path, token=token) for what, (method, path) in ways.items()}
+    asked = sent()[before:]
+    report("  and the account can, by the same two ways", all(status == 200 and ELSEWHERE.encode() in body for status, body in answers.values()) and [one.split("?")[0] for one in asked] == [f"{method} {VIEW}{path.split('?')[0]}" for method, path in ways.values()],
+           f"asked: {asked}; {answers}"[:400])  # fmt: skip
+
+
+def not_there(host, what):
+    """Whoever has the account's document gives errors just when the server has started and knows nothing. A stranger who asks for it again and again can't have us ask as often."""
+    places = (EDGE / "places").read_text()
+    (EDGE / "places").write_text("".join(f"{host} says 502\n" if line.split()[0] == host else line for line in places.splitlines(keepends=True)))
+    docker("restart", f"{NAME}-server")
+    until(lambda: ask("GET", "/xrpc/_health")[0] == 200, 60)
+    before = len(seen())
+    answers = [ask("GET", f"/xrpc/com.atproto.repo.describeRepo?repo={(STATE / 'identity').read_text().strip()}", more={"Test-Visitor": "203.0.113.98"})[0] for _ in range(50)]
+    asked = [one for one in seen()[before:] if one["by"] == "egress"]
+    (EDGE / "places").write_text(places)
+    comes_back = until(lambda: under_way() == 1, 60)
+    report(f"  with {what} away right after a start, 50 questions of a stranger about the account are few there", 0 < len(asked) <= 5 and comes_back, f"{len(asked)} of 50, and the answers were {sorted(set(answers))}")
+
+
+def nobody_signs_up(when):
+    """Not without a code, not with the one that is used up, and not with a new one either, as that would need a new DID and nobody here writes to the directory."""
+    before, results = written(), []
+    fresh = json.loads(script("ask", "--admin", "POST", "/xrpc/com.atproto.server.createInviteCode", '{"useCount":1}', env=quick.instance())[1].splitlines()[-1])["code"]
+    used = next(STATE.glob("invite*")).read_text().strip()
+    for i, code in enumerate((None, used, "abcde-fghij", fresh)):
+        body = {"handle": f"somebody{i}.{name()}", "email": f"somebody{i}@example.com", "password": "correct horse battery"} | ({"inviteCode": code} if code else {})
+        status, answer = ask("POST", "/xrpc/com.atproto.server.createAccount", body, more={"Test-Visitor": f"203.0.113.{i + 10}"})
+        results.append(f"{status} {json.loads(answer).get('error')}: {json.loads(answer).get('message')}")
+    # What is left over of the new code is of no use to anybody without a DID, and nobody knows it.
+    report(f"{when}, nobody else can sign up", all(one.startswith("400") for one in results) and written() == before, "; ".join(results))
+
+
+def over(account, what, *arguments):
+    code, text = first_account("--gone", *arguments)
+    repo = until(lambda: json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getRepoStatus?did={account['did']}")[1] or "{}").get("status") == "deleted", 30)
+    gone = until(lambda: view()["actors"][account["did"]]["status"] == "deleted", 30)
+    files = [world((STATE / "identity").read_text().strip(), "GET", f"/.well-known/{one}")[0] for one in ("did.json", "atproto-did")]
+    here = ask("GET", f"/xrpc/com.atproto.sync.getLatestCommit?did={account['did']}")[0]
+    report(f"{what} is gone: from the server, the relay and the AppView, and its name says nothing any more", code == 0 and repo and gone and files == [404, 404] and here == 400, f"{code}, {files}, {here}, {text[-300:] if code else ''}")
+    return text
+
+
+def by_web():
+    opens(NOWHERE)
+    relay_takes(False)
+    code, text = first_account(names=True)
+    report("first-account with a did:web", code == 0, "".join(line for line in text.splitlines() if " is active" in line) or text[-600:])
+    if code:
+        raise RuntimeError("no account")
+    crawl()
+    account = account_of("account")
+    strangers_ask(account, is_seen(account, "did:web"))
+    without = {f"{method} {path}": ask(method, path, b"client_id=x" if method == "POST" else None)[0] for method, path in (("POST", "/oauth/par"), ("GET", "/oauth/authorize"), ("POST", "/oauth/token"), ("GET", "/.well-known/oauth-authorization-server"), ("GET", "/account"))}
+    report("  and as no app is named there is no OAuth at all", set(without.values()) == {404}, f"{without}")
+    report("  and our server asked no directory for anything", not [one for one in seen()[began:] if one["by"] == "egress" and one["host"] == DIRECTORY] and not written(), "; ".join(written()))
+    lets_out([(STATE / "identity").read_text().strip()], NOWHERE)
+    not_there((STATE / "identity").read_text().strip(), "the did:web's file")
+    nobody_signs_up("with a did:web's account here")
+    update_wants(False)
+    code, text = first_account("--plc", str(KEYS))
+    report("  a second account on the same name is refused as long as there is the first", code != 0 and not KEYS.exists(), text.splitlines()[-1][:160])
+    code, text = script("quick", "end")
+    report("  and `quick end` is refused too, as nobody could tell the others of its end then", code != 0 and ask("GET", "/xrpc/_health")[0] == 200 and not (STATE / "over").exists(), text.splitlines()[-1][:160])
+    over(account, "the did:web's account")
+    code, text = first_account("--gone")
+    report("  and once more changes nothing", code == 0 and "gone already" in text, text[-200:])
+    says_of_itself()
+    leaves()
+
+
+def by_hand(host, path, body):
+    """curl as section 9 has it."""
+    done = subprocess.run(["curl", "-sS", "--fail-with-body", "--unix-socket", EDGE / "world.sock", "--cacert", EDGE / "ca.pem", "-X", "POST", "-H", "Content-Type: application/json", "-d", body, f"https://{host}{path}"], capture_output=True, text=True)
+    return done.returncode, done.stdout + done.stderr
+
+
+def refuses(command):
+    """The environment for a script to which Docker refuses the first command that looks like this."""
+    folder = pathlib.Path(tempfile.mkdtemp(dir=EDGE))
+    (folder / "docker").write_text(f"""#!/bin/bash
+if [[ ! -e {folder}/refused ]] && grep -qE '{command}' <<<"$*"; then
+	touch {folder}/refused
+	echo "Error response from daemon: a rehearsal" >&2
+	exit 1
+fi
+exec {shutil.which("docker")} "$@"
+""")
+    (folder / "docker").chmod(0o755)
+    return {"PATH": f"{folder}:{os.environ['PATH']}"}
+
+
+def breaks():
+    """Parts of it end, or all of it, while others know the account. Nothing else may end then, and one command brings back what is missing."""
+    parts = ["relay", "egress", "server", "cloudflared", "cloudflared-door", "identity", "identity-cloudflared", "identity-cloudflared-door"]
+    log = lambda: (STATE / "log").read_text()  # noqa: E731
+
+    def lacks():
+        """What isn't there again."""
+        up = docker("ps", "--filter", f"name=^{NAME}-", "--format", "{{.Names}}").split()
+        missing = [one for one in parts if f"{NAME}-{one}" not in up]
+        for what, answer in (("the server", ask("GET", "/xrpc/_health")), ("the account's file", world((STATE / "identity").read_text().strip(), "GET", "/.well-known/did.json"))):
+            if answer[0] != 200:
+                missing.append(f"{what}: {answer}")
+        return missing + ([] if under_way() == 1 else [f"{under_way()} read"])
+
+    def gets_an_event():
+        """The relay counts its failed tries from the last event that it had from us, and gives us up after 15. So without this all the cuts here would count as one."""
+        if not profile():
+            report("a write between two cuts", False)
+        time.sleep(2)
+
+    def is_whole():
+        try:
+            return not lacks()
+        except (OSError, http.client.HTTPException):
+            return False
+
+    for what, killed in (("one that isn't on the relay's way", ["identity-cloudflared-door"]), ("the tunnel", ["cloudflared"]), ("the relay in front of the server", ["relay"]), ("the egress proxy", ["egress"]), ("all of it", parts)):
+        gets_an_event()
+        docker("kill", *(f"{NAME}-{one}" for one in killed))
+        said = until(lambda: any(f"{NAME}-{one} HAS ENDED" in log() or one in ("egress", "server") for one in killed), 30)
+        time.sleep(6)
+        stays = not (STATE / "over").exists() and (STATE / "credentials.json").exists() and len(docker("ps", "-q", "--filter", f"name=^{NAME}-").split()) == len(parts) - len(killed)
+        code, text = script("quick", "mend")
+        report(f"{what} ends, and the rest stays until `quick mend` brings it back, and then the relay reads again", said and stays and code == 0 and until(is_whole, 90), f"said {bool(said)}, stays {stays}, {code} {text[-300:] if code else ''}, not there: {lacks()}")
+    # The same again, but Docker refuses one of the commands of `mend`, as if somebody had ended that in the middle.
+    for what, killed, refused, says in (("cloudflared can't be made", "cloudflared", "run .*--name @-cloudflared ", "cloudflared ISN'T THERE"), ("cloudflared isn't told to begin", "cloudflared", "kill --signal USR1 @-cloudflared$", "cloudflared HASN'T BEGUN"),
+                                        ("the egress proxy can't be made", "egress", "run .*--name @-egress ", "egress ISN'T THERE"), ("the egress proxy isn't told to begin", "egress", "kill --signal USR1 @-egress$", "egress HASN'T BEGUN"),
+                                        ("the server doesn't start", "relay", "start @-server$", "server HAS ENDED"), ("the account's name can't be made", "identity-cloudflared", "run .*--name @-identity-cloudflared ", "identity-cloudflared ISN'T THERE")):  # fmt: skip
+        gets_an_event()
+        docker("kill", f"{NAME}-{killed}")
+        first, _ = script("quick", "mend", env=refuses(refused.replace("@", NAME)))
+        told = script("quick", "state")[1]
+        code, text = script("quick", "mend")
+        report(f"`quick mend` is cut off as {what}: `quick state` says so, and the next `mend` goes on", first != 0 and f"{NAME}-{says}\n" in told and code == 0 and until(is_whole, 90), f"{first}, then {code} {text[-300:] if code else ''}, not there: {lacks()}")
+    code, text = script("check-walls", env=quick.instance())
+    report("  and all its walls stand as before", code == 0, "" if code == 0 else "; ".join(line for line in text.splitlines() if "WRONG" in line))
+    watcher = int((STATE / "watcher").read_text())
+    os.kill(watcher, signal.SIGTERM)
+    said = until(lambda: "THE WATCHER HAS ENDED" in log(), 30)
+    time.sleep(3)
+    left = not (STATE / "over").exists() and is_whole()
+    code, text = script("quick", "mend")
+    report("its watcher ends, and all the rest stays, and `quick mend` starts another", said and left and code == 0 and int((STATE / "watcher").read_text()) != watcher and pathlib.Path(f"/proc/{(STATE / 'watcher').read_text().strip()}").exists(), text[-300:] if code else "")
+    code, text = script("guard")
+    report("  and `guard` doesn't start here", code != 0 and "is connected" in text, text.strip()[-200:])
+
+
+def ends_late():
+    """Parts of it break. Then the relay has gone away before the account's end, and doesn't come back by itself."""
+    opens(NOWHERE)
+    relay_takes(True)
+    code, text = first_account(names=True)
+    report("first-account with a did:web", code == 0 and until(lambda: under_way() == 1, 40), "" if code == 0 else text[-600:])
+    account = account_of("account")
+    is_seen(account, "did:web")
+    breaks()
+
+    def refused(when, arguments=()):
+        code, text = first_account("--gone", *arguments)
+        there = ask("GET", f"/xrpc/com.atproto.sync.getLatestCommit?did={account['did']}")[0] if arguments != () else 200
+        report(f"--gone is refused {when}", code != 0 and "nobody reads" in text and (STATE / "account").exists() and there == 200, text.splitlines()[-1][:160])
+
+    docker("pause", f"{NAME}-cloudflared")
+    refused("if cloudflared can't be asked who reads")
+    docker("unpause", f"{NAME}-cloudflared")
+    until(lambda: under_way() == 1, 60)
+    # After a start of the server its first event has the relay asked, and then none for 20 minutes. That first one mustn't be the account's end, or the relay comes for it.
+    profile()
+    time.sleep(35)
+    # As after its last try, but for the three minutes: it has the host in its list, and nobody reads there.
+    status = world(RELAY, "POST", f"/admin/subs/killUpstream?host={name()}", {}, {"Authorization": "Basic " + base64.b64encode(b"admin:rehearsal").decode()})[0]
+    report("the relay has gone away", status == 200 and until(lambda: under_way() == 0, 20), f"{status}")
+    refused("while it is away")
+    docker("kill", *(f"{NAME}-identity{one}" for one in ("", "-cloudflared", "-cloudflared-door")))
+    code, text = first_account("--gone", "--unheard")
+    repo = lambda: json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getRepoStatus?did={account['did']}")[1] or "{}")  # noqa: E731
+    report("--gone --unheard deletes it here, also with the account's own name gone, and to the relay it is alive", code == 0 and repo().get("active") is True and view()["actors"][account["did"]]["status"] == "active", f"{repo()} {text[-200:] if code else ''}")
+    before = len(seen())
+    docker("restart", f"{NAME}-server")
+    time.sleep(35)
+    report("  a start of the server has nobody asked, as there is no account and so no event", not [one for one in seen()[before:] if one["path"].endswith("requestCrawl")] and repo().get("active") is True, f"{repo()}")
+    report("  what has ended by now ends nothing else, though the account is gone", not (STATE / "over").exists() and len(docker("ps", "-q", "--filter", f"name=^{NAME}-").split()) == 5, docker("ps", "--filter", f"name=^{NAME}-", "--format", "{{.Names}}"))
+    code, text = by_hand(RELAY, "/xrpc/com.atproto.sync.requestCrawl", json.dumps({"hostname": name()}))
+    gone = until(lambda: repo().get("status") == "deleted", 30) and until(lambda: view()["actors"][account["did"]]["status"] == "deleted", 30)
+    report("  asked by hand, the relay comes back and hears of the end, and so does the AppView", code == 0 and gone, f"{text} {repo()} {view()['actors'][account['did']]['status']}")
+    leaves()
+
+
+def by_plc():
+    opens(f"https://{DIRECTORY}")
+    relay_takes(False)
+    for what, folder, why in (("in the build's folder", quick.BUILD / "keys", "in the folder of this build"), ("in a checkout", HERE / "keys", "is in the checkout"), ("that isn't whole", "keys", "wants the whole path")):
+        code, text = first_account("--plc", str(folder))
+        good = code != 0 and not pathlib.Path(folder).exists() and why in text
+        report(f"a folder {what} is refused for the keys", good, text.splitlines()[-1][:160] if good else text)
+    before = len(seen())
+    code, text = first_account("--plc", str(KEYS), names=True)
+    did = json.loads((KEYS / "did").read_text())["DID"] if code == 0 else "?"
+    print("      " + "\n      ".join(text.splitlines()))
+    report("without --send-for-good both operations are shown, and nothing is sent", code == 0 and "Nothing has been sent" in text and not written() and in_directory(did) == []
+           and not [one for one in seen()[before:] if one["host"] == DIRECTORY and one["path"].split("/")[1] == did and one["method"] == "POST"], did)  # fmt: skip
+    modes = {each.name: oct(each.stat().st_mode & 0o777) for each in (KEYS, *KEYS.iterdir())}
+    report("  only their owner can read the keys", set(modes.values()) == {"0o700", "0o600"} and modes["keys"] == "0o700", f"{sorted(modes)}")
+    checked = subprocess.run(["node", HERE / "world/network.mjs", REFERENCE, "--check", KEYS], capture_output=True, text=True)
+    report("  the directory's own library takes them", checked.returncode == 0, (checked.stdout + checked.stderr).strip()[-300:])
+    code, text = first_account("--plc", str(KEYS), "--send-for-good", f"https://{VIEW}")
+    report("  another directory than the server's is refused", code != 0 and not written(), text.splitlines()[-1][:200])
+    before = {each.name: each.read_bytes() for each in KEYS.iterdir()}
+    code, text = first_account("--plc", str(KEYS), "--send-for-good", f"https://{DIRECTORY}")
+    good = code == 0 and in_directory(did) == ["plc_operation"] * 2 and written() == ["POST by world"] * 2 and before == {each.name: each.read_bytes() for each in KEYS.iterdir()}
+    report("with it the directory has two entries, as shown, both by hand and none by the server", good, "".join(line for line in text.splitlines() if " is active" in line) or text[-600:])
+    if not good:
+        raise RuntimeError("no account")
+    code, text = first_account("--plc", str(KEYS), "--send-for-good", f"https://{DIRECTORY}")
+    report("  and once more changes nothing", code == 0 and in_directory(did) == ["plc_operation"] * 2, text[-200:] if code else "")
+    account = account_of("account-plc")
+    crawl("account-plc", "--plc", str(KEYS))
+    token = is_seen(account, "did:plc")
+    strangers_ask(account, token)
+    lets_out([(STATE / "identity").read_text().strip()], f"https://{DIRECTORY}")
+    not_there(DIRECTORY, "the directory")
+    code, text = first_account()
+    now = world((STATE / "identity").read_text().strip(), "GET", "/.well-known/atproto-did")
+    report("  a did:web's account is refused as long as there is this one, and the name still leads here", code != 0 and now == (200, did.encode()), f"{now} {text.splitlines()[-1][:160]}")
+    nobody_signs_up("with a did:plc's account here")
+    status, body = ask("POST", "/xrpc/com.atproto.identity.updateHandle", {"handle": f"another7.{name()}"}, token=token)
+    report("  the server can't change the DID", status >= 400 and len(in_directory(did)) == 2, f"updateHandle: {status} {body[:160].decode()}")
+    text = over(account, "the did:plc's account", "--plc", str(KEYS))
+    report("  and its DID is there as long as nobody ends it", "Nothing has been sent" in text and len(in_directory(did)) == 2, "")
+    says_of_itself()
+    leaves()
+    ends_without_us(did)
+
+
+def says_of_itself():
+    """What anybody can read of it, and what the others got from it."""
+    found, ours = {}, {}
+    for path in ["/", "/robots.txt", "/xrpc/_health", "/.well-known/atproto-did", "/.well-known/did.json", "/xrpc/com.atproto.server.describeServer", "/xrpc/com.atproto.sync.listRepos", "/nothing",
+                 "/xrpc/com.example.nothing", "/.well-known/oauth-protected-resource"]:  # fmt: skip
+        c = http.client.HTTPConnection("127.0.0.1", quick.PORT, timeout=30)
+        c.request("GET", path, headers={"Host": name()})
+        answer = c.getresponse()
+        whole = f"{answer.getheaders()}".encode() + answer.read()
+        c.close()
+        for words, where in ((WORDS, found), (OURS, ours)):
+            if words.search(whole):
+                where[path] = whole[max(0, words.search(whole).start() - 30) :][:90].decode(errors="replace")
+    report("what it says to anybody names nobody", not found, f"{found}")
+    report("  and itself in two places, as before", set(ours) == {"/", "/xrpc/_health"}, f"{ours}")
+    sent = [one for one in seen()[began:] if one["by"] in ("egress", "world") and "Rehearsal" not in one["headers"]]
+    bad = [one for one in sent if WORDS.search(json.dumps(one).encode()) or OURS.search(json.dumps(one).encode())]
+    kinds = sorted({f"{one['method']} {one['host'] if one['host'] in (DIRECTORY, RELAY, VIEW) else 'the second tunnel'} {re.sub(r'did(:|%3A)(plc|web)(:|%3A)[^/?&]+', 'DID', one['path']).split('?')[0]}" for one in sent if one["by"] == "egress"})
+    print("      all kinds of request that the server sent:\n        " + "\n        ".join(kinds))
+    print("      with the headers " + ", ".join(sorted({header for one in sent if one["by"] == "egress" for header in one["headers"]})))
+    print("      and by hand " + ", ".join(sorted({f"{header}: {one['headers'][header][0]}" for one in sent if one["by"] == "world" for header in one["headers"] if header == "User-Agent"})))
+    report("  and what it sends to others doesn't name it either", not bad, f"{bad[:2]}")
+    allowed = re.compile(rf"(GET|HEAD) {re.escape(DIRECTORY)} /DID(/data|/log/last)?|(GET|POST) {re.escape(VIEW)} /xrpc/[\w.]+|POST {re.escape(RELAY)} /xrpc/com.atproto.sync.requestCrawl|GET the second tunnel /.well-known/(did.json|atproto-did)")
+    report("  and there is no other kind", all(allowed.fullmatch(one) for one in kinds), "")
+
+
+def leaves():
+    code, text = script("quick", "end")
+    script("quick", "forget")
+    report("the instance is gone, with all its data", code == 0 and not STATE.exists() and not docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-") and not docker("ps", "-aq", "--filter", f"name=^{NAME}-"), text[-200:] if code else "")
+
+
+def ends_without_us(did):
+    """With neither tunnel nor server nor data, by the folder with the keys and nothing else."""
+    done = subprocess.run(["curl", "-sS", "--fail-with-body", "--unix-socket", EDGE / "world.sock", "--cacert", EDGE / "ca.pem", "-H", "Content-Type: application/json", "-d", f"@{KEYS}/3-end.json", f"https://{DIRECTORY}/{did}"],
+                          capture_output=True, text=True)  # fmt: skip
+    status = world(DIRECTORY, "GET", f"/{did}")[0]
+    report("the DID ends by curl and one file", done.returncode == 0 and status in (404, 410) and in_directory(did) == ["plc_operation", "plc_operation", "plc_tombstone"], f"{status} {done.stdout}{done.stderr}")
+    tools = [BUILD / "context/tools", "end-did", "-plc", KEYS, "-directory", f"https://{DIRECTORY}", "-standin", EDGE / "world.sock", "-send-for-good", f"https://{DIRECTORY}"]
+    again = subprocess.run(tools, capture_output=True, text=True, env=os.environ | {"SSL_CERT_FILE": f"{EDGE}/ca.pem"})
+    report("  and tools end-did finds that it has ended", again.returncode == 0 and "has ended already" in again.stderr and len(in_directory(did)) == 3, again.stderr.strip()[-200:])
+
+
+class Visitor:
+    """What tools/rig/crash/grants.py wants for a client, through the edge and the tunnel."""
+
+    def __init__(self, address):
+        self.address, self.nonce = address, None
+
+    async def ask(self, method, path, body=None, token=None, kind="application/json", more=()):
+        c = http.client.HTTPConnection("127.0.0.1", quick.PORT, timeout=60)
+        try:
+            c.request(method, path, body, {"Host": name(), "Test-Visitor": self.address} | ({"Content-Type": kind} if body is not None else {}) | dict(line.split(": ", 1) for line in more))
+            answer = c.getresponse()
+            return Answer(answer.status, {key.lower(): value for key, value in answer.getheaders()}, answer.read())
+        finally:
+            c.close()
+
+
+def uses(grant, visitor):
+    return asyncio.run(grant.ask(visitor, "GET", "/xrpc/com.atproto.server.getSession", access=grant.access)).status
+
+
+def signer(app):
+    """A grant of an app whose server signs each of its forms, with a key that the world serves from now on."""
+    grant = grants.Grant(app)
+    key = grants.ec.generate_private_key(grants.ec.SECP256R1())
+    point = key.public_key().public_numbers()
+    public = {"kty": "EC", "crv": "P-256", "x": grants.b64(point.x.to_bytes(32, "big")), "y": grants.b64(point.y.to_bytes(32, "big")), "kid": "one", "alg": "ES256", "use": "sig"}
+    (EDGE / "keys.json").write_text(json.dumps({"keys": [public]}))
+    plain = grant.form
+
+    def form(client, path, fields):
+        now = int(time.time())
+        text = grants.packed({"alg": "ES256", "kid": "one"}) + "." + grants.packed({"iss": app.id, "sub": app.id, "aud": grants.HERE, "jti": secrets.token_hex(12), "iat": now, "exp": now + 60})
+        r, s = grants.utils.decode_dss_signature(key.sign(text.encode(), grants.ec.ECDSA(grants.hashes.SHA256())))
+        signed = text + "." + grants.b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+        return plain(client, path, fields | {"client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": signed})
+
+    grant.form = form
+    return grant
+
+
+def comes(client, visitor):
+    """What an app hears that comes with this name, and who was asked because of it."""
+    app, heard = grants.App(3), len(seen())
+    app.id = client
+    if client.startswith("https://"):
+        app.redirect = f"https://{urllib.parse.urlsplit(client).hostname}/callback"
+    answer = asyncio.run(grants.Grant(app).push(visitor))
+    time.sleep(0.5)
+    return answer.status, answer.json().get("error"), [f"{one['method']} {one['host']}{one['path']}" for one in seen()[heard:] if one["by"] == "egress"]
+
+
+def asks_for(url):
+    """What `comes` says of an app that gets in, and nobody had asked for it before."""
+    return 201, None, [f"GET {url.removeprefix('https://')}"]
+
+
+def others(visitor, wanted, what):
+    """Whether each of these apps hears what it should."""
+    said = {client: comes(client, visitor) for client in wanted}
+    report(what, said == wanted, "; ".join(f"{client}: {said[client]}" for client in wanted if said[client] != wanted[client]))
+
+
+REFUSED, UNREAD = (400, "unauthorized_client", []), (400, "invalid_client_metadata", [])
+# The home's own address and a private one, by names that anybody could have in the DNS.
+HOME, INSIDE = f"https://home{STANDS}/x", f"https://inside{STANDS}/x"
+
+
+def nobody_came():
+    """To the home's own address, or to the private one."""
+    return "SOMEBODY CAME" not in (EDGE / "gate-egress.log").read_text()
+
+
+def apps(*words, env={}):
+    began = time.monotonic()
+    code, text = script("quick", "apps", *words, env=env)
+    return code, text, time.monotonic() - began
+
+
+def rules():
+    return [one for one in settings_of("egress") if one.startswith(("GET https://*", f"GET https://{APP}/", "TXT _lexicon", "TXT _atproto.*"))]
+
+
+def quick_apps(app, grant, account, visitor):
+    """`quick apps` on an instance that is open: one app is out for everybody at once, and what was cut off goes on. Then a list, and nobody else gets in."""
+    signs, local = grants.App(1), grants.App(3).id
+    signs.id, signs.redirect = SIGNS_DOCUMENT, app.redirect
+    other = f"https://{OTHER_APP}/client.json"
+    was = docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-server")
+    tries = {
+        "one that gets in": ("--let", APPS_DOCUMENT), "any once more": ("--let", "any"), "one with its keys": ("--stop", SIGNS_DOCUMENT, SIGNS_KEYS), "a host": ("--stop", f"https://{OTHER_APP}"), "a star": ("--stop", "https://*/x"),
+        "two in one word": ("--stop", f"{SIGNS_DOCUMENT} {other}"), "a command": ("--stop", "$(id)"), "a line of its own": ("--stop", f"{SIGNS_DOCUMENT}\nSERVER_ENV="), "another word": ("--allow", SIGNS_DOCUMENT), "no word": ("--stop",), "too many": ("--stop", other, "x", "y"),
+    }  # fmt: skip
+    taken = [what for what, words in tries.items() if apps(*words)[0] == 0]
+    report(f"`quick apps` refuses {len(tries)} things, and touches nothing", not taken and was == docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-server") and apps()[1].splitlines() == ["OAUTH_APPS=any", "OAUTH_KEYS=", "OAUTH_REFUSED="], f"{taken}")
+
+    code, text, took = apps("--stop", APPS_DOCUMENT)
+    heard, late = len(seen()), grant.refresh
+    again = asyncio.run(grant.refreshes(visitor, late))
+    report("an app is refused for everybody: its access token and its refresh token are good for nothing", code == 0 and uses(grant, visitor) == 401 and (again.status, again.json().get("error")) == (400, "unauthorized_client") and len(seen()) == heard, f"{took:.1f} s, {grants.why(again)}" if code == 0 else text[-300:])
+    others(visitor, {APPS_DOCUMENT: REFUSED, f"{APPS_DOCUMENT}?who=2": REFUSED, other: asks_for(other), local: (201, None, [])}, "  a new try of it is refused too, also with a query, and nobody is asked. Others get in")
+    status, _ = ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": account["handle"], "password": account["password"]})
+    report("  and the account by its password as ever", status == 200, f"{status}")
+    code, text, _ = apps("--stop", "http://localhost")
+    others(visitor, {local: REFUSED, "http://localhost": REFUSED, "http://localhost?scope=atproto": REFUSED, other: asks_for(other)}, "all on somebody's own computer are refused by one name")
+
+    code, _, _ = apps("--let", APPS_DOCUMENT, env=refuses("^run .*--name [^ ]+-server "))
+    untried = code != 0 and f"{NAME}-server" in docker("ps", "--format", "{{.Names}}")
+    # A build that nobody has tried with an app lets none in. This folder is the check's own, and stands for one that has passed from here on.
+    (BUILD / "apps").write_text(TAG + "\n")
+    code, _, _ = apps("--let", APPS_DOCUMENT, env=refuses("^run .*--name [^ ]+-server "))
+    first = code != 0 and f"{NAME}-server ISN'T THERE" in script("quick", "state")[1]
+    code, text, _ = apps("--let", APPS_DOCUMENT)
+    back = asyncio.run(grant.refreshes(visitor, late))
+    if back.status == 200:
+        grant.take(back.json())
+    report("the first one gets in again, but not with a build that wasn't tried. That was cut off without a server: `quick state` says so, and the same command goes on. What it was allowed counts again",
+           untried and first and code == 0 and back.status == 200 and uses(grant, visitor) == 200, f"{untried}, {first}, {code}, {grants.why(back) if back.status != 200 else ''}{text[-200:] if code else ''}")  # fmt: skip
+
+    code, _, _ = apps("--stop", "all", env=refuses("^run .*--name [^ ]+-egress "))
+    without = {path: ask(method, path, b"client_id=x" if method == "POST" else None)[0] for method, path in (("POST", "/oauth/par"), ("GET", "/oauth/authorize"), ("POST", "/oauth/token"), ("GET", "/.well-known/oauth-authorization-server"), ("GET", "/account"))}
+    first = code != 0 and f"{NAME}-egress ISN'T THERE" in script("quick", "state")[1]
+    code, text = script("quick", "mend")
+    report("all are stopped, and that was cut off without a proxy: there is no OAuth from then on, and `quick mend` brings the rest", first and set(without.values()) == {404} and code == 0 and not rules() and uses(grant, visitor) in (400, 401) and out("GET", other) == "bad-target", f"{first}, {without}, {text[-200:] if code else ''}")
+
+    tries = {"at the directory": ("--let", f"https://{DIRECTORY}/x"), "with a query": ("--let", f"{SIGNS_DOCUMENT}?a=b"), "on somebody's own computer": ("--let", local), "a command": ("--let", f"https://{OTHER_APP}/$(id)"), "with keys at the AppView": ("--let", SIGNS_DOCUMENT, f"https://{VIEW}/keys")}
+    taken = [what for what, words in tries.items() if apps(*words)[0] == 0]
+    code, text, _ = apps("--let", SIGNS_DOCUMENT, SIGNS_KEYS)
+    pushed = asyncio.run(signer(signs).push(visitor))
+    report("instead of any app a list: one that signs gets in, with the address of its keys", not taken and code == 0 and pushed.status == 201 and rules() == [f"GET {SIGNS_DOCUMENT}", f"GET {SIGNS_KEYS}"], f"{taken} {grants.why(pushed) if pushed.status != 201 else ''} {rules()} {text[-200:] if code else ''}")
+    others(visitor, {one: REFUSED for one in (APPS_DOCUMENT, other, f"{SIGNS_DOCUMENT}?a=b", f"https://{APP}/other.json", f"https://{DIRECTORY}/did:plc:{'a' * 24}", f"https://{VIEW}/xrpc/x", f"https://{RELAY}/x", HOME, local, "http://localhost")}, "  every other one is refused, and nobody hears of them")
+    code, text, _ = apps("--let", APPS_DOCUMENT)
+    comes_back = uses(grant, visitor)
+    left, _, _ = apps("--stop", APPS_DOCUMENT)
+    report("  a second one is added, and taken out again", (code, comes_back, left, uses(grant, visitor)) == (0, 200, 0, 401) and rules() == [f"GET {SIGNS_DOCUMENT}", f"GET {SIGNS_KEYS}"], f"{code} {comes_back} {left} {rules()} {text[-200:] if code else ''}")
+
+    relay_reads = until(lambda: under_way() == 1, 90)
+    token = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": account["handle"], "password": account["password"]})[1])["accessJwt"]
+    status, body = ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": POST, "record": {"$type": POST, "text": "a test, after all of that", "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}}, token=token)
+    report("after all of that the relay reads again, and the AppView gets the next post", relay_reads and status == 200 and until(lambda: json.loads(body)["uri"] in view()["actors"].get(account["did"], {}).get("posts", {}), 90), f"{relay_reads} {status}")
+
+
+def on_its_own(visitor):
+    """OAuth on an instance that isn't connected to anybody."""
+    global began
+    began = len(seen())
+    code, text = script("quick", "open")
+    if code:
+        raise RuntimeError(text)
+    place(name(), "cloudflared")
+    grants.HERE, visitor.nonce = f"https://{name()}", None
+    before = ask("POST", "/oauth/par", b"client_id=x")[0]
+    code, text, _ = apps("--let", "any")
+    other = f"https://{OTHER_APP}/client.json"
+    report("OAuth goes on on an instance that isn't connected, and the proxy has rules from then on", before == 404 and code == 0 and rules() == ["GET https://*/", "TXT _lexicon.*", "TXT _atproto.*"] and script("check-walls", env={"NAME": NAME, "DIAMONDBACK_STATE": str(STATE)})[0] == 0, f"{before} {rules()} {text[-300:] if code else ''}")
+    others(visitor, {other: asks_for(other), HOME: UNREAD, INSIDE: UNREAD}, "  an app gets in there, and none by the home's own address or a private one")
+    wanted = {("POST", other): "bad-target", ("GET", "https://plc.directory/x"): "bad-target", ("GET", f"http://egress/dns/txt?name=_other.{OTHER_APP}"): "bad-target", ("GET", f"http://egress/dns/txt?name=_atproto.{OTHER_APP}"): "", ("GET", other): ""}
+    said = {one: out(*one) for one in wanted}
+    report("  and the way out is as narrow", said == wanted and nobody_came(), f"{said}")
+    # The proxy starts, and the name server doesn't say which address is the home's.
+    stopped, silent = apps("--stop", "all")[0], EDGE / "nobody-says-where"
+    silent.touch()
+    code, text, _ = apps("--let", "any")
+    unsaid, missing = "BUT NONE GETS IN NOW", script("quick", "state")[1]
+    others(visitor, {f"https://{OTHER_APP}/too-early.json": UNREAD}, "  as long as nobody says which address is this home's, no app gets in")
+    silent.unlink()
+    known = until(lambda: unsaid not in script("quick", "state")[1], 30)
+    report("  `quick state` says so, until somebody does", code == 0 and unsaid in missing and known, f"{code} {known} {missing[:300]}")
+    others(visitor, {other: asks_for(other)}, "  and then it does")
+    stopped = stopped or apps("--stop", "all")[0]
+    code, text, _ = apps("--let", other)
+    report("  a list isn't for it", stopped == 0 and code != 0 and "connected" in text and not rules(), text[-200:])
+    leaves()
+
+
+def lets_in(app, account, visitor, secret):
+    """An app signs somebody in, step by step as their browser and the app do it. `secret` gets all that nobody else may ever read."""
+    grant = grants.Grant(app)
+    wait = asyncio.run
+    asked = wait(grant.push(visitor))
+    if asked.status != 201:
+        return grant, f"par: {grants.why(asked)}"
+    grant.is_for(asked, account["handle"], account["password"])
+    secret |= {"the request": grant.yes["request_uri"].rsplit(":", 1)[-1], "the verifier": grant.fields["code_verifier"], "the password": account["password"]}
+    page = wait(visitor.ask("GET", "/oauth/authorize?" + urllib.parse.urlencode({"client_id": app.id, "request_uri": grant.yes["request_uri"]})))
+    if page.status != 200 or urllib.parse.urlsplit(app.id).hostname.encode() not in page.body:
+        return grant, f"the page: {grants.why(page)}"
+    grant.fields["code"] = grant.code_in(said := wait(grant.say_yes(visitor)))
+    if not grant.fields["code"]:
+        return grant, f"the yes: {grants.why(said)}"
+    secret["the code"] = grant.fields["code"]
+    given = wait(grant.exchange(visitor))
+    if given.status != 200:
+        return grant, f"the code: {grants.why(given)}"
+    grant.take(given.json())
+    secret |= {"an access token": grant.access, "a refresh token": grant.refresh}
+    return grant, None
+
+
+def by_app():
+    """OAuth for any app, as the reference has it."""
+    global grants, Answer
+    sys.path.insert(0, str(HERE.parent / "tools/rig/crash"))
+    import grants
+    from wire import Answer
+
+    opens(f"https://{DIRECTORY}", "any")
+    grants.HERE = f"https://{name()}"
+    relay_takes(True)
+    code, text = first_account(names=True)
+    report("first-account with a did:web, and OAuth for any app", code == 0 and until(lambda: under_way() == 1, 40), "" if code == 0 else text[-600:])
+    account, secret, visitor = account_of("account"), {}, Visitor("203.0.113.77")
+    app = grants.App(1)
+    app.id, app.redirect = APPS_DOCUMENT, f"https://{APP}/callback"
+    asked_at = lambda host: [f"{one['method']} {one['path']}" for one in seen()[began:] if one["by"] == "egress" and one["host"] == host]  # noqa: E731
+    env = os.environ | {"NAME": NAME, "TMPDIR": str(EDGE)}
+    trace = subprocess.Popen([HERE / "measure", "--live", "60"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)
+
+    grant, problem = lets_in(app, account, visitor, secret)
+    report("an app that nobody has named signs somebody in, through the edge, cloudflared and our page", problem is None and asked_at(APP) == ["GET /client.json"], f"{problem}, asked: {asked_at(APP)}")
+    if problem:
+        raise RuntimeError("nobody can sign in")
+    session = asyncio.run(grant.ask(visitor, "GET", "/xrpc/com.atproto.server.getSession", access=grant.access))
+    record = json.dumps({"repo": account["did"], "collection": POST, "record": {"$type": POST, "text": "a test, by an app", "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}}).encode()
+    wrote = asyncio.run(grant.ask(visitor, "POST", "/xrpc/com.atproto.repo.createRecord", record, "application/json", grant.access))
+    uri = wrote.json().get("uri")
+    report("  it writes a post, which the AppView gets by the relay", session.status == 200 and wrote.status == 200 and until(lambda: uri in view()["actors"].get(account["did"], {}).get("posts", {}), 60), f"{session.status}, {grants.why(wrote) if wrote.status != 200 else uri}")
+    asked = asyncio.run(grant.ask(visitor, "GET", f"/xrpc/app.bsky.actor.getProfile?actor={account['did']}", access=grant.access))
+    report("  and what it asks of the AppView is passed on", asked.status == 200 and asked.json()["did"] == account["did"], grants.why(asked) if asked.status != 200 else "")
+    fresh = asyncio.run(grant.refreshes(visitor, grant.refresh))
+    if fresh.status == 200:
+        grant.take(fresh.json())
+        secret |= {"the next access token": grant.access, "the next refresh token": grant.refresh}
+    report("  it gets new tokens for its old ones", fresh.status == 200 and uses(grant, visitor) == 200, f"{fresh.status}")
+    once_more, problem = lets_in(app, account, visitor, {})
+    given_back = asyncio.run(once_more.give_back(visitor, once_more.refresh)) if problem is None else None
+    report("  and is out once it has given them back", problem is None and given_back.status == 200 and uses(once_more, visitor) == 401, f"{problem}")
+
+    everybody = [f"https://{OTHER_APP}/client.json", f"https://{APP}/other.json", f"{APPS_DOCUMENT}?who=1"]
+    others(visitor, {one: asks_for(one) for one in everybody} | {grants.App(3).id: (201, None, [])}, "others get in as well: at another host, at the same one, with a query, and on somebody's own computer, for whom nobody is asked")
+    signs, heard = grants.App(1), len(seen())
+    signs.id, signs.redirect = SIGNS_DOCUMENT, app.redirect
+    pushed = asyncio.run(signer(signs).push(visitor))
+    asked = [f"{one['method']} {one['path']}" for one in seen()[heard:] if one["by"] == "egress"]
+    report("  and one that signs, whose keys are asked for", pushed.status == 201 and asked == ["GET /signs.json", "GET /keys.json"], f"{grants.why(pushed) if pushed.status != 201 else ''} {asked}")
+    away = [f"https://{DIRECTORY}/did:plc:{'a' * 24}", f"https://{VIEW}/xrpc/x", f"https://{RELAY}/x", HOME, INSIDE]
+    others(visitor, {one: UNREAD for one in away}, "but none whose document would be at the directory, the AppView, the relay, the home's own address or a private one: nobody is asked")
+    wanted = {("GET", f"https://{VIEW}/x"): "bad-target", ("GET", f"https://{RELAY}/x"): "bad-target", ("GET", "https://plc.directory/x"): "bad-target", ("GET", HOME): "forbidden-address", ("GET", INSIDE): "forbidden-address", ("POST", everybody[0]): "bad-target",
+              ("GET", f"http://egress/dns/txt?name=_other.{APP}"): "bad-target", ("GET", f"http://egress/dns/txt?name=_atproto.{APP}"): "bad-target", ("GET", f"http://egress/dns/txt?name=_lexicon.{APP}"): "", ("GET", everybody[0]): ""}  # fmt: skip
+    said = {one: out(*one) for one in wanted}
+    report("  and the egress proxy refuses them by itself, and all but GET elsewhere", said == wanted and nobody_came(), "; ".join(f"{one}: {said[one]}" for one in wanted if said[one] != wanted[one]))
+    update_wants(True)
+
+    saw_all = trace.poll() is None
+    said = trace.communicate(timeout=90)[0]
+    report("the filter refused none of the server's calls meanwhile", saw_all and trace.returncode == 0 and "refused: none" in said, " ".join(said.split())[-300:])
+    logs = {one: subprocess.run(["docker", "logs", one], capture_output=True, text=True) for one in docker("ps", "-a", "--filter", f"name=^{NAME}-", "--format", "{{.Names}}").split()}
+    logs = {one: done.stdout + done.stderr for one, done in logs.items()} | {"quick's": (STATE / "log").read_text()}
+    secret |= {"the visitor's address": visitor.address, "the home's address": "198.17.0.7"}
+    told = [f"{what} in {where}" for where, text in logs.items() for what, value in secret.items() if value in text]
+    # The proxy says whom it was asked for and refused, so there is something to read.
+    report(f"none of {len(secret)} secrets is in a log of its {len(logs)}, and the proxy's names what it refused", not told and f"home{STANDS}" in logs[f"{NAME}-egress"], "; ".join(told))
+    quick_apps(app, grant, account, visitor)
+    over(account, "the account")
+    leaves()
+    on_its_own(visitor)
+
+
+# ---- Accounts with a DID in the directory
+
+
+THERE = "tcp:127.0.0.1:2582"
+
+
+def plc(*words, env={}):
+    return script("quick", "plc", *words, env=env)
+
+
+def noted():
+    """What `quick` has written down of DIDs in the directory. It asks for them itself, and they stay when the instance is over."""
+    file = STATE / "dids"
+    return dict(line.split() for line in file.read_text().splitlines()) if file.exists() else {}
+
+
+def directory_is(where):
+    """Where the directory's name leads from now on. Without a word it leads nowhere."""
+    lines = [line for line in (EDGE / "places").read_text().splitlines() if not line.startswith(f"{DIRECTORY} ")] + ([f"{DIRECTORY} {where}"] if where else [])
+    (EDGE / "places.next").write_text("".join(f"{line}\n" for line in lines))
+    (EDGE / "places.next").replace(EDGE / "places")
+
+
+def posted():
+    """What the server has sent to the directory by now: the DIDs. Whatever `out` tries isn't its."""
+    return [urllib.parse.unquote(one["path"])[1:] for one in seen()[began:] if one["host"] == DIRECTORY and one["method"] not in ("GET", "HEAD") and one["by"] == "egress" and "Rehearsal" not in one["headers"]]
+
+
+def invite():
+    return json.loads(script("ask", "--admin", "POST", "/xrpc/com.atproto.server.createInviteCode", '{"useCount":1}', env=quick.instance())[1].splitlines()[-1])["code"]
+
+
+# Each question from an address of its own, so that no limit for one address has a part in this.
+PASSWORD, visits = "correct horse battery", (f"198.18.{i // 250}.{i % 250 + 1}" for i in range(50000))
+
+
+def signs_up(who, code):
+    body = {"handle": f"{who}.{name()}", "email": f"{who}@example.com", "password": PASSWORD} | ({"inviteCode": code} if code else {})
+    status, answer = ask("POST", "/xrpc/com.atproto.server.createAccount", body, more={"Test-Visitor": next(visits)}, timeout=90)
+    return status, json.loads(answer or b"{}")
+
+
+def signs_in(handle):
+    status, answer = ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": handle, "password": PASSWORD}, more={"Test-Visitor": next(visits)})
+    return json.loads(answer).get("did") if status == 200 else status
+
+
+def takes_handle(account, who):
+    """The account's owner gives it another one."""
+    status, answer = ask("POST", "/xrpc/com.atproto.identity.updateHandle", {"handle": f"{who}.{name()}"}, token=account["accessJwt"], timeout=90)
+    return status, answer[:200].decode()
+
+
+def entries(did):
+    status, text = world(DIRECTORY, "GET", f"/{did}/log/audit")
+    return [one["operation"] for one in json.loads(text)] if status == 200 else []
+
+
+def last_name(did):
+    return entries(did)[-1]["alsoKnownAs"]
+
+
+def docker_that(what):
+    """The environment for a script whose Docker does this first. In `what` FOLDER is a folder of its own."""
+    folder = pathlib.Path(tempfile.mkdtemp(dir=EDGE))
+    (folder / "docker").write_text(f"#!/bin/bash\n{what.replace('FOLDER', str(folder))}\nexec {shutil.which('docker')} \"$@\"\n")
+    (folder / "docker").chmod(0o755)
+    return folder, {"PATH": f"{folder}:{os.environ['PATH']}"}
+
+
+def meanwhile(command, act, *words):
+    """Runs `quick`, and in the moment when its first command to Docker looks like this it has to wait until `act` is done."""
+    folder, env = docker_that(f"""if grep -qE '{command}' <<<"$*" && mkdir FOLDER/reached 2>/dev/null; then
+	for _ in $(seq 900); do [[ ! -e FOLDER/done ]] || break; sleep 0.1; done
+fi""")
+    reached = []
+
+    def acts():
+        if until(lambda: (folder / "reached").exists(), 60):
+            reached.append(act())
+        (folder / "done").touch()
+
+    going = threading.Thread(target=acts, daemon=True)
+    going.start()
+    code, text = script("quick", *words, env=env)
+    going.join(120)
+    return code, text, bool(reached)
+
+
+def cut_at(stage, *words):
+    """`quick` is killed at this place."""
+    (EDGE / "cut").write_text(f"{stage}\n")
+    code, _ = script("quick", *words)
+    return code != 0 and not (EDGE / "cut").read_text()
+
+
+def without_room(*words):
+    """`quick`, and whatever it writes into a file fails, as on a disk that is full."""
+    done = subprocess.run(["bash", "-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "x", HERE / "quick", *words], env=quick.ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return done.returncode, done.stdout
+
+
+def another_build(tag):
+    """The same build under another name, as if it had passed everything but what is about a directory."""
+    folder = pathlib.Path(tempfile.mkdtemp(dir=EDGE))
+    (folder / "context").symlink_to((BUILD / "context").resolve())
+    shutil.copy(BUILD / "settings", folder / "settings")
+    (folder / "checks").mkdir()
+    for file in ("tag", "tag.whole", "checks/tag", "apps"):
+        (folder / file).write_text(tag + "\n")
+    (folder / "checks/failed").touch()
+    (folder / f"upgrade-from-{TAG}").write_text(f"{TAG} -> {tag}: the newer one takes over the data, with usual and with small limits\n")
+    for part in ("server", "egress", "tools", "relay", "tunnel"):
+        docker("tag", f"diamondback.invalid/diamondback-{part}:{TAG}", f"diamondback.invalid/diamondback-{part}:{tag}")
+    return folder
+
+
+def unchanged():
+    return docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", f"{NAME}-server", f"{NAME}-egress"), (STATE / "settings").read_text(), (STATE / "plc").exists()
+
+
+def turned_on():
+    """`quick plc --write`, with everything that it wants before."""
+    copy, other = KEYS / "secrets", KEYS / "of-another"
+    KEYS.mkdir(mode=0o700)
+    code, text = script("backup-secrets", str(copy), env=quick.instance())
+    lines = copy.read_text().splitlines()
+    key = lines[0].split()[1]
+    other.write_text("\n".join([lines[0].replace(key, ("1" if key[0] == "0" else "0") + key[1:]), *lines[1:]]) + "\n")
+    inside = quick.BUILD / "secrets"
+    shutil.copy(copy, inside)
+    was = unchanged()
+    untried = plc("--write", str(copy))
+    # This folder is the check's own, and stands for one that has passed from here on.
+    for file in ("writes", "apps"):
+        (BUILD / file).write_text(TAG + "\n")
+    tries = {"no file": plc("--write"), "a file that isn't there": plc("--write", f"{KEYS}/none"), "another instance's secrets": plc("--write", str(other)), "a file with nothing in it": plc("--write", "/dev/null"),
+             "a copy in the build's folder": plc("--write", str(inside)), "another word": plc("--on", str(copy)), "a word more": plc("--write", str(copy), "now"), "--stop, as nothing has begun": plc("--stop")}  # fmt: skip
+    taken = [what for what, (status, _) in tries.items() if status == 0]
+    report(f"`quick plc --write` refuses a build that nobody has tried, and {len(tries)} other things, and touches nothing", untried[0] != 0 and "nobody has tried" in untried[1] and not taken and unchanged() == was, f"{taken} {untried[1][-200:]}")
+    told = "".join(text for _, text in tries.values())
+    report("  and it says which secret differs, but none of them", "Different, or missing: rotation-key" in told and not [line for line in lines if line.split()[1] in told], tries["another instance's secrets"][1].strip()[-200:])
+    inside.unlink()
+    watched = int((STATE / "watcher").read_text())
+    code, _ = plc("--write", str(copy), env=refuses("^run .*--name [^ ]+-egress "))
+    halfway = script("quick", "state")[1]
+    again, text = plc("--write", str(copy))
+    report("it is cut off without a proxy: `quick state` says so, and the same command goes on", code != 0 and f"{NAME}-egress ISN'T THERE" in halfway and again == 0 and f"gets a DID in https://{DIRECTORY}, FOR GOOD" in text, f"{code} {again} {text[-300:]}")
+    now, said = int((STATE / "watcher").read_text()), script("quick", "state")[1]
+    report("  the watcher is a new one, of these scripts, as an older one would know nothing of DIDs, and `quick state` says which it is", now != watched and not pathlib.Path(f"/proc/{watched}").exists() and f"watched by process {now}: {HERE}/quick" in said, f"{watched}, {now}, {said.splitlines()[0]}")
+    code, text = script("check-plc", env=quick.instance())
+    report("  check-plc and check-walls say what is right then", code == 0 and f"PLC_WRITES=yes, to https://{DIRECTORY}" in text and script("check-walls", env=quick.instance())[0] == 0, "; ".join(line for line in text.splitlines() if "WRONG" in line)[:400] or text[-120:])
+    report("  nobody has one yet, and `quick state` says so", "\nThere are 0 DIDs from here (deploy/quick plc)" in said and "grep" not in said, "; ".join(line for line in said.splitlines() if "dids" in line or "DIDs" in line)[:300])
+    did = f"did:plc:{'a' * 24}"
+    here = f"https://{DIRECTORY}/{did}"
+    wanted = {("GET", here): "", ("GET", f"{here}/log/last"): "", ("POST", here): "", ("POST", f"https://{DIRECTORY}/did%3Aplc%3A{'a' * 24}"): "", ("PUT", here): "bad-target", ("DELETE", here): "bad-target", ("POST", f"{here}/log"): "bad-target", ("POST", f"{here}?a=b"): "bad-target",
+              ("POST", f"https://{DIRECTORY}/"): "bad-target", ("POST", here[:-1]): "bad-target", ("POST", f"https://plc.directory/{did}"): "bad-target", ("GET", f"https://plc.directory/{did}"): "", ("POST", f"https://{RELAY}/xrpc/com.atproto.sync.requestCrawl"): "bad-target",
+              ("POST", f"https://{VIEW}/{did}"): "bad-target"}  # fmt: skip
+    said = {one: out(*one) for one in wanted}
+    report("  the way out has one more kind of request, and no other", said == wanted, "; ".join(f"{one}: {said[one]}" for one in wanted if said[one] != wanted[one]))
+    return copy
+
+
+def by_directory():
+    """Whoever has an invite code gets a DID, on an instance that isn't connected and lets any app in."""
+    global grants, Answer, began
+    sys.path.insert(0, str(HERE.parent / "tools/rig/crash"))
+    import grants
+    from wire import Answer
+
+    began = len(seen())
+    (EDGE / "directory").write_text(f"https://{DIRECTORY}\n")
+    code, text = script("quick", "open")
+    if code:
+        raise RuntimeError(text)
+    place(name(), "cloudflared")
+    quick.visitors_come_in()
+    visitor = Visitor("203.0.113.77")
+    grants.HERE = f"https://{name()}"
+    code = invite()
+    status, answer = signs_up("early", code)
+    report("before that nobody gets a DID", status == 400 and not posted() and plc()[1].splitlines() == ["PLC_URL=https://plc.invalid", "PLC_WRITES=no"], f"{status} {answer.get('message')}")
+    copy = turned_on()
+    turned, text, _ = apps("--let", "any")
+    code_again, text = script("check-plc", env=quick.instance())
+    report("and any app may sign people in, which changes nothing about the directory", turned == 0 and code_again == 0, text[-300:] if code_again else "")
+
+    # Who gets one.
+    without = [signs_up(f"nobody{i}", one)[0] for i, one in enumerate((None, "abcde-fghij"))]
+    status, one = signs_up("one", code)
+    did = one.get("did", "?")
+    report("somebody with a code signs up, and nobody without", without == [400, 400] and status == 200 and posted() == [did] and in_directory(did) == ["plc_operation"], f"{without}, {status} {one.get('message', '')} {posted()}")
+    if status != 200:
+        raise RuntimeError("nobody can sign up")
+    (EDGE / "first.json").write_text(json.dumps({"did": did, "operation": entries(did)[0], "handle": f"one.{name()}", "pds": f"https://{name()}"}))
+    same = subprocess.run(["node", HERE / "world/network.mjs", REFERENCE, "--first", EDGE / "first.json"], capture_output=True, text=True)
+    report("  the operation is what the reference's server would have written, member by member", same.returncode == 0, (same.stdout or same.stderr).strip()[-900:].replace(name(), "NAME"))
+    report("  the same code is good for no second one", signs_up("two", code)[0] == 400 and posted() == [did])
+    status, text = takes_handle(one, "one-more")
+    report("another handle is a second entry", status == 200 and posted() == [did] * 2 and last_name(did) == [f"at://one-more.{name()}"] and signs_in(f"one-more.{name()}") == did, f"{status} {text}")
+    status = ask("POST", "/xrpc/com.atproto.identity.updateHandle", {"handle": "one.example.com"}, token=one["accessJwt"])[0]
+    more = [ask("POST", f"/xrpc/com.atproto.identity.{method}", body, token=one["accessJwt"])[0] for method, body in (("signPlcOperation", {}), ("submitPlcOperation", {"operation": entries(did)[0] | {"prev": None}}), ("submitPlcOperation", {"operation": {"type": "plc_tombstone"}}))]
+    report("  but none that doesn't lead here, no operation without a mailed code, and none that isn't right for this server", all(400 <= one < 500 for one in (status, *more)) and len(posted()) == 2, f"{status} {more}")
+
+    # A hostile app.
+    others(visitor, {f"https://{DIRECTORY}/{did}": UNREAD, f"https://{DIRECTORY}/client.json": UNREAD}, "an app whose name is at the directory isn't read, and nobody is asked")
+    app = grants.App(1)
+    app.id, app.redirect = APPS_DOCUMENT, f"https://{APP}/callback"
+    grant, problem = lets_in(app, {"handle": f"one-more.{name()}", "password": PASSWORD}, visitor, {})
+    before = len(posted())
+    tries = {}
+    for method, body in (("identity.updateHandle", {"handle": f"stolen.{name()}"}), ("identity.signPlcOperation", {}), ("identity.requestPlcOperationSignature", None), ("identity.submitPlcOperation", {"operation": {"type": "plc_tombstone"}}), ("server.deleteAccount", {"did": did, "password": PASSWORD, "token": "x"})):
+        said = asyncio.run(grant.ask(visitor, "POST", f"/xrpc/com.atproto.{method}", b"" if body is None else json.dumps(body).encode(), "application/json", grant.access))
+        tries[method] = said.status
+    report("an app that somebody lets in with the usual scopes can't have anything written", problem is None and all(400 <= status < 500 for status in tries.values()) and len(posted()) == before and signs_in(f"one-more.{name()}") == did, f"{problem} {tries}")
+
+    # A program with an app password.
+    made = json.loads(ask("POST", "/xrpc/com.atproto.server.createAppPassword", {"name": "a program"}, token=one["accessJwt"])[1])
+    program = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": did, "password": made["password"]}, more={"Test-Visitor": "203.0.113.78"})[1])
+    before, (status, text) = len(posted()), takes_handle(program, "by-a-program")
+    entry = len(posted()) - before == 1 and last_name(did) == [f"at://by-a-program.{name()}"]
+    more = [ask("POST", f"/xrpc/com.atproto.identity.{method}", body, token=program["accessJwt"])[0] for method, body in (("signPlcOperation", {}), ("requestPlcOperationSignature", None), ("submitPlcOperation", {"operation": {"type": "plc_tombstone"}}))]
+    owner, _ = takes_handle(one, "one-more")
+    report("a program with an app password can change the handle, which is an entry, and nothing else there", status == 200 and entry and all(400 <= status < 500 for status in more) and owner == 200 and len(posted()) == before + 2, f"{status} {text} {entry} {more} {owner}")
+
+    # The directory has a bad day.
+    code, results = invite(), {}
+    for i, (what, where) in enumerate({"isn't there": "", "says that it is too much": "says 429", "has a mistake": "says 500", "is behind something that says it is away": "says 502"}.items()):
+        directory_is(where)
+        status, answer = signs_up(f"late{i}", code)
+        changed, text = takes_handle(one, f"late-{i}")
+        directory_is(THERE)
+        results[what] = (status, changed, signs_in(f"late{i}.{name()}"), last_name(did) == [f"at://one-more.{name()}"] and signs_in(f"one-more.{name()}") == did)
+    report("nobody gets an account or another handle while the directory isn't there, or says an error", all(status >= 400 and changed >= 400 and account == 401 and same for status, changed, account, same in results.values()), f"{results}")
+    status, two = signs_up("two", code)
+    report("  and the code is good for one as soon as it is back", status == 200 and in_directory(two["did"]) == ["plc_operation"], f"{status} {two.get('message', '')}")
+    plc()
+    said = noted()
+    # A refusal is one, and the other three aren't: neither a connection that breaks off nor a mistake says that nothing was written.
+    report("  `quick plc` has the two, and says `maybe` where nobody knows", said.get(did) == "there" and said.get(two.get("did")) == "there" and list(said.values()).count("maybe") == 3, f"{sorted(said.values())}")
+
+    # The server is killed after the directory has the DID, and before there is an account.
+    code = invite()
+    directory_is(f"late {THERE}")
+    before = len(posted())
+    going = threading.Thread(target=lambda: signs_up_and_falls("cut", code), daemon=True)
+    going.start()
+    until(lambda: len(posted()) > before and in_directory(posted()[-1]), 25)
+    lost = posted()[-1]
+    docker("kill", f"{NAME}-server")
+    going.join(60)
+    directory_is(THERE)
+    mended, text = script("quick", "mend")
+    log = lambda: subprocess.run(["docker", "logs", f"{NAME}-server"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.splitlines()  # noqa: E731
+    named = until(lambda: [line for line in log() if lost in line and "DIAMONDBACK_END_DIDS=" in line], 60) or []
+    plc()
+    report("a sign-up is cut off by a kill: the directory has a DID without an account, the server's log names it, and so does `quick plc`", mended == 0 and in_directory(lost) == ["plc_operation"] and len(named) == 1 and lost in noted() and signs_in(f"cut.{name()}") == 401,
+           f"{mended} {in_directory(lost)} {len(named)} {noted().get(lost)} {named[0][:300] if named else ''}")  # fmt: skip
+    status, three = signs_up("cut", code)
+    report("  and the same code and handle are good for a new one", status == 200 and three["did"] != lost, f"{status} {three.get('message', '')}")
+
+    # The wall that doesn't trust the server.
+    known = noted()
+    docker("kill", f"{NAME}-egress")
+    code, text = script("quick", "mend")
+    plc()
+    report("the proxy ends, and what its log knew isn't lost with it", code == 0 and known.items() <= noted().items() and len(noted()) == len(known) + 1, f"{code} {len(known)} {len(noted())}")
+    here, went = f"https://{DIRECTORY}/did:plc:{'b' * 24}", 0
+    while went < 30 and not out("POST", here):
+        went += 1
+    code, before = invite(), len(posted())
+    status, answer = signs_up("many", code)
+    told = script("quick", "state")[1]
+    report("after 20 writes in an hour the proxy lets out no more, and the log and `quick state` say so", went == 20 and status >= 400 and len(posted()) == before and "TIMES SOMETHING WASN'T WRITTEN" in told, f"{went}, {status} {answer.get('message')}")
+    report("  but reading goes on, and everybody can sign in", out("GET", here) == "" and signs_in(f"one-more.{name()}") == did)
+    report("`quick state` says that it is on, and how many DIDs there are", f"gets a DID in https://{DIRECTORY}, FOR GOOD\nThere are {list(noted().values()).count('there')} DIDs from here, and maybe " in told, next((line for line in told.splitlines() if "DIDs from here" in line), "")[:300])
+    docker("kill", f"{NAME}-egress")
+    script("quick", "mend")
+    keeps_them(copy, one, two)
+
+
+def signs_up_and_falls(who, code):
+    try:
+        signs_up(who, code)
+    except (OSError, http.client.HTTPException, json.JSONDecodeError):
+        pass
+
+
+def keeps_them(copy, one, two):
+    """The keys of these DIDs, whatever the scripts are asked to do: updates, the ways back, and the end."""
+    did, accounts = one["did"], {}
+    here = lambda: {who: signs_in(f"{who}.{name()}") for who in accounts} == accounts  # noqa: E731
+    accounts |= {"one-more": did, "two": two["did"]}
+    to = f"{TAG}.other"
+    newer = another_build(to)
+    code, text = script("quick", "update", str(newer))
+    report("an update to a build that nobody has tried with a directory is refused", code != 0 and "with a directory" in text and not (STATE / "update").exists() and here(), text.strip()[-200:])
+    (newer / "writes").write_text(to + "\n")
+    code, text = script("quick", "update", str(newer))
+    report("  and one to a build that somebody has: everybody has their account after it", code == 0 and here(), text[-300:] if code else "")
+    status, three = signs_up("three", invite())
+    renamed, _ = takes_handle(two, "two-more")
+    accounts.pop("two")
+    accounts |= {"three": three.get("did"), "two-more": two["did"]}
+    report("  somebody signs up after it, and somebody gets another handle", status == 200 and renamed == 200 and here(), f"{status} {renamed}")
+    (BUILD / "writes").unlink()
+    tries = [script("quick", "back", *words) for words in (("--keep", "--untested"), ("--lose-it", three["did"]))]
+    report("while it writes there is no way back to a build that nobody has tried with a directory, and it says what to do", all(code != 0 and "deploy/quick plc --stop" in text for code, text in tries) and here(), tries[0][1].strip()[-250:])
+
+    cut = cut_at("settings", "plc", "--stop")
+    said = script("quick", "state")[1]
+    status, extra = signs_up("extra", invite())
+    accounts["extra"] = extra.get("did")
+    report("`quick plc --stop` is killed when only the settings are written: the server goes on writing, and `quick state` says so and nothing else", cut and status == 200 and "STILL WRITES" in said and "nothing is written" not in said and "HAS ANOTHER DIRECTORY, OR WRITES THERE" in said,
+           f"{cut} {status} {[line for line in said.splitlines() if 'WRITES' in line or 'nothing is written' in line]}"[:600])  # fmt: skip
+    code, text = plc("--stop")
+    before = len(posted())
+    status, answer = signs_up("four", invite())
+    renamed, _ = takes_handle(one, "one-again")
+    checked = script("check-plc", env=quick.instance())
+    report("`quick plc --stop`: nobody gets a DID from then on, nor another handle, and everybody keeps their account", code == 0 and status >= 400 and renamed >= 400 and len(posted()) == before and here(), f"{code} {status} {answer.get('message')} {renamed}")
+    wanted = {("GET", f"https://{DIRECTORY}/{did}"): "", ("POST", f"https://{DIRECTORY}/{did}"): "bad-target", ("PUT", f"https://{DIRECTORY}/{did}"): "bad-target"}
+    said = {one: out(*one) for one in wanted}
+    report("  it goes on reading there, and check-plc says that this is right", said == wanted and checked[0] == 0 and "PLC_WRITES=no" in checked[1], f"{said} {'; '.join(line for line in checked[1].splitlines() if 'WRONG' in line)[:400]}")
+
+    code, text = script("quick", "back", "--keep", "--untested")
+    report("`back --keep`: the older build has all of them, also who came after the update, and says so before", code == 0 and here() and "keep it, and their keys" in text and (STATE / "tag").read_text().strip() == TAG, text[-300:] if code else "")
+
+    (BUILD / "writes").write_text(TAG + "\n")
+    again = [script("quick", "update", str(newer))[0], plc("--write", str(copy))[0]]
+    status, five = signs_up("five", invite())
+    accounts["five"] = five.get("did")
+    report("once more forward, writing again, and one more account", again == [0, 0] and status == 200 and here(), f"{again} {status}")
+    tries = {"no word": script("quick", "back"), "no DID": script("quick", "back", "--lose-it"), "another DID": script("quick", "back", "--lose-it", did), "one too many": script("quick", "back", "--lose-it", f"{five['did']},{did}")}
+    said = [what for what, (code, text) in tries.items() if code == 0 or f"\n  {five['did']}\n" not in text or f"--lose-it {five['did']} does it" not in text or "LOSE THEIR ACCOUNT" not in text or f"\n  {did}\n" in text]
+    report("`back` says which DID would lose its account and its key, and wants it by name", not said and here() and (STATE / "tag").read_text().strip() == to, f"{said} {tries['no word'][1][-700:] if said else ''}")
+
+    # Somebody signs up between the list and the end of the server.
+    codes, came = [invite(), invite()], {}
+    code, text, waited = meanwhile(f"{NAME}-asked", lambda: came.update({who: signs_up(who, one)[1].get("did") for who, one in zip(("six", "seven"), codes)}), "back", "--lose-it", five["did"])
+    accounts |= came
+    open_again = until(lambda: here(), 30)
+    report("two sign up after `back --lose-it` has made its list: it says who they are, nothing is lost, and the server is open again", waited and None not in came.values() and code != 0 and all(f"\n  {one}\n" in text for one in came.values()) and open_again and (STATE / "tag").read_text().strip() == to
+           and not (STATE / "update").exists() and set(came.values()) <= set(noted()), f"{waited} {code} {came} {text[-500:]}")  # fmt: skip
+    names = ",".join([five["did"], *came.values()])
+    for stage in ("closed", "counted"):
+        cut = cut_at(stage, "back", "--lose-it", names)
+        back_again = until(lambda: not (STATE / "update").exists() and here(), 60)
+        report(f"  it is killed while the server is shut ({stage}): the watcher opens it again, as it was", cut and back_again and (STATE / "tag").read_text().strip() == to, f"{cut} {back_again}")
+    code, text = script("quick", "back", "--lose-it", names, env=refuses(f"^pause {NAME}-cloudflared-door$"))
+    report("  Docker doesn't shut the door for it: nothing is changed, and the server is open", code != 0 and "doesn't shut the door" in text and here() and (STATE / "tag").read_text().strip() == to and not (STATE / "update").exists(), text[-300:])
+    # The last one never got an account. The list has such names when the server doesn't answer, so naming one is no mistake.
+    names += "," + next(one for one, what in noted().items() if what == "maybe")
+    code, text = script("quick", "back", "--lose-it", names)
+    lost = {who: accounts.pop(who) for who in ("five", *came)}
+    gone = all(signs_in(f"{who}.{name()}") == 401 and in_directory(one) == ["plc_operation"] and noted().get(one) == "there" for who, one in lost.items())
+    report("  and with all names it goes back: those are gone, the directory still has them, and all others are here", code == 0 and here() and gone, text[-300:] if code else "")
+
+    # The data are damaged, or whatever else keeps the server from saying who is in them.
+    code, text = script("quick", "update", str(newer), env=refuses(f"^unpause {NAME}-cloudflared-door$"))
+    opened = until(lambda: not (STATE / "update").exists(), 60)
+    report("an update, and Docker doesn't open the door after it: that is said, and the watcher does it", code != 0 and "THE DOOR IS STILL SHUT" in text and opened and here() and (STATE / "tag").read_text().strip() == to, text[-300:])
+    docker("pause", f"{NAME}-cloudflared-door")
+    said = script("quick", "state")[1]
+    again = script("quick", "mend")[0]
+    report("  a door that is shut without an update is in `quick state`, and `quick mend` opens it", f"{NAME}-cloudflared-door IS SHUT, so nobody gets in" in said and again == 0 and here(), f"{again}")
+    status, eight = signs_up("eight", invite())
+    volume = (STATE / "data").read_text().strip()
+    _, env = docker_that('if [[ "$*" == *listRepos* ]]; then exit 1; fi')
+    told = script("quick", "back", env=env)[1]
+    wanted = re.search(r"back --lose-it (did:plc:[a-z2-7,:]+plc[a-z2-7,:]+) does it", told) or re.search(r"back --lose-it (\S+) does it", told)
+    alone = script("quick", "back", "--lose-it", eight["did"], env=env)
+    report("the server doesn't say whose accounts are in it: then `back` wants the name of every DID that came since, also of those without an account", again == 0 and status == 200 and wanted and eight["did"] in wanted[1] and alone[0] != 0 and here(), f"{again} {status} {told[-300:]}")
+    code, text = script("quick", "back", "--lose-it", wanted[1], env=env)
+    report("  and with those it goes back", (STATE / "tag").read_text().strip() == TAG and here(), text[-300:])
+    again = script("quick", "update", str(newer))[0]
+    volumes = docker("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{NAME}-data").split()
+    report("  but those data stay, also after the next update, as somebody's keys may be in them", again == 0 and here() and volume in volumes and f"{volume} stays: " in (STATE / "log").read_text(), f"{again} {volume} {volumes}")
+
+    # No room on the disk.
+    had = noted()
+    state, end, words = without_room("state"), without_room("end"), without_room("plc")
+    report(f"without any room on the disk the list of {len(had)} DIDs stays as it was, and `quick end` is refused, as nobody knows then", noted() == had and "THE LIST OF DIDs MAY BE OLD" in state[1] and end[0] != 0 and words[0] != 0 and "nobody can write down which DIDs" in end[1] and here() and not (STATE / "over").exists(),
+           f"{len(noted())} of {len(had)}, {state[0]} {end} {words}"[:600])  # fmt: skip
+
+    # The end.
+    code, text = script("guard")
+    report("`guard` doesn't start here", code != 0 and "a directory has DIDs" in text, text.strip()[-200:])
+    keys = lambda: docker("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{NAME}-(data(-[0-9])?|secrets)$").split()  # noqa: E731
+    had, codes = keys(), [script("quick", "end")[0], script("quick", "forget")[0]]
+    report("`quick end` is refused as long as these DIDs are here, but for --now, and `forget` before it", 0 not in codes and here() and keys() == had, f"{codes}")
+    code, text = script("quick", "end", "--now")
+    all_of_them, same = sorted(noted()), script("backup-secrets", "--compare", str(copy), env=ENDED)
+    report("with --now it is over, and the data and the secrets are still there", code == 0 and not docker("ps", "-q", "--filter", f"name=^{NAME}-") and len(keys()) >= 2 and f"{NAME}-secrets" in keys() and same[0] == 0, f"{code} {keys()} {same[1][-200:] if same[0] else ''}")
+    tries = {"no word": script("quick", "forget"), "no names": script("quick", "forget", "--lose-keys-of"), "one of them": script("quick", "forget", "--lose-keys-of", did)}
+    STATE.rename(STATE.with_name("elsewhere"))
+    tries["no folder of the instance"] = script("quick", "forget")
+    STATE.with_name("elsewhere").rename(STATE)
+    said = [what for what, (code, _) in tries.items() if code == 0] + [one for one in all_of_them if one not in tries["no word"][1]]
+    report(f"`forget` refuses without the names of all {len(all_of_them)} DIDs, and deletes nothing", not said and f"{NAME}-secrets" in keys() and len(keys()) >= 2, f"{said} {tries['no word'][1][-200:]}")
+    code, text = script("quick", "forget", "--lose-keys-of", ",".join(all_of_them))
+    report("  and with them it is all gone", code == 0 and not STATE.exists() and not keys(), text[-200:] if code else "")
+    allowed = re.compile(rf"(GET|HEAD) {re.escape(DIRECTORY)} /did:plc:[a-z2-7]{{24}}(/data|/log/last|/log/audit)?|POST {re.escape(DIRECTORY)} /did:plc:[a-z2-7]{{24}}|GET {re.escape(APP)} /client.json")
+    sent = {f"{one['method']} {one['host']} {urllib.parse.unquote(one['path'])}" for one in seen()[began:] if one["by"] == "egress" and "Rehearsal" not in one["headers"]}
+    report("in all of this its server has asked nobody but the directory and the one app, and there only for DIDs", all(allowed.fullmatch(one) for one in sent) and nobody_came(), f"{[one for one in sent if not allowed.fullmatch(one)][:3]}")
+
+
+ENDED = {"NAME": NAME, "DIAMONDBACK_STATE": str(STATE)}
+
+
+# ---- An instance that is open already, and is connected then
+
+
+# What Bluesky's app sends with everything that is for the AppView.
+AS_THE_APP = {"atproto-proxy": f"did:web:{VIEW}#bsky_appview", "atproto-accept-labelers": "did:plc:ar7c4by46qjdydhdevvrndac;redact"}
+PREFERENCES = [{"$type": "app.bsky.actor.defs#adultContentPref", "enabled": False}]
+
+
+def connect(*words, env={}):
+    return script("quick", "connect", *words, env=env)
+
+
+def by_the_app(account):
+    """What the app asks for when somebody has signed in: of each request the status, and who was asked for it."""
+    asks = {
+        "actor.getPreferences": None, "actor.putPreferences": {"preferences": PREFERENCES}, "feed.getTimeline?limit=30": None, f"actor.getProfile?actor={account['did']}": None, "notification.listNotifications?limit=30": None,
+        "notification.registerPush": {"serviceDid": f"did:web:{VIEW}", "token": "a-token", "platform": "ios", "appId": "an.app"},
+    }  # fmt: skip
+    said = {}
+    for what, body in asks.items():
+        heard = len(seen())
+        status, _ = ask("GET" if body is None else "POST", f"/xrpc/app.bsky.{what}", body, token=account["accessJwt"], more={"Test-Visitor": next(visits)} | AS_THE_APP)
+        said[what.split("?")[0]] = status, len([one for one in seen()[heard:] if one["by"] == "egress" and one["host"] == VIEW])
+    return said
+
+
+def posts(account, text):
+    status, body = ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": account["did"], "collection": POST, "record": {"$type": POST, "text": text, "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}}, token=account["accessJwt"])
+    return json.loads(body)["uri"] if status == 200 else f"{status} {body[:200]}"
+
+
+def in_timeline(account, uri):
+    status, body = ask("GET", "/xrpc/app.bsky.feed.getTimeline?limit=30", token=account["accessJwt"], more={"Test-Visitor": next(visits)} | AS_THE_APP)
+    return status == 200 and uri in [one["post"]["uri"] for one in json.loads(body)["feed"]]
+
+
+def way_out():
+    told = settings_of("egress")
+    return [told[i + 1] for i, one in enumerate(told) if one == "-only"]
+
+
+def leads_there(what, act):
+    """Whether this makes the server ask the AppView, and with whose token."""
+    heard = len(seen())
+    status = act()
+    time.sleep(0.5)
+    asked = [one for one in seen()[heard:] if one["by"] == "egress" and one["host"] == VIEW]
+    return what, status if isinstance(status, int) else status[0], len(asked), any("Authorization" in one["headers"] for one in asked)
+
+
+def strangers_lead(name_of_app):
+    """An app that somebody names without having an account here. All of these have the server ask the AppView as long as it doesn't know which host that is."""
+    grant = grants.Grant(name_of_app)
+    if name_of_app.id.endswith("asks-view.json"):
+        grant = signer(name_of_app)
+    if name_of_app.id.endswith("asks-set.json"):
+        plain = grant.form
+        grant.form = lambda client, path, fields: plain(client, path, fields | {"scope": "atproto include:com.trycloudflare.rehearsal.leads.auth"})
+    return lambda: asyncio.run(grant.push(Visitor(next(visits)))).status
+
+
+def as_strangers():
+    apps_ = []
+    for client in (f"https://{VIEW}/xrpc/app.bsky.actor.getProfile?actor={secrets.token_hex(4)}", f"https://{LEADS}/{secrets.token_hex(4)}.json", f"https://{APP}/asks-view.json", f"https://{APP}/asks-set.json"):
+        app = grants.App(1)
+        app.id, app.redirect = client, f"https://{urllib.parse.urlsplit(client).hostname}/callback"
+        apps_.append(leads_there(client, strangers_lead(app)))
+    return [count for _, _, count, _ in apps_], [status for _, status, _, _ in apps_]
+
+
+def timelines(account, times):
+    """So many requests for it, from as many addresses: how often each status came, and how many of them the AppView got."""
+    heard = len(seen())
+    one = lambda _: ask("GET", "/xrpc/app.bsky.feed.getTimeline?limit=1", token=account["accessJwt"], more={"Test-Visitor": f"198.19.{secrets.randbelow(250)}.{secrets.randbelow(250) + 1}"} | AS_THE_APP)  # noqa: E731
+    with concurrent.futures.ThreadPoolExecutor(8) as threads:
+        answers = list(threads.map(one, range(times)))
+    refused = {json.loads(body).get("error") for status, body in answers if status == 429}
+    return collections.Counter(status for status, _ in answers), len([one for one in seen()[heard:] if one["by"] == "egress" and one["host"] == VIEW]), refused
+
+
+def too_much(one, two, three):
+    """The proxy's ceiling: 600 questions in five minutes for an account, and 1,500 for all, of which the last 300 are for those who have asked less than 60 times. A new proxy begins to count anew."""
+    docker("kill", f"{NAME}-egress")
+    script("quick", "mend")
+    first, asked, refused = timelines(one, 640)
+    others_go_on = by_the_app(two)
+    report("one account asks too much, from many addresses: after 600 in five minutes it gets a 429 as from the AppView, which hears nothing of it, and everybody else goes on",
+           first == {200: 600, 429: 40} and asked == 600 and refused == {"RateLimitExceeded"} and others_go_on["feed.getTimeline"] == (200, 1), f"{dict(first)} {asked} {refused} {others_go_on}")  # fmt: skip
+    more = [timelines(account, 640) for account in (two, three)]
+    asked += sum(count for _, count, _ in more) + sum(count for _, count in others_go_on.values())
+    ours = ask("GET", "/xrpc/app.bsky.actor.getPreferences", token=three["accessJwt"], more=AS_THE_APP)[0], posts(three, "a test, while nothing more is asked").startswith("at://")
+    said = script("quick", "state")[1]
+    report("  after 1,200 of all together whoever has asked 60 times gets nothing more, and whoever hasn't still does. Posts and preferences go on, and `quick state` says so",
+           asked == 1260 and more[1][0] == {200: 60, 429: 580} and ours == (200, True) and "THE CEILING WAS REACHED" in said and f"egress: {VIEW}" not in said and "FOR those who have asked 60 times or more" in said,
+           f"{asked} {[dict(count) for count, _, _ in more]} {ours} {[line for line in said.splitlines() if 'CEILING' in line]}")  # fmt: skip
+    for _ in range(12):
+        out("POST", f"https://{RELAY}/xrpc/com.atproto.sync.requestCrawl")
+    log = subprocess.run(["docker", "logs", f"{NAME}-egress"], capture_output=True, text=True)
+    came = len([one for one in seen()[-60:] if one["path"].endswith("requestCrawl") and "Rehearsal" in one["headers"]])
+    said = [line for line in script("quick", "state")[1].splitlines() if "THE CEILING WAS REACHED" in line]
+    report("  a relay is asked to come 10 times in an hour at most, whoever asks, and that hides nothing about the AppView", f"{RELAY}: NO MORE THAN 10 QUESTIONS GO THERE IN 60 MINUTES" in log.stderr + log.stdout and 8 <= came <= 10 and len(said) == 2 and VIEW in said[0] and RELAY in said[1], f"{came} {said}")
+    docker("kill", f"{NAME}-egress")
+    script("quick", "mend")
+
+
+def by_joining():
+    """An instance that is open, whose people have their DIDs in the directory and let in any app. It is connected, and all go on with what they had. Then it is taken back."""
+    global grants, Answer, began
+    sys.path.insert(0, str(HERE.parent / "tools/rig/crash"))
+    import grants
+    from wire import Answer
+
+    began = len(seen())
+    (EDGE / "directory").write_text(f"https://{DIRECTORY}\n")
+    (EDGE / "leads.key").write_text("zQ3shXjHeiBuRCKmM36cuYnm7YEMzhGnCmCyW92sRJ9pribSF")
+    code, text = script("quick", "open")
+    if code:
+        raise RuntimeError(text)
+    place(name(), "cloudflared")
+    quick.visitors_come_in()
+    visitor = Visitor("203.0.113.77")
+    grants.HERE = f"https://{name()}"
+    begins, text = first_account(names=True)
+    identity = (STATE / "identity").read_text().strip()
+    # This folder is the check's own, and stands for one that has passed these two.
+    for file in ("writes", "apps"):
+        (BUILD / file).write_text(TAG + "\n")
+    copy, others_file = KEYS / "secrets", network({"PLC_URL": None})
+    KEYS.mkdir(mode=0o700)
+    too_soon = connect(str(others_file))
+    turned = [script("backup-secrets", str(copy), env=quick.instance())[0], apps("--let", "any")[0], plc("--write", str(copy))[0]]
+    (status, one), (also, two) = signs_up("one", invite()), signs_up("two", invite())
+    report("an instance is open: a first account, any app, and two people with a DID in the directory", begins == 0 and turned == [0] * 3 and (status, also) == (200, 200), f"{begins} {turned} {status} {also}")
+    if (status, also) != (200, 200):
+        raise RuntimeError("nobody can sign up")
+    report("  before people could have a DID there `quick connect` was refused, and says what comes first", too_soon[0] != 0 and "deploy/quick plc --write" in too_soon[1], too_soon[1][-200:])
+    app = grants.App(1)
+    app.id, app.redirect = APPS_DOCUMENT, f"https://{APP}/callback"
+    grant, problem = lets_in(app, {"handle": f"one.{name()}", "password": PASSWORD}, visitor, {})
+    made = json.loads(ask("POST", "/xrpc/com.atproto.server.createAppPassword", {"name": "a program"}, token=one["accessJwt"])[1])
+    program = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": one["did"], "password": made["password"]}, more={"Test-Visitor": "203.0.113.78"})[1])
+    # A relay that somebody has asked to come, as somebody did for the first one of these.
+    relay_takes(True)
+    status, _ = world(RELAY, "POST", "/xrpc/com.atproto.sync.requestCrawl", {"hostname": name()})
+    reads = until(lambda: under_way() == 1, 40)
+    earlier = posts(one, "a test, before anybody could show it")
+    heard = until(lambda: earlier in view()["actors"].get(one["did"], {}).get("posts", {}), 60)
+    said = by_the_app(one)
+    report("  as it is, Bluesky's app gets nothing that it needs, and nobody is asked", problem is None and status == 200 and reads and heard and all(status >= 400 and asked == 0 for status, asked in said.values()), f"{problem} {status} {reads} {heard} {said}")
+    counts, statuses = as_strangers()
+    report("  strangers can name apps in three ways that have it ask the AppView, whose host it doesn't know", counts == [1, 0, 1, 1] and set(statuses) == {400}, f"{counts} {statuses}")
+
+    # What is refused.
+    was, let_out, told = unchanged(), way_out(), settings_of("server")
+    untried = connect(str(others_file))
+    (BUILD / "joins").write_text(TAG + "\n")
+    files = {
+        "a line missing": {"CRAWLERS": None}, "a directory as well": {"PLC_URL": f"https://{DIRECTORY}"}, "an AppView by its URL": {"APPVIEW": f"https://{VIEW}"}, "a relay with a path": {"CRAWLERS": f"https://{RELAY}/xrpc"}, "a relay over http": {"CRAWLERS": f"http://{RELAY}"},
+        "a command in it": {"APPVIEW": "$(id)"}, "nobody in it": {"APPVIEW": "", "CRAWLERS": ""}, "another setting": {"PLC_WRITES": "no"},
+    }  # fmt: skip
+    tries = {what: connect(str(network({"PLC_URL": None} | change))) for what, change in files.items()}
+    tries |= {"a file that isn't there": connect(f"{EDGE}/none"), "another word": connect("--start"), "a word more": connect(str(others_file), "now"), "no name": connect(""), "--stop, as it has never been connected": connect("--stop")}
+    taken = [what for what, (code, _) in tries.items() if code == 0]
+    report(f"`quick connect` refuses a build that nobody has tried, and {len(tries)} other things, and touches nothing", untried[0] != 0 and "nobody has tried" in untried[1] and not taken and unchanged() == was and not (STATE / "is-connected").exists(), f"{taken} {untried[1][-200:]}")
+    others_file = network({"PLC_URL": None})
+
+    # It is cut off, and goes on.
+    cut = cut_at("settings", "connect", str(others_file))
+    halfway, still = script("quick", "state")[1], by_the_app(one)
+    mended, text = script("quick", "mend")
+    report("it is killed when only the settings are written: everything is as before, `quick state` says what isn't as they say, and `quick mend` does the rest",
+           cut and "HAS ANOTHER APPVIEW, OR OTHER RELAYS" in halfway and "LETS OUT SOMETHING ELSE" in halfway and all(asked == 0 for _, asked in still.values()) and mended == 0 and by_the_app(one)["feed.getTimeline"] == (200, 1), f"{cut} {still} {mended} {text[-300:] if mended else ''}")  # fmt: skip
+    began_at = script("quick", "state")[1]
+    report("  then nothing is wrong, and `quick state` says to whom it is connected", "connected to others: " in began_at and f"APPVIEW=did:web:{VIEW} CRAWLERS=https://{RELAY}" in began_at and not [line for line in began_at.splitlines() if re.search(r"ISN'T|HAS ANOTHER|SOMETHING ELSE", line)], began_at[:300])
+    back, text = connect("--stop")
+    report("  `--stop` brings back what was, for the server and for the proxy", back == 0 and way_out() == let_out and sorted(settings_of("server")) == sorted(told), f"{back} {way_out()} {set(told) ^ set(settings_of('server'))} {text[-200:] if back else ''}")
+    code, _ = connect(str(others_file), env=refuses("^run .*--name [^ ]+-egress "))
+    halfway = script("quick", "state")[1]
+    again, text = connect(str(others_file))
+    report("it is cut off without a proxy: `quick state` says so, and the same command goes on", code != 0 and f"{NAME}-egress ISN'T THERE" in halfway and again == 0 and f"hands requests of whoever is signed in on to did:web:{VIEW}" in text, f"{code} {again} {text[-300:]}")
+
+    # What gets out.
+    checked, text = script("check-plc", env=quick.instance())
+    walls = script("check-walls", env=quick.instance())[0]
+    report("  check-plc and check-walls say what is right then", checked == 0 and walls == 0, "; ".join(line for line in text.splitlines() if "WRONG" in line)[:400] or text[-120:])
+    rules_now = [f"GET,HEAD https://{DIRECTORY}/", f"POST https://{DIRECTORY}/did:plc:*", f"GET,POST https://{VIEW}/xrpc/", f"POST https://{RELAY}/xrpc/com.atproto.sync.requestCrawl", "GET https://*/", "TXT _lexicon.*", "TXT _atproto.*"]
+    report("  the proxy has the rules of both, and no other", way_out() == rules_now and [one for one in rules_now if one not in let_out] == rules_now[2:4], f"{way_out()}")
+    here = f"https://{DIRECTORY}/did:plc:{'a' * 24}"
+    wanted = {("GET", f"https://{VIEW}/xrpc/x"): "", ("POST", f"https://{VIEW}/xrpc/x"): "", ("PUT", f"https://{VIEW}/xrpc/x"): "bad-target", ("GET", f"https://{VIEW}/"): "bad-target", ("POST", f"https://{RELAY}/xrpc/com.atproto.sync.requestCrawl"): "", ("GET", f"https://{RELAY}/xrpc/x"): "bad-target",
+              ("POST", f"https://{RELAY}/xrpc/x"): "bad-target", ("GET", here): "", ("POST", here): "", ("PUT", here): "bad-target", ("GET", f"https://{OTHER_APP}/x"): "", ("POST", f"https://{OTHER_APP}/xrpc/x"): "bad-target", ("GET", HOME): "forbidden-address", ("GET", INSIDE): "forbidden-address"}  # fmt: skip
+    said = {one: out(*one) for one in wanted}
+    report("  and keeps to them", said == wanted and nobody_came(), "; ".join(f"{one}: {said[one]}" for one in wanted if said[one] != wanted[one]))
+
+    # What the app does.
+    said = by_the_app(one)
+    report("Bluesky's app has what it asks for: its preferences from here, and the rest from the AppView", said == {"actor.getPreferences": (200, 0), "actor.putPreferences": (200, 0), "feed.getTimeline": (200, 1), "actor.getProfile": (200, 1), "notification.listNotifications": (200, 1), "notification.registerPush": (200, 1)}, f"{said}")
+    # What it writes: a picture and a post with it, a like, a follow, a repost, a profile. The AppView has them all from the relay.
+    pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    picture = asyncio.run(Visitor(next(visits)).ask("POST", "/xrpc/com.atproto.repo.uploadBlob", pixel, kind="image/png", more=[f"Authorization: Bearer {one['accessJwt']}"])).json().get("blob")
+    subject = {"uri": earlier, "cid": json.loads(ask("GET", f"/xrpc/com.atproto.repo.getRecord?repo={one['did']}&collection={POST}&rkey={earlier.rsplit('/', 1)[1]}")[1])["cid"]}
+    written = {
+        POST: {"text": "a test, with a picture", "embed": {"$type": "app.bsky.embed.images", "images": [{"image": picture, "alt": "one dot"}]}}, "app.bsky.feed.like": {"subject": subject}, "app.bsky.feed.repost": {"subject": subject}, "app.bsky.graph.follow": {"subject": two["did"]},
+        PROFILE: {"displayName": "One", "avatar": picture},
+    }  # fmt: skip
+    wrote = [json.loads(ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": one["did"], "collection": what, "record": {"$type": what, "createdAt": now} | record} | ({"rkey": "self"} if what == PROFILE else {}), token=one["accessJwt"])[1]).get("uri") for what, record in written.items()]
+    arrived = until(lambda: set(wrote) <= set(view()["actors"][one["did"]]["posts"]), 60)
+    seen_as = json.loads(ask("GET", f"/xrpc/app.bsky.actor.getProfile?actor={one['did']}", token=one["accessJwt"], more=AS_THE_APP)[1])
+    report("  what it writes arrives there: a post with a picture, a like, a repost, a follow and a profile", None not in wrote and arrived and seen_as.get("displayName") == "One", f"{wrote} {seen_as}"[:400])
+    status, body = ask("GET", "/xrpc/com.atproto.server.getServiceAuth?aud=did:web:video.bsky.app&lxm=app.bsky.video.getUploadLimits", token=one["accessJwt"])
+    report("  and it gets the token that it takes to Bluesky's service for videos itself", status == 200 and b'"token"' in body, f"{status}")
+    kept = json.loads(ask("GET", "/xrpc/app.bsky.actor.getPreferences", token=one["accessJwt"], more=AS_THE_APP)[1]).get("preferences")
+    uri = posts(one, "a test, by the app")
+    heard = until(lambda: in_timeline(one, uri), 60)
+    report("  the preferences are kept, and a post is in the timeline as soon as the relay and the AppView have it", kept == PREFERENCES and heard, f"{kept} {uri}")
+    elsewhere = {"messages": ("GET", "chat.bsky.convo.listConvos", f"did:web:chat{STANDS}#bsky_chat"), "a report": ("POST", "com.atproto.moderation.createReport", "did:plc:ar7c4by46qjdydhdevvrndac#atproto_labeler"), "what a feed wants to know": ("POST", "app.bsky.feed.sendInteractions", f"did:web:{OTHER_APP}#bsky_fg")}
+    before, spam = len(seen()), {"reasonType": "com.atproto.moderation.defs#reasonSpam", "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": two["did"]}}
+    said = {what: ask(method, f"/xrpc/{path}", (spam if "Report" in path else {"interactions": []}) if method == "POST" else None, token=one["accessJwt"], more={"atproto-proxy": to}) for what, (method, path, to) in elsewhere.items()}
+    report(f"  {', '.join(elsewhere)}: nothing is passed on to whoever else the header names", all(status == 400 and b"doesn't pass requests on" in body for status, body in said.values()) and not [one for one in seen()[before:] if one["by"] == "egress" and one["path"].startswith("/xrpc/")], f"{said}"[:400])
+
+    # Who was signed in.
+    fresh = ask("POST", "/xrpc/com.atproto.server.refreshSession", token=one["refreshJwt"])[0]
+    by_program = by_the_app(program)["feed.getTimeline"]
+    by_grant = asyncio.run(grant.ask(visitor, "GET", f"/xrpc/app.bsky.actor.getProfile?actor={one['did']}", access=grant.access)).status
+    renewed = asyncio.run(grant.refreshes(visitor, grant.refresh))
+    if renewed.status == 200:
+        grant.take(renewed.json())
+    report("everybody stays signed in: with their password, with an app password, and in an app by OAuth, which all can ask the AppView now", (fresh, by_program, by_grant, renewed.status, uses(grant, visitor)) == (200, (200, 1), 200, 200, 200) and signs_in(f"two.{name()}") == two["did"], f"{fresh} {by_program} {by_grant} {renewed.status}")
+    status, three = signs_up("three", invite())
+    known = until(lambda: view()["actors"].get(three.get("did"), {}).get("status") == "active", 60)
+    # No name below the tunnel's leads here, neither in this network nor out there. What the AppView says of the handle then is in section 12.
+    report("  somebody signs up, gets a DID in the directory, and the AppView hears of them, though not that the handle is theirs", status == 200 and in_directory(three["did"]) == ["plc_operation"] and known and view()["actors"][three["did"]]["handle"] == "handle.invalid", f"{status} {three.get('message', '')}")
+
+    # Who isn't.
+    strangers_ask(one, one["accessJwt"])
+    counts, statuses = as_strangers()
+    report("  nor by naming an app, in none of the four ways", counts == [0] * 4 and set(statuses) == {400}, f"{counts} {statuses}")
+    heard = len(seen())
+    _, status, asked, _ = leads_there("another handle", lambda: ask("POST", "/xrpc/com.atproto.identity.updateHandle", {"handle": LEADS}, token=one["accessJwt"]))
+    there = [one["path"] for one in seen()[heard:] if one["host"] == LEADS]
+    report("  nor can somebody with an account, without their name, by a handle whose host leads there", (status, asked, there) == (400, 0, ["/.well-known/atproto-did"]), f"{status} {asked} {there}")
+    status = ask("POST", "/xrpc/com.atproto.identity.updateHandle", {"handle": FORGES}, token=one["accessJwt"])[0]
+    log = subprocess.run(["docker", "logs", f"{NAME}-egress"], capture_output=True, text=True)
+    lines = [line for line in (log.stderr + log.stdout).splitlines() if FORGES in line]
+    report("  and a handle's host writes no line of its own into the log, where `quick state` would show it", status == 400 and lines and "MORE THAN" not in "".join(lines) and "CEILING" not in script("quick", "state")[1], f"{status} {lines}")
+
+    # The AppView has a bad day.
+    places, results = (EDGE / "places").read_text(), {}
+    counted = lambda: [int(one) for one in re.search(r"UTC: (\d+) requests .* (\d+) were answered with a 429, and (\d+) with a 502", connect()[1]).groups()]  # noqa: E731
+    before = counted()
+    for what, where in {"says that it is too much": f"{VIEW} says 429", "isn't there": ""}.items():
+        (EDGE / "places").write_text("".join(f"{line}\n" for line in [line for line in places.splitlines() if not line.startswith(f"{VIEW} ")] + [where] if line))
+        said = by_the_app(one)
+        results[what] = [said[f"actor.{one}Preferences"][0] for one in ("get", "put")] + [said["feed.getTimeline"][0], posts(one, "a test, without the AppView").startswith("at://")]
+    after = counted()
+    (EDGE / "places").write_text(places)
+    report("the AppView says that it is too much, and then it isn't there: the app hears that, and posts and preferences go on", list(results.values()) == [[200, 200, 429, True], [200, 200, 502, True]], f"{results}")
+    report("  and `quick connect` has counted those", after[0] >= before[0] + 14 and after[1] >= before[1] + 3 and after[2] >= before[2] + 3, f"{before} {after}")
+
+    too_much(one, two, three)
+
+    # Other builds.
+    to = f"{TAG}.other"
+    newer = another_build(to)
+    for file in ("connected", "writes"):
+        (newer / file).write_text(to + "\n")
+    refused = script("quick", "update", str(newer))
+    (newer / "joins").write_text(to + "\n")
+    code, text = script("quick", "update", str(newer))
+    report("an update to a build that nobody has tried with both is refused, and one that somebody has goes on with both", refused[0] != 0 and "--only joins" in refused[1] and code == 0 and by_the_app(one)["feed.getTimeline"] == (200, 1) and way_out() == rules_now, f"{refused[1][-200:]} {text[-300:] if code else ''}")
+    (BUILD / "joins").unlink()
+    refused = script("quick", "back", "--keep", "--untested")
+    (BUILD / "joins").write_text(TAG + "\n")
+    code, text = script("quick", "back", "--keep", "--untested")
+    report("  the same for the way back", refused[0] != 0 and "deploy/quick connect --stop" in refused[1] and code == 0 and by_the_app(one)["feed.getTimeline"] == (200, 1), f"{refused[1][-250:]} {text[-300:] if code else ''}")
+
+    # It is taken back.
+    cut = cut_at("settings", "connect", "--stop")
+    halfway = script("quick", "state")[1]
+    code, text = connect("--stop")
+    said, state = by_the_app(one), script("quick", "state")[1]
+    report("`quick connect --stop` is killed when only the settings are written: `quick state` says so, and the same command goes on", cut and "HAS ANOTHER APPVIEW, OR OTHER RELAYS" in halfway and code == 0, f"{cut} {text[-300:] if code else ''}")
+    report("  after it all is as it was: the proxy's rules, the server's settings, and nobody is asked for anybody", way_out() == let_out and sorted(settings_of("server")) == sorted(told) and all(asked == 0 for _, asked in said.values()), f"{way_out()} {set(told) ^ set(settings_of('server'))} {said}")
+    status, four = signs_up("four", invite())
+    everybody = {who: signs_in(f"{who}.{name()}") for who in ("one", "two", "three", "four")} == {"one": one["did"], "two": two["did"], "three": three["did"], "four": four.get("did")}
+    report("  everybody has their account and stays signed in, and somebody new gets one", status == 200 and everybody and uses(grant, visitor) == 200 and signs_in(f"four.{name()}") == four["did"], f"{status}")
+    known = until(lambda: four["did"] in view()["actors"], 60)
+    ends = script("quick", "end")
+    report("  others still know it: the relay reads on, `quick state` says so, and `quick end` is refused", known and "others know of the accounts here" in state and ends[0] != 0 and not (STATE / "over").exists(), f"{known} {ends[1][-200:]}")
+    code, text = connect(str(others_file))
+    report("and it can be connected again", code == 0 and by_the_app(one)["feed.getTimeline"] == (200, 1), text[-300:] if code else "")
+    # Docker gives a container's settings in an order that isn't always the same.
+    was = unchanged()
+    twice = connect(str(others_file))[0], script("quick", "mend")[0]
+    report("  the same command once more, and `quick mend`, change nothing", twice == (0, 0) and unchanged() == was, f"{twice}")
+
+    code, text = script("quick", "end", "--now")
+    gone, text = script("quick", "forget", "--lose-keys-of", ",".join(sorted(noted())))
+    report("the end, with all of its DIDs", code == 0 and gone == 0 and not STATE.exists(), text[-200:] if gone else "")
+    allowed = re.compile(rf"(GET|HEAD) {re.escape(DIRECTORY)} /did:plc:[a-z2-7]{{24}}(/data|/log/last|/log/audit)?|POST {re.escape(DIRECTORY)} /did:plc:[a-z2-7]{{24}}|GET ({re.escape(APP)}|{re.escape(LEADS)}|{re.escape(FORGES)}) /.*|GET {re.escape(identity)} /.well-known/(did.json|atproto-did)|(GET|POST) {re.escape(VIEW)} /xrpc/.*|POST {re.escape(RELAY)} /xrpc/com.atproto.sync.requestCrawl")
+    sent = {f"{one['method']} {one['host']} {urllib.parse.unquote(one['path'])}" for one in seen()[began:] if one["by"] == "egress" and "Rehearsal" not in one["headers"]}
+    report("in all of this its server has asked nobody but the directory, the AppView, the relay and those apps", all(allowed.fullmatch(one) for one in sent) and nobody_came(), f"{[one for one in sent if not allowed.fullmatch(one)][:3]}")
+
+
+def main():
+    parts = {"web": by_web, "plc": by_plc, "late": ends_late}
+    whole = len(parts)
+    if sys.argv[1:]:
+        others = parts | {"apps": by_app, "writes": by_directory, "joins": by_joining}
+        if len(sys.argv) != 3 or sys.argv[1] != "--only" or sys.argv[2] not in others:
+            sys.exit(__doc__)
+        parts = {sys.argv[2]: others[sys.argv[2]]}
+    if docker("ps", "-aq", "--filter", f"name=^{NAME}-"):
+        sys.exit(f"something of {NAME} is there")
+    if len(f"{EDGE}/{NAME}-identity-cloudflared.sock") > 107:
+        sys.exit(f"{EDGE} is too long for a socket's path: TMPDIR=/tmp")
+    edge = REAL / "edge/edge"
+    if not edge.exists():
+        sys.exit("deploy/edge/build first")
+    (EDGE / "edge").symlink_to(edge)
+    subprocess.run([edge, "ca", EDGE], check=True)
+    # The tool that is run by hand asks the directory by the same certificate.
+    quick.ENV["SSL_CERT_FILE"] = f"{EDGE}/ca.pem"
+    try:
+        world_begins()
+        ranges_are_plain()
+        without_the_word()
+        for what, part in parts.items():
+            print(f"== --only {what}")
+            part()
+        report("nothing was wrong with any event, in all of it", view()["wrong"] == [], "; ".join(view()["wrong"])[:300])
+    except Exception as problem:  # noqa: BLE001: said, and what there is gets stopped
+        report("the check itself", False, repr(problem))
+    finally:
+        quick.clear()
+        # If something went wrong before the end of `writes`, these are DIDs that nobody misses.
+        if (STATE / "dids").exists():
+            script("quick", "forget", "--lose-keys-of", ",".join(noted()))
+        docker("rm", "-f", OTHERS)
+        # `another_build` has made these.
+        for part in ("server", "egress", "tools", "relay", "tunnel"):
+            docker("rmi", f"diamondback.invalid/diamondback-{part}:{TAG}.other")
+    if not quick.failed and len(parts) == whole and (REAL / "tag.whole").exists() and (REAL / "tag.whole").read_text().strip() == TAG:
+        (REAL / "connected").write_text(TAG + "\n")
+    if not quick.failed and list(parts) in (["apps"], ["writes"], ["joins"]) and (REAL / "tag.whole").exists() and (REAL / "tag.whole").read_text().strip() == TAG:
+        (REAL / list(parts)[0]).write_text(TAG + "\n")
+    quick.tell()
+
+
+if __name__ == "__main__":
+    main()

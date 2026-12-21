@@ -1,0 +1,178 @@
+-- Reading and changing a tree of which only some nodes are at hand. `none` means that a node is needed of which only the CID is known.
+--
+-- `Promises` says what these do to the map, in a line for each. How they do it matters for two things: which nodes they need,
+-- and that the code can be compared with them step by step.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.cbor.specs.Data use Cid
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
+from Rattle.mst.specs.Keys use Key, compare, layer
+from Rattle.mst.specs.Tree use Row, Tree, empty, last, node, stored, upto
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, map, none, some
+
+abbrev pub then_do : {A B : Type 0} → Option A → (A → Option B) → Option B
+then_do none _ = none
+then_do (some it) next = next it
+
+-- A node that holds nothing is left out.
+abbrev pub tidy : Row → Tree
+tidy (last empty) = empty
+tidy (last (node it)) = node (last (node it))
+tidy (last (stored cid)) = node (last (stored cid))
+tidy (upto before key value rest) = node (upto before key value rest)
+
+-- ---- Reading
+
+abbrev mutual
+  pub get : Key → Tree → Option (Option Cid)
+  get _ empty = some none
+  get key (node it) = get_in key it
+  get _ (stored _) = none
+
+  pub get_in : Key → Row → Option (Option Cid)
+  get_in key (last it) = get key it
+  get_in key (upto before next value rest) = elim (compare key next) [
+      Less ↦ get key before
+    | Equal ↦ some (some value)
+    | Greater ↦ get_in key rest ]
+
+-- ---- Cutting a tree at a key that it doesn't hold, and joining two trees of which one is all before the other
+
+pub record Halves (A : Type 0) : Type 0 where
+  pub before : A
+  pub after : A
+
+abbrev mutual
+  pub split : Key → Tree → Option (Halves Tree)
+  split _ empty = some (record { before = empty; after = empty })
+  split key (node it) = map (λ halves. record { before = tidy halves.before; after = tidy halves.after }) (split_row key it)
+  split _ (stored _) = none
+
+  pub split_row : Key → Row → Option (Halves Row)
+  split_row key (last it) = map (λ halves. record { before = last halves.before; after = last halves.after }) (split key it)
+  split_row key (upto it next value rest) = elim (compare key next) [
+      Less ↦ map (λ halves. record { before = last halves.before; after = upto halves.after next value rest }) (split key it)
+    | Equal ↦ map (λ halves. record { before = last halves.before; after = upto halves.after next value rest }) (split key it)
+    | Greater ↦ map (λ halves. record { before = upto it next value halves.before; after = halves.after }) (split_row key rest) ]
+
+abbrev mutual
+  pub merge : (before after : Tree) → Option Tree
+  merge empty after = some after
+  merge (node one) empty = some (node one)
+  merge (node one) (node other) = map node (merge_rows one other)
+  merge (node _) (stored _) = none
+  merge (stored cid) empty = some (stored cid)
+  merge (stored _) (node _) = none
+  merge (stored _) (stored _) = none
+
+  pub merge_rows : (before after : Row) → Option Row
+  merge_rows (last one) (last other) = map last (merge one other)
+  merge_rows (last one) (upto other key value rest) = map (λ it. upto it key value rest) (merge one other)
+  merge_rows (upto it key value rest) after = map (upto it key value) (merge_rows rest after)
+
+-- ---- Putting a record where there is none
+
+abbrev pub alone : Key → Cid → Tree
+alone key value = node (upto empty key value (last empty))
+
+-- A tree with `count` nodes above it, which have no keys.
+abbrev pub lift : (count : ℕ) → Tree → Tree
+lift _ empty = empty
+lift zero (node it) = node it
+lift (suc count) (node it) = node (last (lift count (node it)))
+lift zero (stored cid) = stored cid
+lift (suc count) (stored cid) = node (last (lift count (stored cid)))
+
+-- Where a tree `it` stands in a node: `around it` is the row. If the key is of the node's layer, it goes there and cuts the tree.
+abbrev pub insert_at :
+    (is_here : Bool) (key : Key) (value : Cid) (around : Tree → Row)
+    → (halves : Option (Halves Tree)) (inserted : Option Tree)
+    → Option Row
+insert_at is_here key value around halves inserted =
+    cond is_here
+      (map (λ halves. upto halves.before key value (around halves.after)) halves)
+      (map around inserted)
+
+-- `at` is the layer of a node there. The key's is no higher.
+abbrev mutual
+  pub insert : (at : ℕ) → Key → Cid → Tree → Option Tree
+  insert at key value empty = some (lift (at - layer key) (alone key value))
+  insert at key value (node it) = map node (insert_row at key value it)
+  insert _ _ _ (stored _) = none
+
+  pub insert_row : (at : ℕ) → Key → Cid → Row → Option Row
+  insert_row at key value (last it) =
+      insert_at (eqb (layer key) at) key value last (split key it) (insert (at - 1) key value it)
+  insert_row at key value (upto it next other rest) = elim (compare key next) [
+      Less ↦
+        insert_at (eqb (layer key) at) key value (λ it. upto it next other rest) (split key it) (insert (at - 1) key value it)
+    | Equal ↦ none
+    | Greater ↦ map (upto it next other) (insert_row at key value rest) ]
+
+-- The layer of a tree's root, which its first key gives.
+abbrev pub top : Tree → ℕ
+top (node (upto _ key _ _)) = layer key
+top _ = 0
+
+abbrev pub add : Key → Cid → Tree → Option Tree
+add key value it =
+    cond (leb (layer key) (top it))
+      (insert (top it) key value it)
+      (let raise = lift (layer key - 1 - top it) in
+        map (λ halves. node (upto (raise halves.before) key value (last (raise halves.after)))) (split key it))
+
+-- ---- Giving a record that is there another value
+
+abbrev mutual
+  pub replace : Key → Cid → Tree → Option Tree
+  replace _ _ empty = none
+  replace key value (node it) = map node (replace_in key value it)
+  replace _ _ (stored _) = none
+
+  pub replace_in : Key → Cid → Row → Option Row
+  replace_in key value (last it) = map last (replace key value it)
+  replace_in key value (upto it next other rest) = elim (compare key next) [
+      Less ↦ map (λ it. upto it next other rest) (replace key value it)
+    | Equal ↦ some (upto it next value rest)
+    | Greater ↦ map (upto it next other) (replace_in key value rest) ]
+
+-- ---- Removing a record that is there
+
+abbrev mutual
+  pub take_out : Key → Tree → Option Tree
+  take_out _ empty = none
+  take_out key (node it) = map tidy (take_out_of key it)
+  take_out _ (stored _) = none
+
+  pub take_out_of : Key → Row → Option Row
+  take_out_of key (last it) = map last (take_out key it)
+  take_out_of key (upto it next value rest) = elim (compare key next) [
+      Less ↦ map (λ it. upto it next value rest) (take_out key it)
+    | Equal ↦ merge_rows (last it) rest
+    | Greater ↦ map (upto it next value) (take_out_of key rest) ]
+
+-- The root is the first node that has a key. If none has one, it is a node with nothing in it.
+abbrev pub trim : Tree → Option Tree
+trim empty = some (node (last empty))
+trim (node (last it)) = trim it
+trim (node (upto before key value rest)) = some (node (upto before key value rest))
+trim (stored _) = none
+
+-- ---- A whole tree, from its root
+
+abbrev pub put : Key → Cid → Tree → Option Tree
+put key value it = then_do (get key it) λ old. elim old [ none ↦ add key value it | some _ ↦ replace key value it ]
+
+abbrev pub remove : Key → Tree → Option Tree
+remove key it = then_do (get key it) λ old. elim old [ none ↦ some it | some _ ↦ then_do (take_out key it) trim ]
+
+abbrev pub change : Key → Option Cid → Tree → Option Tree
+change key none = remove key
+change key (some value) = put key value
+
+abbrev pub change_all : List (Key × Option Cid) → Tree → Option Tree
+change_all [] it = some it
+change_all (one ∷ rest) it = then_do (change one.0 one.1 it) (change_all rest)

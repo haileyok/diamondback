@@ -1,0 +1,179 @@
+-- WHERE A BODY ENDS, AND THE NEXT REQUEST BEGINS. However the network cuts what a client sends, the program finds the same data and the same end:
+-- of a body with a `Content-Length`, of one in chunks, and of none at all. What comes behind that end is never taken for a part of the body, and
+-- no part of the body for what comes behind it. Request smuggling lives on the opposite.
+--
+-- The claims are at the end: `EachCutFindsTheBody`, `NothingElseIsFound` and `UpToTheConnectionsEnd`. `Lemmas/Bodies` has their proofs. They are
+-- about any number of calls of `BodyReader::part` (src/body.rt), and take of each only what its contract says, `Promises`. The compiler proves that
+-- contract of the code, and proofs/Calls.antt shows that it is the one meant here.
+--
+-- Our bodies in chunks are stricter than those of RFC 9112 in two places, so we refuse some that its grammar allows: a size has eight digits at most,
+-- zeros in front included, and no blanks may stand before the `;` of an extension. In one they are looser: any text may stand behind that `;`. None
+-- of it moves a body's end.
+--
+-- WHAT THIS LEAVES OPEN: that such calls are made (`AreCalls`), one after the other on the client's bytes. Inbox.antt says what of that is proved.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.http_wire.specs.Bytes use piece
+from Rattle.http_wire.specs.Machine use HasRead, IsBody, Reader, start
+from Rattle.http_wire.specs.Response use End, after, after_chunks, at_close, at_once
+from native.Bool use eqb
+from native.List use drop, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What a body is
+
+-- So many bytes at most that aren't data may stand in one place among the chunks.
+abbrev pub limit : ℕ
+limit = 8192
+
+-- The bytes are one whole body, by what its head said of its end, and this is its data. For chunks `IsBody` in Machine has the words of RFC 9112.
+abbrev pub IsBodyTo : End → (bytes payload : List ℕ) → Type 0
+IsBodyTo at_once bytes payload = (length bytes ≡ 0) × (payload ≡ bytes)
+IsBodyTo (after count) bytes payload = (length bytes ≡ count) × (payload ≡ bytes)
+IsBodyTo after_chunks bytes payload = IsBody limit bytes payload
+-- No bytes end this one.
+IsBodyTo at_close bytes payload = ⊥
+
+-- They don't start with a whole body, and here they won't, whatever comes after them.
+abbrev pub HasNoneYet : End → (bytes : List ℕ) → Type 0
+HasNoneYet end bytes = (body payload rest : List ℕ) → IsBodyTo end body payload → ¬ (bytes ≡ body ++ rest)
+
+abbrev pub HasNoneEver : End → (bytes : List ℕ) → Type 0
+HasNoneEver end bytes = (more : List ℕ) → HasNoneYet end (bytes ++ more)
+
+-- ---- One call
+
+-- `BodyReader` in src/body.rt
+pub data BodyReader : Type 0 where
+  Length : (left : ℕ) → BodyReader
+  Chunked : Reader → BodyReader
+  Close : BodyReader
+
+abbrev pub start_of : End → BodyReader
+start_of at_once = Length 0
+start_of (after count) = Length count
+start_of after_chunks = Chunked (start limit)
+start_of at_close = Close
+
+-- Since its start it took these bytes, and found this data. The body's end wasn't said yet.
+abbrev pub HasTaken : End → (seen payload : List ℕ) → BodyReader → Type 0
+HasTaken at_once seen payload (Length left) = (length seen + left ≡ 0) × (payload ≡ seen)
+HasTaken (after count) seen payload (Length left) = (length seen + left ≡ count) × (payload ≡ seen)
+HasTaken after_chunks seen payload (Chunked it) = (it.limit ≡ limit) × HasRead seen payload it
+HasTaken at_close seen payload Close = payload ≡ seen
+HasTaken _ _ _ _ = ⊥
+
+-- What `part` answers
+pub data Part : Type 0 where
+  More Done Refused : Part
+  Data : (piece : List ℕ) → Part
+
+pub record Call : Type 0 where
+  pub old : BodyReader
+  -- It looks at the bytes from `from` on, and uses those up to `to`.
+  pub bytes : List ℕ
+  pub from : ℕ
+  pub part : Part
+  pub new : BodyReader
+  pub to : ℕ
+
+abbrev pub Gives : Part → (it : Call) → End → (seen now payload : List ℕ) → Type 0
+Gives More it end seen now payload = (it.to ≡ length it.bytes) × HasTaken end now payload it.new × HasNoneYet end now
+Gives (Data found) it end seen now payload = ¬ (found ≡ []) × HasTaken end now (payload ++ found) it.new
+Gives Done it end seen now payload = IsBodyTo end now payload
+-- Only chunks can be wrong.
+Gives Refused it end seen now payload = (end ≡ after_chunks) × HasNoneEver end (seen ++ drop it.from it.bytes)
+
+abbrev pub Promises : Call → Type 0
+Promises it =
+  it.from ≤ it.to
+  × it.to ≤ length it.bytes
+  × ((end : End) (seen payload : List ℕ)
+    → HasTaken end seen payload it.old
+    → Gives it.part it end seen (seen ++ piece it.bytes it.from it.to) payload)
+
+-- What `may_end` and `left` answer. If no more bytes come at all, a body is whole that has all of its length, or that ends only so.
+abbrev pub may_end : BodyReader → Bool
+may_end (Length left) = eqb left 0
+may_end (Chunked _) = false
+may_end Close = true
+
+abbrev pub left_of : BodyReader → Option ℕ
+left_of (Length left) = some left
+left_of _ = none
+
+abbrev pub IsWholeNow : End → (seen payload : List ℕ) → Type 0
+IsWholeNow at_close seen payload = payload ≡ seen
+IsWholeNow end seen payload = IsBodyTo end seen payload
+
+-- ---- One call after another
+
+pub data Standing : Type 0 where
+  -- It has to be asked again, even if no bytes are left. Or it needs more bytes.
+  goes_on waits has_ended is_refused : Standing
+
+-- `stream` is all that the client sends from here on, whether it came already or not. Each call sees some of what comes next, however much
+-- that is, and the next one goes on where it stopped. `payload` is all data that they found, and `left` what they didn't use.
+abbrev pub AreCalls : BodyReader → (stream : List ℕ) → (so_far : Standing) → List Call → Standing → (payload left : List ℕ) → Type 0
+AreCalls it stream so_far [] standing payload left = (standing ≡ so_far) × (payload ≡ []) × (left ≡ stream)
+AreCalls it stream so_far (call ∷ rest) standing payload left =
+  (call.old ≡ it)
+  × call.from ≤ length call.bytes
+  × Promises call
+  × ((later : List ℕ)
+    × (stream ≡ drop call.from call.bytes ++ later)
+    × elim call.part [
+        More ↦ AreCalls call.new (drop call.to call.bytes ++ later) waits rest standing payload left
+      | Data found ↦
+          (others : List ℕ)
+          × (payload ≡ found ++ others)
+          × AreCalls call.new (drop call.to call.bytes ++ later) goes_on rest standing others left
+      | Done ↦ (rest ≡ []) × (standing ≡ has_ended) × (payload ≡ []) × (left ≡ drop call.to call.bytes ++ later)
+      | Refused ↦ (rest ≡ []) × (standing ≡ is_refused) × (payload ≡ []) × (left ≡ stream) ])
+
+-- All calls for one body
+abbrev pub Read : End → (stream : List ℕ) → List Call → Standing → (payload left : List ℕ) → Type 0
+Read end stream = AreCalls (start_of end) stream goes_on
+
+-- ---- The claims
+
+-- A client that sends a body, and then anything at all: the calls never refuse it. If they ended, they found its data and stopped right behind
+-- it. If not, then what they found is the beginning of its data, and what they want more bytes for hasn't all come.
+abbrev pub IsReadAs : (payload rest : List ℕ) → Standing → (found left : List ℕ) → Type 0
+IsReadAs payload rest has_ended found left = (found ≡ payload) × (left ≡ rest)
+IsReadAs payload rest is_refused found left = ⊥
+IsReadAs payload rest goes_on found left =
+  ((missing : List ℕ) × (left ≡ missing ++ rest)) × ((others : List ℕ) × (payload ≡ found ++ others))
+IsReadAs payload rest waits found left =
+  ((missing : List ℕ) × (left ≡ missing ++ rest) × ¬ (missing ≡ [])) × ((others : List ℕ) × (payload ≡ found ++ others))
+
+abbrev pub EachCutFindsTheBody : Type 0
+EachCutFindsTheBody =
+  (end : End) (body payload rest : List ℕ) (calls : List Call) (standing : Standing) (found left : List ℕ)
+  → IsBodyTo end body payload
+  → Read end (body ++ rest) calls standing found left
+  → IsReadAs payload rest standing found left
+
+-- And a client that sends whatever it likes: where the calls ended, a body does. Where they refused, none starts, whatever comes later.
+abbrev pub WasThere : End → (stream : List ℕ) → Standing → (found left : List ℕ) → Type 0
+WasThere end stream has_ended found left = (body : List ℕ) × (stream ≡ body ++ left) × IsBodyTo end body found
+WasThere end stream is_refused found left = (end ≡ after_chunks) × HasNoneEver end stream
+WasThere end stream goes_on found left = (used : List ℕ) × (stream ≡ used ++ left)
+WasThere end stream waits found left = (used : List ℕ) × (stream ≡ used ++ left) × HasNoneYet end used
+
+abbrev pub NothingElseIsFound : Type 0
+NothingElseIsFound =
+  (end : End) (stream : List ℕ) (calls : List Call) (standing : Standing) (found left : List ℕ)
+  → Read end stream calls standing found left
+  → WasThere end stream standing found left
+
+-- An answer of another server may go on until it closes the connection. Then all that came is its data.
+abbrev pub UpToTheConnectionsEnd : Type 0
+UpToTheConnectionsEnd =
+  (stream : List ℕ) (calls : List Call) (standing : Standing) (found left : List ℕ)
+  → Read at_close stream calls standing found left
+  → ((standing ≡ goes_on) ⊎ (standing ≡ waits)) × (stream ≡ found ++ left)

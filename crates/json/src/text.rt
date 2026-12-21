@@ -1,0 +1,180 @@
+//! Texts, with JavaScript's idea of a character: a unit of UTF-16, half of a pair too.
+
+use crate::scan::{LANES, load, skip_plain};
+use core::simd::prelude::*;
+
+/// The bytes as UTF-8, where U+FFFD replaces what isn't.
+pub fn lossy(bytes: &[u8]) -> String
+    ensures { result ≡ specs.text_of (specs.decoded bytes.now) }
+{
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if chunk.invalid().len() > 0 {
+            text.push('\u{fffd}');
+        }
+    }
+    text
+}
+
+/// The length that JavaScript gives a text, in UTF-8 or WTF-8.
+pub fn utf16_len(text: &[u8]) -> usize
+    ensures { specs.is_wtf8 text.now ≡ true → result ≡ specs.utf16_len text.now }
+{
+    let mut units = 0;
+    let mut at = 0;
+    // A character's first byte counts, and one with four bytes is a pair.
+    while text.len() - at >= LANES {
+        let part = load(text, at);
+        let ascii = part.simd_lt(u8x16::splat(0x80));
+        if ascii.all() {
+            units += LANES;
+        } else {
+            let first = ascii | part.simd_ge(u8x16::splat(0xc0));
+            let pairs = part.simd_ge(u8x16::splat(0xf0));
+            units += (first.to_bitmask().count_ones() + pairs.to_bitmask().count_ones()) as usize;
+        }
+        at += LANES;
+    }
+    while at < text.len() {
+        let c = text[at];
+        if c < 0x80 || c >= 0xc0 {
+            units += 1;
+        }
+        if c >= 0xf0 {
+            units += 1;
+        }
+        at += 1;
+    }
+    units
+}
+
+/// Appends a text as JSON.stringify writes it, with its quotes. It may have halves of surrogate pairs, in WTF-8.
+pub fn write_text(text: &[u8], out: &mut Vec<u8>)
+    ensures { specs.is_wtf8 text.now ≡ true → out.new ≡ out.old ++ specs.quoted text.now }
+{
+    out.push(b'"');
+    let mut plain = 0;
+    // Only 0xed starts half of a pair, and it starts characters up to U+D7FF too.
+    let mut at = skip_plain(text, 0, 0xed);
+    while at < text.len() {
+        let c = text[at];
+        if c != 0xed {
+            out.extend_from_slice(text.split_at(at).0.split_at(plain).1);
+            write_escape(c, out);
+            at += 1;
+            plain = at;
+        } else if text.len() - at < 3 || text[at + 1] < 0xa0 {
+            at += 1;
+        } else {
+            out.extend_from_slice(text.split_at(at).0.split_at(plain).1);
+            write_unit(0xd000 | (text[at + 1] & 0x3f) as u16 * 64 | (text[at + 2] & 0x3f) as u16, out);
+            at += 3;
+            plain = at;
+        }
+        at = skip_plain(text, at, 0xed);
+    }
+    out.extend_from_slice(text.split_at(plain).1);
+    out.push(b'"');
+}
+
+fn write_escape(c: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.escape c }
+{
+    let short = match c {
+        b'"' => b'"',
+        b'\\' => b'\\',
+        8 => b'b',
+        9 => b't',
+        10 => b'n',
+        12 => b'f',
+        13 => b'r',
+        _ => return write_unit(c as u16, out),
+    };
+    out.push(b'\\');
+    out.push(short);
+}
+
+/// A unit as `\u` and four hexadecimal digits.
+fn write_unit(unit: u16, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.escaped_unit unit }
+{
+    out.push(b'\\');
+    out.push(b'u');
+    out.push(hex_digit(unit / 4096));
+    out.push(hex_digit(unit / 256 % 16));
+    out.push(hex_digit(unit / 16 % 16));
+    out.push(hex_digit(unit % 16));
+}
+
+#[inline]
+fn hex_digit(value: u16) -> u8
+    requires { value < 16 }
+    ensures { result ≡ specs.hex_digit value }
+{
+    if value < 10 { b'0' + value as u8 } else { b'a' + (value - 10) as u8 }
+}
+
+/// WTF-8 with U+FFFD in place of each half of a surrogate pair.
+pub fn without_surrogates(text: &[u8]) -> String
+    ensures { specs.is_wtf8 text.now ≡ true → result ≡ specs.without_halves text.now }
+{
+    let mut out = String::with_capacity(text.len());
+    let mut plain = 0;
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] == 0xed && text.len() - at >= 3 && text[at + 1] >= 0xa0 {
+            out.push_str(lossy(text.split_at(at).0.split_at(plain).1).as_str());
+            out.push('\u{fffd}');
+            at += 3;
+            plain = at;
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(lossy(text.split_at(plain).1).as_str());
+    out
+}
+
+/// The first `count` UTF-16 units. A character of two units that is cut in half gives its first half, in WTF-8.
+pub fn first_units(text: &[u8], count: usize) -> Vec<u8>
+    ensures { specs.is_wtf8 text.now ≡ true → result ≡ specs.first_units text.now count }
+{
+    let mut start = Vec::new();
+    let mut units = 0;
+    let mut at = 0;
+    while at < text.len() && (units < count || (text[at] >= 0x80 && text[at] < 0xc0)) {
+        let c = text[at];
+        if c < 0x80 || c >= 0xc0 {
+            units += 1;
+            if c >= 0xf0 {
+                if units == count {
+                    push_high_half(text, at, &mut start);
+                    return start;
+                }
+                units += 1;
+            }
+        }
+        start.push(c);
+        at += 1;
+    }
+    start
+}
+
+/// The first half of the pair that is the character of four bytes at `at`.
+fn push_high_half(text: &[u8], at: usize, out: &mut Vec<u8>)
+    requires { at ≤ length text.now }
+    ensures { out.new ≡ out.old ++ specs.high_half (drop at text.now) }
+{
+    if text.len() - at < 4 {
+        return;
+    }
+    let code = (text[at] & 7) as u32 * 0x4_0000
+        + (text[at + 1] & 0x3f) as u32 * 0x1000
+        + (text[at + 2] & 0x3f) as u32 * 0x40
+        + (text[at + 3] & 0x3f) as u32;
+    let half = 0xd7c0 + code / 0x400;
+    out.push(0xe0 | (half / 0x1000 % 0x10) as u8);
+    out.push(0x80 | (half / 0x40 % 0x40) as u8);
+    out.push(0x80 | (half % 0x40) as u8);
+}

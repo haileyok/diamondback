@@ -1,0 +1,193 @@
+//! Reading one item at a time, without copying or allocating.
+
+use crate::cid::Cid;
+use crate::encode::LINK;
+
+/// Why some bytes aren't what was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CborError {
+    /// They end inside a value.
+    Ended,
+    /// More follows the value.
+    Trailing,
+    /// A number that would fit in fewer bytes.
+    NotShortest,
+    /// A float, a tag other than 42, a simple value, or a length that goes on until a mark.
+    Unsupported,
+    /// An integer that an `i64` can't hold.
+    TooLarge,
+    /// A text that isn't UTF-8.
+    NotText,
+    /// Tag 42 on something else than a CID of the kind that `Cid` holds.
+    NotLink,
+    /// A map's key that isn't a text, or doesn't follow the one before it.
+    KeyOrder,
+    /// Too many containers in containers.
+    TooDeep,
+    /// Too many values in containers.
+    TooMany,
+}
+
+/// One item. A container is only its count, and its values follow: for a map, each after its key.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Item<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Link(Cid),
+    Array(usize),
+    Map(usize),
+}
+
+/// A place in an encoding.
+#[derive(Clone, Copy)]
+pub struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(bytes: &'a [u8]) -> Cursor<'a>
+        ensures { result.rest ≡ bytes }
+    {
+        Cursor { rest: bytes }
+    }
+
+    /// What hasn't been read.
+    pub fn rest(&self) -> &'a [u8]
+        ensures { result ≡ self.now.rest }
+    {
+        self.rest
+    }
+
+    /// The next item. A container's count is at most the bytes that are left, so allocating for it is safe. Whether a
+    /// map's keys are texts and in order is for the caller to check, with `key_follows`.
+    pub fn next(&mut self) -> Result<Item<'a>, CborError>
+        ensures { specs.Reads self.old.rest.now (specs.found specs.item_data result) self.new.rest.now }
+    {
+        let (&first, after) = self.rest.split_first().ok_or(CborError::Ended)?;
+        match first {
+            0xf4 => return Ok(self.at(after, Item::Bool(false))),
+            0xf5 => return Ok(self.at(after, Item::Bool(true))),
+            0xf6 => return Ok(self.at(after, Item::Null)),
+            0xd8 => return self.link(),
+            _ => {}
+        }
+
+        let kind = first / 32;
+        if kind >= 6 {
+            return Err(CborError::Unsupported);
+        }
+        let (n, after) = number(first % 32, after)?;
+        match kind {
+            0 => Ok(self.at(after, Item::Int(small(n)?))),
+            1 => Ok(self.at(after, Item::Int(-1 - small(n)?))),
+            2 => {
+                let (bytes, after) = part(n, after)?;
+                Ok(self.at(after, Item::Bytes(bytes)))
+            }
+            3 => {
+                let (bytes, after) = part(n, after)?;
+                let text = str::from_utf8(bytes).map_err(|_| CborError::NotText)?;
+                Ok(self.at(after, Item::Text(text)))
+            }
+            4 => Ok(self.at(after, Item::Array(count(n, after.len())?))),
+            _ => Ok(self.at(after, Item::Map(count(n, after.len() / 2)?))),
+        }
+    }
+
+    fn at(&mut self, rest: &'a [u8], item: Item<'a>) -> Item<'a>
+        ensures { self.new.rest ≡ rest × result ≡ item }
+    {
+        self.rest = rest;
+        item
+    }
+
+    fn link(&mut self) -> Result<Item<'a>, CborError>
+        requires { (after : List ℕ) × self.old.rest.now ≡ 0xd8 ∷ after }
+        ensures { specs.Reads self.old.rest.now (specs.found specs.item_data result) self.new.rest.now }
+    {
+        if let [_, tag, ..] = self.rest
+            && *tag != 42
+        {
+            return Err(CborError::Unsupported);
+        }
+        let (start, after) = self.rest.split_first_chunk::<5>().ok_or(CborError::Ended)?;
+        if *start != LINK {
+            return Err(CborError::NotLink);
+        }
+        let (cid, after) = after.split_first_chunk::<36>().ok_or(CborError::Ended)?;
+        let cid = Cid::from_bytes(cid).ok_or(CborError::NotLink)?;
+        Ok(self.at(after, Item::Link(cid)))
+    }
+}
+
+/// The number that an item starts with, and what follows it. `low` is what the first byte says of it.
+fn number(low: u8, after: &[u8]) -> Result<(u64, &[u8]), CborError>
+    requires { low < 32 }
+    ensures { specs.ReadsNumber low after.now (specs.found (λ it. (it.0, it.1.now)) result) }
+{
+    let (n, least, after) = match low {
+        0..24 => return Ok((low as u64, after)),
+        24 => {
+            let (bytes, after) = after.split_first_chunk::<1>().ok_or(CborError::Ended)?;
+            (bytes[0] as u64, 24, after)
+        }
+        25 => {
+            let (bytes, after) = after.split_first_chunk::<2>().ok_or(CborError::Ended)?;
+            (u16::from_be_bytes(*bytes) as u64, 1 << 8, after)
+        }
+        26 => {
+            let (bytes, after) = after.split_first_chunk::<4>().ok_or(CborError::Ended)?;
+            (u32::from_be_bytes(*bytes) as u64, 1 << 16, after)
+        }
+        27 => {
+            let (bytes, after) = after.split_first_chunk::<8>().ok_or(CborError::Ended)?;
+            (u64::from_be_bytes(*bytes), 1 << 32, after)
+        }
+        _ => return Err(CborError::Unsupported),
+    };
+    if n < least {
+        return Err(CborError::NotShortest);
+    }
+    Ok((n, after))
+}
+
+fn small(n: u64) -> Result<i64, CborError>
+    ensures {
+        elim result [
+          | Ok it ↦ (it ≡ pos n) × n < 2 ^ 63
+          | Err _ ↦ 2 ^ 63 ≤ n
+        ]
+    }
+{
+    i64::try_from(n).map_err(|_| CborError::TooLarge)
+}
+
+/// A count that has to be `most` at most, for the rest to have room for the values.
+fn count(n: u64, most: usize) -> Result<usize, CborError>
+    ensures {
+        elim result [
+          | Ok it ↦ (it ≡ n) × n ≤ most
+          | Err _ ↦ most < n
+        ]
+    }
+{
+    if n > most as u64 {
+        return Err(CborError::Ended);
+    }
+    Ok(n as usize)
+}
+
+fn part(size: u64, bytes: &[u8]) -> Result<(&[u8], &[u8]), CborError>
+    ensures {
+        elim result [
+          | Ok (it, rest) ↦ (bytes.now ≡ it.now ++ rest.now) × (length it.now ≡ size)
+          | Err _ ↦ length bytes.now < size
+        ]
+    }
+{
+    let size = count(size, bytes.len())?;
+    Ok(bytes.split_at(size))
+}

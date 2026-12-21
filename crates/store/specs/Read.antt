@@ -1,0 +1,267 @@
+-- Reading something again: what is given is what was written, or nothing.
+--
+-- A group's sum is only looked at in a start. So whatever is read later has a sum of its own, and every read computes it again. This is about the texts
+-- that are summed, as batch.rt and table.rt make them, and about the one comparison. It isn't about the code, and it takes for granted:
+-- - The reader knows how many bytes were written, and where.
+-- - It has the right sum. That of a value, or of a block with its CID, is in memory, and that of bytes in a file is in the sealed page that has their place
+--   and length. Both come from a text that was checked itself. But a key and an event have their sum in front of them on the disk, where it may be damaged
+--   with them: for those there are `FewForged` and `FewForgedEvents`.
+
+from Rattle.store.specs.Log use little, starts_with
+from Rattle.store.specs.Sum use Below, Different, Prime, checksum, fold, prime, words
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, eqb, length, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use replicate
+
+-- ---- What is summed
+
+-- Whole words: the bytes, and one to four zeros.
+abbrev pub padded : List ℕ → List ℕ
+padded bytes = bytes ++ replicate (4 - length bytes % 4) 0
+
+-- What a text behind another one makes of the sum of that. `checksum secret` is this from 0.
+abbrev pub sum_from : (secret state : ℕ) → List ℕ → ℕ
+sum_from secret state text = fold secret state (words (length text / 4) text)
+
+-- In the log, a value, or a block's CID and the block: the length and 1, the bytes, and one to four zeros. So the first word is never 0, and it says where the
+-- zeros begin.
+abbrev pub logged : List ℕ → List ℕ
+logged bytes = little 4 (length bytes + 1) ++ padded bytes
+
+-- In the log, the key that a record was stored under: behind the text of that record, so that it can't be taken for the key of another one. The sum needs no
+-- second look at the record: it goes on from the record's own, as `GoesOnFromRecord` says. (A deleted key has no record. It goes on from 0 there, and nobody
+-- reads it.)
+abbrev pub keyed : (block : List ℕ) → List ℕ → List ℕ
+keyed block key = logged block ++ logged key
+
+abbrev pub GoesOnFromRecord : Type 0
+GoesOnFromRecord =
+    (secret : ℕ) (block key : List ℕ)
+    → checksum secret (keyed block key)
+      ≡ sum_from secret (checksum secret (logged block)) (logged key)
+
+-- In the log, an event: the length and 1, how far in it its position stands, and the bytes with zeros for the position, which wasn't known when the sum was made.
+abbrev pub blank : (seq_at : ℕ) → List ℕ → List ℕ
+blank seq_at bytes = take seq_at bytes ++ (replicate 8 0 ++ drop (seq_at + 8) bytes)
+
+abbrev pub event : (seq_at : ℕ) → List ℕ → List ℕ
+event seq_at bytes =
+    (little 4 (length bytes + 1) ++ little 4 seq_at)
+    ++ blank seq_at bytes
+    ++ replicate (4 - length bytes % 4) 0
+
+-- The same of bytes that have the zeros already.
+abbrev pub blanked : (seq_at : ℕ) → List ℕ → List ℕ
+blanked seq_at bytes = (little 4 (length bytes + 1) ++ little 4 seq_at) ++ padded bytes
+
+-- In a file, a value, a block's CID and the block, or a piece of the CAR: which file it is, where the bytes stand in it, how long they are, the bytes, and up to
+-- three zeros.
+pub record Place : Type 0 where
+  -- Of the file: 1 to 4.
+  pub kind : ℕ
+  pub account : ℕ
+  -- The state that the file has: everything before this place in the log.
+  pub position : ℕ
+  pub at : ℕ
+
+abbrev pub sealed : Place → List ℕ → List ℕ
+sealed place bytes =
+    (little 4 place.kind
+      ++ little 4 place.account
+      ++ little 8 place.position
+      ++ little 8 place.at
+      ++ little 8 (length bytes))
+    ++ bytes
+    ++ replicate ((4 - length bytes % 4) % 4) 0
+
+-- The numbers fit into their fields.
+pub record InPlace (place : Place) : Type 0 where
+  pub real : 0 < place.kind
+  pub kind : place.kind < 2 ^ 32
+  pub account : place.account < 2 ^ 32
+  pub position : place.position < 2 ^ 64
+  pub at : place.at < 2 ^ 64
+
+-- ---- The read
+
+-- `text` is `logged`, or `sealed` at the place where the reader looks. `there` is the sum that it was told, and `found` what the disk gives.
+abbrev pub read :
+    (sum : List ℕ → ℕ) (text : List ℕ → List ℕ) (there : ℕ) (found : List ℕ) → Option (List ℕ)
+read sum text there found = cond (eqb (sum (text found)) there) (Some found) None
+
+-- What the CHECKSUM is trusted with, and nothing can prove: bytes that aren't those that were written have another sum. It is reasonable, as for given bytes and
+-- given damage it fails only if the secret is one of very few (`FewLogged` and those behind it say how few), and neither damage nor whoever chose the bytes knows
+-- it. Whoever can read the store's files can read the secret, and forge whatever they like. That isn't what this is for.
+abbrev pub TellsDamage :
+    (sum : List ℕ → ℕ) (text : List ℕ → List ℕ) (written found : List ℕ) → Type 0
+TellsDamage sum text written found = sum (text found) ≡ sum (text written) → found ≡ written
+
+-- THE THEOREM. A read gives the bytes that were written, or nothing, and nothing only if they aren't there.
+-- Refuses, for example: a `read` that doesn't look at the sum.
+abbrev pub Reads :
+    (reads : (sum : List ℕ → ℕ) (text : List ℕ → List ℕ) (there : ℕ) (found : List ℕ)
+      → Option (List ℕ))
+    → Type 0
+Reads reads =
+    (sum : List ℕ → ℕ) (text : List ℕ → List ℕ) (written found : List ℕ)
+    → TellsDamage sum text written found
+    → (reads sum text (sum (text written)) found ≡ Some written)
+      ⊎ ((reads sum text (sum (text written)) found ≡ None) × (found ≢ written))
+
+-- An event's bytes, length, sum and `seq_at` are all read from the disk. The reader knows the position, as its 8 bytes, and compares that directly: the sum
+-- doesn't have it. So an event that belongs elsewhere is refused whatever the secret is. `text` is `event`.
+abbrev pub read_event :
+    (sum : List ℕ → ℕ) (text : (seq_at : ℕ) → List ℕ → List ℕ) (position : List ℕ)
+    (there seq_at : ℕ) (found : List ℕ)
+    → Option (List ℕ)
+read_event sum text position there seq_at found =
+    cond (starts_with position (drop seq_at found) && eqb (sum (text seq_at found)) there)
+      (Some found) None
+
+-- An event with this position in it, as it was written.
+pub record HasPosition (position : List ℕ) (seq_at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub eight : length position ≡ 8
+  pub is : starts_with position (drop seq_at bytes) ≡ true
+  pub near : seq_at < 2 ^ 32
+  pub small : length bytes + 1 < 2 ^ 32
+
+-- The same theorem for it. The premise before the last arrow is what the checksum is trusted with.
+-- Refuses, for example: an `event` without `seq_at`.
+abbrev pub ReadsEvent : (text : (seq_at : ℕ) → List ℕ → List ℕ) → Type 0
+ReadsEvent text =
+    (sum : List ℕ → ℕ) (position written found : List ℕ) (seq_at found_at : ℕ)
+    → HasPosition position seq_at written
+    → found_at < 2 ^ 32
+    → length found + 1 < 2 ^ 32
+    → (sum (text found_at found) ≡ sum (text seq_at written)
+        → text found_at found ≡ text seq_at written)
+    → (read_event sum text position (sum (text seq_at written)) found_at found ≡ Some written)
+      ⊎ ((read_event sum text position (sum (text seq_at written)) found_at found ≡ None)
+          × ¬ ((found_at ≡ seq_at) × (found ≡ written)))
+
+-- ---- How few secrets it fails for
+
+-- `found` passes for what was written under each of these secrets.
+abbrev pub Passes :
+    (text : List ℕ → List ℕ) (there : (secret : ℕ) → ℕ) (found secrets : List ℕ) → Type 0
+Passes text there found [] = Unit {0}
+Passes text there found (secret ∷ rest) =
+    (read (checksum secret) text (there secret) found ≡ Some found) × Passes text there found rest
+
+-- Whatever was written, and whatever stands there instead: for texts of n words there are at most n - 1 such secrets among 2^61 - 1. The two sums are the same only if
+-- the secret is a root of the texts' difference, a polynomial that isn't 0. That is one secret for 4 bytes, and one more: 262,145 for a megabyte, or one chance in
+-- about 8,800,000,000,000. That 2^61 - 1 is a prime is a premise, as in Sum.antt.
+abbrev pub FewLogged : Type 0
+FewLogged =
+    Prime prime
+    → (written found secrets : List ℕ) → length found ≡ length written
+    → length written + 1 < 2 ^ 32
+    → Below 256 written
+    → Below 256 found
+    → found ≢ written
+    → Below prime secrets
+    → Different secrets
+    → Passes logged (λ secret. checksum secret (logged written)) found secrets
+    → length secrets ≤ length found / 4 + 1
+
+-- The same for a key. It holds too for a key that is whole, with its sum, but was stored for another record. `n` is a number of words that both texts have at
+-- most.
+abbrev pub FewKeyed : Type 0
+FewKeyed =
+    Prime prime
+    → (n : ℕ) (here there written found secrets : List ℕ) → length here + 1 < 2 ^ 32
+    → length there + 1 < 2 ^ 32
+    → length written + 1 < 2 ^ 32
+    → length found + 1 < 2 ^ 32
+    → length (keyed there written) ≤ 4 * n
+    → length (keyed here found) ≤ 4 * n
+    → Below 256 here
+    → Below 256 there
+    → Below 256 written
+    → Below 256 found
+    → ¬ ((here ≡ there) × (found ≡ written))
+    → Below prime secrets
+    → Different secrets
+    → Passes (keyed here) (λ secret. checksum secret (keyed there written)) found secrets
+    → length secrets ≤ n - 1
+
+-- The same in a file, and there also for bytes that are whole, with the sum that was made for them, but belong elsewhere: into another file, or to another place in
+-- this one. `n` is a number of words that both texts have at most.
+abbrev pub FewSealed : Type 0
+FewSealed =
+    Prime prime
+    → (n : ℕ) (here there : Place) (written found secrets : List ℕ) → InPlace here
+    → InPlace there
+    → length written < 2 ^ 64
+    → length found < 2 ^ 64
+    → length (sealed there written) ≤ 4 * n
+    → length (sealed here found) ≤ 4 * n
+    → Below 256 written
+    → Below 256 found
+    → ¬ ((here ≡ there) × (found ≡ written))
+    → Below prime secrets
+    → Different secrets
+    → Passes (sealed here) (λ secret. checksum secret (sealed there written)) found secrets
+    → length secrets ≤ n - 1
+
+-- The same for an event, however long it is on the disk, and wherever that says that its position stands.
+abbrev pub PassesEvent :
+    (position : List ℕ) (there : (secret : ℕ) → ℕ) (seq_at : ℕ) (found secrets : List ℕ) → Type 0
+PassesEvent position there seq_at found [] = Unit {0}
+PassesEvent position there seq_at found (secret ∷ rest) =
+    (read_event (checksum secret) event position (there secret) seq_at found ≡ Some found)
+    × PassesEvent position there seq_at found rest
+
+abbrev pub FewEvents : Type 0
+FewEvents =
+    Prime prime
+    → (n : ℕ) (position written found secrets : List ℕ) (seq_at found_at : ℕ)
+    → HasPosition position seq_at written
+    → found_at < 2 ^ 32
+    → length found + 1 < 2 ^ 32
+    → length written / 4 + 3 ≤ n
+    → length found / 4 + 3 ≤ n
+    → Below 256 written
+    → Below 256 found
+    → ¬ ((found_at ≡ seq_at) × (found ≡ written))
+    → Below prime secrets
+    → Different secrets
+    → PassesEvent position (λ secret. checksum secret (event seq_at written)) found_at found secrets
+    → length secrets ≤ n - 1
+
+-- And where the sum is damaged too, or both are leftovers of something else: any bytes with any sum, as long as nobody who knew the secret chose them. It isn't
+-- shown for damage that leaves a part of the right sum as it was, as when some of its bits are turned over and the bytes are changed as well.
+abbrev pub FewForged : (text : List ℕ → List ℕ) → Type 0
+FewForged text =
+    Prime prime
+    → (sum : ℕ) (found secrets : List ℕ) → length found + 1 < 2 ^ 32
+    → Below 256 found
+    → Below prime secrets
+    → Different secrets
+    → Passes text (λ _. sum) found secrets
+    → length secrets ≤ length (text found) / 4 - 1
+
+abbrev pub FewForgedEvents : Type 0
+FewForgedEvents =
+    Prime prime
+    → (sum seq_at : ℕ) (position found secrets : List ℕ) → length position ≡ 8
+    → length found + 1 < 2 ^ 32
+    → Below 256 found
+    → Below prime secrets
+    → Different secrets
+    → PassesEvent position (λ _. sum) seq_at found secrets
+    → length secrets ≤ length found / 4 + 2
+
+-- ---- The versions that are wrong
+
+-- A `read` that doesn't look. `Reads unchecked` is false, as Lemmas/Reads.antt shows.
+abbrev pub unchecked :
+    (sum : List ℕ → ℕ) (text : List ℕ → List ℕ) (there : ℕ) (found : List ℕ) → Option (List ℕ)
+unchecked _ _ _ found = Some found
+
+-- An event's sum that doesn't cover where the position stands. Then an event passes that has its position elsewhere, and `seq_at` says so. `ReadsEvent unplaced`
+-- is false.
+abbrev pub unplaced : (seq_at : ℕ) → List ℕ → List ℕ
+unplaced seq_at bytes =
+    little 4 (length bytes + 1) ++ blank seq_at bytes ++ replicate (4 - length bytes % 4) 0

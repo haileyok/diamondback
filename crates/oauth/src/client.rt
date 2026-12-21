@@ -1,0 +1,227 @@
+//! Apps: what their metadata say, and which of it we take (RFC 7591, and atproto.com/specs/oauth). An app is known by the URL where its
+//! metadata are, or it is a program under development at `http://localhost`, whose metadata stand in the URL itself.
+
+use crate::form::{fields, repeats};
+use crate::signer::Keys;
+use crate::url::{Redirect, read_https, read_redirect, reversed};
+use json::Json;
+use std::sync::Arc;
+
+/// The longest name that we take of an app. It goes into the URL of the page, beside the request.
+const LONGEST_ID: usize = 1024;
+/// So many places for answers are looked through for each request.
+const MOST_REDIRECTS: usize = 100;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Client {
+    pub id: String,
+    /// Where it may have its answers.
+    pub redirects: Vec<String>,
+    /// All that it may ever ask for, sorted.
+    scopes: Vec<String>,
+    /// Whether it gets refresh tokens.
+    pub refreshes: bool,
+    pub signs: Signs,
+}
+
+/// Whether an app has keys of its own, beside those of each sign-in, and shows with one of them who it is (`private_key_jwt`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Signs {
+    /// Anybody could take its name.
+    Never,
+    With(Arc<Keys>),
+    /// The keys are at this URL.
+    At(String),
+}
+
+/// Where we know an app from.
+#[derive(Debug, PartialEq)]
+pub enum Known {
+    /// Its name says it all.
+    Local(Client),
+    /// The metadata are at this URL, which is also its name.
+    At(String),
+}
+
+impl Known {
+    /// Reads the name of an app. `Err` says why it is none.
+    pub fn read(id: &str) -> Result<Known, &'static str> {
+        if id.len() > LONGEST_ID {
+            return Err("it is too long");
+        }
+        if let Some(rest) = id.strip_prefix("http://localhost") {
+            return read_local(id, rest).map(Known::Local);
+        }
+        let Some(url) = read_https(id) else {
+            return Err("it has to be https:// and the name of a public host, written as a browser would send it, or http://localhost");
+        };
+        // The profile has no port here. With one we could be sent to look for other services on somebody's host.
+        if url.port.is_some() {
+            return Err("it must not have a port");
+        }
+        if url.path.is_empty() || url.path.ends_with('/') {
+            return Err("it has to have a path that doesn't end with a slash");
+        }
+        Ok(Known::At(id.to_string()))
+    }
+}
+
+/// `http://localhost`, with `scope` and any number of `redirect_uri` in its query, if it needs others than these.
+fn read_local(id: &str, rest: &str) -> Result<Client, &'static str> {
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let query = match rest.strip_prefix('?') {
+        Some(query) => query,
+        None if rest.is_empty() => "",
+        None => return Err("http://localhost must have no port and no path"),
+    };
+    let Some(fields) = fields(query.as_bytes()).filter(|_| !query.contains('#')) else { return Err("its query isn't one") };
+    let (mut scopes, mut redirects) = (None, Vec::new());
+    for (name, value) in fields {
+        match name.as_str() {
+            "scope" if scopes.is_none() => scopes = Some(read_scopes(&value)?),
+            "redirect_uri" => match read_redirect(&value)? {
+                Redirect::Loopback(_) => redirects.push(value),
+                _ => return Err("the redirect_uri of http://localhost has to be http://127.0.0.1 or http://[::1]"),
+            },
+            _ => return Err("the query of http://localhost may have one scope, and redirect_uri"),
+        }
+    }
+    if redirects.is_empty() {
+        redirects = vec!["http://127.0.0.1/".to_string(), "http://[::1]/".to_string()];
+    }
+    Ok(Client { id: id.to_string(), redirects, scopes: scopes.unwrap_or_else(|| vec!["atproto".to_string()]), refreshes: true, signs: Signs::Never })
+}
+
+/// Splits a `scope` of metadata, which has to have `atproto`, and sorts it.
+fn read_scopes(text: &str) -> Result<Vec<String>, &'static str> {
+    let mut scopes = split_scopes(text).ok_or("scope isn't a list of scopes with one space between them")?;
+    scopes.sort_unstable();
+    if repeats(scopes.iter().map(|scope| scope.as_str())) {
+        return Err("scope has one of them twice");
+    }
+    if scopes.iter().any(|scope| scope == "atproto") { Ok(scopes) } else { Err("scope has no atproto") }
+}
+
+/// RFC 6749, section 3.3. `None` if it isn't one.
+pub fn split_scopes(text: &str) -> Option<Vec<String>> {
+    let is_right = |scope: &str| !scope.is_empty() && scope.bytes().all(|byte| byte > b' ' && byte < 0x7f && byte != b'"' && byte != b'\\');
+    if text.split(' ').all(is_right) { Some(text.split(' ').map(|scope| scope.to_string()).collect()) } else { None }
+}
+
+/// Where the keys are of an app that signs.
+fn read_keys(metadata: &Json) -> Result<Signs, String> {
+    match (metadata.get("jwks"), metadata.get("jwks_uri")) {
+        (Some(set), None) => match Keys::read(set) {
+            Ok(keys) if !keys.is_empty() => Ok(Signs::With(Arc::new(keys))),
+            Ok(_) => Err("jwks has no public key for ES256 with a kid".to_string()),
+            Err(why) => Err(format!("jwks is wrong: {why}")),
+        },
+        (None, Some(url)) => match url.text().filter(|url| url.len() <= LONGEST_ID && read_https(url).is_some_and(|url| url.port.is_none() && !url.path.is_empty())) {
+            Some(url) => Ok(Signs::At(url.to_string())),
+            None => Err("jwks_uri has to be https:// and the name of a public host without a port, written as a browser would send it".to_string()),
+        },
+        (Some(_), Some(_)) => Err("it has both jwks and jwks_uri".to_string()),
+        (None, None) => Err("private_key_jwt needs jwks or jwks_uri".to_string()),
+    }
+}
+
+/// Whether these metadata are of the app with this name. If not, nobody should hear more of what is there: whoever asked us to look may not
+/// be somebody who can.
+pub fn is_about(metadata: &Json, id: &str) -> bool {
+    metadata.get("client_id").and_then(Json::text) == Some(id)
+}
+
+impl Client {
+    pub fn declares(&self, scope: &str) -> bool {
+        self.scopes.binary_search_by(|one| one.as_str().cmp(scope)).is_ok()
+    }
+
+    /// About how many bytes of memory it takes. Each text has its own allocation, which short ones are small beside.
+    pub fn size(&self) -> usize {
+        let texts = self.redirects.iter().chain(&self.scopes).map(|text| text.len() + 48).sum::<usize>();
+        let keys = match &self.signs {
+            Signs::Never => 0,
+            Signs::With(keys) => keys.size(),
+            Signs::At(url) => url.len(),
+        };
+        texts + self.id.len() + keys + 256
+    }
+
+    /// `Err` says what is wrong with the metadata. Only members that we go by are looked at.
+    pub fn read(id: &str, metadata: &Json) -> Result<Client, String> {
+        let Some(url) = read_https(id).filter(|_| is_about(metadata, id)) else { return Err("client_id isn't where they are".to_string()) };
+        let text = |name: &str, default: &'static str| match metadata.get(name) {
+            None => Ok(default),
+            Some(value) => value.text().ok_or_else(|| format!("{name} isn't a text")),
+        };
+        let texts = |name: &str, default: &[&'static str]| match metadata.get(name) {
+            None => Ok(default.iter().map(|value| value.to_string()).collect::<Vec<String>>()),
+            Some(Json::Array(values)) if values.iter().all(|value| value.text().is_some()) => {
+                Ok(values.iter().filter_map(|value| value.text().map(|text| text.to_string())).collect())
+            }
+            Some(_) => Err(format!("{name} isn't a list of texts")),
+        };
+
+        let scopes = read_scopes(text("scope", "")?).map_err(|why| why.to_string())?;
+        let grants = texts("grant_types", &["authorization_code"])?;
+        if let Some(other) = grants.iter().find(|grant| *grant != "authorization_code" && *grant != "refresh_token") {
+            return Err(format!("grant_types has \"{other}\", which we don't have"));
+        }
+        if !grants.iter().any(|grant| grant == "authorization_code") {
+            return Err("grant_types has no authorization_code".to_string());
+        }
+        if !texts("response_types", &["code"])?.iter().any(|kind| kind == "code") {
+            return Err("response_types has no code".to_string());
+        }
+        if text("subject_type", "public")? != "public" {
+            return Err("subject_type has to be public".to_string());
+        }
+        if metadata.get("dpop_bound_access_tokens") != Some(&Json::Bool(true)) {
+            return Err("dpop_bound_access_tokens has to be true".to_string());
+        }
+        let is_native = match text("application_type", "web")? {
+            "web" => false,
+            "native" => true,
+            _ => return Err("application_type is neither web nor native".to_string()),
+        };
+        // RFC 7591 has a default, and it is one that we don't have.
+        let signs = match text("token_endpoint_auth_method", "client_secret_basic")? {
+            // It says two things, and we don't know which it means.
+            "none" if metadata.get("token_endpoint_auth_signing_alg").is_some() => {
+                return Err("token_endpoint_auth_method none has no token_endpoint_auth_signing_alg".to_string());
+            }
+            "none" => Signs::Never,
+            // Everybody who has the program has its key.
+            "private_key_jwt" if is_native => return Err("token_endpoint_auth_method of a native app has to be none".to_string()),
+            "private_key_jwt" if text("token_endpoint_auth_signing_alg", "")? != "ES256" => {
+                return Err("token_endpoint_auth_signing_alg has to be ES256".to_string());
+            }
+            "private_key_jwt" => read_keys(metadata)?,
+            _ => return Err("token_endpoint_auth_method has to be none or private_key_jwt".to_string()),
+        };
+
+        let redirects = texts("redirect_uris", &[])?;
+        if redirects.is_empty() {
+            return Err("redirect_uris has none".to_string());
+        }
+        if redirects.len() > MOST_REDIRECTS {
+            return Err(format!("redirect_uris has more than {MOST_REDIRECTS}"));
+        }
+        for uri in &redirects {
+            let is_wrong = |why: &str| Err(format!("redirect_uris has \"{uri}\", but {why}"));
+            match read_redirect(uri) {
+                Err(why) => return is_wrong(why),
+                Ok(Redirect::Https(target)) if is_native && (target.host != url.host || target.port != url.port) => {
+                    return is_wrong("https:// of a native app has to be on the host of its client_id");
+                }
+                Ok(Redirect::Loopback(_)) if !is_native => return is_wrong("http:// is for native apps only"),
+                Ok(Redirect::Own { .. }) if !is_native => return is_wrong("only a native app has a scheme of its own"),
+                Ok(Redirect::Own { scheme }) if scheme != reversed(url.host) => {
+                    return is_wrong("a native app's own scheme has to be the host of its client_id in reverse");
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(Client { id: id.to_string(), redirects, scopes, refreshes: grants.iter().any(|grant| grant == "refresh_token"), signs })
+    }
+}

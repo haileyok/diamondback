@@ -1,0 +1,163 @@
+#!/bin/bash
+# tools/rattle/try-proved FOLDER OUT [PART..]: every test of the whole server that a program can be given, on the one that build-proved made in FOLDER, one after the other.
+#
+# The theorem is about the bytes of FOLDER/diamondback, so the tests have to be too. This checks the hash before the first test and after the last, and the tests come from the commit that the
+# program was made from: the checkout has to have the same crates/, tools/, conformance/, deploy/confine and vectors/ as that commit, with nothing changed. OUT is a new folder. In it are afterwards
+#
+#   all.log     the hash, and a line for each test with its exit status and the last thing that it said. The last line says whether all passed, and so does the exit status
+#   NAME.log    all that one test said
+#   work/       what was built and what the servers wrote. It can go
+#
+# PART is any of these, and all of them without one, in about two hours:
+#
+#   calls       check-calls.py: no filter of ours refuses a call that the program can make
+#   conform     M1's and M2's scenarios beside the reference (tools/rig/conform.py)
+#   pair        the same for what the harness doesn't ask: apps.py, bodies.py, elsewhere.py and appview.py of tools/surface
+#   oauth       apps that sign in with OAuth: conform.py's scenarios for it, library.py and browser.py of tools/oauth, where the reference's own client library and Chromium are the clients, and library.py
+#               again with files that take four minutes to come
+#   ends        ends.py: signals, a full disk, limits for files, a log that nobody reads, a host that lost its data
+#   crash       crash.py: SIGKILL at any time, 30 rounds, and 12 more in which accounts get large repositories all the while
+#   upgrade     upgrade.py: from an older server and back, without such imports and with them. OLDER names it: its file, or a commit of this repository, which is built first. Without OLDER this part
+#               is left out
+#   surface     life.py, three times move.py, early.py, signs.py and crawl.py of tools/surface
+#   twins       twins.py: ten minutes of wild traffic to this program and to rustc's of the same commit, which have to answer alike. Without OAuth, and with it
+#   attack      signups.py, unread.py and beside.py of tools/net/attack. beside.py only measures, and fails only if a server ends: read beside.log
+#   soak        soak.py: a quarter of an hour of load, and what memory it keeps
+#   net         edges.py and the fuzzer, fuzz.rs. **These aren't about the program itself:** they need a server that says what it was given, so compile.py --checked makes one from this commit's http. Only
+#               the address that a proxy names is asked of the program. What the program's own http does with wild traffic is for twins
+#
+# OAuth is on in oauth, crash, upgrade, soak and the second one of twins, and off in the rest.
+#
+# Not in here: test-verdict.py, which plants faults and needs what build-proved leaves with KEEP=yes; check-all.sh and `prove.py --final`, which are about sources; and tools/rig/races.sh, which builds a slower
+# server.
+#
+# CPUS is where it runs (as taskset has them, all without it), with four of them for the box of tools/net/attack (BOX_CPUS, 0-3). PORT is the first of eight free ports (28860), and SEED changes what the
+# random tests do (1). tools/paths.sh says what else can be set. Nothing leaves the machine: the program runs in the harness's container or in a box with a loopback of its own.
+set -uo pipefail
+[ $# -ge 2 ] || { sed -n '2,/^set/p' "$0" | sed '$d'; exit 2; }
+root=$(cd "$(dirname "$0")/../.." && pwd); cd "$root" || exit 2
+. tools/paths.sh
+from=$(realpath -e "$1") || exit 2
+[ ! -e "$2" ] || { echo "$2 is there already" >&2; exit 2; }
+parts=("${@:3}"); all=(calls conform pair oauth ends crash upgrade surface twins attack soak net)
+if [ ${#parts[@]} = 0 ]; then for part in "${all[@]}"; do [ "$part" = upgrade ] && [ -z "${OLDER:-}" ] || parts+=("$part"); done; fi
+for part in "${parts[@]}"; do [[ " ${all[*]} " == *" $part "* ]] || { echo "there is no part $part, only ${all[*]}" >&2; exit 2; }; done
+[[ " ${parts[*]} " != *" upgrade "* || -n ${OLDER:-} ]] || { echo "upgrade needs an older server: OLDER=FILE, or OLDER=COMMIT" >&2; exit 2; }
+commit=$(sed -n 's/^commit //p' "$from/diamondback.made-from")
+same=(crates tools conformance deploy/confine vectors)
+git diff --quiet "$commit" -- "${same[@]}" && [ -z "$(git status --short -- "${same[@]}")" ] || { echo "this checkout isn't the program's commit, $commit" >&2; exit 2; }
+(cd "$from" && head -1 diamondback.made-from | sha256sum --quiet -c) || exit 2
+
+mkdir -p "$2"; out=$(realpath -e "$2") || exit 2
+work=$out/work; mkdir -p "$work"/{bin,tmp,boxes,life,go}
+read -ra gently <<<"${CPUS:+taskset -c $CPUS }$GENTLY"; port=${PORT:-28860}; seed=${SEED:-1}
+export PYTHONDONTWRITEBYTECODE=1 TMPDIR=$work/tmp GOCACHE=$work/go GOTOOLCHAIN=local BOXES=$work/boxes
+older=${OLDER:-}; [ ! -f "$older" ] || older=$(realpath -e "$older") || exit 2
+unset CPUS PORT SEED PART OLDER
+P=$work/bin/verdict; R=$work/bin/rustc; attack=tools/net/attack; failed=0
+cp "$from/diamondback" "$P" && chmod 755 "$P" || exit 2
+hash=$(sha256sum "$P" | cut -c1-64)
+note() { echo "$(date -u +%T) $*" | tee -a "$out/all.log"; }
+note "commit $commit, program $hash${older:+, and the older one $older$([ ! -f "$older" ] || echo ", $(sha256sum "$older" | cut -c1-64)")}"
+
+# A test's name, and its command. What it says goes to a file of that name.
+try() {
+	local name=$1 status; shift
+	"$@" >"$out/$name.log" 2>&1; status=$?
+	[ $status = 0 ] || failed=$((failed + 1))
+	note "$([ $status = 0 ] && echo ok || echo FAILED) $name: exit $status; $(grep -v '^exit [0-9]*$\|^diamondback: \|^$' "$out/$name.log" | tail -1 | cut -c1-240)"
+}
+rig() { # its name, the most minutes, a script of tools/rig and its arguments: in the box of tools/rig/box.sh
+	local name=$1 minutes=$2 status; shift 2
+	"${gently[@]}" tools/limited -m 14 -t $((60 * minutes)) tools/rig/box.sh "$name" "$P" "$@"; status=$?
+	cat "$BOXES/$name.log"; return $status
+}
+box() { # its name, and a script that takes --binary: no network but a loopback of its own, and one folder to write
+	local name=$1; shift; mkdir -p "$work/$name"
+	"${gently[@]}" tools/limited -m 12 -t 1500 bwrap --unshare-all --die-with-parent --new-session --clearenv --setenv PATH "$HOME/.nix-profile/bin:/usr/local/go/bin:/usr/bin" --setenv HOME "$HOME" --setenv TMPDIR "$work/$name" \
+		--setenv RIG "$work/$name" --setenv PYTHONDONTWRITEBYTECODE 1 --ro-bind /usr /usr --ro-bind-try /nix /nix --ro-bind /etc /etc --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+		--ro-bind-try "$HOME/.nix-profile" "$HOME/.nix-profile" --ro-bind "$root/tools" "$root/tools" --ro-bind "$root/vectors" "$root/vectors" --ro-bind "$work/bin" "$work/bin" --dev /dev --proc /proc --tmpfs /tmp \
+		--bind "$work/$name" "$work/$name" "$@"
+}
+in_attack() { CPUS=${BOX_CPUS:-0-3} MEMORY=12 TIME=1800 "$attack/boxed.sh" "$@"; }
+
+# What the rig's scripts take for the program that was built
+served() { mkdir -p "$1/target/debug" && cp "$P" "$1/target/debug/diamondback"; }
+conform() { # its name, and what conformance/run.sh diff gets
+	local name=proved-$1 run
+	served "$work/conform" && mkdir -p "$work/conf/runs" || return 9
+	run() { RIG=$work/conform RIG_CONF=$work/conf RIG_NAME=try-proved RIG_PORT=$port "${gently[@]}" tools/rig/conform.py "$@"; }
+	run run "$name" "${@:2}" | tee "$work/conf/runs/$name.out"
+	run stop >/dev/null 2>&1
+	# Both have to be there: it may end with 0 when scenarios were left out.
+	grep -q '^3\. Real differences (0)' "$work/conf/runs/$name.out" && grep "^$name: .* scenarios" "$work/conf/runs/$name.out"
+}
+pair() { # a script of tools/surface that asks both servers of a new pair
+	export CONF_NAME=try-proved-pair CONF_PORT=$((port + 4)); local status
+	SCRATCH=$work/pair COCOON_ENV="DIAMONDBACK_RATE_LIMITS=false" "${gently[@]}" conformance/run.sh start "$P" && "${gently[@]}" "tools/surface/$1"; status=$?
+	SCRATCH=$work/pair conformance/run.sh stop >/dev/null 2>&1
+	return $status
+}
+library() { "${gently[@]}" tools/limited -m 12 "tools/oauth/$1" --binary "$P" "${@:2}"; } # one of tools/oauth that makes a box for itself
+early() { served "$work/early" && box early "$root/tools/surface/early.py"; }
+upgrade() { # its name, and what upgrade.py gets besides
+	local old=$older; [ -f "$old" ] || old=$(PROGRAMS=$work/up "${gently[@]}" tools/rig/programs.sh "$older")/usual; [ -f "$old" ] || return 9
+	OLD=$old rig "$1" 40 upgrade.py --seed "$seed" "${@:2}"
+}
+rustcs() { # rustc's program from the same commit, for those that compare the two
+	[ ! -x "$R" ] || return 0
+	(toolchain && RIG=$work/rustc CARGO_BUILD_JOBS=4 "${gently[@]}" tools/rig/build.py --real store build) >"$out/build.log" 2>&1 && cp "$work/rustc/target/debug/diamondback" "$R"
+}
+twins() { rustcs && OAUTH=$1 "${gently[@]}" tools/limited -m 16 -t 1500 python3 "$attack/twins.py" "$R" "$P" 600 "$seed"; }
+signups() { (cd "$attack/posts" && "${gently[@]}" go build -o "$work/bin/posts" .) && in_attack "$work/bin/posts" "$P" "$attack/signups.py" "$attack/twins.py" -- ./posts ./signups.py ./verdict 30 20 "$seed"; }
+beside() { rustcs && in_attack "$R" "$P" "$attack/beside.py" "$attack/twins.py" -- python3 ./beside.py rustc verdict 100; }
+net() {
+	(toolchain && export RUSTUP_TOOLCHAIN=nightly-2026-08-15
+		"${gently[@]}" "$attack/compiled.sh" "$COMPILER" "$work/compiled" --optimize 3 --checked && "${gently[@]}" tools/net/build.sh "$work/http" &&
+			"${gently[@]}" rustc --edition 2024 -O -Cpanic=abort -Awarnings -L "$work/http" --crate-name fuzz --extern http="$work/http/libhttp.rlib" "$attack/fuzz.rs" -o "$work/bin/fuzz")
+}
+
+for part in "${parts[@]}"; do
+	case $part in
+	calls) try calls tools/rattle/check-calls.py "$P" ;;
+	conform) for it in M1 M2; do try "conform-$it" conform $it $it; done ;;
+	pair) for it in apps bodies elsewhere appview; do try $it pair $it.py; done ;;
+	oauth)
+		try conform-oauth conform oauth --set DIAMONDBACK_OAUTH=true -run '^(oauth|http/routes)$'
+		try library library library.py
+		try library-slow library library.py --slow 230
+		try browser library browser.py
+		;;
+	ends) for it in term sync leave blind quota log size lives; do try "ends-$it" rig "ends-$it" 15 ends.py $it; done ;;
+	crash)
+		try crash rig crash 60 crash.py --seed "$seed" --rounds 30
+		try crash-movers rig crash-movers 60 crash.py --seed "$seed" --rounds 12 --movers 3 --accounts 12
+		;;
+	upgrade)
+		try upgrade upgrade upgrade
+		try upgrade-movers upgrade upgrade-movers --movers 2
+		;;
+	surface)
+		try life box life "$root/tools/surface/life.py" --binary "$P"
+		for it in 1 2 3; do try "move-$it" box "move-$it" "$root/tools/surface/move.py" --binary "$P"; done
+		try early early
+		try signs box signs "$root/tools/surface/signs.py" --binary "$P"
+		try crawl box crawl "$root/tools/surface/crawl.py" --binary "$P"
+		;;
+	twins) for it in false true; do try "twins-oauth-$it" twins $it; done ;;
+	attack)
+		try signups signups
+		try unread in_attack "$P" "$attack/unread.py" "$attack/badday.py" "$attack/twins.py" -- python3 ./unread.py ./verdict
+		try beside beside
+		;;
+	soak) try soak rig soak 25 soak.py --minutes 15 ;;
+	net)
+		try net-build net
+		try edges in_attack "$work/compiled/server" "$P" "$attack/edges.py" "$attack/twins.py" -- python3 ./edges.py ./server ./verdict
+		for it in 1 2; do try "fuzz-$it" in_attack -e SERVER=/box/server "$work/bin/fuzz" "$work/compiled/server" -- ./fuzz $((100 * seed + it)) 90 64; done
+		;;
+	esac
+done
+
+[ "$(sha256sum "$P" | cut -c1-64)" = "$hash" ] && [ "$(sha256sum "$from/diamondback" | cut -c1-64)" = "$hash" ] || { note "FAILED: the file has changed meanwhile"; exit 1; }
+[ $failed = 0 ] && note "all passed on $hash: ${parts[*]}" || { note "$failed FAILED on $hash"; exit 1; }

@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""Does to a server what has broken it before, and pulls the plug on it. For docs/PUBLIC.md's list.
+
+    deploy/check-server [BINARY] [--env "DIAMONDBACK_X=y .."] [--only WORD,..]
+    deploy/check-server --reference [--only WORD,..]      the same questions to the reference PDS, as a control for lines 4 to 8 of the list
+
+It runs in cocoon's conformance harness, a container with a PLC directory of its own and no way out, on 127.0.0.1:28340-28343. So accounts can be made
+there without touching the real directory. BINARY is what deploy/build made, unless another is given. Exit status 0 only if everything passed.
+
+    survive      accounts, records and blobs that were answered with a 200 are there after kill -9 in the middle of writes, and after a restart
+    uploads      100 uploads of 20 MB and 100 of 5 MB, all answered
+    query        a query of 1,000 pairs costs less than 1 ms of CPU
+    language     a language tag of 900 KB is answered within 2 s
+    signups      50 sign-ups at once with an invite code that has one use left publish one DID
+    account      an account with a did:web of its own, made as deploy/first-account does it, and can write
+    slow         8 readers that take the largest answer slowly, and a small request that is answered within 1 s all the same. The 8 are one visitor, and
+                 then eight. Then 1,300 and 300 that read nothing, one visitor and then as many, while somebody else reads steadily and has
+                 to get everything. Through the relay and a stand-in for cloudflared, so that all of them have the same peer address
+    visitors     the limits count each visitor behind the tunnel, as CF-Connecting-IP names him; a made-up address changes nothing, and without the header there is
+                 no answer
+    descriptors  clients are served again after a moment without descriptors on a quiet server
+    memory       4,000 clients that each send 1 MB and never finish, one visitor and then as many: less than 1.4 GB. Two event loops may hold 512 MB
+                 each, and a third more is for what the allocator adds. If it is one visitor, others are still served
+    sandbox      the 1,300 readers and the 4,000 unfinished requests in the sandbox itself, where memory has a limit and the kernel's buffers count. Nothing may
+                 be killed there. It takes the last build, or the one that TAG names, and not BINARY
+    room         an upload is refused with a 503 before the disk has so little left that the sandbox ends the server, and everything else goes on. The same
+                 upload with more room is the control. And with a 400 when an account's blobs take all that DIAMONDBACK_ACCOUNT_BLOBS allows
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import http.client
+import json
+import os
+import pathlib
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import paths  # noqa: E402
+
+STATE = pathlib.Path(os.environ.get("DIAMONDBACK_STATE", paths.WORK / "public/live"))
+# Another CHECK_PORT, from which ten have to be free, lets two of these run at the same time.
+BASE = int(os.environ.get("CHECK_PORT", "28340"))
+SUFFIX = "" if BASE == 28340 else f"-{BASE}"
+PORT = BASE + 1
+NAME = "diamondback-check" + SUFFIX
+HARNESS = STATE / ("check" + SUFFIX)
+CONTEXT = STATE / "context"
+SMALL = "/xrpc/com.atproto.server.describeServer"
+ENV = os.environ | {"CONF_NAME": NAME, "CONF_PORT": str(BASE), "SCRATCH": str(HARNESS)}
+failed = []
+args = None
+ADMIN = re.search(r"^ADMIN_PASSWORD=(\S+)", (paths.COCOON / "conformance/pair.sh").read_text(), re.M)[1].strip("\"'")
+
+
+def report(name, good, text):
+    print(f"{'pass' if good else 'FAIL'}  {name:12} {text}", flush=True)
+    if not good:
+        failed.append(name)
+
+
+def pair(*arguments):
+    done = subprocess.run([ROOT / "conformance/run.sh", *arguments], env=ENV, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"run.sh {arguments[0]}: {(done.stdout + done.stderr)[-2000:]}")
+
+
+def process():
+    if args.reference:
+        return running("index.ts")
+    top = subprocess.run(["docker", "top", f"cocoon-conf-{NAME}", "-eo", "pid,args"], capture_output=True, text=True, check=True).stdout
+    return int(next(line.split()[0] for line in top.splitlines() if line.split()[1:2] == ["/state/b/diamondback"]))
+
+
+def running(script):
+    """The process of one of the harness's node programs on this machine: the child of the container's shell."""
+    top = subprocess.run(["docker", "top", f"cocoon-conf-{NAME}", "-eo", "pid,args"], capture_output=True, text=True, check=True).stdout
+    return int(next(line.split()[0] for line in top.splitlines() if line.rstrip().endswith(script) and "node" in line))
+
+
+class Client:
+    """One connection at a time to the server, as cloudflared would have."""
+
+    def __init__(self, zone):
+        self.host = f"{'a' if args.reference else 'b'}.{zone}"
+        self.token = None
+        self.port = PORT - args.reference
+
+    def connection(self, timeout=30):
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+
+    def ask(self, method, path, body=None, kind="application/json", timeout=30, token=True, more=None, over=None):
+        """`over` is a connection that stays open, for whoever asks thousands of times: Docker, which passes them on to the container, has 28,000 ports for that, and each is taken for a
+        minute or two after its connection. If none is left it closes the next one without a word, as if the server had."""
+        c = over or self.connection(timeout)
+        # If nobody stands in front, the server hears from us who we are.
+        headers = {"Host": self.host} | ({"CF-Connecting-IP": "192.0.2.1"} if self.port == PORT else {}) | (more or {})
+        if token and self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if body is not None and not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        if body is not None:
+            headers["Content-Type"] = kind
+        try:
+            c.request(method, path, body, headers)
+            answer = c.getresponse()
+            return answer.status, answer.read()
+        finally:
+            if not over:
+                c.close()
+
+    def admin(self, method, path, body=None):
+        basic = base64.b64encode(f"admin:{ADMIN}".encode()).decode()
+        return self.ask(method, path, body, token=False, more={"Authorization": f"Basic {basic}"})
+
+    def invite(self):
+        """None where the server asks for none."""
+        if not args.invites:
+            return {}
+        status, body = self.admin("POST", "/xrpc/com.atproto.server.createInviteCode", {"useCount": 1})
+        if status != 200:
+            raise Wrong(f"createInviteCode: {status} {body[:200]}")
+        return {"inviteCode": json.loads(body)["code"]}
+
+    def account(self):
+        name = "t" + secrets.token_hex(4)
+        self.handle, self.password = f"{name}.{self.host}", secrets.token_hex(8)
+        status, body = self.ask("POST", "/xrpc/com.atproto.server.createAccount", {"handle": self.handle, "email": f"{name}@example.com", "password": self.password} | self.invite())
+        if status != 200:
+            raise Wrong(f"createAccount: {status} {body[:300]}")
+        made = json.loads(body)
+        self.did, self.token = made["did"], made["accessJwt"]
+
+    def post(self, text, over=None, **more):
+        record = {"$type": "app.bsky.feed.post", "text": text, "createdAt": "2026-01-01T00:00:00.000Z"} | more
+        return self.ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": self.did, "collection": "app.bsky.feed.post", "record": record}, over=over)
+
+
+class Wrong(Exception):
+    pass
+
+
+def survive(client):
+    # With them, an account's hour is over after 1,666 records, and nothing would be written any more when the plug is pulled.
+    environment(limits=False)
+    pair("restart", ENV["BINARY"])
+    client.account()
+    blob = os.urandom(100_000)
+    status, body = client.ask("POST", "/xrpc/com.atproto.repo.uploadBlob", blob, "image/png")
+    if status != 200:
+        return report("survive", False, f"uploadBlob: {status} {body[:200]}")
+    ref = json.loads(body)["blob"]
+    status, body = client.post("with a blob", embed={"$type": "app.bsky.embed.external", "external": {"uri": "https://example.com", "title": "", "description": "", "thumb": ref}})
+    if status != 200:
+        return report("survive", False, f"createRecord with a blob: {status} {body[:200]}")
+    status, body = client.ask("GET", f"/xrpc/com.atproto.sync.getBlob?did={client.did}&cid={ref['ref']['$link']}")
+    if body != blob:
+        return report("survive", False, f"getBlob before anything happened: {status}, {len(body)} bytes of {len(blob)}: {body[:200]}")
+    kept, stop = {}, threading.Event()
+
+    def write(who):
+        i, over = 0, client.connection()
+        while not stop.is_set():
+            i += 1
+            try:
+                status, body = client.post(f"{who} {i}", over)
+            except OSError:
+                return
+            if status == 200:
+                kept[json.loads(body)["uri"]] = f"{who} {i}"
+
+    writers = [threading.Thread(target=write, args=(who,)) for who in range(4)]
+    for each in writers:
+        each.start()
+    time.sleep(4)
+    # At the next answer, so in the middle of the other three's writes.
+    last = len(kept)
+    going = until(lambda: len(kept) > last, 30)
+    os.kill(process(), signal.SIGKILL)
+    stop.set()
+    for each in writers:
+        each.join()
+
+    def look(when):
+        lost, over = [], client.connection()
+        status, _ = client.ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": client.handle, "password": client.password}, token=False)
+        for uri, text in kept.items():
+            rkey = uri.rsplit("/", 1)[1]
+            got, body = client.ask("GET", f"/xrpc/com.atproto.repo.getRecord?repo={client.did}&collection=app.bsky.feed.post&rkey={rkey}", over=over)
+            if got != 200 or json.loads(body)["value"]["text"] != text:
+                lost.append(got)
+        _, bytes_ = client.ask("GET", f"/xrpc/com.atproto.sync.getBlob?did={client.did}&cid={ref['ref']['$link']}")
+        good = status == 200 and not lost and bytes_ == blob
+        report("survive", good, f"{when}: sign-in {status}, {len(kept) - len(lost)} of {len(kept)} records{f' (status {lost[0]})' if lost else ''}, blob {'the same' if bytes_ == blob else 'lost'}")
+
+    if not going:
+        raise Wrong("nothing was being written when the plug was pulled")
+    pair("restart", ENV["BINARY"])
+    look("after kill -9")
+    pair("restart", ENV["BINARY"])
+    look("after a restart")
+    environment()
+    pair("restart", ENV["BINARY"])
+
+
+def uploads(client):
+    """Six at once: of 20 MB from six visitors, and of 5 MB, the limit in the settings, from one. A visitor alone may hold 64 MB on each event loop."""
+    for size, visitors in (20_000_000, 6), (5_000_000, 1):
+        client.token = None
+        client.account()
+        body = os.urandom(size)
+
+        def one(i, body=body, visitors=visitors):
+            try:
+                more = {"CF-Connecting-IP": f"192.0.2.{10 + i % visitors}"}
+                status, answer = client.ask("POST", "/xrpc/com.atproto.repo.uploadBlob", body, "application/octet-stream", timeout=40, more=more)
+                return status if status == 200 else f"{status} {answer[:100]}"
+            except (OSError, http.client.HTTPException) as error:
+                return type(error).__name__
+
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            answers = list(pool.map(one, range(100)))
+        count = {each: answers.count(each) for each in set(answers)}
+        report("uploads", count == {200: 100}, f"100 of {size // 1_000_000} MB, six at once from {visitors} visitor{'s' * (visitors > 1)}: {count}")
+        if count != {200: 100}:
+            # It says there how many it has refused and why, ten seconds later at most.
+            time.sleep(12)
+            print((HARNESS / "home/state" / NAME / f"logs/{client.host[0]}.log").read_text()[-2000:])
+
+
+def until(condition, most=60):
+    """Waits until it is so. A fixed pause would call it missing on a busy machine."""
+    end = time.monotonic() + most
+    while not (so := condition()) and time.monotonic() < end:
+        time.sleep(0.01)
+    return so
+
+
+def answers(client):
+    try:
+        return client.ask("GET", "/xrpc/_health", timeout=5, token=False)[0] == 200
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def query(client):
+    pid = process()
+
+    def cost(path):
+        ticks = lambda: sum(int(x) for x in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[11:13])  # noqa: E731
+        c = http.client.HTTPConnection("127.0.0.1", client.port, timeout=30)
+        before = ticks()
+        for _ in range(300):
+            c.request("GET", path, headers={"Host": client.host})
+            c.getresponse().read()
+        return (ticks() - before) * 10 / 300
+
+    usual = cost("/xrpc/_health?" + "a=&" * 700 + "a=" + "a" * 17000)
+    bad = cost("/xrpc/_health?" + "a&" * 1000 + "a" * 18000)
+    report("query", bad < 1, f"{bad:.2f} ms of CPU for each, and {usual:.2f} ms for a usual one of that length")
+
+
+def language(client):
+    client.account()
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    tag, i = ["en"], 0
+    while i * 6 < 900_000:
+        n, word = i, ""
+        for _ in range(5):
+            word, n = word + letters[n % 26], n // 26
+        tag.append(word)
+        i += 1
+    began = time.monotonic()
+    try:
+        status = client.ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": client.did, "collection": "app.bsky.feed.post", "record": {
+            "$type": "app.bsky.feed.post", "text": "x", "createdAt": "2026-01-01T00:00:00.000Z", "langs": ["-".join(tag)]}}, timeout=60)[0]
+    except OSError as error:
+        status = type(error).__name__
+    took = time.monotonic() - began
+    report("language", took < 2 and status in (200, 400), f"{status} after {took:.1f} s")
+
+
+def signups(client):
+    invite = client.invite()
+    if not invite:
+        raise Wrong("the server has to run with --invites for this")
+    mark = "s" + secrets.token_hex(4)
+
+    def one(i):
+        body = {"handle": f"{mark}-{i}.{client.host}", "email": f"{mark}{i}@example.com", "password": "0123456789"} | invite
+        try:
+            return client.ask("POST", "/xrpc/com.atproto.server.createAccount", body, token=False, timeout=60)[0]
+        except (OSError, http.client.HTTPException) as error:
+            return type(error).__name__
+
+    # The harness's directory has no log that could be asked, so look at what it reads.
+    trace = pathlib.Path(tempfile.mkdtemp()) / "directory"
+    watcher = subprocess.Popen(["strace", "-f", "-qq", "-s", "100", "-e", "trace=read,readv,recvfrom", "-o", trace, "-p", str(running("conformance-plc.mjs"))], stderr=subprocess.DEVNULL)
+    until(lambda: "TracerPid:\t0\n" not in pathlib.Path(f"/proc/{running('conformance-plc.mjs')}/status").read_text())
+    with concurrent.futures.ThreadPoolExecutor(50) as pool:
+        answers = list(pool.map(one, range(50)))
+    time.sleep(1)
+    watcher.terminate()
+    watcher.wait()
+    sent = {did.replace("%3A", ":") for did in re.findall(r"POST /(did(?::|%3A)plc(?::|%3A)[a-z2-7]{24})", trace.read_text())}
+    # Also those that were ended at once: their entries stay. (The document of such a one is a 404 here.)
+    known = {did for did in sent if directory(f"/{did}/log") == 200}
+    count = {each: answers.count(each) for each in set(answers)}
+    report("signups", len(known) == 1 and answers.count(200) == 1, f"answers {count}; the directory was sent {len(sent)} DIDs and has entries of {len(known)}")
+
+
+def account(client):
+    """tools account, with the harness's internet in the place of Cloudflare's names."""
+    name, out = f"me{secrets.token_hex(4)}.{client.host.split('.', 1)[1]}", pathlib.Path(tempfile.mkdtemp()) / "account"
+    done = subprocess.run([pathlib.Path(os.environ.get("TOOLS", CONTEXT / "tools")), "account", "-server", f"http://127.0.0.1:{client.port}", "-host", client.host, "-identity", name,
+                           "-control", f"http://127.0.0.1:{BASE + 3}", "-H", "CF-Connecting-IP: 192.0.2.1", "-o", out], capture_output=True, text=True)  # fmt: skip
+    if done.returncode:
+        return report("account", False, done.stderr[-300:].replace("\n", "; "))
+    password = re.search(r"^password +(\S+)$", out.read_text(), re.M)[1]
+    status, body = client.ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": name, "password": password})
+    session = json.loads(body)
+    client.did, client.token = session.get("did"), session.get("accessJwt")
+    wrote, _ = client.post("the first one")
+    status, body = client.ask("GET", f"/xrpc/com.atproto.sync.getRepoStatus?did={client.did}", token=False)
+    good = client.did == f"did:web:{name}" and wrote == 200 and status == 200 and json.loads(body)["active"]
+    report("account", good, f"{done.stdout.split(',')[0]}; a post: {wrote}; the repo's status: {body.decode()[:200]}")
+
+
+def directory(path):
+    c = http.client.HTTPConnection("127.0.0.1", BASE + 2, timeout=30)
+    c.request("GET", path)
+    return c.getresponse().status
+
+
+def fill(client):
+    """An account with 12 MB of records and a blob of 20 MB. Gives the paths of the largest answers: getBlob, getRepo, listRecords."""
+    if not args.reference:
+        environment(limits=False)
+        pair("restart", ENV["BINARY"])
+    client.account()
+    status, body = client.ask("POST", "/xrpc/com.atproto.repo.uploadBlob", os.urandom(20_000_000), "video/mp4")
+    if status != 200:
+        raise Wrong(f"uploadBlob: {status} {body[:200]}, so there is no large answer yet")
+    ref = json.loads(body)["blob"]
+    # A collection of nobody's, as its records may be as large as they like.
+    value = lambda more: {"$type": "com.atproto.repo.applyWrites#create", "collection": "com.example.large", "value": {"$type": "com.example.large"} | more}  # noqa: E731
+    for writes in [[value({"blob": ref})]] + [[value({"text": secrets.token_hex(50_000)}) for _ in range(5)] for _ in range(24)]:
+        status, body = client.ask("POST", "/xrpc/com.atproto.repo.applyWrites", {"repo": client.did, "writes": writes}, timeout=60)
+        if status != 200:
+            raise Wrong(f"applyWrites: {status} {body[:200]}")
+    large = [f"/xrpc/com.atproto.sync.getBlob?did={client.did}&cid={ref['ref']['$link']}"]
+    return large + [f"/xrpc/com.atproto.sync.getRepo?did={client.did}", f"/xrpc/com.atproto.repo.listRecords?repo={client.did}&collection=com.example.large&limit=100"]
+
+
+def slow(client):
+    large = fill(client)
+    if not args.reference:
+        # More than an account may write in an hour, but not more than it may hold.
+        time.sleep(1)
+        environment()
+        pair("restart", ENV["BINARY"])
+    with through_the_tunnel(client):
+        for path in large:
+            what = path.split("?")[0].split(".")[-1]
+            size = len(client.ask("GET", path, token=False)[1])
+            for who in ("one visitor", "eight visitors"):
+                readers = []
+                for i in range(8):
+                    # A small window, so that little of the answer gets lost in the kernel.
+                    c = socket.socket()
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    c.connect(("127.0.0.1", client.port))
+                    visitor = "203.0.113.50" if who == "one visitor" else f"203.0.113.{60 + i}"
+                    c.sendall(f"GET {path} HTTP/1.1\r\nHost: {client.host}\r\nTest-Visitor: {visitor}\r\n\r\n".encode())
+                    readers.append(c)
+                time.sleep(1)
+                started = [c.recv(12) for c in readers]
+                times = []
+                for i in range(10):
+                    for c in readers:
+                        c.recv(100)
+                    began = time.monotonic()
+                    status, _ = client.ask("GET", SMALL, token=False, timeout=20, more={"Test-Visitor": "203.0.113.99"})
+                    times.append(time.monotonic() - began)
+                for c in readers:
+                    c.close()
+                good = max(times) < 1 and status == 200 and all(each.startswith(b"HTTP/1.1 200") for each in started)
+                report("slow", good, f"8 slow readers of {what} ({size / 1e6:.1f} MB), {who}: {sum(each.startswith(b'HTTP/1.1 200') for each in started)} of 8 have an answer begun; "
+                       f"the small request: {status}, {max(times) * 1000:.0f} ms at most")
+
+
+        for path, many in ((large[2], 1300), (large[1], 300)):
+            for who in ("one visitor", f"{many} visitors"):
+                crowd(client, "slow", large[0], path, who, many)
+
+
+def crowd(client, name, blob, path, who, many=1300):
+    """So many who ask for a large answer and read nothing, that it is more than two event loops may hold (512 MB each)."""
+    what, (alone, body) = path.split("?")[0].split(".")[-1], client.ask("GET", path, token=False)
+    size = len(body)
+    got, readers = [], []
+    steady = threading.Thread(target=lambda got=got: got.append(steadily(client, blob)))
+    steady.start()
+    time.sleep(0.5)
+    for i in range(many):
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.settimeout(10)
+        c.connect(("127.0.0.1", client.port))
+        visitor = "198.51.100.1" if who == "one visitor" else f"198.18.{i // 250}.{i % 250 + 1}"
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: {client.host}\r\nTest-Visitor: {visitor}\r\n\r\n".encode())
+        readers.append(c)
+    # Until each has something, and 5 s for the server to be busy with all of them.
+    waiting = select.poll()
+    for c in readers:
+        waiting.register(c, select.POLLIN)
+    until(lambda: len(waiting.poll(0)) == many)
+    time.sleep(5)
+    small, times = [], []
+    for i in range(10):
+        began = time.monotonic()
+        try:
+            small.append(client.ask("GET", SMALL, token=False, timeout=20, more={"Test-Visitor": f"203.0.113.{100 + i}"})[0])
+        except (OSError, http.client.HTTPException) as error:
+            small.append(type(error).__name__)
+        times.append(time.monotonic() - began)
+    steady.join()
+    begun = []
+    for c in readers:
+        c.setblocking(False)
+        try:
+            begun.append(c.recv(12)[9:].decode() or "closed")
+        except OSError:
+            begun.append("nothing yet")
+        c.close()
+    begun = {each: begun.count(each) for each in sorted(set(begun))}
+    count = {each: small.count(each) for each in set(small)}
+    # They have to have an answer, or a 503 if there is no room for one more, or a 429 if one alone wants more than he may have. A sandbox in which every large
+    # answer broke off passed here once.
+    answered = alone == 200 and "200" in begun and set(begun) <= {"200", "503"} | ({"429"} if who == "one visitor" else set())
+    good = answered and count == {200: 10} and max(times) < 1 and got == [20_000_000]
+    report(name, good, f"{many} readers of {what} ({size / 1e6:.1f} MB) that read nothing, {who}: {begun}; ten small requests of others: {count}, "
+           f"{max(times) * 1000:.0f} ms at most; somebody who reads steadily got {got[0]} of 20000000 bytes")
+
+
+def steadily(client, path):
+    """Takes about 8 s for 20 MB."""
+    c = http.client.HTTPConnection("127.0.0.1", client.port, timeout=30)
+    try:
+        c.request("GET", path, headers={"Host": client.host, "Test-Visitor": "203.0.113.98"})
+        answer = c.getresponse()
+        size = 0
+        while piece := answer.read(250_000):
+            size += len(piece)
+            time.sleep(0.1)
+        return size
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__
+    finally:
+        c.close()
+
+
+def visitors(client):
+    # Whom the proxy in front doesn't name gets nothing: all of those together would otherwise be one visitor.
+    c = http.client.HTTPConnection("127.0.0.1", client.port, timeout=30)
+    c.request("GET", SMALL, headers={"Host": client.host, "X-Forwarded-For": "203.0.113.70"})
+    nobody = c.getresponse().status
+    c.close()
+    with through_the_tunnel(client):
+        def many(visitor, more):
+            c = http.client.HTTPConnection("127.0.0.1", client.port, timeout=30)
+            answers = []
+            for _ in range(3100):
+                c.request("GET", SMALL, headers={"Host": client.host, "Test-Visitor": visitor} | more)
+                answer = c.getresponse()
+                answer.read()
+                answers.append(answer.status)
+            c.close()
+            return answers
+
+        first = many("203.0.113.70", {})
+        other = client.ask("GET", SMALL, token=False, more={"Test-Visitor": "203.0.113.71"})[0]
+        # An address that the visitor made up doesn't give a new allowance, and he can't have the header taken away either. If it
+        # arrives twice, he gets a 400.
+        lies = {name: f"203.0.113.{72 + i}" for i, name in enumerate(("CF-Connecting-IP", "cf-connecting-ip", "CF_Connecting_IP", "X-Forwarded-For", "Forwarded", "X-Real-IP", "True-Client-IP"))}
+        liar = {name: client.ask("GET", SMALL, token=False, more={"Test-Visitor": "203.0.113.70", name: value})[0] for name, value in (lies | {"Connection": "CF-Connecting-IP"}).items()}
+        # Nor may somebody be made to pay for others: a made-up address counts for nobody.
+        victim = client.ask("GET", SMALL, token=False, more={"Test-Visitor": "203.0.113.72"})[0]
+        # One who has an IPv6 network has as many addresses as he likes.
+        network = many("2001:db8:1:2::1", {})
+        same, next_one = (client.ask("GET", SMALL, token=False, more={"Test-Visitor": each})[0] for each in ("2001:db8:1:2:ffff::1", "2001:db8:1:3::1"))
+    good = nobody == 400 and first.count(200) == 3000 and first[-1] == 429 and other == 200 and set(liar.values()) <= {400, 429} and victim == 200
+    good = good and network.count(200) == 3000 and same == 429 and next_one == 200
+    report("visitors", good, f"3,100 requests: {first.count(200)} answered, then {first[-1]}; another visitor: {other}; the first, naming somebody else in a header: {liar}; the one he named: {victim}; "
+           f"another address of the same IPv6 network: {same}, the next network: {next_one}; one that the proxy doesn't name: {nobody}")
+
+
+@contextlib.contextmanager
+def through_the_tunnel(client):
+    """The relay, and a stand-in for cloudflared that adds the visitor's address as Cloudflare does."""
+    folder = tempfile.mkdtemp()
+    programs = [
+        subprocess.Popen([CONTEXT / "relay", "-in", f"{folder}/in=127.0.0.1:{client.port}", "-out", f"127.0.0.1:{BASE + 9}={folder}/none"], stderr=subprocess.DEVNULL),
+        subprocess.Popen([CONTEXT / "tools", "edge", f"127.0.0.1:{BASE + 8}", f"{folder}/in"], stderr=subprocess.DEVNULL),
+    ]
+    direct, client.port = client.port, BASE + 8
+    try:
+        until(lambda: answers(client))
+        yield
+    finally:
+        client.port = direct
+        for program in programs:
+            program.terminate()
+            program.wait()
+
+
+def descriptors(client):
+    pid = process()
+    client.ask("GET", "/xrpc/_health", token=False)
+    time.sleep(75)
+    limit = lambda soft: subprocess.run(["prlimit", "--pid", str(pid), f"--nofile={soft}:"], check=True)  # noqa: E731
+    before = subprocess.run(["prlimit", "--pid", str(pid), "--nofile", "-o", "SOFT", "--noheadings"], capture_output=True, text=True, check=True).stdout.strip()
+    # The next one that it opens gets the lowest free number, which has to be over the limit.
+    taken = {int(name) for name in os.listdir(f"/proc/{pid}/fd")}
+    limit(min(set(range(len(taken) + 1)) - taken))
+    early = [socket.create_connection(("127.0.0.1", client.port)) for _ in range(64)]
+    time.sleep(0.3)
+    limit(before)
+    answers = []
+    for _ in range(20):
+        try:
+            answers.append(client.ask("GET", "/xrpc/_health", timeout=20, token=False)[0])
+        except (OSError, http.client.HTTPException) as error:
+            answers.append(type(error).__name__)
+    for each in early:
+        each.close()
+    count = {each: answers.count(each) for each in set(answers)}
+    report("descriptors", count == {200: 20}, f"twenty new clients afterwards: {count}")
+
+
+def memory(client):
+    pid = process()
+    held = lambda: int(next(line.split()[1] for line in open(f"/proc/{pid}/status") if line.startswith("VmRSS"))) // 1000  # noqa: E731
+    for who in ("one visitor", "4,000 visitors"):
+        with through_the_tunnel(client):
+            unfinished(client, "memory", who, held, 1400)
+        time.sleep(3)
+
+
+def unfinished(client, name, who, held, limit):
+    """4,000 requests with 1 MB of a body that never ends."""
+    piece = b"f0000\r\n" + b" " * 0xF0000 + b"\r\n"
+    before = most = held()
+    connections = []
+    for i in range(4000):
+        visitor = "198.51.100.2" if who == "one visitor" else f"198.18.{i // 250}.{i % 250 + 1}"
+        c = socket.create_connection(("127.0.0.1", client.port), timeout=5)
+        try:
+            c.sendall(f"POST /xrpc/com.atproto.repo.applyWrites HTTP/1.1\r\nHost: {client.host}\r\nTest-Visitor: {visitor}\r\nContent-Type: application/json\r\n"
+                      f"Transfer-Encoding: chunked\r\n\r\n".encode() + piece)
+        except OSError:
+            pass
+        connections.append(c)
+        most = max(most, held())
+    # Until all that will come has come.
+    still = time.monotonic()
+    while time.monotonic() < still + 4:
+        time.sleep(0.2)
+        if held() > most + 2:
+            most, still = held(), time.monotonic()
+    try:
+        status = client.ask("GET", SMALL, timeout=20, token=False, more={"Test-Visitor": "203.0.113.97"})[0]
+    except (OSError, http.client.HTTPException) as error:
+        status = type(error).__name__
+    for c in connections:
+        c.close()
+    # Many together may take all that there is for requests, but not one alone.
+    good = most < limit and (status == 200 or who != "one visitor" and status == 503)
+    report(name, good, f"4,000 unfinished requests of {who}: {before} MB before, {most} MB at most; somebody else meanwhile: {status}")
+
+
+def room(client):
+    """In the sandbox, since the disk is this machine's: confine's floor and the server's limit are put around what is free now. And what one account's blobs may take."""
+    free = shutil.disk_usage(STATE).free
+    for what, more, wanted in (
+        ("5 GB above the floor", f"DISK_FLOOR={free - 5_000_000_000}", [503, 503]),
+        ("100 GB above the floor", f"DISK_FLOOR={free - 100_000_000_000}", [200, 200]),
+        ("1.5 MB for each account's blobs", 'SERVER_ENV="$SERVER_ENV DIAMONDBACK_ACCOUNT_BLOBS=1500000"', [200, 400]),
+    ):
+        # The harness's server has new data after each sandbox.
+        client.token = None
+        client.account()
+        with the_sandbox(client, more):
+            status, body = client.ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": client.handle, "password": client.password}, token=False)
+            if status != 200:
+                raise Wrong(f"createSession: {status} {body[:200]}")
+            client.token = json.loads(body)["accessJwt"]
+            uploads = [client.ask("POST", "/xrpc/com.atproto.repo.uploadBlob", os.urandom(1_000_000), "application/octet-stream") for _ in range(2)]
+            post = client.post("still written")[0]
+            last = uploads[1][1][:60] if wanted[1] != 200 else ""
+            report("room", ([status for status, _ in uploads], post) == (wanted, 200), f"{what}: uploads of 1 MB {[status for status, _ in uploads]} {last}, a post {post}")
+
+
+def sandbox(client):
+    large = fill(client)
+    time.sleep(1)
+    with the_sandbox(client) as held:
+        for who in ("one visitor", "1300 visitors"):
+            crowd(client, "sandbox", large[0], large[2], who)
+        for who in ("one visitor", "4,000 visitors"):
+            unfinished(client, "sandbox", who, held, 4000)
+            time.sleep(3)
+
+
+@contextlib.contextmanager
+def the_sandbox(client, more=""):
+    """The last build in its sandbox, with what the harness's server has written, and the stand-in for cloudflared at its socket."""
+    name, folder = "diamondback-load" + SUFFIX, pathlib.Path(tempfile.mkdtemp())
+    env = os.environ | {"NAME": name, "DIAMONDBACK_STATE": str(folder)}
+    say = lambda *command: subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    look = lambda one, what: say("docker", "inspect", "-f", what, f"{name}-{one}")  # noqa: E731
+    pair("stop")
+    settings = (STATE / "settings").read_text() + f"\nHOSTNAME_PUBLIC={client.host}\nPLC_URL=https://plc.invalid\nPLC_WRITES=no\n{more}\n"
+    (folder / "settings").write_text(settings)
+    (folder / "tag").write_text(os.environ.get("TAG") or (STATE / "tag").read_text())
+    edge = None
+    try:
+        say(ROOT / "deploy/start")
+        say("docker", "stop", f"{name}-server")
+        inside = ["nsenter", "--preserve-credentials", "-U", "-t", look("relay", "{{.State.Pid}}")]
+        place = {one: say("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", f"{name}-{one}") for one in ("data", "in")}
+        written = HARNESS / "home/state" / NAME / "b/data/diamondback"
+        say(*inside, "sh", "-c", 'rm -rf "$2"/* && cp -r "$1"/. "$2" && chown -R 10001:10001 "$2" && chmod 700 "$2"', "-", written, place["data"])
+        say("docker", "start", f"{name}-server")
+        groups = {one: pathlib.Path("/sys/fs/cgroup" + pathlib.Path(f"/proc/{look(one, '{{.State.Pid}}')}/cgroup").read_text().strip()[3:]) for one in ("server", "relay")}
+        edge = subprocess.Popen([*paths.GENTLY, *inside, CONTEXT / "tools", "edge", f"127.0.0.1:{BASE + 8}", f"{place['in']}/http.sock"], stderr=open(folder / "edge.log", "w"))
+        client.port = BASE + 8
+        until(lambda: answers(client))
+        def read(one, what):
+            """0 once the container has ended."""
+            try:
+                return (groups[one] / what).read_text()
+            except OSError:
+                return "0"
+
+        # Docker starts the server again after its end, in another group.
+        yield lambda: int(read("server", "memory.current")) // 1_000_000
+        peak = {one: int(read(one, "memory.peak")) // 1_000_000 for one in groups}
+        state = {one: look(one, "{{.State.Status}}, {{.RestartCount}} times started again, exit status {{.State.ExitCode}}, out of memory: {{.State.OOMKilled}}") for one in groups}
+        full = (folder / "edge.log").read_text().count("resource temporarily unavailable")
+        good = all(each.startswith("running, 0 times") for each in state.values()) and not full
+        report("sandbox", good, f"at the end: {full} connections found the relay's queue full; most memory {peak} MB (0: it has ended), {state}")
+    finally:
+        client.port = PORT
+        if edge:
+            edge.terminate()
+            edge.wait()
+        subprocess.run([ROOT / "deploy/stop", "--remove", "--quiet"], env=env, capture_output=True)
+        subprocess.run(["docker", "volume", "rm", *(f"{name}-{one}" for one in ("data", "secrets", "in", "out", "tunnel"))], capture_output=True)
+        subprocess.run(["docker", "network", "rm", f"{name}-egress"], capture_output=True)
+        pair("start", ENV["BINARY"])
+
+
+def environment(limits=True):
+    ENV["COCOON_ENV"] = f"DIAMONDBACK_BLOB_LIMIT=25000000 DIAMONDBACK_INVITE_REQUIRED={str(args.invites).lower()} DIAMONDBACK_RATE_LIMITS={str(limits).lower()} DIAMONDBACK_CLIENT_HEADER=CF-Connecting-IP {args.env}"
+
+
+def run(names):
+    environment()
+    ENV["REF_ENV"] = f"PDS_BLOB_UPLOAD_LIMIT=25000000 PDS_INVITE_REQUIRED={str(args.invites).lower()}"
+    pair("start", ENV["BINARY"])
+    try:
+        zone = (HARNESS / "home/state" / NAME / "zone").read_text().strip()
+        for name in names:
+            before = len(failed)
+            try:
+                globals()[name](Client(zone))
+            except Wrong as error:
+                report(name, False, str(error))
+            except (OSError, http.client.HTTPException) as error:
+                report(name, False, f"{type(error).__name__}: {error}")
+            # One that failed may have left the server deaf, and the next would then test nothing.
+            if len(failed) > before and not args.reference:
+                pair("restart", ENV["BINARY"])
+    finally:
+        pair("stop")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", nargs="?", default=CONTEXT / "diamondback")
+    parser.add_argument("--env", default="DIAMONDBACK_LOOPS=2", help="as in the settings; default %(default)s")
+    parser.add_argument("--only", default="survive,uploads,query,language,signups,account,visitors,slow,descriptors,memory,sandbox,room")
+    parser.add_argument("--reference", action="store_true")
+    global args
+    args = parser.parse_args()
+    if args.reference:
+        # Its restart belongs to the harness, which also starts it without limits.
+        args.only = ",".join(name for name in args.only.split(",") if name not in ("survive", "visitors", "sandbox", "room"))
+    ENV["BINARY"] = str(pathlib.Path(args.binary).resolve())
+    pathlib.Path(ENV["SCRATCH"]).mkdir(parents=True, exist_ok=True)
+    names = args.only.split(",")
+    # The sign-ups need a server that asks for invite codes, and the others one that doesn't.
+    for args.invites, group in ((False, [name for name in names if name != "signups"]), (True, [name for name in names if name == "signups"])):
+        if group:
+            run(group)
+    print(f"{len(failed)} failed" if failed else "all passed")
+    sys.exit(bool(failed))
+
+
+main()

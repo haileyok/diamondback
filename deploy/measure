@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Compares the system calls that a server makes with the ones that confine's filter allows.
+
+    deploy/measure FILE...      files that `strace -f -o FILE` wrote; prints what isn't allowed, and what is but was never seen
+    deploy/measure --during COMMAND...
+                                traces the server of the harness while COMMAND runs, such as deploy/check-conformance "" or deploy/check-server
+                                --only survive,uploads, and prints the same. There it runs without the filter, and does what the sandbox can't be made to
+                                do without accounts. Times that are measured meanwhile mean nothing
+    deploy/measure --live N     traces the running sandbox's server for N seconds, and prints what the filter refused
+    deploy/measure --code FILE  for a program from Rattle's compiler: reads out of its machine code which calls it can make at all. Each has its number
+                                right before it there. glibc's have not
+
+The numbers in deploy/confine/filter.go come from such runs. A new version of the server, or a new store, needs one again: a call
+that is missing gets EPERM, which the server may take for a full disk or worse.
+"""
+
+import collections
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+numbers = dict(re.findall(r"#define __NR_(\w+) (\d+)", pathlib.Path("/usr/include/x86_64-linux-gnu/asm/unistd_64.h").read_text()))
+names = {int(number): name for name, number in numbers.items()}
+
+
+# What may be refused, since whoever makes it expects that: libc takes clone when there is no clone3. A program of Rattle's has no such call: the theorem about
+# its memory holds only if none of its calls is refused.
+REFUSED = {"clone3"}
+
+
+def allowed():
+    text = (HERE / "confine/filter.go").read_text()
+    common = text[text.index("var common") : text.index("var filters")]
+    server = text[text.index('"server":') : text.index('"go":')]
+    found = set()
+    for part in (common, server):
+        part = re.sub(r"//.*", "", part)
+        for block in re.findall(r"plain\((.*?)\)", part, re.S):
+            found |= {int(n) for n in re.findall(r"\d+", block)}
+        found |= {int(n) for n in re.findall(r"^\s*\{(\d+), \[\]test", part, re.M)}
+    return {names[n] for n in found}
+
+
+def servers():
+    """The harness's servers, by their numbers on this machine."""
+    for name in ("diamondback-public", "diamondback-check"):
+        top = subprocess.run(["docker", "top", f"cocoon-conf-{name}", "-eo", "pid,args"], capture_output=True, text=True).stdout
+        for line in top.splitlines():
+            if line.split()[1:2] == ["/state/b/diamondback"]:
+                yield line.split()[0]
+
+
+def during(command):
+    folder = pathlib.Path(tempfile.mkdtemp(prefix="measure-", dir=os.environ.get("TMPDIR")))
+    # Its output isn't ours: a FAIL may be only strace's doing.
+    running = subprocess.Popen(command, stdout=open(folder / "output", "w"), stderr=subprocess.STDOUT)
+    traces = {}
+    while running.poll() is None:
+        for pid in servers():
+            if pid not in traces:
+                traces[pid] = subprocess.Popen(["strace", "-f", "-qq", "-o", folder / pid, "-p", pid], stderr=subprocess.DEVNULL)
+        time.sleep(0.1)
+    for each in traces.values():
+        each.wait(10)
+    if not traces:
+        print((folder / "output").read_text()[-1500:])
+    print(f"{len(traces)} processes traced; the command ended with {running.returncode}: {folder}/output")
+    return [folder / pid for pid in traces]
+
+
+def in_code(file):
+    """The number of each `syscall` in it, which is the last thing that eax got."""
+    code = subprocess.run(["objdump", "-d", "--no-show-raw-insn", file], check=True, capture_output=True, text=True).stdout.splitlines()
+    found, unknown = set(), []
+    for at, line in enumerate(code):
+        if not re.search(r":\s+syscall\b", line):
+            continue
+        for before in reversed(code[max(0, at - 40) : at]):
+            if match := re.search(r"\bmov\s+\$0x([0-9a-f]+),%[er]ax", before):
+                found.add(names[int(match[1], 16)])
+                break
+            if re.search(r"\bxor\s+%eax,%eax", before):
+                found.add("read")
+                break
+            if re.search(r",%[er]?a[xl]\b|\b(call|ret|jmp)\b", before):
+                unknown.append(line)
+                break
+        else:
+            unknown.append(line)
+    if unknown or not found:
+        sys.exit(f"{len(found)} calls, and {len(unknown)} without a number, so this says nothing: {unknown[:3]}")
+    print(f"{len(found)} different calls are in the code")
+    # Linux makes this one in the program's name, after a wait that was interrupted, and a filter sees it like any other.
+    found.add("restart_syscall")
+    missing = sorted(found - allowed() - REFUSED)
+    print("allowed, and not in it:", ", ".join(sorted(allowed() - found)))
+    print("in it, and refused without harm:", ", ".join(sorted(found & REFUSED)) or "none")
+    print("in it, and not allowed:", ", ".join(missing) or "none")
+    sys.exit(bool(missing))
+
+
+def main():
+    if sys.argv[1] == "--code":
+        in_code(sys.argv[2])
+    if sys.argv[1] == "--during":
+        files = during(sys.argv[2:])
+        if not files:
+            sys.exit("nothing was traced")
+    elif sys.argv[1] == "--live":
+        name = os.environ.get("NAME", "diamondback")
+        init = subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}}", f"{name}-server"], check=True, capture_output=True, text=True).stdout.strip()
+        child = subprocess.run(["pgrep", "-P", init], check=True, capture_output=True, text=True).stdout.split()[0]
+        out = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"measure-{child}"
+        subprocess.run(["timeout", sys.argv[2], "strace", "-f", "-qq", "-o", out, "-p", child], stderr=subprocess.DEVNULL)
+        files = [out]
+    else:
+        files = sys.argv[1:]
+    seen, refused = collections.Counter(), collections.Counter()
+    for file in files:
+        for line in open(file, errors="replace"):
+            if match := re.match(r"\d+ +(?:<\.\.\. )?(\w+)[( ]", line):
+                if "resumed" not in line:
+                    seen[match[1]] += 1
+                if re.search(r"= -1 E(PERM|NOSYS)\b", line):
+                    refused[match[1]] += 1
+    ours = allowed()
+    print(f"{len(seen)} different calls seen, {sum(seen.values())} in all")
+    print("refused:", ", ".join(f"{name} ({count})" for name, count in refused.items()) or "none")
+    if not seen:
+        sys.exit("no call was seen, so this says nothing")
+    if sys.argv[1] == "--during" and sum(seen.values()) < 10_000:
+        # A pair that didn't come up, say. A start and a stop alone make about 1,000.
+        print((files[0].parent / "output").read_text()[-1500:])
+        sys.exit("so few that the command can't have got far")
+    if sys.argv[1] != "--live":
+        missing = sorted(set(seen) - ours - REFUSED)
+        print("allowed but not seen:", ", ".join(sorted(ours - set(seen))) or "none")
+        print("seen but not allowed:", ", ".join(missing) or "none")
+        sys.exit(bool(missing))
+    sys.exit(bool(refused))
+
+
+main()

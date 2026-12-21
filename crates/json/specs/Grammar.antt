@@ -1,0 +1,256 @@
+-- What `parse` takes, and what it makes of it. RFC 8259's grammar, as JavaScript's JSON.parse has it.
+--
+-- `read` is the grammar: a reader of characters for each of its rules, that gives what it read and the rest. `parsed` puts the
+-- rest together: bytes that aren't UTF-8, the limits, and what an object makes of its members.
+--
+-- What this leaves free: which error a refusal gives.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.json.specs.Data use
+    Array, Bool, Items, Json, Members, Null, Number, Object, Surrogates, Text, item_then,
+    member_then, members, no_items, no_members, pairs
+from Rattle.json.specs.Members use settled
+from Rattle.json.specs.Number use is_number
+from Rattle.json.specs.Text use decoded, has_half, joined, text_of, whole
+from Rattle.syntax.specs.Characters use all, first, is_digit, is_hex, is_one_of, span, starts_with
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool as Truth, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- Something, and what follows it
+abbrev Read : Type 0 → Type 0
+Read A = Option (A × List ℕ)
+
+-- ---- Characters between and inside of values
+
+abbrev pub is_space : ℕ → Truth
+is_space = is_one_of [ 32, 10, 13, 9 ]
+
+abbrev pub after_space : List ℕ → List ℕ
+after_space [] = []
+after_space (c ∷ rest) = cond (is_space c) (after_space rest) (c ∷ rest)
+
+-- What follows this character, if it is the next one after any space
+abbrev pub past : (c : ℕ) (text : List ℕ) → Option (List ℕ)
+past c text = cond (eqb (first (after_space text)) c) (some (drop 1 (after_space text))) none
+
+abbrev pub hex_value : ℕ → ℕ
+hex_value c = cond (is_digit c) (c - 48) (cond (ltb c 97) (c - 55) (c - 87))
+
+abbrev pub unit : List ℕ → Read ℕ
+unit (a ∷ b ∷ c ∷ d ∷ rest) =
+    cond (all is_hex [ a, b, c, d ])
+      (some (((hex_value a * 16 + hex_value b) * 16 + hex_value c) * 16 + hex_value d, rest)) none
+unit _ = none
+
+abbrev pub unescaped : (letter : ℕ) → ℕ
+unescaped letter = cond (is_one_of [ 34, 92, 47 ] letter) letter (
+    cond (eqb letter 98) 8 (
+      cond (eqb letter 102) 12
+        (cond (eqb letter 110) 10 (cond (eqb letter 114) 13 (cond (eqb letter 116) 9 0)))))
+
+-- After a backslash. Two escapes for the two halves of a character are read as two here.
+abbrev pub read_escape : List ℕ → Read ℕ
+read_escape [] = none
+read_escape (letter ∷ rest) =
+    cond (eqb letter 117) (unit rest)
+      (cond (eqb (unescaped letter) 0) none (some (unescaped letter, rest)))
+
+abbrev pub before : (code : ℕ) → Read (List ℕ) → Read (List ℕ)
+before _ none = none
+before code (some (codes, rest)) = some (code ∷ codes, rest)
+
+-- The characters of a text, whose quotation mark is behind us. Each takes one of `most`, and no text has more than it is long.
+abbrev pub characters : (most : ℕ) → List ℕ → Read (List ℕ)
+characters zero _ = none
+characters (suc _) [] = none
+characters (suc most) (c ∷ rest) = cond (eqb c 34) (some ([], rest)) (
+    cond (ltb c 32) none (
+      cond (eqb c 92)
+        (elim (read_escape rest) [ some it ↦ before it.0 (characters most it.1) | none ↦ none ])
+        (before c (characters most rest))))
+
+-- ---- Values
+
+abbrev pub text_or_halves : (codes : List ℕ) → Json
+text_or_halves codes = cond (has_half codes) (Surrogates (text_of codes)) (Text (text_of codes))
+
+-- A key can't have halves, so each is a U+FFFD.
+abbrev pub key_of : (codes : List ℕ) → List ℕ
+key_of codes = text_of (map whole codes)
+
+abbrev pub read_text : (most : ℕ) → List ℕ → Read Json
+read_text most text = elim (characters most text) [
+  | some it ↦ some (text_or_halves (joined it.0), it.1)
+  | none ↦ none
+]
+
+-- A key and the colon after it
+abbrev pub read_key : (most : ℕ) → List ℕ → Read (List ℕ)
+read_key most text = elim (past 34 text) [
+  | none ↦ none
+  | some inside ↦ elim (characters most inside) [
+    | none ↦ none
+    | some it ↦ elim (past 58 it.1) [ some rest ↦ some (key_of (joined it.0), rest) | none ↦ none ]
+  ]
+]
+
+abbrev pub is_part_of_number : ℕ → Truth
+is_part_of_number c = is_digit c || is_one_of [ 43, 45, 46, 69, 101 ] c
+
+-- As many characters as a number could have. None of them can follow one.
+abbrev pub read_number : List ℕ → Read Json
+read_number text =
+    cond (is_number (span is_part_of_number text).0)
+      (some (Number (span is_part_of_number text).0, (span is_part_of_number text).1)) none
+
+abbrev pub read_word : (word : List ℕ) (value : Json) (text : List ℕ) → Read Json
+read_word word value text =
+    cond (starts_with word text) (some (value, drop (length word) text)) none
+
+abbrev pub read_scalar : (most : ℕ) → List ℕ → Read Json
+read_scalar most text = cond (eqb (first text) 34) (read_text most (drop 1 text)) (
+    cond (eqb (first text) 116) (read_word (bytes "true") (Bool true) text) (
+      cond (eqb (first text) 102) (read_word (bytes "false") (Bool false) text)
+        (cond (eqb (first text) 110) (read_word (bytes "null") Null text) (read_number text))))
+
+-- After an opening bracket, or a comma, all up to the closing bracket. `most` bounds the steps, and one for each character is
+-- enough.
+abbrev mutual
+  pub read_value : (most : ℕ) → List ℕ → Read Json
+  read_value zero _ = none
+  read_value (suc most) text = elim (past 91 text) [
+    | some inside ↦ elim (past 93 inside) [
+      | some rest ↦ some (Array no_items, rest)
+      | none ↦ elim (read_items most inside) [ some it ↦ some (Array it.0, it.1) | none ↦ none ]
+    ]
+    | none ↦ elim (past 123 text) [
+      | some inside ↦ elim (past 125 inside) [
+        | some rest ↦ some (Object no_members, rest)
+        | none ↦ elim (read_members most inside) [
+          | some it ↦ some (Object it.0, it.1)
+          | none ↦ none
+        ]
+      ]
+      | none ↦ read_scalar most (after_space text)
+    ]
+  ]
+
+  pub read_items : (most : ℕ) → List ℕ → Read Items
+  read_items zero _ = none
+  read_items (suc most) text = elim (read_value most text) [
+    | none ↦ none
+    | some it ↦ elim (past 44 it.1) [
+      | some more ↦ elim (read_items most more) [
+        | some rest ↦ some (item_then it.0 rest.0, rest.1)
+        | none ↦ none
+      ]
+      | none ↦ elim (past 93 it.1) [
+        | some rest ↦ some (item_then it.0 no_items, rest)
+        | none ↦ none
+      ]
+    ]
+  ]
+
+  pub read_members : (most : ℕ) → List ℕ → Read Members
+  read_members zero _ = none
+  read_members (suc most) text = elim (read_key most text) [
+    | none ↦ none
+    | some key ↦ elim (read_value most key.1) [
+      | none ↦ none
+      | some it ↦ elim (past 44 it.1) [
+        | some more ↦ elim (read_members most more) [
+          | some rest ↦ some (member_then key.0 it.0 rest.0, rest.1)
+          | none ↦ none
+        ]
+        | none ↦ elim (past 125 it.1) [
+          | some rest ↦ some (member_then key.0 it.0 no_members, rest)
+          | none ↦ none
+        ]
+      ]
+    ]
+  ]
+
+abbrev pub if_all_read : Read Json → Option Json
+if_all_read none = none
+if_all_read (some it) = cond (eqb (length (after_space it.1)) 0) (some it.0) none
+
+-- A whole document, with its members as they were written
+abbrev pub read : List ℕ → Option Json
+read text = if_all_read (read_value (suc (length text)) text)
+
+-- ---- The limits. They are on what was written, repeated keys too.
+
+abbrev mutual
+  -- How many containers are in each other
+  pub nesting : Json → ℕ
+  nesting (Array items) = 1 + items_nesting items
+  nesting (Object members) = 1 + members_nesting members
+  nesting _ = 0
+
+  pub items_nesting : Items → ℕ
+  items_nesting no_items = 0
+  items_nesting (item_then value rest) = max (nesting value) (items_nesting rest)
+
+  pub members_nesting : Members → ℕ
+  members_nesting no_members = 0
+  members_nesting (member_then _ value rest) = max (nesting value) (members_nesting rest)
+
+abbrev mutual
+  -- How many values are in containers
+  pub count : Json → ℕ
+  count (Array items) = items_count items
+  count (Object members) = members_count members
+  count _ = 0
+
+  pub items_count : Items → ℕ
+  items_count no_items = 0
+  items_count (item_then value rest) = 1 + count value + items_count rest
+
+  pub members_count : Members → ℕ
+  members_count no_members = 0
+  members_count (member_then _ value rest) = 1 + count value + members_count rest
+
+-- Two more containers than `depth`, since a blob is an object and its link another, and neither counts for the reference.
+abbrev pub is_within : (depth items : ℕ) → Json → Truth
+is_within depth items value = leb (nesting value) (depth + 2) && leb (count value) items
+
+-- ---- Objects as JavaScript has them, at every level
+
+abbrev mutual
+  pub settle : Json → Json
+  settle (Array items) = Array (settle_items items)
+  settle (Object it) = Object (members (settled (pairs (settle_members it))))
+  settle value = value
+
+  pub settle_items : Items → Items
+  settle_items no_items = no_items
+  settle_items (item_then value rest) = item_then (settle value) (settle_items rest)
+
+  pub settle_members : Members → Members
+  settle_members no_members = no_members
+  settle_members (member_then key value rest) = member_then key (settle value) (settle_members rest)
+
+abbrev pub if_within : (depth items : ℕ) → Option Json → Option Json
+if_within _ _ none = none
+if_within depth items (some value) = cond (is_within depth items value) (some (settle value)) none
+
+abbrev pub parsed : (depth items : ℕ) (bytes : List ℕ) → Option Json
+parsed depth items bytes = if_within depth items (read (decoded bytes))
+
+-- ---- The body of a request. A byte order mark is left out, once. A body with nothing in it is `{}`, and one that is no object
+-- and no array is refused.
+
+abbrev pub without_mark : List ℕ → List ℕ
+without_mark body = cond (starts_with [ 0xef, 0xbb, 0xbf ] body) (drop 3 body) body
+
+abbrev pub is_container : List ℕ → Truth
+is_container text = is_one_of (bytes "{[") (first (after_space text))
+
+abbrev pub parsed_body : (depth items : ℕ) (body : List ℕ) → Option Json
+parsed_body depth items body =
+    cond (eqb (length (without_mark body)) 0) (some (Object no_members))
+      (cond (is_container (without_mark body)) (parsed depth items (without_mark body)) none)

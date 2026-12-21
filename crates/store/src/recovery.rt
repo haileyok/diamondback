@@ -1,0 +1,314 @@
+//! Opening a store: what the folder has becomes what was in memory.
+
+#![dialect(Rust)]
+
+use crate::batch::{Part, decode};
+use crate::checkpoints;
+use crate::disk::{Disk, DiskFile, OpenError};
+use crate::events::Feed;
+use crate::group::PAGE;
+use crate::index::{Index, Start};
+use crate::log::{Log, Segment, behind, place, room_of};
+use crate::names::{self, ACCOUNTS, AGAIN, INDEX, LOG, NEXT, SPARE};
+use crate::options::Options;
+use crate::pen::{Pen, Synced};
+use crate::segment::{HEADER, Header, MARK_SIZE, Mark, first_position, other_format, read_header, read_mark, write_header, write_mark};
+use crate::sum::Secret;
+use crate::types::Reads;
+use crate::walk::Walk;
+use std::io;
+use std::sync::Arc;
+
+ghost { from Rattle.store.specs.Events use Along, Batch, Follow, IsRead, all_told, placed, unreached };
+ghost { from Rattle.store.specs.Types use feed_data };
+ghost { from std.List use map };
+
+/// Says how far the log was surely synced.
+const MARK: &str = "log/mark";
+
+/// Where the second mark stands. The first is at 0.
+const SECOND: u64 = 4096;
+
+const ZEROS: usize = 1 << 20;
+
+/// What a store is made of when it is open.
+pub struct Opened<D: Disk> {
+    pub log: Log<D::File>,
+    pub index: Index<D::File>,
+    pub feed: Feed,
+    pub mark: MarkFile<D::File>,
+}
+
+pub fn open<D: Disk>(disk: &D, options: &Options) -> io::Result<Opened<D>> {
+    if options.segment_bytes < 64 << 10 || options.segment_bytes % PAGE as u64 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a file of the log has to have whole pages, and at least 16"));
+    }
+    // First of all, as the lock is a file in it.
+    disk.make()?;
+    disk.lock()?;
+    for folder in [LOG, INDEX, ACCOUNTS] {
+        disk.make_folder(folder)?;
+    }
+    // A process that was killed may have left names that the disk doesn't know yet. What follows counts on what it sees.
+    for folder in ["", LOG, INDEX, ACCOUNTS] {
+        disk.sync_folder(folder)?;
+    }
+    let names = disk.list(LOG)?;
+    let mut firsts: Vec<u64> = names.iter().filter_map(|name| names::parse_segment(name)).collect();
+    firsts.sort_unstable();
+    let has_mark = names.iter().any(|name| MARK.strip_prefix("log/") == Some(name));
+    // Before anything is changed, as another version may have written them.
+    let mut files = open_files(disk, &firsts)?;
+    if files.is_empty() && (has_mark || !disk.list(INDEX)?.is_empty() || !disk.list(ACCOUNTS)?.is_empty()) {
+        return Err(damaged("the log is gone, and other files are there".to_string()));
+    }
+    // Before anything is written, as they take room that may be needed.
+    for leftover in [NEXT, AGAIN] {
+        if names.iter().any(|name| leftover.strip_prefix("log/") == Some(name)) {
+            disk.remove(leftover)?;
+        }
+    }
+    if files.is_empty() {
+        files = open_files(disk, &[make_first(disk, options)?])?;
+    }
+    let oldest = files[0].1;
+    let newest = files[files.len() - 1].1;
+    let secret = oldest.secret;
+
+    let loaded = checkpoints::load(disk, secret.number())?;
+    if loaded.unreadable > 0 {
+        (options.report)(&format!("{} checkpoints can't be read", loaded.unreadable));
+    }
+    let mut index = Start::new(oldest.origin, options.event_bytes);
+    let mut from = oldest.origin;
+    let mut reached = Synced::nothing();
+    if let Some((outline, images)) = loaded.found {
+        from = outline.from;
+        reached = outline.end;
+        index = Start::from(&outline, images, oldest.first, options.event_bytes)
+            .ok_or_else(|| damaged("the events of the newest checkpoint aren't in order".to_string()))?;
+    }
+    let start = files.partition_point(|(_, header)| header.first <= from).saturating_sub(1);
+    // Whatever was before the oldest file is in none that we have.
+    let mut walk = Walk::new(from, &files[start].1)
+        .ok_or_else(|| damaged(format!("the log starts at {}, and is needed from {from} on", oldest.first)))?;
+    for ((file, header), (_, next)) in files[start..].iter().zip(&files[start + 1..]) {
+        let bytes = all_of(file, header)?;
+        again(&mut index, header.first, walk.finished(next, &bytes[HEADER..]).map_err(lost)?)?;
+    }
+    let mut mark = MarkFile::open(disk, &secret, has_mark)?;
+    let last_file = all_of(&files[files.len() - 1].0, &newest)?;
+    let (groups, ended) = walk.last(mark.last.synced.or(reached), &last_file[HEADER..]).map_err(lost)?;
+    let is_used = again(&mut index, newest.first, groups)?;
+    let end = ended.end();
+    let (index, mut feed) = index.finish(end).map_err(|account| damaged(format!("the log speaks of account {account}, which nobody made")))?;
+    if end < from {
+        return Err(damaged(format!("the log ends at {end}, and is needed from {from} on")));
+    }
+
+    let left = Pen::left(ended, &mark.last);
+    // From here on it isn't stopped any more. This comes before anything else is written, and into both places, so that no old answer can come back.
+    mark.write(&secret, mark.last.synced, false)?;
+    mark.write(&secret, mark.last.synced, false)?;
+    let mut segments: Vec<Segment<D::File>> = Vec::with_capacity(files.len());
+    for (file, header) in files {
+        let length = file.length()?;
+        let room = length.saturating_sub(HEADER as u64) / PAGE as u64 * PAGE as u64;
+        segments.push(Segment { first: header.first, end: header.first + room, begun_ms: header.begun_ms, file });
+    }
+    let pen = match left {
+        Ok(pen) => pen,
+        Err(ended) => {
+            let last = segments.last_mut().unwrap();
+            let (pen, file) = Pen::again(ended, disk, last.end - last.first)?;
+            last.file = file;
+            pen
+        }
+    };
+    feed.announce(pen.synced());
+    let segments = segments.into_iter().map(Arc::new).collect();
+    let log = Log::new(&oldest, options.limits(), options.clock.clone(), segments, pen, is_used);
+    Ok(Opened { log, index, feed, mark })
+}
+
+/// Does again the groups of a file, which begin at `first`. Gives whether they say anything.
+fn again<F: DiskFile>(index: &mut Start<F>, first: u64, groups: Vec<Vec<&[u8]>>) -> io::Result<bool>
+    ensures {
+        elim result [
+          | Ok _ ↦
+              (batches : List Batch) × Along IsRead (placed first (map (map (λ batch. batch.now)) groups)) batches
+              × (feed_data index.new.feed ≡ all_told (unreached index.old.reached batches) (feed_data index.old.feed))
+              × Follow (unreached index.old.reached batches) (feed_data index.old.feed)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures same { index.new.reached ≡ index.old.reached }
+{
+    let mut is_used = false;
+    let mut at = first;
+    'groups: for group in groups {
+        let mut length = 0;
+        'batches: for batch in group {
+            let start = place(at, length);
+            length = behind(length, batch.len());
+            let end = start + batch.len() as u64;
+            let parts = decode(batch).ok_or_else(|| damaged(format!("the batch at {start} makes no sense")))?;
+            is_used |= parts.iter().any(|part| !matches!(part, Part::Files(_)));
+            if !index.apply(start, end, parts) {
+                return Err(damaged(format!("the batch at {start} isn't behind the one before")));
+            }
+        }
+        at += room_of(length);
+    }
+    Ok(is_used)
+}
+
+/// All of a file of the log, whose groups are behind the first page. With that page it has 64 MiB. So much memory Rattle's heap gives back to the
+/// system as soon as it isn't used, but of anything smaller it keeps a block, and a server would hold it as long as it runs.
+fn all_of<F: DiskFile>(file: &F, header: &Header) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; (file.length()? as usize).max(HEADER)];
+    file.read(0, &mut bytes, Reads::Wait).map_err(|_| io::Error::other(format!("{} can't be read", names::segment(header.first))))?;
+    Ok(bytes)
+}
+
+fn lost(at: u64) -> io::Error {
+    damaged(format!("what was synced at {at} isn't there any more"))
+}
+
+/// The files of the log with their headers, if they fit together.
+fn open_files<D: Disk>(disk: &D, firsts: &[u64]) -> io::Result<Vec<(D::File, Header)>> {
+    let mut files: Vec<(D::File, Header)> = Vec::with_capacity(firsts.len());
+    for &first in firsts {
+        let name = names::segment(first);
+        let file = disk.open(&name, Reads::Wait).map_err(|_| io::Error::other(format!("{name} can't be opened")))?;
+        let mut bytes = vec![0; HEADER];
+        file.read(0, &mut bytes, Reads::Wait).map_err(|_| damaged(format!("{name} has no header")))?;
+        let header = read_header(&bytes).ok_or_else(|| match other_format(&bytes) {
+            Some(format) => from_another_version(&name, format),
+            None => damaged(format!("the header of {name} is damaged")),
+        })?;
+        let fits = match files.last() {
+            Some((_, before)) => {
+                header.before == before.first && header.secret.number() == before.secret.number() && header.origin == before.origin
+            }
+            None => true,
+        };
+        if header.first != first || !fits {
+            return Err(damaged(format!("{name} doesn't follow on the file before it")));
+        }
+        files.push((file, header));
+    }
+    Ok(files)
+}
+
+/// The first file of a new store.
+fn make_first<D: Disk>(disk: &D, options: &Options) -> io::Result<u64> {
+    let secret = Secret::new(disk.random()?);
+    let now = (options.clock)();
+    // An event's position always takes 8 bytes in its CBOR.
+    let least = options.first_position.max(1 << 32).next_multiple_of(PAGE as u64);
+    let by_clock = first_position(now);
+    let first = by_clock.map_or(least, |first| first.max(least));
+    let header = Header::new(secret, first, 0, first, now)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the first position is too high"))?;
+    write_again(disk, &header, &[], options.segment_bytes - HEADER as u64)?;
+    if by_clock.is_none() {
+        (options.report)(&format!(
+            "this store is new, and the clock can't be right: it says {now} ms since 1970. So its events are numbered from {first} on, and not by the clock. If this host had other data before, whoever followed it can miss events and isn't told"
+        ));
+    }
+    Ok(first)
+}
+
+/// Makes a file of the log from what it has to say, and `length` bytes with its groups at the start. It takes the place of the old one, if there is one.
+/// `SPARE` becomes this file, or a new one if there is none. The room of the old one is free then, so the housekeeper can make another spare one.
+pub(crate) fn write_again<D: Disk>(disk: &D, header: &Header, groups: &[u8], length: u64) -> io::Result<D::File> {
+    let (file, name) = match disk.open(SPARE, Reads::Wait) {
+        Ok(file) => (file, SPARE),
+        Err(OpenError::Missing) => (disk.create(AGAIN)?, AGAIN),
+        Err(OpenError::Cold) => return Err(io::Error::other("an open that may wait doesn't wait")),
+        Err(OpenError::Failed(error)) => return Err(error),
+    };
+    // Each byte is written, as a start that didn't come to its end may have left anything in the spare one.
+    let end = (HEADER as u64 + length).max(file.length()?);
+    file.write(0, &write_header(header))?;
+    for (number, piece) in groups.chunks(ZEROS).enumerate() {
+        file.write((HEADER + number * ZEROS) as u64, piece)?;
+    }
+    write_zeros(&file, (HEADER + groups.len()) as u64, end)?;
+    file.sync()?;
+    disk.rename(name, &names::segment(header.first))?;
+    disk.sync_folder(LOG)?;
+    Ok(file)
+}
+
+pub(crate) fn write_zeros<F: DiskFile>(file: &F, from: u64, to: u64) -> io::Result<()> {
+    let zeros = vec![0; ZEROS.min((to - from) as usize)];
+    let mut at = from;
+    while at < to {
+        let length = (zeros.len() as u64).min(to - at) as usize;
+        file.write(at, &zeros[..length])?;
+        at += length as u64;
+    }
+    Ok(())
+}
+
+fn damaged(text: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("the store is damaged: {text}"))
+}
+
+/// Whoever goes back to an older version has to know that nothing is lost.
+fn from_another_version(name: &str, format: u8) -> io::Error {
+    let format = char::from(format);
+    let text = format!(
+        "these data are from another version of diamondback: {name} has format {format}, and this version reads format 2. This isn't damage, and nothing was changed. The version that wrote them can open them"
+    );
+    io::Error::new(io::ErrorKind::Unsupported, text)
+}
+
+/// `log/mark`. Between two syncs only one of its places is written, and never the one that was synced last. So one can always be read.
+pub struct MarkFile<F: DiskFile> {
+    file: F,
+    pub last: Mark,
+    /// The place of the one before `last`.
+    next_at: u64,
+}
+
+impl<F: DiskFile> MarkFile<F> {
+    fn open<D: Disk<File = F>>(disk: &D, secret: &Secret, is_there: bool) -> io::Result<MarkFile<F>> {
+        let nothing = Mark { counter: 0, synced: Synced::nothing(), is_clean: false };
+        if !is_there {
+            let file = disk.create(MARK)?;
+            disk.sync_folder(LOG)?;
+            return Ok(MarkFile { file, last: nothing, next_at: 0 });
+        }
+        let file = disk.open(MARK, Reads::Wait).map_err(|_| io::Error::other("log/mark can't be opened"))?;
+        // A process that was killed may have written one place without a sync. Until that is on the disk, the other one mustn't be written.
+        file.sync()?;
+        let length = file.length()?;
+        let mut found = MarkFile { file, last: nothing, next_at: 0 };
+        for at in [0, SECOND] {
+            if at + MARK_SIZE as u64 > length {
+                continue;
+            }
+            let mut bytes = [0; MARK_SIZE];
+            found.file.read(at, &mut bytes, Reads::Wait).map_err(|_| io::Error::other("log/mark can't be read"))?;
+            if let Some(mark) = read_mark(secret, &bytes)
+                && mark.counter > found.last.counter
+            {
+                found.last = mark;
+                found.next_at = SECOND - at;
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn write(&mut self, secret: &Secret, synced: Synced, is_clean: bool) -> io::Result<()> {
+        let mark = Mark { counter: self.last.counter + 1, synced, is_clean };
+        self.file.write(self.next_at, &write_mark(secret, &mark))?;
+        self.file.sync()?;
+        self.last = mark;
+        self.next_at = SECOND - self.next_at;
+        Ok(())
+    }
+}

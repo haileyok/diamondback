@@ -1,0 +1,374 @@
+//! An account's map behind a lock. One writes, and many read, each what there was when it got its end.
+
+#![dialect(Rattle)]
+ghost { from std.List use reverse as reversed };
+
+use crate::apply;
+use crate::batch::{Block, KeyChange};
+use crate::tail::{Copy, Entry, Map};
+use std::algebra::{Algebra, Element};
+use std::cell::{HasKey, Seen};
+use std::mem;
+use std::sync::{Arc, KeyedMutex};
+
+ghost { from Rattle.core.specs.Threads.Algebra.Parts use IsValid, Owned, composed };
+ghost { from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp };
+ghost { from Rattle.std.specs.Collections.KeyRanges use below, not_below };
+ghost { from Rattle.store.specs.Accounts use code };
+ghost { from Rattle.store.specs.Shared use moment, together, told };
+ghost { from Rattle.store.specs.Types use Committed, Holds, IsLast, Kept, Knows, RowPut, Saw, Unchanged, in_state, seen_at };
+
+/// How a writer's part, that under the lock and the readers' fit together.
+pub struct Parts;
+
+unsafe impl Algebra for Parts {
+    ghost compose = { together };
+}
+
+/// What is behind the lock.
+#[derive(Drop)]
+struct Held {
+    map: Map,
+    part: Part,
+    ghost is: { Holds part.of.part map },
+}
+
+impl HasKey for Held {
+    ghost Key = { ℕ };
+    ghost key = { λ held. held.part.of.name };
+}
+
+/// The writer's end. There is one for each map.
+#[derive(Drop)]
+pub struct Own {
+    held: Arc<KeyedMutex<Held>>,
+    part: Part,
+    /// What the map is, for the proofs. It takes no room.
+    now: Seen<Map>,
+    // As the map has them, so whoever wants only these needn't wait for a reader.
+    from: u64,
+    last: u64,
+    size: usize,
+    ghost name: { part.of.name ≡ held.first.part.of.name },
+    ghost is: { Knows part.of.part now.1 },
+    ghost has: { (from ≡ now.1.from) × (last ≡ now.1.last) × (size ≡ now.1.size) },
+    ghost kept: { Kept now.1 },
+}
+
+/// A reader's end. Its part never changes, and is behind a lock because only a `&mut` of it says anything.
+#[derive(Drop)]
+pub struct Shown {
+    held: Arc<KeyedMutex<Held>>,
+    part: KeyedMutex<Snapshot>,
+    /// What the map was then.
+    was: Seen<Map>,
+    ghost name: { part.first.part.of.name ≡ held.first.part.of.name },
+    ghost is: { Saw part.first.part.of.part was.1 },
+}
+
+#[derive(Drop)]
+struct Snapshot {
+    part: Part,
+}
+
+impl HasKey for Snapshot {
+    ghost Key = { Owned };
+    ghost key = { λ it. it.part.of };
+}
+
+/// What somebody has of the ghost state. It takes no room.
+#[derive(Drop)]
+struct Part {
+    of: Element<Parts>,
+}
+
+impl Part {
+    /// It fits nothing.
+    #[inline]
+    fn none() -> Part {
+        Part { of: Element::new() }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Part
+        ensures { result ≡ self.old }
+    {
+        mem::replace(self, Part::none())
+    }
+}
+
+/// Both parts stay what they are. That they fit is what one learns.
+#[inline]
+fn look(mine: Part, its: Part) -> (Part, Part)
+    requires { mine.of.name ≡ its.of.name }
+    ensures same { (result.0 ≡ mine) × (result.1 ≡ its) }
+    ensures fit { IsValid (composed together mine.of.part its.of.part) }
+{
+    let (mine, its) = mine.of.join(its.of).split();
+    (Part { of: mine }, Part { of: its })
+}
+
+/// The map has changed, by a batch from `start` on, and is `map` now.
+#[inline]
+fn note(own: Part, its: Part, now: Seen<Map>, start: u64) -> (Part, Part)
+    requires names { own.of.name ≡ its.of.name }
+    requires time { (told own.of.part ≤ start) × (moment own.of.part ≤ start + 1) }
+    requires keeps { (old : _) × Knows own.of.part old × Holds its.of.part old × ((at : ℕ) (it : _) → at ≤ start → Unchanged at it old → Unchanged at it now.1) }
+    ensures names { (result.0.of.name ≡ own.of.name) × (result.1.of.name ≡ own.of.name) }
+    ensures now { Knows result.0.of.part now.1 × Holds result.1.of.part now.1 }
+    ensures time { (told result.0.of.part ≡ told own.of.part) × (moment result.0.of.part ≡ start + 1) }
+{
+    let (own, its) = own.of.join(its.of).split();
+    (Part { of: own }, Part { of: its })
+}
+
+/// The writer's part, and one for a reader who may ask for the states up to `now`.
+#[inline]
+fn show(own: Part, now: u64) -> (Part, Part)
+    requires { (moment own.of.part ≤ now) × ((map : _) × Knows own.of.part map) }
+    ensures names { (result.0.of.name ≡ own.of.name) × (result.1.of.name ≡ own.of.name) }
+    ensures seen { (map : _) → Knows own.of.part map → Knows result.0.of.part map × Saw result.1.of.part map }
+    ensures time { (told result.0.of.part ≡ now) × (moment result.0.of.part ≡ now) × (moment result.1.of.part ≡ now) }
+{
+    let (own, reader) = own.of.split();
+    (Part { of: own }, Part { of: reader })
+}
+
+/// A reader's part, for two of them.
+#[inline]
+fn twice(part: Part) -> (Part, Part)
+    requires { (map : _) × Saw part.of.part map }
+    ensures { (result.0 ≡ part) × (result.1 ≡ part) }
+{
+    let (one, other) = part.of.split();
+    (Part { of: one }, Part { of: other })
+}
+
+/// Of a new map.
+#[inline]
+fn begin(now: Seen<Map>) -> (Part, Part)
+    ensures name { result.0.of.name ≡ result.1.of.name }
+    ensures now { Knows result.0.of.part now.1 × Holds result.1.of.part now.1 }
+    ensures time { (told result.0.of.part ≡ 0) × (moment result.0.of.part ≡ 0) }
+{
+    let (own, its) = Element::new().split();
+    (Part { of: own }, Part { of: its })
+}
+
+impl Own {
+    pub fn new(map: Map) -> Own
+        ensures { (result.now.1 ≡ map) × (told result.part.of.part ≡ 0) × (moment result.part.of.part ≡ 0) }
+    {
+        let now = Seen::of(&map);
+        let (from, last, size) = (map.from(), map.last(), map.size());
+        let (own, part) = begin(now.clone());
+        Own { held: Arc::new(KeyedMutex::new(Held { map, part })), part: own, now, from, last, size }
+    }
+
+    /// As `Map::from`.
+    #[inline]
+    pub fn from(&self) -> u64
+        ensures { result ≡ self.now.now.1.from }
+    {
+        self.from
+    }
+
+    #[inline]
+    pub fn last(&self) -> u64
+        ensures { result ≡ self.now.now.1.last }
+    {
+        self.last
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize
+        ensures { result ≡ self.now.now.1.size }
+    {
+        self.size
+    }
+
+    /// A reader's end, for the states up to `now`.
+    pub fn show(&mut self, now: u64) -> Shown
+        requires { moment self.old.part.of.part ≤ now }
+        ensures same { self.new.now ≡ self.old.now }
+        ensures seen { result.was ≡ self.old.now }
+        ensures time {
+            (told self.new.part.of.part ≡ now) × (moment self.new.part.of.part ≡ now) × (moment result.part.first.part.of.part ≡ now)
+        }
+    {
+        let (own, part) = show(self.part.take(), now);
+        self.part = own;
+        Shown { held: self.held.clone(), part: KeyedMutex::new(Snapshot { part }), was: self.now.clone() }
+    }
+
+    /// Runs `work` on the map as it is. Only a `&mut` of this end says that it is the map that one knows.
+    #[inline]
+    pub(crate) fn read<R, F: FnOnce(&Map) -> R>(&mut self, work: F) -> R
+        requires { (map : _) → F-FnOnce.pre work map }
+        ensures same { self.new ≡ self.old }
+        ensures read { F-FnOnce.post work (record { now = self.old.now.1 }) result }
+    {
+        let (held, own) = (&*self.held, &mut self.part);
+        held.with(move |held|
+            requires name { own.old.of.name ≡ held.old.part.of.name }
+            requires allowed { (map : _) → F-FnOnce.pre work map }
+            ensures key { held.new.part.of.name ≡ held.old.part.of.name }
+            ensures same { own.new ≡ own.old }
+            ensures read { (map : _) → Knows own.old.of.part map → F-FnOnce.post work (record { now = map }) result }
+        {
+            (*own, held.part) = look(own.take(), held.part.take());
+            work(&held.map)
+        })
+    }
+
+    /// Lets a part of the batch from `start` on change the map. There may be more of that batch, until somebody is shown the map.
+    #[inline]
+    pub(crate) fn write<R, F: FnOnce(&mut Map) -> R>(&mut self, start: u64, work: F) -> R
+        requires time { (told self.old.part.of.part ≤ start) × (moment self.old.part.of.part ≤ start + 1) }
+        requires allowed { (map : _) → F-FnOnce.pre work map }
+        requires keeps {
+            (map : _) (output : R) → Kept map.old → Kept map.new → F-FnOnce.post work map output → (at : ℕ) → at ≤ start → Unchanged at map.old map.new
+        }
+        ensures time { (told self.new.part.of.part ≡ told self.old.part.of.part) × (moment self.new.part.of.part ≡ start + 1) }
+        ensures wrote { F-FnOnce.post work (record { old = self.old.now.1; new = self.new.now.1 }) result }
+    {
+        let (held, own) = (&*self.held, &mut self.part);
+        let (answer, now, from, last, size) = held.with(move |held|
+            requires name { own.old.of.name ≡ held.old.part.of.name }
+            requires time { (told own.old.of.part ≤ start) × (moment own.old.of.part ≤ start + 1) × ((map : _) × Knows own.old.of.part map) }
+            requires allowed { (map : _) → F-FnOnce.pre work map }
+            requires keeps {
+                (map : _) (output : R) → Kept map.old → Kept map.new → F-FnOnce.post work map output → (at : ℕ) → at ≤ start → Unchanged at map.old map.new
+            }
+            ensures key { held.new.part.of.name ≡ held.old.part.of.name }
+            ensures name { own.new.of.name ≡ own.old.of.name }
+            ensures time { (told own.new.of.part ≡ told own.old.of.part) × (moment own.new.of.part ≡ start + 1) }
+            ensures knows { Knows own.new.of.part result.1.1 }
+            ensures wrote { (old : _) → Knows own.old.of.part old → F-FnOnce.post work (record { old = old; new = result.1.1 }) result.0 }
+            ensures has { (result.2 ≡ result.1.1.from) × (result.3 ≡ result.1.1.last) × (result.4 ≡ result.1.1.size) }
+            ensures kept { Kept result.1.1 }
+        {
+            (*own, held.part) = look(own.take(), held.part.take());
+            let answer = work(&mut held.map);
+            let now = Seen::of(&held.map);
+            (*own, held.part) = note(own.take(), held.part.take(), now.clone(), start);
+            (answer, now, held.map.from(), held.map.last(), held.map.size())
+        });
+        (self.now, self.from, self.last, self.size) = (now, from, last, size);
+        answer
+    }
+
+    /// Puts a commit into it, as `apply::commit` does.
+    pub fn commit(&mut self, start: u64, end: u64, rev: u64, changes: Vec<KeyChange>, blocks: Vec<Block>)
+        requires { (told self.old.part.of.part ≤ start) × (moment self.old.part.of.part ≤ start + 1) × (start < end) }
+        ensures time { (told self.new.part.of.part ≡ told self.old.part.of.part) × (moment self.new.part.of.part ≡ start + 1) }
+        ensures does { Committed start end rev changes blocks self.old.now.1 self.new.now.1 }
+    {
+        self.write(start, move |map| ensures { Committed start end rev changes blocks map.old map.new } {
+            apply::commit(map, start, end, rev, changes, blocks);
+        })
+    }
+
+    /// The same for a row, as `apply::row` does it.
+    pub fn row(&mut self, start: u64, end: u64, key: &[u8], at: u32, length: u32, sum: u64)
+        requires { (told self.old.part.of.part ≤ start) × (moment self.old.part.of.part ≤ start + 1) × (start < end) }
+        ensures time { (told self.new.part.of.part ≡ told self.old.part.of.part) × (moment self.new.part.of.part ≡ start + 1) }
+        ensures does { RowPut start end key.now at length sum self.old.now.1 self.new.now.1 }
+    {
+        self.write(start, move |map| ensures { RowPut start end key.now at length sum map.old map.new } {
+            apply::row(map, start, end, key, at, length, sum);
+        })
+    }
+}
+
+impl Shown {
+    /// Runs `work` on the map as it is by now. For the states up to this end's moment that is as good as the map was then.
+    #[inline]
+    pub(crate) fn ask<R, F: FnOnce(&Map) -> R>(&self, work: F) -> R
+        requires { (map : _) → F-FnOnce.pre work map }
+        ensures { (by_now : _) × Unchanged (moment self.now.part.first.part.of.part) self.now.was.1 by_now.now × F-FnOnce.post work by_now result }
+    {
+        let held = &*self.held;
+        self.part.with(move |mine|
+            requires name { mine.old.part.of.name ≡ held.now.first.part.of.name }
+            requires allowed { (map : _) → F-FnOnce.pre work map }
+            ensures key { mine.new.part ≡ mine.old.part }
+            ensures gives {
+                (map : _) → Saw mine.old.part.of.part map
+                → (by_now : _) × Unchanged (moment mine.old.part.of.part) map by_now.now × F-FnOnce.post work by_now result
+            }
+        {
+            let part = &mut mine.part;
+            held.with(move |held|
+                requires name { part.old.of.name ≡ held.old.part.of.name }
+                requires allowed { (map : _) → F-FnOnce.pre work map }
+                ensures key { held.new.part ≡ held.old.part }
+                ensures part { part.new ≡ part.old }
+                ensures gives {
+                    (map : _) → Saw part.old.of.part map
+                    → (by_now : _) × Unchanged (moment part.old.of.part) map by_now.now × F-FnOnce.post work by_now result
+                }
+            {
+                (*part, held.part) = look(part.take(), held.part.take());
+                work(&held.map)
+            })
+        })
+    }
+
+    /// Another end that knows the same, for another thread.
+    pub fn again(&self) -> Shown
+        ensures same { result.was ≡ self.now.was }
+        ensures time { moment result.part.first.part.of.part ≡ moment self.now.part.first.part.of.part }
+    {
+        let part = self.part.with(|mine|
+            requires { (map : _) × Saw mine.old.part.of.part map }
+            ensures key { mine.new.part ≡ mine.old.part }
+            ensures same { result ≡ mine.old.part }
+        {
+            let (one, other) = twice(mine.part.take());
+            mine.part = one;
+            other
+        });
+        Shown { held: self.held.clone(), part: KeyedMutex::new(Snapshot { part }), was: self.was.clone() }
+    }
+
+    /// What `key` had in the state `version`.
+    pub fn get(&self, key: &[u8], version: u64) -> Option<Entry>
+        requires { version ≤ moment self.now.part.first.part.of.part }
+        ensures { result ≡ seen_at self.now.was.1 version (code key.now) }
+    {
+        self.ask(move |map| ensures { result ≡ seen_at map.now version (code key.now) } { map.get(key, version) })
+    }
+
+    /// As `Map::take_from` has it.
+    pub fn take_from(&self, from: &[u8], reverse: bool, version: u64, count: usize, out: &mut Vec<(Vec<u8>, Entry)>)
+        requires { version ≤ moment self.now.part.first.part.of.part }
+        ensures up {
+            reverse ≡ false
+            → out.new ≡ out.old ++ take (count - length out.old) (in_state version (not_below (list_cmp nat_cmp from.now) self.now.was.1.keys))
+        }
+        ensures down {
+            reverse ≡ true
+            → out.new ≡ out.old ++ take (count - length out.old) (reversed (in_state version (below (list_cmp nat_cmp from.now) self.now.was.1.keys)))
+        }
+    {
+        self.ask(move |map|
+            ensures up {
+                reverse ≡ false → out.new ≡ out.old ++ take (count - length out.old) (in_state version (not_below (list_cmp nat_cmp from.now) map.now.keys))
+            }
+            ensures down {
+                reverse ≡ true → out.new ≡ out.old ++ take (count - length out.old) (reversed (in_state version (below (list_cmp nat_cmp from.now) map.now.keys)))
+            }
+        {
+            map.take_from(from, reverse, version, count, out)
+        })
+    }
+
+    /// As `Map::last_copy` has it.
+    pub fn last_copy(&self, prefix: u64, before: Option<(u64, u64)>, version: u64) -> Option<Copy>
+        requires { version ≤ moment self.now.part.first.part.of.part }
+        ensures { IsLast self.now.was.1 prefix before version result }
+    {
+        self.ask(move |map| ensures { IsLast map.now prefix before version result } { map.last_copy(prefix, before, version) })
+    }
+}

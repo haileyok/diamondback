@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Builds the server for the public, and all images. Prints the tag. Nothing is pushed, and the images' names have a
+# registry that can't exist.
+#
+#   deploy/build [ARGUMENTS OF tools/rig/build.py]      default: --real store, which is what may go public
+#   PROVED=FOLDER deploy/build    takes the program that tools/rattle/build-proved has made in FOLDER, by Rattle's own compiler, and nobody changes a byte of it: its
+#                                 theorem is about these bytes. FOLDER/diamondback.made-from has to name its hash, a verdict without axioms, and a commit whose crates
+#                                 are those of this checkout, and the filter of this checkout has to let it make all its calls
+#   BINARY=path deploy/build      takes a server that was built elsewhere, such as one from tools/rattle/compile.py. It has to be static. It
+#                                 can be tried with everything here but not opened: `quick open` and `tunnel-up` want one from this checkout
+. "$(dirname "$0")/common.sh"
+context=$STATE/context
+mkdir -p "$STATE" "$context/empty"
+toolchain
+[[ $# -gt 0 ]] || set -- --real store
+
+echo "a server from elsewhere" >"$STATE/parts"
+compiler=elsewhere
+if [[ -n ${PROVED:-} ]]; then
+	made_from=$PROVED/diamondback.made-from
+	[[ -z ${BINARY:-} ]] || die "PROVED and BINARY are two programs"
+	[[ -f $made_from && $(head -1 "$made_from") =~ ^([0-9a-f]{64})\ \ diamondback$ ]] || die "there is no $made_from with a hash, so nobody knows what $PROVED/diamondback is made from"
+	hash=${BASH_REMATCH[1]}
+	[[ $(sha256sum <"$PROVED/diamondback") == "$hash "* ]] || die "$PROVED/diamondback isn't the program that $made_from is about"
+	grep -qE "^verdict: proved sha256=$hash crates=[0-9]+ axioms=0$" "$made_from" || die "$made_from has no verdict \"proved\" for it without axioms"
+	commit=$(sed -nE 's/^commit ([0-9a-f]{40})$/\1/p' "$made_from")
+	[[ -n $commit && $(git -C "$root" rev-parse "$commit:crates") == "$(git -C "$root" rev-parse HEAD:crates)" && -z $(git -C "$root" status --porcelain -- crates) ]] ||
+		die "it is made from ${commit:-no commit}, and that has other crates than this checkout"
+	[[ -x $root/tools/rattle/check-calls.py ]] || die "this checkout has no tools/rattle/check-calls.py, which says whether the filter lets it make all its calls"
+	"$root/tools/rattle/check-calls.py" "$PROVED/diamondback" >"$STATE/calls" || die "the filter of this checkout refuses some of its calls, and the theorem doesn't hold then: $STATE/calls"
+	echo "  diamondback  this checkout's crates, by Rattle's compiler, with a verdict: sha256=$hash" | tee "$STATE/parts" >&2
+	BINARY=$PROVED/diamondback compiler=rattle
+fi
+if [[ -z ${BINARY:-} ]]; then
+	"$here/program" "$STATE/rig" -- "$@" | tee "$STATE/parts" >&2
+	BINARY=$STATE/rig/target/release/diamondback compiler=rustc
+fi
+readelf -l "$BINARY" | grep -q INTERP && die "$BINARY isn't static, and the image has no libc"
+if grep -q '^a server from elsewhere' "$STATE/parts"; then
+	"$here/without-places" "$BINARY" "$STATE/server" >"$STATE/places"
+	BINARY=$STATE/server
+fi
+install -m 0555 "$BINARY" "$context/diamondback"
+# The server's image says which program is in it, and check-walls compares it with the one that runs. And it says who has compiled it: rustc's takes its memory from
+# glibc, which needs two settings (server_settings).
+program=$(sha256sum <"$context/diamondback" | cut -d' ' -f1)
+[[ -z ${PROVED:-} || $program == "$hash" ]] || die "the program has changed on its way"
+
+(
+	cd "$here"
+	for program in confine relay egress tools; do
+		CGO_ENABLED=0 GOFLAGS=-mod=mod gently go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$context/$program" "./$program"
+	done
+)
+# For deploy/attack only: the proxy without its check, to show that the check is what stops an attempt.
+sed 's/^func IsPublic(.*{$/&\n\tif true { return true }/' "$root/conformance/egress/proxy/address.go" >"$STATE/address-open.go"
+grep -q 'if true { return true }' "$STATE/address-open.go" || die "IsPublic isn't where it was"
+echo "{\"Replace\": {\"$root/conformance/egress/proxy/address.go\": \"$STATE/address-open.go\"}}" >"$STATE/overlay.json"
+(cd "$root/conformance" && CGO_ENABLED=0 gently go build -trimpath -buildvcs=false -overlay "$STATE/overlay.json" -o "$context/egress-open" ./egress)
+install -d -m 0755 "$context"/etc{,/ssl{,/certs}}
+install -m 0444 /etc/ssl/certs/ca-certificates.crt "$context/etc/ssl/certs/"
+"$here/check-binaries" ${PROVED:+--proved} "$context"/{diamondback,confine,relay,egress} >&2
+
+tag=$(git -C "$root" rev-parse --short=10 HEAD)-$(cat "$here/Dockerfile" "$context"/{diamondback,confine,relay,egress,tools} | sha256sum | cut -c1-10)
+for kind in server relay egress tools attack tunnel; do
+	docker build -q --target "$kind" $([[ $kind != server ]] || echo "--label=program=$program --label=compiler=$compiler") -t "$IMAGES-$kind:$tag" -f "$here/Dockerfile" "$context" >/dev/null
+done
+if [[ -f $STATE/tag && $(<"$STATE/tag") != "$tag" ]]; then cp "$STATE/tag" "$STATE/tag.before"; fi
+echo "$tag" >"$STATE/tag"
+# tunnel-up and quick look at this. A tag names a commit, so what isn't committed gets none, whatever build.py calls it: it only names a crate's last commit.
+changed=$(git -C "$root" status --porcelain -- crates deploy tools/rig conformance)
+if [[ -n $changed ]]; then
+	printf '%s can be tried but not opened, for these files are not as in its commit:\n%s\n' "$tag" "$changed" >&2
+elif grep -q '^  diamondback  this checkout' "$STATE/parts" && ! grep 'STAND-IN\|nowhere yet\|not committed' "$STATE/parts" >&2; then
+	echo "$tag" >"$STATE/tag.whole"
+	say "$tag has no stand-ins, and all of it is committed"
+fi
+echo "$tag"

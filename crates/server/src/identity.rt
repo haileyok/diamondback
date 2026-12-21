@@ -1,0 +1,96 @@
+//! What this server is, whose a handle is, and what a DID document should say of an account that lives here.
+
+use crate::account;
+use crate::auth;
+use crate::config::Service;
+use crate::did;
+use crate::fault::Fault;
+use crate::obj::{Obj, text_of, text_param, texts};
+use crate::proxy;
+use crate::status;
+use crate::turn::{Done, Question, Stop, Turn};
+use cbor::Limits;
+use syntax::is_did;
+
+/// How long the AppView may take to say whose a handle is, and how deep and how large its answer may be.
+const PATIENCE: u64 = 10_000;
+const ANSWER: Limits = Limits { depth: 8, items: 100 };
+
+/// com.atproto.server.describeServer
+pub fn describe_server(turn: &mut Turn) -> Result<Done, Stop> {
+    let config = &turn.server.config;
+    let links = Obj::new()
+        .maybe("privacyPolicy", config.privacy_url.as_deref())
+        .maybe("termsOfService", config.terms_url.as_deref());
+    let answer = Obj::new()
+        .text("did", &config.did)
+        .put("availableUserDomains", texts(&config.handle_domains))
+        .flag("inviteCodeRequired", config.invite_required)
+        .number("blobUploadLimit", config.blob_limit as u64)
+        .put("links", links.done())
+        .put("contact", Obj::new().maybe("email", config.contact_email.as_deref()).done());
+    Ok(Done::read(answer.response()))
+}
+
+/// com.atproto.identity.getRecommendedDidCredentials. Whoever moves here with a DID puts this into its document, and then activates
+/// the account. Nothing else tells them the account's key.
+pub fn recommended_credentials(turn: &mut Turn) -> Result<Done, Stop> {
+    // The reference has no answer for an account that is gone, but a 500.
+    let Some(found) = account::find(turn, turn.who.did().unwrap_or(""))? else { return Err(status::not_found().into()) };
+    let config = &turn.server.config;
+    let mut methods = Obj::new().text("atproto", &found.signing_key()?.public().to_did_key());
+    if let Some(key) = found.kem_key()? {
+        methods = methods.text("atproto_kem", &key.public().to_did_key());
+    }
+    let mut answer = Obj::new().put("alsoKnownAs", texts(&[format!("at://{}", found.account.handle)])).put("verificationMethods", methods.done());
+    // Another DID's document has no keys that may change it.
+    if found.did.starts_with("did:plc:") {
+        let mut keys = Vec::new();
+        if let Some(key) = &config.recovery_key {
+            keys.push(key.clone());
+        }
+        keys.push(config.rotation_key.public().to_did_key());
+        answer = answer.put("rotationKeys", texts(&keys));
+    }
+    let home = Obj::new().text("type", "AtprotoPersonalDataServer").text("endpoint", &config.url).done();
+    Ok(Done::read(answer.put("services", Obj::new().put("atproto_pds", home).done()).response()))
+}
+
+/// com.atproto.identity.resolveHandle
+pub fn resolve_handle(turn: &mut Turn) -> Result<Done, Stop> {
+    let handle = text_param(turn.params, "handle").unwrap_or("").to_ascii_lowercase();
+    if let Some(found) = account::find_active(turn, &handle)? {
+        return Ok(Done::read(Obj::new().text("did", &found.did).response()));
+    }
+    let is_ours = |domain: &String| handle.ends_with(domain.as_str()) || domain.strip_prefix('.') == Some(handle.as_str());
+    if turn.server.config.handle_domains.iter().any(is_ours) {
+        return Err(Fault::named("HandleNotFound", "Unable to resolve handle").into());
+    }
+    let unknown = || Fault::invalid("Unable to resolve handle");
+    if !auth::may_look_elsewhere(turn, "com.atproto.identity.resolveHandle")? {
+        return Err(unknown().into());
+    }
+    let owner = match &turn.server.config.appview {
+        Some(appview) => owner_there(turn, appview, &handle)?,
+        None => did::owner_of(turn, &handle)?,
+    };
+    match owner {
+        Some(did) => Ok(Done::read(Obj::new().text("did", &did).response())),
+        None => Err(unknown().into()),
+    }
+}
+
+/// Whom the AppView knows by this handle. As in the reference nobody else is asked then, and an AppView that can't be asked knows nobody.
+fn owner_there(turn: &Turn, appview: &Service, handle: &str) -> Result<Option<String>, Stop> {
+    let Some(origin) = proxy::origin_of(&appview.url) else { return Ok(None) };
+    // What `check_params` takes for a handle has nothing in it that a query would have to escape.
+    let mut question = Question::get(format!("{}/xrpc/com.atproto.identity.resolveHandle?handle={}", origin, handle));
+    question.headers.push(("Accept".to_string(), "application/json".to_string()));
+    question.timeout_ms = PATIENCE;
+    let answer = match turn.fetch(question)? {
+        Ok(answer) if answer.status >= 200 && answer.status < 300 => answer,
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    let did = json::parse(&answer.body, &ANSWER).ok().and_then(|json| text_of(&json, "did"));
+    Ok(did.filter(|did| is_did(did.as_bytes())))
+}

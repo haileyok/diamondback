@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Whether visitors with few addresses and many unfinished requests keep others out. It runs check-server's own sandbox (the last build in deploy/, with its real limits, its relay
+too), and comes in where cloudflared's door does. Like load-sign-ins it is no part of deploy/check-all, as it measures and judges nothing by itself.
+
+    CHECK_PORT=29740 DIAMONDBACK_STATE=STATE_OF_A_BUILD tools/limited -m 8 -t 1800 deploy/load-unfinished
+    VISITORS=100 EACH=40 SECONDS_EACH=40 KINDS=heads,bodies MORE="CONNECTIONS=3000" TREE=..   how many, how long, lines for the settings, and an older build's own checkout
+
+heads: a request whose head never ends, and gets a byte every 3 s. bodies: one whose body doesn't, though its head says how long it is. Whoever is put out comes back within half a
+second, so there are always as many. Meanwhile others come, each from an address of their own and with a connection of their own: one who is new, one who reads a record, and one who
+writes. The first row of each is without the attack. "closed" is a connection that ended without an answer, which cloudflared makes a 502 of. Nothing leaves the machine, and
+no connection is one of the machine's loopback."""
+
+import asyncio
+import collections
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import types
+
+VISITORS, EACH, SECONDS = (int(os.environ.get(name, usual)) for name, usual in (("VISITORS", 100), ("EACH", 40), ("SECONDS_EACH", 40)))
+PATIENCE = 15
+
+
+# ---- Within the relay's user namespace, where its socket can be reached
+
+
+async def attack(path, host, who, kind, seen):
+    head = f"POST /xrpc/com.atproto.server.createSession HTTP/1.1\r\nHost: {host}\r\nCF-Connecting-IP: 198.18.{who // 250}.{who % 250 + 1}\r\nContent-Type: application/json\r\n"
+    head += "Content-Length: 20000\r\n\r\n{" if kind == "bodies" else "X-More: a"
+    while True:
+        writer = None
+        try:
+            reader, writer = await asyncio.open_unix_connection(path)
+            seen["at once"] += 1
+            seen["most at once"] = max(seen["most at once"], seen["at once"])
+            answer = asyncio.create_task(reader.read(1000))
+            try:
+                writer.write(head.encode())
+                while not (await asyncio.wait([answer], timeout=3))[0]:
+                    writer.write(b" ")
+                said = answer.result()
+                seen[f"theirs: {said.split(b' ')[1].decode()}" if said else "theirs: closed"] += 1
+            finally:
+                seen["at once"] -= 1
+                answer.cancel()
+        except (OSError, ConnectionError) as error:
+            seen[f"theirs: {type(error).__name__}"] += 1
+        finally:
+            if writer:
+                writer.close()
+        await asyncio.sleep(0.5)
+
+
+async def ask(path, host, visitor, method, target, token, body):
+    writer = None
+    text = b"" if body is None else json.dumps(body).encode()
+    try:
+        reader, writer = await asyncio.open_unix_connection(path)
+        head = f"{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nCF-Connecting-IP: {visitor}\r\n" + (f"Authorization: Bearer {token}\r\n" if token else "")
+        writer.write(f"{head}Content-Type: application/json\r\nContent-Length: {len(text)}\r\n\r\n".encode() + text if text else f"{head}\r\n".encode())
+        answer = await reader.read(100_000)
+        return answer.split(b" ")[1].decode() if answer else "closed"
+    except (OSError, ConnectionError) as error:
+        return "closed" if isinstance(error, ConnectionError) else type(error).__name__
+    finally:
+        if writer:
+            writer.close()
+
+
+async def other(path, host, what, question, found):
+    for number in range(10_000_000):
+        began = time.monotonic()
+        visitor = f"203.0.{hash(what) % 200 + 1}.{number % 250 + 1}"
+        try:
+            status = await asyncio.wait_for(ask(path, host, visitor, *question(number)), PATIENCE)
+        except asyncio.TimeoutError:
+            status = f"nothing in {PATIENCE} s"
+        found[what].append((status, time.monotonic() - began))
+        await asyncio.sleep(1 if what == "writing" else 0.2)
+
+
+async def within(path, host, did, uri, token):
+    record = {"repo": did, "collection": "app.bsky.feed.post", "record": {"$type": "app.bsky.feed.post", "text": "meanwhile", "createdAt": "2026-01-01T00:00:00.000Z"}}
+    questions = {
+        "a new visitor": lambda n: ("GET", "/xrpc/com.atproto.server.describeServer", None, None),
+        "reading": lambda n: ("GET", f"/xrpc/com.atproto.repo.getRecord?repo={did}&collection=app.bsky.feed.post&rkey={uri.rsplit('/', 1)[1]}", None, None),
+        "writing": lambda n: ("POST", "/xrpc/com.atproto.repo.createRecord", token, record),
+    }
+    for kind in ("nobody", *os.environ.get("KINDS", "heads,bodies").split(",")):
+        seen, found = collections.Counter(), collections.defaultdict(list)
+        tasks = [] if kind == "nobody" else [asyncio.create_task(attack(path, host, who, kind, seen)) for who in range(VISITORS) for _ in range(EACH)]
+        await asyncio.sleep(5 if tasks else 0)
+        tasks += [asyncio.create_task(other(path, host, what, question, found)) for what, question in questions.items() for _ in range(3)]
+        for _ in range(SECONDS):
+            await asyncio.sleep(1)
+            seen["sum"] += seen["at once"]
+        print(f"{kind}: {seen['sum'] // SECONDS} at once on average, {seen['most at once']} at most, {dict(sorted((one, n) for one, n in seen.items() if one.startswith('theirs')))}")
+        for what, all_of_it in found.items():
+            times = sorted(took for _, took in all_of_it)
+            print(f"      others, {what}: {dict(collections.Counter(status for status, _ in all_of_it))}, {times[len(times) // 2]:.3f} s in the middle, {times[-1]:.2f} s at most", flush=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(8)
+
+
+# ---- With the sandbox around it
+
+
+def begin():
+    script = pathlib.Path(os.environ.get("TREE", pathlib.Path(__file__).resolve().parent.parent)) / "deploy/check-server"
+    text = script.read_text()
+    assert text.endswith("\nmain()\n")
+    cs = types.ModuleType("cs")
+    cs.__file__ = str(script)
+    exec(compile(text[: -len("main()\n")], str(script), "exec"), cs.__dict__)
+    name = "diamondback-load" + cs.SUFFIX
+
+    def docker(*words):
+        return subprocess.run(["docker", *words], capture_output=True, text=True).stdout.strip()
+
+    def places(client):
+        client.account()
+        status, body = client.post("the one that is read")
+        uri = json.loads(body)["uri"] if status == 200 else sys.exit(f"no post: {status} {body}")
+        # Whoever writes has three requests under way and an hour's points for them.
+        more = 'SERVER_ENV="$SERVER_ENV DIAMONDBACK_ACCOUNT_BLOBS=2000000000 DIAMONDBACK_CLIENT_CONNECTIONS=40"\n' + os.environ.get("MORE", "")
+        with cs.the_sandbox(client, more) as held:
+            status, answer = client.ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": client.handle, "password": client.password}, token=False)
+            assert status == 200, (status, answer[:200])
+            words = docker("inspect", "-f", "{{range .Args}}{{.}} {{end}}", f"{name}-relay").split()
+            told = [one for one in docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", f"{name}-server").splitlines() if "CONNECTIONS" in one]
+            print(docker("inspect", "-f", "{{.Config.Image}}", f"{name}-server"), *told, "relay:", *(words[i + 1] for i, one in enumerate(words) if one == "-most" and "/relay" in words[:i]), flush=True)
+            socket = docker("volume", "inspect", "-f", "{{.Mountpoint}}", f"{name}-in") + "/http.sock"
+            pid = docker("inspect", "-f", "{{.State.Pid}}", f"{name}-relay")
+            subprocess.run(["nsenter", "--preserve-credentials", "-U", "-t", pid, "python3", __file__, "within", socket, client.host, client.did, uri, json.loads(answer)["accessJwt"]], check=True)
+            print(f"the server has {held()} MB")
+            for one in ("relay", "server"):
+                said = subprocess.run(["docker", "logs", f"{name}-{one}"], capture_output=True, text=True).stderr.splitlines()
+                print(f"{one}'s log, {len(said)} lines, the last:", *(f"\n      {line[:300]}" for line in said[-3:]))
+
+    cs.places = places
+    sys.argv = [str(script), "--only", "places"]
+    cs.main()
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    asyncio.run(within(*sys.argv[2:])) if sys.argv[1:2] == ["within"] else begin()

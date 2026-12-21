@@ -1,0 +1,408 @@
+-- The program's frames and RFC 6455's reader: the claims of ReadFrames.antt.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.http_wire.specs.Frames use
+    HasNoFrame, IsClientFrame, Opcode, big_endian, binary, client_frame, close, continuation, is_control, opcode_bits, ping, pong,
+    server_frame, text, unmask, write_length
+from Rattle.http_wire.specs.Lemmas.Bodies use which-is-longer
+from Rattle.http_wire.specs.Lemmas.Frames use AreBytes, big-of-number, number, number-of-big, one_frame, small-opcode
+from Rattle.http_wire.specs.ReadFrames use
+    ClientsFramesAreTaken, Frame, IsTaken, OurFramesAreRead, PiecesAreUnmasked, Reading, RefusedOrReadAsTheRFCSays, Says, Start, broken,
+    frame, may_be, more, next, opcode_of, read_frame, read_length, read_long, read_masked, read_payload, refused, sent_as, unfinished,
+    whole
+from native.Bits use bit_xor-zero, bit_xor_assoc, bit_xor_self
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use
+    drop, drop-append_of_le, get_or, length, length-append, length-take_of_le, take, take-append-drop, take-append_of_le,
+    take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Pieces of a payload
+
+pub in_pieces : (mask : List ℕ) (offset : ℕ) (one two : List ℕ)
+    → unmask mask offset (one ++ two) ≡ unmask mask offset one ++ unmask mask (offset + length one) two
+in_pieces mask offset [] two = ap (λ n. unmask mask n two) {x = offset} {y = offset + 0} omega
+in_pieces mask offset (byte ∷ one) two =
+    ap (λ it. bit_xor byte (get_or mask (offset % 4) 0) ∷ it)
+      (in_pieces mask (suc offset) one two
+        ∙ ap (λ n. unmask mask (suc offset) one ++ unmask mask n two) {x = suc offset + length one} {y = offset + suc (length one)} omega)
+
+pub twice : (mask : List ℕ) (offset : ℕ) (bytes : List ℕ) → unmask mask offset (unmask mask offset bytes) ≡ bytes
+twice mask offset [] = refl
+twice mask offset (byte ∷ rest) = λ i. off i ∷ twice mask (suc offset) rest i
+  where
+    key : ℕ
+    key = get_or mask (offset % 4) 0
+    off : bit_xor (bit_xor byte key) key ≡ byte
+    off = bit_xor_assoc byte key key ∙ ap (bit_xor byte) (bit_xor_self key) ∙ bit_xor-zero byte
+
+pub pieces_are_unmasked : PiecesAreUnmasked
+pieces_are_unmasked mask offset one two = (in_pieces mask offset one two, twice mask offset one)
+
+long-as : (mask : List ℕ) (offset : ℕ) (bytes : List ℕ) → length (unmask mask offset bytes) ≡ length bytes
+long-as mask offset [] = refl
+long-as mask offset (_ ∷ rest) = ap suc (long-as mask (suc offset) rest)
+
+-- ---- The reader takes what is written
+
+take-front : (front back : List ℕ) → take (length front) (front ++ back) ≡ front
+take-front front back = take-append_of_le (length front) front back omega ∙ take_of_length-le front omega
+
+drop-front : (front back : List ℕ) → drop (length front) (front ++ back) ≡ back
+drop-front [] back = refl
+drop-front (_ ∷ front) back = drop-front front back
+
+next-is : (count : ℕ) (front back : List ℕ) (then : List ℕ → List ℕ → Reading) → length front ≡ count
+    → next count (front ++ back) then ≡ then front back
+next-is count front back then is =
+    (λ i. cond (enough i) (then (take (sym is i) (front ++ back)) (drop (sym is i) (front ++ back))) unfinished)
+      ∙ λ i. then (take-front front back i) (drop-front front back i)
+  where
+    enough : leb count (length (front ++ back)) ≡ true
+    enough = (leb-eq-true_iff _ _).1 (omega (length-append front back, is))
+
+-- Everything that the reader makes of the first two bytes
+abbrev from_bits : (reserved bits : ℕ) (is_last : Bool) (short : ℕ) (is_masked : Bool) → List ℕ → Reading
+from_bits reserved bits is_last short is_masked bytes =
+  cond (eqb reserved 0)
+    (elim (opcode_of bits) [
+      none ↦ broken
+    | some opcode ↦ cond (may_be is_last opcode short) (read_length short bytes (read_masked is_masked is_last opcode)) broken ])
+    broken
+
+opcode-back : (opcode : Opcode) → opcode_of (opcode_bits opcode) ≡ some opcode
+opcode-back continuation = refl
+opcode-back text = refl
+opcode-back binary = refl
+opcode-back close = refl
+opcode-back ping = refl
+opcode-back pong = refl
+
+may : (is_last : Bool) (opcode : Opcode) (short : ℕ)
+    → (is_control opcode ≡ true → (is_last ≡ true) × short ≤ 125) → may_be is_last opcode short ≡ true
+may is_last opcode short control = by (is_control opcode) control
+  where
+    by : (control : Bool) → (control ≡ true → (is_last ≡ true) × short ≤ 125) → (not control || is_last && leb short 125) ≡ true
+    by false _ = refl
+    by true control = let (last, few) = control refl in (λ i. last i && leb short 125) ∙ (leb-eq-true_iff short 125).1 few
+
+high : (bit : Bool) (low : ℕ) → low < 128 → leb 128 (cond bit 128 0 + low) ≡ bit
+high true low small = (leb-eq-true_iff _ _).1 omega
+high false low small = grind_qf
+
+rest-of : (bit : Bool) (low : ℕ) → low < 128 → (cond bit 128 0 + low) % 128 ≡ low
+rest-of true low small = omega
+rest-of false low small = omega
+
+number-back : (count size : ℕ) → size < 256 ^ count → number (big_endian count size) ≡ size
+number-back count size small = number-of-big count size ∙ mod-eq_of_lt small
+
+long-is : (count least most size : ℕ) (back : List ℕ) (then : ℕ → List ℕ → Reading)
+    → length (big_endian count size) ≡ count
+    → size < 256 ^ count
+    → least ≤ size
+    → size < most
+    → read_long count least most (big_endian count size ++ back) then ≡ then size back
+long-is count least most size back then long small enough few =
+    next-is count (big_endian count size) back
+        (λ digits rest. cond (leb least (number digits) && ltb (number digits) most) (then (number digits) rest) broken) long
+      ∙ (λ i. cond (leb least (same i) && ltb (same i) most) (then (same i) back) broken)
+      ∙ (λ i. cond ((leb-eq-true_iff least size).1 enough i && (ltb-eq-true_iff size most).1 few i) (then size back) broken)
+  where
+    same : number (big_endian count size) ≡ size
+    same = number-back count size small
+
+-- What stands behind the first byte: the second, the length's own bytes, and what they say
+length-is : (is_masked : Bool) (size : ℕ) (back : List ℕ) → size < 2 ^ 63
+    → (short : ℕ) × (bytes : List ℕ) × short < 128
+      × (write_length (cond is_masked 128 0) size ++ back ≡ (cond is_masked 128 0 + short) ∷ bytes)
+      × ((then : ℕ → List ℕ → Reading) → read_length short bytes then ≡ then size back)
+      × (size ≤ 125 → short ≤ 125)
+length-is is_masked size back fits = by cases
+  where
+    bit : ℕ
+    bit = cond is_masked 128 0
+    cases : (size < 126) ⊎ (126 ≤ size × size < 65536) ⊎ (65536 ≤ size)
+    cases = omega
+    by : ((size < 126) ⊎ (126 ≤ size × size < 65536) ⊎ (65536 ≤ size))
+        → (short : ℕ) × (bytes : List ℕ) × short < 128
+          × (write_length (cond is_masked 128 0) size ++ back ≡ (cond is_masked 128 0 + short) ∷ bytes)
+          × ((then : ℕ → List ℕ → Reading) → read_length short bytes then ≡ then size back)
+          × (size ≤ 125 → short ≤ 125)
+    by (inl few) =
+        (size, back, omega, ap (λ it. it ++ back) written, (λ then i. cond ((ltb-eq-true_iff size 126).1 few i) (then size back) (other then)),
+          λ few. few)
+      where
+        written : write_length bit size ≡ [ bit + size ]
+        written = grind
+        other : (ℕ → List ℕ → Reading) → Reading
+        other then = cond (eqb size 126) (read_long 2 126 (2 ^ 16) back then) (read_long 8 (2 ^ 16) (2 ^ 63) back then)
+    by (inr (inl (enough, few))) =
+        (126, big_endian 2 size ++ back, omega, ap (λ it. it ++ back) written, (λ then. long-is 2 126 (2 ^ 16) size back then refl omega enough few),
+          λ less. absurd (omega (less, enough)))
+      where
+        written : write_length bit size ≡ (bit + 126) ∷ big_endian 2 size
+        written = grind
+    by (inr (inr enough)) =
+        (127, big_endian 8 size ++ back, omega, ap (λ it. it ++ back) written,
+          (λ then. long-is 8 (2 ^ 16) (2 ^ 63) size back then refl omega enough fits), λ less. absurd (omega (less, enough)))
+      where
+        written : write_length bit size ≡ (bit + 127) ∷ big_endian 8 size
+        written = grind
+
+abbrev head : (is_masked is_last : Bool) → Opcode → (size : ℕ) → List ℕ
+head is_masked is_last opcode size = (cond is_last 128 0 + opcode_bits opcode) ∷ write_length (cond is_masked 128 0) size
+
+reads : (is_masked is_last : Bool) (opcode : Opcode) (size : ℕ) (back : List ℕ)
+    → size < 2 ^ 63
+    → (is_control opcode ≡ true → (is_last ≡ true) × size ≤ 125)
+    → read_frame (head is_masked is_last opcode size ++ back) ≡ read_masked is_masked is_last opcode size back
+reads is_masked is_last opcode size back fits control =
+    let (short, bytes, small, written, as_read, few) = length-is is_masked size back fits in
+    let first : ℕ = cond is_last 128 0 + opcode_bits opcode in
+    let second : ℕ = cond is_masked 128 0 + short in
+    ap (λ it. read_frame (first ∷ it)) written
+      ∙ (λ i. from_bits (bits is_last opcode i) (low-bits is_last opcode i) (high is_last (opcode_bits opcode) (omega (small-opcode opcode)) i)
+          (rest-of is_masked short small i) (high is_masked short small i) bytes)
+      ∙ (λ i. elim (opcode-back opcode i) [
+            none ↦ broken
+          | some opcode ↦ cond (may_be is_last opcode short) (read_length short bytes (read_masked is_masked is_last opcode)) broken ])
+      ∙ (λ i. cond (may is_last opcode short (λ is. let its = control is in (its.0, few its.1)) i)
+          (as_read (read_masked is_masked is_last opcode) i) broken)
+  where
+    bits : (is_last : Bool) (opcode : Opcode) → (cond is_last 128 0 + opcode_bits opcode) / 16 % 8 ≡ 0
+    bits true opcode = omega (small-opcode opcode)
+    bits false opcode = omega (small-opcode opcode)
+    low-bits : (is_last : Bool) (opcode : Opcode) → (cond is_last 128 0 + opcode_bits opcode) % 16 ≡ opcode_bits opcode
+    low-bits true opcode = omega (small-opcode opcode)
+    low-bits false opcode = omega (small-opcode opcode)
+
+-- What `read_payload` makes of the payload's bytes
+abbrev made : (is_last : Bool) → Opcode → (mask : Option (List ℕ)) (bytes rest : List ℕ) → Reading
+made is_last opcode mask bytes rest =
+  frame
+    (record { is_last = is_last; opcode = opcode; mask = mask; payload = elim mask [ none ↦ bytes | some key ↦ unmask key 0 bytes ] })
+    rest
+
+pub our_frames_are_read : OurFramesAreRead
+our_frames_are_read opcode payload rest fits control =
+    ap read_frame (append_assoc (server_frame opcode (length payload)) payload rest)
+      ∙ reads false true opcode (length payload) (payload ++ rest) fits (λ is. (refl, control is))
+      ∙ next-is (length payload) payload rest (made true opcode none) refl
+
+-- A client's head, whatever stands behind it
+head-read : (is_last : Bool) (opcode : Opcode) (size : ℕ) (mask back : List ℕ)
+    → IsClientFrame is_last opcode size mask
+    → read_frame (client_frame is_last opcode size mask ++ back) ≡ read_payload is_last opcode (some mask) size back
+head-read is_last opcode size mask back (control, fits, four) =
+    ap read_frame (append_assoc (head true is_last opcode size) mask back)
+      ∙ reads true is_last opcode size (mask ++ back) fits control
+      ∙ next-is 4 mask back (λ key. read_payload is_last opcode (some key) size) four
+
+clients-read : (is_last : Bool) (opcode : Opcode) (mask payload rest : List ℕ)
+    → IsClientFrame is_last opcode (length payload) mask
+    → read_frame (sent_as is_last opcode mask payload ++ rest)
+      ≡ frame (record { is_last = is_last; opcode = opcode; mask = some mask; payload = payload }) rest
+clients-read is_last opcode mask payload rest is =
+    ap read_frame (append_assoc (client_frame is_last opcode (length payload) mask) (unmask mask 0 payload) rest)
+      ∙ head-read is_last opcode (length payload) mask (unmask mask 0 payload ++ rest) is
+      ∙ next-is (length payload) (unmask mask 0 payload) rest (made is_last opcode (some mask)) (long-as mask 0 payload)
+      ∙ ap (λ payload. frame (record { is_last = is_last; opcode = opcode; mask = some mask; payload = payload }) rest) (twice mask 0 payload)
+
+-- ---- What the program says of a client's frame
+
+pub clients_frames_are_taken : ClientsFramesAreTaken
+clients_frames_are_taken is_last opcode mask payload rest bytes later answer is same says =
+    (by answer says, ap read_frame (sym same) ∙ clients-read is_last opcode mask payload rest is)
+  where
+    front : List ℕ
+    front = client_frame is_last opcode (length payload) mask
+    behind : List ℕ
+    behind = unmask mask 0 payload ++ rest
+    split : front ++ behind ≡ bytes ++ later
+    split = sym (append_assoc front (unmask mask 0 payload) rest) ∙ same
+    by : (answer : Start) → Says bytes answer → IsTaken is_last opcode mask payload bytes answer
+    by more (_, none') =
+        elim (which-is-longer bytes later front behind (sym split)) [
+          inl (missing, whole', _, some') ↦ longer missing whole' some'
+        | inr (beyond, is-more) ↦ absurd (none' is_last opcode (length payload) mask beyond is is-more) ]
+      where
+        longer : (missing : List ℕ) → front ≡ bytes ++ missing → ¬ (missing ≡ []) → length bytes < length front
+        longer [] _ some' = absurd (some' refl)
+        longer (byte ∷ missing) whole' _ = omega (ap length whole', length-append bytes (byte ∷ missing))
+    by refused never = never later is_last opcode (length payload) mask behind is (sym split)
+    by (whole it) (_, _, inside, is', starts) =
+        let one =
+              one_frame it.is_last is_last it.opcode opcode it.length (length payload) it.mask mask (drop it.size bytes ++ later) behind is' is
+                (sym (append_assoc (client_frame it.is_last it.opcode it.length it.mask) (drop it.size bytes) later)
+                  ∙ ap (λ it. it ++ later) (ap (λ front. front ++ drop it.size bytes) (sym starts) ∙ take-append-drop it.size bytes)
+                  ∙ sym split) in
+        let heads : client_frame it.is_last it.opcode it.length it.mask ≡ front =
+              λ i. client_frame (one.0 i) (one.1 i) (one.2 i) (one.3 i) in
+        let sized : it.size ≡ length front = sym (length-take_of_le it.size bytes inside) ∙ ap length (starts ∙ heads) in
+        λ i. record { size = sized i; is_last = one.0 i; opcode = one.1 i; length = one.2 i; mask = one.3 i }
+
+-- ---- What the reader takes, a client wrote
+
+abbrev IsMasked : Reading → Type 0
+IsMasked (frame it _) = (mask : List ℕ) × (it.mask ≡ some mask)
+IsMasked _ = ⊥
+
+chosen : (is : Bool) (one other : Reading) → ¬ IsMasked other → IsMasked (cond is one other) → (is ≡ true) × IsMasked one
+chosen true one other _ it = (refl, it)
+chosen false one other none' it = absurd (none' it)
+
+of-bits : (bits : ℕ) (opcode : Opcode) → opcode_of bits ≡ some opcode → opcode_bits opcode ≡ bits
+of-bits bits opcode is = grind
+
+controlled : (is_last : Bool) (opcode : Opcode) (short : ℕ) → may_be is_last opcode short ≡ true
+    → is_control opcode ≡ true → (is_last ≡ true) × short ≤ 125
+controlled is_last opcode short may' control = by is_last (sym (λ i. not (control i) || is_last && leb short 125) ∙ may')
+  where
+    by : (last : Bool) → (last && leb short 125) ≡ true → (last ≡ true) × short ≤ 125
+    by true few = (refl, (leb-eq-true_iff short 125).0 few)
+    by false few = absurd (cc only few)
+
+bytes-in : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (take count bytes)
+bytes-in zero bytes ok = tt
+bytes-in (suc count) [] ok = tt
+bytes-in (suc count) (byte ∷ rest) ok = (ok.0, bytes-in count rest ok.1)
+
+-- A length that was read, and what stands behind it
+abbrev HasSize : (short : ℕ) (bytes : List ℕ) (then : ℕ → List ℕ → Reading) → Type 0
+HasSize short bytes then =
+  (size : ℕ) × (after : List ℕ)
+  × IsMasked (then size after)
+  × size < 2 ^ 63
+  × (short ≤ 125 → size ≤ 125)
+  × (write_length 128 size ++ after ≡ (128 + short) ∷ bytes)
+
+long-found : (count least most : ℕ) (bytes : List ℕ) (then : ℕ → List ℕ → Reading)
+    → AreBytes bytes
+    → IsMasked (read_long count least most bytes then)
+    → (size : ℕ) × (big_endian count size ++ drop count bytes ≡ bytes)
+      × least ≤ size × size < most × IsMasked (then size (drop count bytes))
+long-found count least most bytes then ok is =
+    let digits : List ℕ = take count bytes in
+    let size : ℕ = number digits in
+    let there = chosen (leb count (length bytes)) (cond (leb least size && ltb size most) (then size (drop count bytes)) broken) unfinished (λ it. it) is in
+    let good = chosen (leb least size && ltb size most) (then size (drop count bytes)) broken (λ it. it) there.1 in
+    let long : length digits ≡ count = length-take_of_le count bytes ((leb-eq-true_iff _ _).0 there.0) in
+    let bounds = both (leb least size) (ltb size most) good.0 in
+    (size,
+      ap (λ it. it ++ drop count bytes) ((λ i. big_endian (sym long i) size) ∙ big-of-number digits (bytes-in count bytes ok))
+        ∙ take-append-drop count bytes,
+      (leb-eq-true_iff _ _).0 bounds.0, (ltb-eq-true_iff _ _).0 bounds.1, good.1)
+  where
+    both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+    both true b is = (refl, is)
+    both false b is = absurd (cc only is)
+
+size-found : (short : ℕ) (bytes : List ℕ) (then : ℕ → List ℕ → Reading)
+    → short < 128
+    → AreBytes bytes
+    → IsMasked (read_length short bytes then)
+    → HasSize short bytes then
+size-found short bytes then small ok = by (ltb short 126) (eqb short 126) refl refl
+  where
+    by : (few two : Bool) → ltb short 126 ≡ few → eqb short 126 ≡ two
+        → IsMasked (cond few (then short bytes) (cond two (read_long 2 126 (2 ^ 16) bytes then) (read_long 8 (2 ^ 16) (2 ^ 63) bytes then)))
+        → HasSize short bytes then
+    by true _ few _ is =
+        let few' : short < 126 = (ltb-eq-true_iff short 126).0 few in
+        let written : write_length 128 short ≡ [ 128 + short ] = grind in
+        (short, bytes, is, omega few', (λ less. less), ap (λ it. it ++ bytes) written)
+    by false true _ two is =
+        let two' : short ≡ 126 = (eqb-eq-true_iff short 126).0 two in
+        let (size, whole', enough, few, is') = long-found 2 126 (2 ^ 16) bytes then ok is in
+        let written : write_length 128 size ≡ 254 ∷ big_endian 2 size = grind in
+        (size, drop 2 bytes, is', omega few, (λ less. absurd (omega (two', less))),
+          ap (λ it. it ++ drop 2 bytes) written ∙ λ i. (128 + sym two' i) ∷ whole' i)
+    by false false few two is =
+        let last : short ≡ 127 = grind in
+        let (size, whole', enough, few, is') = long-found 8 (2 ^ 16) (2 ^ 63) bytes then ok is in
+        let written : write_length 128 size ≡ 255 ∷ big_endian 8 size = grind in
+        (size, drop 8 bytes, is', few, (λ less. absurd (omega (last, less))),
+          ap (λ it. it ++ drop 8 bytes) written ∙ λ i. (128 + sym last i) ∷ whole' i)
+
+abbrev Found : List ℕ → Type 0
+Found bytes =
+  (is_last : Bool) × (opcode : Opcode) × (size : ℕ) × (mask back : List ℕ)
+  × IsClientFrame is_last opcode size mask × (bytes ≡ client_frame is_last opcode size mask ++ back)
+
+found : (bytes : List ℕ) → AreBytes bytes → IsMasked (read_frame bytes) → Found bytes
+found [] ok is = absurd is
+found (_ ∷ []) ok is = absurd is
+found (first ∷ second ∷ bytes) ok is = by (opcode_of (first % 16)) refl clear.1
+  where
+    last : Bool
+    last = leb 128 first
+    masked : Bool
+    masked = leb 128 second
+    short : ℕ
+    short = second % 128
+    of : Option Opcode → Reading
+    of it =
+      elim it [
+        none ↦ broken
+      | some opcode ↦ cond (may_be last opcode short) (read_length short bytes (read_masked masked last opcode)) broken ]
+    clear : (eqb (first / 16 % 8) 0 ≡ true) × IsMasked (of (opcode_of (first % 16)))
+    clear = chosen (eqb (first / 16 % 8) 0) (of (opcode_of (first % 16))) broken (λ it. it) is
+    top : (byte : ℕ) → byte < 256 → cond (leb 128 byte) 128 0 + byte % 128 ≡ byte
+    top byte small = grind
+    by : (it : Option Opcode) → opcode_of (first % 16) ≡ it → IsMasked (of it) → Found (first ∷ second ∷ bytes)
+    by none _ is = absurd is
+    by (some opcode) known is =
+        let allowed = chosen (may_be last opcode short) (read_length short bytes (read_masked masked last opcode)) broken (λ it. it) is in
+        let (size, after, is', fits, few, written) = size-found short bytes (read_masked masked last opcode) omega ok.1.1 allowed.1 in
+        let keyed = with-key masked last opcode size after is' in
+        let start : cond last 128 0 + opcode_bits opcode ≡ first =
+              ap (λ n. cond last 128 0 + n) (of-bits (first % 16) opcode known) ∙ low (top first ok.0) ((eqb-eq-true_iff _ _).0 clear.0) in
+        let mark : 128 + short ≡ second = ap (λ is. cond is 128 0 + short) (sym keyed.0) ∙ top second ok.1.0 in
+        (last, opcode, size, take 4 after, drop 4 after,
+          ((λ control. let its = controlled last opcode short allowed.0 control in (its.0, few its.1)), fits, keyed.1),
+          λ i. sym start i ∷ (sym (written ∙ (λ j. mark j ∷ bytes)) ∙ ap (λ it. write_length 128 size ++ it) (sym (take-append-drop 4 after))
+            ∙ sym (append_assoc (write_length 128 size) (take 4 after) (drop 4 after))) i)
+      where
+        low : cond last 128 0 + first % 128 ≡ first → first / 16 % 8 ≡ 0 → cond last 128 0 + first % 16 ≡ first
+        low whole' none' = omega
+        with-key : (masked last : Bool) (opcode : Opcode) (size : ℕ) (after : List ℕ) → IsMasked (read_masked masked last opcode size after)
+            → (masked ≡ true) × (length (take 4 after) ≡ 4)
+        with-key true last opcode size after is =
+            (refl, length-take_of_le 4 after ((leb-eq-true_iff _ _).0
+              (chosen (leb 4 (length after)) (read_payload last opcode (some (take 4 after)) size (drop 4 after)) unfinished (λ it. it) is).0))
+        with-key false last opcode size after is = no-key (chosen (leb size (length after)) _ unfinished (λ it. it) is).1
+          where
+            no-key : IsMasked (made last opcode none (take size after) (drop size after)) → (false ≡ true) × (length (take 4 after) ≡ 4)
+            no-key (mask, is) = absurd (cc only is)
+
+not-masked : (bytes : List ℕ) → AreBytes bytes → HasNoFrame bytes
+    → (it : Frame) (rest : List ℕ) → read_frame bytes ≡ frame it rest → it.mask ≡ none
+not-masked bytes ok never it rest is = by it.mask refl
+  where
+    by : (mask : Option (List ℕ)) → it.mask ≡ mask → mask ≡ none
+    by none _ = refl
+    by (some mask) has =
+        let (last, opcode, size, key, back, is', same) = found bytes ok (subst IsMasked (sym is) (mask, has)) in
+        absurd (never last opcode size key back is' same)
+
+are-front : (one two : List ℕ) → AreBytes (one ++ two) → AreBytes one
+are-front [] two ok = tt
+are-front (_ ∷ one) two ok = (ok.0, are-front one two ok.1)
+
+pub refused_or_read_as_the_rfc_says : RefusedOrReadAsTheRFCSays
+refused_or_read_as_the_rfc_says bytes later more ok (_, never) = not-masked bytes (are-front bytes later ok) never
+refused_or_read_as_the_rfc_says bytes later refused ok never = not-masked (bytes ++ later) ok (never later)
+refused_or_read_as_the_rfc_says bytes later (whole it) ok (_, _, inside, is, starts) =
+    let front : List ℕ = client_frame it.is_last it.opcode it.length it.mask in
+    let split : bytes ++ later ≡ front ++ (drop it.size bytes ++ later) =
+          ap (λ it. it ++ later) (sym (take-append-drop it.size bytes) ∙ ap (λ front. front ++ drop it.size bytes) starts)
+            ∙ append_assoc front (drop it.size bytes) later in
+    ap read_frame split
+      ∙ head-read it.is_last it.opcode it.length it.mask (drop it.size bytes ++ later) is
+      ∙ ap (read_payload it.is_last it.opcode (some it.mask) it.length) (sym (drop-append_of_le it.size bytes later inside))

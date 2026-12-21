@@ -1,0 +1,287 @@
+//! Accounts by handle, DID or email.
+
+use crate::answer::NotYet;
+use crate::clock;
+use crate::did;
+use crate::fault::Fault;
+use crate::obj::Obj;
+use crate::rows::{self, Account, Held};
+use crate::turn::{Done, Server, Stop, Turn};
+use curve::{PublicKey, SecretKey};
+use http::Response;
+use store::{Batch, ReadError, Reads, Version, View};
+
+/// An account, and everything of it as it was at one moment.
+pub struct Found {
+    pub number: u32,
+    pub did: String,
+    pub account: Account,
+    pub view: View,
+}
+
+fn open(turn: &Turn, number: u32, did: String) -> Result<Option<Found>, Stop> {
+    // It may have been deleted since the row that led here was read.
+    let Some(view) = turn.view(number) else { return Ok(None) };
+    let Some(row) = view.meta(rows::ACCOUNT)? else { return Ok(None) };
+    match Account::read(&row) {
+        Some(account) => Ok(Some(Found { number, did, account, view })),
+        None => Err(Fault::internal(&format!("account {} has a row that can't be read", number)).into()),
+    }
+}
+
+/// The account that a row under this key belongs to.
+pub fn by_row(turn: &Turn, key: &[u8]) -> Result<Option<Found>, Stop> {
+    let Some(row) = turn.root.meta(key)? else { return Ok(None) };
+    match rows::read_owner(&row) {
+        Some((number, did)) => open(turn, number, did),
+        None => Err(Fault::internal("a row that names an account can't be read").into()),
+    }
+}
+
+/// By handle or DID, whatever its state.
+pub fn find(turn: &Turn, name: &str) -> Result<Option<Found>, Stop> {
+    if !name.starts_with("did:") {
+        return by_row(turn, &rows::handle_key(name));
+    }
+    match turn.server.store.account(name) {
+        Some(number) => open(turn, number, name.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// The account whose address this is, or the one that is held and had it before. A mail for that one goes elsewhere, so whoever sends some takes
+/// the address from the account's row.
+pub fn find_by_email(turn: &Turn, email: &str) -> Result<Option<Found>, Stop> {
+    // Nobody has a longer one, and it would be too long for a key.
+    if email.len() > 1000 {
+        return Ok(None);
+    }
+    let found = by_row(turn, &rows::email_key(email))?;
+    Ok(found.filter(|found: &Found| found.has_address(&email.to_lowercase(), turn.now)))
+}
+
+/// Whether this account may get the address, or a new one if there is no number. A row that is left from when somebody else's was held counts
+/// for nothing once that time is over. The batch has to expect the row, and to write it.
+pub fn is_free(turn: &Turn, email: &str, number: Option<u32>) -> Result<bool, Stop> {
+    let key = rows::email_key(email);
+    let Some(row) = turn.root.meta(&key)? else { return Ok(true) };
+    if rows::read_owner(&row).is_some_and(|owner: (u32, String)| Some(owner.0) == number) {
+        return Ok(true);
+    }
+    match by_row(turn, &key)? {
+        Some(found) => Ok(found.had_address(&email.to_lowercase(), turn.now)),
+        // Its account is gone. A version before 2026-12-19 could leave such a row (`move_addresses`), and otherwise nobody could ever have the address again.
+        None => Ok(true),
+    }
+}
+
+/// The rows that say whose an address is, for when `next` takes the place of this account's row, or nothing does. What is no longer this
+/// account's goes, also a row that is left from when it was held, unless somebody else has that address since. What it keeps is written
+/// again: somebody else may just have found that its time is over, and only one of the two can be right.
+pub fn move_addresses(turn: &Turn, found: &Found, next: Option<&Account>, batch: &mut Batch) -> Result<(), Stop> {
+    let version = turn.root.version();
+    let value = rows::owner_value(found.number, &found.did);
+    let has = match next {
+        Some(next) => addresses(next),
+        None => Vec::new(),
+    };
+    let mut is_written = false;
+    for email in addresses(&found.account) {
+        let key = rows::email_key(&email);
+        let owner = turn.root.meta(&key)?.and_then(|row: Vec<u8>| rows::read_owner(&row));
+        // Also if it doesn't say that the address is this account's: `root` may be from right before the account got it.
+        batch.expect.push((0, key.clone(), version));
+        if owner.is_some_and(|owner: (u32, String)| owner.0 == found.number) {
+            let is_kept = has.contains(&email);
+            is_written = is_written || next.is_some_and(|next: &Account| next.email.as_ref() == Some(&email));
+            batch.meta.push((0, key, if is_kept { Some(value.clone()) } else { None }));
+        }
+    }
+    // Also one that it had before, if somebody else had it since and gave it up.
+    if let Some(Account { email: Some(email), .. }) = next
+        && !is_written
+    {
+        let key = rows::email_key(email);
+        batch.expect.push((0, key.clone(), version));
+        batch.meta.push((0, key, Some(value)));
+    }
+    Ok(())
+}
+
+/// Its address, and the one from before if it is remembered and another one.
+fn addresses(account: &Account) -> Vec<String> {
+    let mut all: Vec<String> = account.email.iter().cloned().collect();
+    if let Some(change) = &account.readdressed
+        && let Some(before) = &change.before
+        && !all.contains(before)
+    {
+        all.push(before.clone());
+    }
+    all
+}
+
+/// By handle or DID, if it is active.
+pub fn find_active(turn: &Turn, name: &str) -> Result<Option<Found>, Stop> {
+    match find(turn, name)? {
+        Some(found) if found.account.status().is_none() => Ok(Some(found)),
+        _ => Ok(None),
+    }
+}
+
+/// The account that a request acts for. It must not be taken down, nor deactivated if `is_active` says so.
+pub fn usable(turn: &Turn, name: &str, is_active: bool) -> Result<Found, Stop> {
+    let Some(found) = find(turn, name)? else {
+        return Err(Fault::new(403, "AccountNotFound", "Account not found").into());
+    };
+    if found.account.takedown.is_some() {
+        return Err(taken_down().into());
+    }
+    if is_active && found.account.deactivated.is_some() {
+        return Err(Fault::denied("AccountDeactivated", "Account is deactivated").into());
+    }
+    Ok(found)
+}
+
+pub fn taken_down() -> Fault {
+    Fault::denied("AccountTakedown", "Account has been taken down")
+}
+
+/// An account whose repository whoever asks may read.
+pub fn available(turn: &Turn, name: &str) -> Result<Found, Stop> {
+    let Some(found) = find(turn, name)? else {
+        return Err(Fault::named("RepoNotFound", &format!("Could not find repo for DID: {}", name)).into());
+    };
+    if turn.who.owns(&found.did) {
+        return Ok(found);
+    }
+    if found.account.takedown.is_some() {
+        return Err(Fault::named("RepoTakendown", &format!("Repo has been takendown: {}", name)).into());
+    }
+    if found.account.deactivated.is_some() {
+        return Err(Fault::named("RepoDeactivated", &format!("Repo has been deactivated: {}", name)).into());
+    }
+    Ok(found)
+}
+
+impl Found {
+    pub fn signing_key(&self) -> Result<SecretKey, Stop> {
+        match self.key(rows::SIGNING_KEY)? {
+            Some(key) => Ok(key),
+            None => Err(Fault::internal(&format!("{} has no signing key", self.did)).into()),
+        }
+    }
+
+    /// Whether this is the key that only we sign with for the account.
+    pub fn signs_with(&self, key: &PublicKey) -> Result<bool, Stop> {
+        Ok(self.key(rows::SIGNING_KEY)?.is_some_and(|own: SecretKey| own.public() == *key))
+    }
+
+    pub fn kem_key(&self) -> Result<Option<SecretKey>, Stop> {
+        self.key(rows::KEM_KEY)
+    }
+
+    fn key(&self, name: &[u8]) -> Result<Option<SecretKey>, Stop> {
+        match self.view.meta(name)? {
+            Some(row) => Ok(rows::read_key(&row)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn version(&self) -> Version {
+        self.view.version()
+    }
+
+    /// The end of a request that may have changed nothing. Then it writes nothing.
+    pub fn write(&self, turn: &Turn, response: Response, batch: Batch) -> Result<Done, Stop> {
+        Ok(if self.is_known(turn, &batch)? { Done::read(response) } else { Done::write(response, batch) })
+    }
+
+    /// Whether every row is as the batch has it in what this run has read. What is there now says nothing: of two requests with the same code, the second may
+    /// find that it is gone already, and must not pass for the one that has used it.
+    fn is_known(&self, turn: &Turn, batch: &Batch) -> Result<bool, Stop> {
+        if !batch.accounts.is_empty() || !batch.commits.is_empty() || !batch.deletions.is_empty() || !batch.events.is_empty() {
+            return Ok(false);
+        }
+        for (owner, key, value) in &batch.meta {
+            let view = if *owner == 0 { &turn.root } else { &self.view };
+            if (*owner != 0 && *owner != self.number) || view.meta(key)? != *value {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether nobody else may have this address, which is in lower case.
+    fn has_address(&self, email: &str, now: u64) -> bool {
+        self.account.email.as_deref() == Some(email) || self.account.held_address(now) == Some(email)
+    }
+
+    /// Whether it had this address before the one that it has now, and the time that this counted for is over.
+    fn had_address(&self, email: &str, now: u64) -> bool {
+        let before = self.account.readdressed.as_ref().and_then(|change: &rows::Readdressed| change.before.as_deref());
+        before == Some(email) && !self.has_address(email, now)
+    }
+
+    /// Refuses while a code from a mail says nothing about who the owner is. With a stolen session alone nobody gets the account's DID, its
+    /// password or its end, and nobody keeps the owner from signing in.
+    pub fn trust_mails(&self, now: u64) -> Result<(), Fault> {
+        let Some(held) = self.account.held(now) else { return Ok(()) };
+        let mut words = "The email address of this account was changed lately, without a code from the one before. In case that wasn't its owner, \
+                         codes from mails can't be used for this "
+            .to_string();
+        match held {
+            Held::Until(until) => words.push_str(&format!("until {}", clock::plain(until))),
+            Held::Open => words.push_str("for now"),
+        }
+        if self.account.held_address(now).is_some() {
+            words.push_str(". The address before gets a mail, with a code that puts it back");
+        }
+        Err(Fault::invalid(&words))
+    }
+
+    /// What the session methods say about it.
+    pub fn describe(&self, turn: &Turn, answer: Obj, has_address: bool) -> Result<Obj, Stop> {
+        let mut answer = answer.text("did", &self.did);
+        // The document helps a client to find its account, but there is a session without it.
+        if turn.server.config.documents_in_sessions
+            && let did::Resolved::Found(document) = did::resolve(turn, &self.did, false)?
+        {
+            answer = answer.put("didDoc", document.json().clone());
+        }
+        let status = self.account.status();
+        answer = answer.text("handle", &self.account.handle);
+        if has_address {
+            answer = answer
+                .maybe("email", self.account.email.as_deref())
+                .flag("emailConfirmed", self.account.confirmed.is_some())
+                .flag("emailAuthFactor", self.account.wants_code);
+        }
+        Ok(answer
+            .flag("active", status.is_none())
+            .maybe("status", status))
+    }
+}
+
+/// The DID of the active account whose handle a host name is.
+pub fn of_host(server: &Server, host: &str, reads: Reads) -> Result<Option<String>, NotYet> {
+    let host = host.to_ascii_lowercase();
+    let is_ours = server.config.handle_domains.iter().any(|domain| host.ends_with(domain.as_str()));
+    let read = |owner: u32, key: &[u8]| -> Result<Option<Vec<u8>>, NotYet> {
+        let Some(view) = server.store.view(owner, reads) else { return Ok(None) };
+        match view.meta(key) {
+            Ok(row) => Ok(row),
+            Err(ReadError::Cold) => Err(NotYet),
+            Err(ReadError::Failed) => Ok(None),
+        }
+    };
+    if !is_ours {
+        return Ok(None);
+    }
+    let Some(row) = read(0, &rows::handle_key(&host))? else { return Ok(None) };
+    let Some((number, did)) = rows::read_owner(&row) else { return Ok(None) };
+    let Some(row) = read(number, rows::ACCOUNT)? else { return Ok(None) };
+    match Account::read(&row) {
+        Some(account) if account.status().is_none() => Ok(Some(did)),
+        _ => Ok(None),
+    }
+}

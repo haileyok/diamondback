@@ -1,0 +1,672 @@
+//! One run of a handler, and what it may ask for.
+//!
+//! A handler is written as if everything were at hand. When something isn't, `?` ends the run with a `Stop`, whoever runs
+//! it finds the thing, and the handler starts again from its first line, now with one more fact. So nothing here may have
+//! an effect that a second run would repeat.
+
+use crate::after::Theirs;
+use crate::arrival::{Arrivals, Arrived, PLACES};
+use crate::auth::Who;
+use crate::clock;
+use crate::config::Config;
+use crate::crowds::{Crowds, Lead, Sought};
+use crate::did::Documents;
+use crate::drive;
+use crate::fault::Fault;
+use crate::files::{Files, Pin};
+use crate::holds::{Hold, Holds};
+use crate::import::Left;
+use crate::lanes::{Lane, Memory, Slots};
+use crate::large::{self, Large, Looked};
+use crate::limits::{Limits, Taken};
+use crate::oauth::Apps;
+use crate::pauses::Pauses;
+use crate::pay::Payer;
+use crate::plc::{Genesis, Publication, Writer};
+use crate::proxy::{self, Passage};
+use crate::refusals::Refusals;
+use crate::shares::Outgoing;
+use crate::weight::Weight;
+use cbor::Cid;
+use encoding::base32_encode;
+use hash::{HmacKey, hmac_sha256};
+use http::{Head, Response};
+use json::Json;
+use lexicon::Lexicons;
+use mst::{BlockError, MstError};
+use oauth::Set;
+use repo::RepoError;
+use say::say;
+use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+use store::{Batch, ReadError, Reads, Store, Ticket, Version, View};
+use syntax::{Tid, TidClock, rev_after};
+
+/// What all requests share.
+pub struct Server {
+    pub config: Config,
+    /// `config.session_secret`, ready to check tokens with. It is as secret.
+    pub(crate) session_key: HmacKey,
+    /// For what the rows have of app passwords (apps.rt).
+    pub(crate) app_key: HmacKey,
+    pub store: Store,
+    pub lexicons: Lexicons,
+    pub documents: Mutex<Documents>,
+    pub holds: Holds,
+    pub limits: Limits,
+    pub pauses: Mutex<Pauses>,
+    /// Whether the mail server has taken any mail since the start. Then it is set up as it should be.
+    pub sends_mail: AtomicBool,
+    pub tids: Mutex<TidClock>,
+    pub files: Files,
+    /// For reads that have to wait, and files.
+    pub disk: Lane,
+    /// For repositories that are imported. The store lets nobody else in while it takes one, so there is one at a time.
+    pub imports: Lane,
+    /// The places for repositories that come in a file, from its first byte to the end of the import, and the threads that receive them.
+    pub arrivals: Arrivals,
+    pub receivers: Lane,
+    /// What the imports that come in parts have together for where their blocks are.
+    pub indexes: Memory,
+    /// What they have looked at.
+    pub looked: Looked,
+    /// For what goes through all that an account has.
+    pub counts: Lane,
+    /// For passwords.
+    pub scrypt: Lane,
+    /// For answers that are streams.
+    pub streams: Slots,
+    /// For requests that are passed on to other servers.
+    pub passages: Outgoing,
+    /// For their answers, if we read them.
+    pub readings: Slots,
+    /// Who waits for what somebody else finds out.
+    pub(crate) crowds: Crowds,
+    pub refusals: Refusals,
+    /// What there is of OAuth beside the rows.
+    pub(crate) apps: Apps,
+    /// A random name that no other process has, also none that starts with the same data.
+    pub process: String,
+}
+
+/// How many streams may be open. The firehose's consumers aren't among them.
+const STREAMS: usize = 256;
+/// And for one client, so that a few of them that read slowly don't keep all others out.
+const STREAMS_EACH: usize = 16;
+/// How many answers of other servers may be here as a whole. One is up to 10 MB.
+const READINGS: usize = 16;
+const READINGS_EACH: usize = 4;
+
+impl Server {
+    pub fn new(config: Config, store: Store, lexicons: Lexicons) -> Server {
+        let chance = clock::random(2);
+        let clock_id = u16::from_be_bytes([chance[0], chance[1]]) % 1024;
+        let cores = match thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(_) => 1,
+        };
+        let files = Files::new(config.blobs.clone(), config.keep_free);
+        let sweep = files.sweep(&store);
+        if !sweep.is_empty()
+            && let Err(error) = thread::Builder::new().name("sweep".to_string()).spawn(move || sweep.run())
+        {
+            say!("can't look for files of blobs that are gone: {}", error);
+        }
+        // Two threads are left for others, whatever one account has to do.
+        let disk = Lane::start("disk", 8, 1024, 32, 6);
+        Server {
+            files,
+            crowds: Crowds::new(disk.clone()),
+            disk,
+            // Those that wait have their files in memory.
+            imports: Lane::start("import", 1, 8, 2, 1),
+            arrivals: Arrivals::new(),
+            // One that has lost its place notices that after `arrival::LOOK`, and whoever has it then waits for so long. `Arrivals` says how many an account may have.
+            receivers: Lane::start("arrival", PLACES, 0, 0, PLACES),
+            indexes: Memory::new(large::INDEXES),
+            looked: Looked::new(),
+            counts: Lane::start("count", 2, 64, 4, 1),
+            scrypt: Lane::start("scrypt", (cores / 2).clamp(1, 4), 64, 4, 4),
+            streams: Slots::new(STREAMS, STREAMS_EACH),
+            passages: Outgoing::passages(),
+            readings: Slots::new(READINGS, READINGS_EACH),
+            limits: Limits::new(config.has_rate_limits),
+            pauses: Mutex::new(Pauses::new()),
+            sends_mail: AtomicBool::new(false),
+            session_key: HmacKey::new(&config.session_secret),
+            app_key: HmacKey::new(&hmac_sha256(&config.session_secret, b"app passwords")),
+            apps: Apps::new(&config.session_secret),
+            config,
+            store,
+            lexicons,
+            documents: Mutex::new(Documents::new()),
+            holds: Holds::new(),
+            refusals: Refusals::new(),
+            process: base32_encode(&clock::random(15)),
+            tids: Mutex::new(TidClock::new(clock_id)),
+        }
+    }
+
+    /// Only for a thread that may wait.
+    pub fn wait_for_disk(&self, ticket: Ticket) {
+        let synced = Arc::new((Mutex::new(false), Condvar::new()));
+        let there = synced.clone();
+        let done = move |result: io::Result<()>| {
+            if let Err(error) = result {
+                drive::end(&format!("a sync failed: {}", error));
+            }
+            *there.0.lock().unwrap() = true;
+            there.1.notify_all();
+        };
+        self.store.when_durable(ticket, Box::new(done));
+        let mut is_done = synced.0.lock().unwrap();
+        while !*is_done {
+            is_done = synced.1.wait(is_done).unwrap();
+        }
+    }
+
+    /// Later than every other that this gave.
+    pub fn next_tid(&self) -> Tid {
+        self.tids.lock().unwrap().next(clock::now_micros())
+    }
+
+    /// The rev of a commit that comes after one with this rev. That one may be ahead of our clock, and then this repository alone
+    /// goes on from there: `tids` isn't told, or one such repository would put the revs and the keys of all others into the future.
+    /// Fails if the rev is of the year 2255 or later.
+    pub fn next_rev(&self, after: Tid) -> Result<Tid, Fault> {
+        rev_after(after, self.next_tid()).ok_or_else(|| Fault::internal(&format!("no rev comes after {}", after.to_text())))
+    }
+}
+
+/// Why a run ended without an answer to give.
+pub enum Stop {
+    /// The answer is this error.
+    Fault(Fault),
+    /// Something is only on disk, and this run may not wait for it.
+    Cold,
+    Need(Need),
+    /// Another server has the answer.
+    Pass(Box<Passage>),
+    /// The answer is this error too, but a tree was made before that was clear, and this is what it would have written.
+    Late(Fault, Weight),
+    /// The rest doesn't fit into one batch with this, so this is written first, and then the job runs again.
+    Part(Box<Part>),
+    /// It has looked at some of what it has to look at before it writes anything, and lets others have the thread. In the end it would write so much, by what is known
+    /// up to here.
+    Looked(usize),
+    /// An import can't go on before others have, or before the store has caught up. It goes behind the others after this time.
+    Behind(Duration),
+}
+
+/// What a job writes before it is done. It has to leave everything in a state that can stay, as the rest may never come.
+pub struct Part {
+    pub batch: Batch,
+    /// As in `Done`
+    pub unneeded: Vec<(u32, Cid)>,
+    /// What all parts together take, about, if that is more than one batch can have. It is paid before the first of them.
+    pub whole: usize,
+}
+
+/// Something slow that the next run needs.
+pub enum Need {
+    Hash(Hashing),
+    Fetch(Question),
+    /// Somebody else finds out just now what has this name, and the next run sees it in a table.
+    Join(String),
+    /// The question sends it.
+    Publish(Box<Genesis>, Question),
+    /// The body goes into the file of this account's blob.
+    Keep(u32, Cid),
+    /// The body, which is still to come, goes into a file or into memory. Then `Turn::file` or `Turn::bytes` has it. It is for this account, which has this epoch.
+    Receive(u32, u64),
+}
+
+impl Need {
+    /// Whether it leaves something behind, here or elsewhere, also if nothing comes of the request.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            Need::Hash(_) | Need::Join(_) | Need::Receive(..) => false,
+            Need::Fetch(question) => question.is_post,
+            Need::Publish(..) | Need::Keep(..) => true,
+        }
+    }
+}
+
+/// Work with a password, which takes tens of milliseconds and 16 MB.
+#[derive(Clone, PartialEq)]
+pub enum Hashing {
+    Make { password: String, salt: [u8; 16] },
+    Check { password: String, stored: String },
+}
+
+/// A request to another server. It is its own name: the same question has the same answer for as long as a job runs.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Question {
+    pub is_post: bool,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The longest answer that is worth reading.
+    pub most: usize,
+    /// How many redirects may be followed.
+    pub redirects: u32,
+    pub timeout_ms: u64,
+}
+
+impl Question {
+    pub fn get(url: String) -> Question {
+        Question { is_post: false, url, headers: Vec::new(), body: Vec::new(), most: 256 * 1024, redirects: 0, timeout_ms: 3000 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    pub status: u16,
+    /// The type that it says it has, in lower case and without parameters. Empty if it says none.
+    pub mime: String,
+    pub body: Vec<u8>,
+    /// When it came.
+    pub at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    /// The host's name doesn't exist, or the mailbox that a mail is for.
+    NoSuchName,
+    /// The egress proxy couldn't connect to the host, or wouldn't, as to a private address. The question never went out.
+    Unreachable,
+    /// Not even the egress proxy could be reached, so the question never went out.
+    Unsent,
+    /// There was no place for it, so it never went out. Only for mails: a job whose other questions find none ends.
+    NoRoom,
+    /// The mail server answered, and didn't take this mail.
+    Refused,
+    /// Anything else, from no answer in time to one that is too long.
+    Other,
+}
+
+/// What a job has found out so far.
+pub struct Facts {
+    pub hashes: Vec<(Hashing, Hashed)>,
+    pub fetches: Vec<(Question, Result<Fetched, Failure>)>,
+    draws: Vec<(&'static str, Vec<u8>)>,
+    /// What this job finds out while others wait for it.
+    leads: Vec<Lead>,
+    /// What an app was counted for (`oauth::clients::may_ask`), and by which name this job is to find that out. It goes back if there is no place to ask.
+    pub own: Option<(String, Taken)>,
+    /// Whether what this job asks for because of an app is within the app's own bound. That stays so to the last question for it, also when `own` is gone.
+    pub has_own: bool,
+    /// Whose key made the request's DPoP proof, once that is checked: its thumbprint. A proof counts once, so no later run may look at it.
+    pub proof: Option<String>,
+    /// Since when a refresh asks others for permission sets. It has little time for that (oauth/sets.rt).
+    pub renews_since: Option<u64>,
+    /// The same for the assertion of an app that signs, which counts once too.
+    pub signer: Option<String>,
+    /// The permission sets that this job was sent to ask for, and what each is, once that is known.
+    pub sets: Vec<(String, Option<Arc<Set>>)>,
+    /// An app's token was the newest of its grant when the request began. A refresh in between doesn't end the request.
+    pub was_newest: bool,
+    /// For the next proof, if an app sent this request.
+    pub nonce: Option<String>,
+    pub publication: Publication,
+    /// The file of a blob, once it is on disk. Nobody else removes it until the job ends.
+    pub file: Option<(u32, Cid, Pin)>,
+    /// Another server's answer, if it may lack something that the account has just written.
+    pub theirs: Option<Arc<Theirs>>,
+    /// What an import that is written in parts still has to delete.
+    pub left: Option<Left>,
+    /// How far an import is whose new records are written in parts.
+    pub large: Option<Large>,
+}
+
+#[derive(Clone)]
+pub enum Hashed {
+    Made(String),
+    Checked(bool),
+}
+
+impl Facts {
+    pub fn new() -> Facts {
+        Facts { hashes: Vec::new(), fetches: Vec::new(), draws: Vec::new(), leads: Vec::new(), own: None, has_own: false, proof: None, was_newest: false, signer: None, sets: Vec::new(), renews_since: None, nonce: None, publication: Publication::None, file: None, theirs: None, left: None, large: None }
+    }
+}
+
+/// How a request ends well.
+pub struct Done {
+    pub response: Response,
+    /// Goes into the store before the answer goes out.
+    pub batch: Option<Batch>,
+    /// Blobs whose rows the batch removes. Their files go once it is durable.
+    pub unneeded: Vec<(u32, Cid)>,
+    /// The account that the batch deletes. All of its files go then.
+    pub gone: Option<u32>,
+    /// The account of which the batch ends a password, its own or a program's. What that one has put up and no record names goes then.
+    pub ended: Option<u32>,
+}
+
+impl Done {
+    pub fn read(response: Response) -> Done {
+        Done { response, batch: None, unneeded: Vec::new(), gone: None, ended: None }
+    }
+
+    pub fn write(response: Response, batch: Batch) -> Done {
+        Done { response, batch: Some(batch), unneeded: Vec::new(), gone: None, ended: None }
+    }
+}
+
+pub struct Turn<'a> {
+    pub server: &'a Server,
+    pub head: &'a Head,
+    pub who: Who,
+    pub params: &'a [(String, Json)],
+    /// Checked against the lexicon.
+    pub input: &'a Json,
+    /// A body that isn't JSON, and its type.
+    pub bytes: &'a [u8],
+    pub mime: &'a str,
+    /// The same if it is too long for memory.
+    pub file: Option<&'a Arrived>,
+    /// Nobody has read the body yet (`Need::Receive`).
+    pub is_coming: bool,
+    /// Whose limits it counts against: an IPv4 address, or the first half of an IPv6 one.
+    pub client: IpAddr,
+    /// The server's own rows, as they are in this run.
+    pub root: View,
+    pub now: u64,
+    /// The client is over the method's limit. Only for a method with a limit that lets it answer all the same.
+    pub is_over: bool,
+    pub reads: Reads,
+    pub facts: &'a mut Facts,
+    pub kept: &'a mut Vec<Hold>,
+    /// The answer depends on who asked, so no cache may give it to somebody else.
+    pub is_private: &'a mut bool,
+    /// The DID of the account that the request is about, once that is known. For the log.
+    pub about: &'a mut String,
+    /// The account whose session it is, and when its row said that the session is good. A batch of this run counts only if that row is still the same.
+    pub session: &'a mut Option<(u32, Version)>,
+    /// If it is a program's: the row that goes when somebody ends what that has, be it an app password's mark or an app's grant. The same holds for it.
+    pub grant: &'a mut Option<Vec<u8>>,
+    /// Whose points it costs, if that isn't simply whoever is signed in (pay.rt).
+    pub payer: &'a mut Option<Payer>,
+    /// Who it is in all likelihood, if there is a reason to think so before their password is hashed. Whoever says so goes before strangers, and shares what there is with those who say the same.
+    pub trusted: &'a mut Option<String>,
+}
+
+/// How often `hold_one` starts again because somebody else was faster.
+const MOST_LOOKS: u32 = 8;
+
+impl Turn<'_> {
+    pub fn view(&self, account: u32) -> Option<View> {
+        self.server.store.view(account, self.reads)
+    }
+
+    /// The same random bytes in every run of a job, by name.
+    pub fn draw(&mut self, name: &'static str, count: usize) -> Vec<u8> {
+        self.drawn(name, || clock::random(count))
+    }
+
+    /// The same new TID in every run of a job, by name.
+    pub fn draw_tid(&mut self, name: &'static str) -> Tid {
+        self.draw_tids(name, 1)[0]
+    }
+
+    /// So many new TIDs, each later than the one before. They are the same in every run of a job, by name.
+    pub fn draw_tids(&mut self, name: &'static str, count: usize) -> Vec<Tid> {
+        let server = self.server;
+        let bytes = self.drawn(name, || {
+            let now = clock::now_micros();
+            let mut tids = server.tids.lock().unwrap();
+            let mut bytes = Vec::with_capacity(8 * count);
+            for _ in 0..count {
+                bytes.extend_from_slice(&tids.next(now).as_u64().to_be_bytes());
+            }
+            bytes
+        });
+        let mut drawn = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut number = [0u8; 8];
+            number.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+            drawn.push(Tid::from_u64(u64::from_be_bytes(number)));
+        }
+        drawn
+    }
+
+    /// The number of the account that this job makes.
+    pub fn draw_account(&mut self) -> u32 {
+        let server = self.server;
+        let bytes = self.drawn("an account's number", || server.store.reserve_account().to_be_bytes().to_vec());
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    /// Does something once for each job, by name, and has what came of it in every run.
+    pub fn drawn<F: FnOnce() -> Vec<u8>>(&mut self, name: &'static str, make: F) -> Vec<u8> {
+        for (known, value) in &self.facts.draws {
+            if *known == name {
+                return value.clone();
+            }
+        }
+        let value = make();
+        self.facts.draws.push((name, value.clone()));
+        value
+    }
+
+    fn hashed(&self, question: Hashing) -> Result<Hashed, Stop> {
+        for (known, answer) in &self.facts.hashes {
+            if *known == question {
+                return Ok(answer.clone());
+            }
+        }
+        Err(Stop::Need(Need::Hash(question)))
+    }
+
+    /// The row's value for a new password.
+    pub fn hash(&self, password: &str, salt: [u8; 16]) -> Result<String, Stop> {
+        match self.hashed(Hashing::Make { password: password.to_string(), salt })? {
+            Hashed::Made(stored) => Ok(stored),
+            Hashed::Checked(_) => unreachable!(),
+        }
+    }
+
+    pub fn check_password(&self, password: &str, stored: &str) -> Result<bool, Stop> {
+        match self.hashed(Hashing::Check { password: password.to_string(), stored: stored.to_string() })? {
+            Hashed::Checked(is_right) => Ok(is_right),
+            Hashed::Made(_) => unreachable!(),
+        }
+    }
+
+    /// The answer to this question, if this job has asked it.
+    pub fn known(&self, question: &Question) -> Option<Result<Fetched, Failure>> {
+        for (known, answer) in &self.facts.fetches {
+            if known == question {
+                return Some(answer.clone());
+            }
+        }
+        None
+    }
+
+    /// The answer of another server. If the settings say so, no question for a stranger starts at the AppView, whatever made us ask, and that looks as if it couldn't be reached.
+    /// Where a redirect leads is for the egress proxy alone to see.
+    pub fn fetch(&self, question: Question) -> Result<Result<Fetched, Failure>, Stop> {
+        match self.known(&question) {
+            Some(answer) => Ok(answer),
+            None if self.session.is_none() && proxy::is_for_accounts(&self.server.config, &question.url) => Ok(Err(Failure::Unreachable)),
+            None => Err(Stop::Need(Need::Fetch(question))),
+        }
+    }
+
+    /// What `look` finds in a table, by this name (crowds.rt), or nothing if it is for this job to find that out. If another one is at it, the run ends, and the next one begins
+    /// when the table has it, or that one has given up.
+    pub fn seek<T, F: Fn() -> Option<T>>(&mut self, name: &str, look: F) -> Result<Option<T>, Stop> {
+        if self.leads(name) {
+            return Ok(None);
+        }
+        match self.server.crowds.seek(name, look) {
+            Sought::Found(found) => Ok(Some(found)),
+            Sought::Leads(lead) => {
+                self.facts.leads.push(lead);
+                Ok(None)
+            }
+            Sought::Waits => Err(Stop::Need(Need::Join(name.to_string()))),
+        }
+    }
+
+    fn leads(&self, name: &str) -> bool {
+        self.facts.leads.iter().any(|lead| lead.name() == name)
+    }
+
+    /// The same for one who has looked, and wants to look for something newer.
+    pub fn lead(&mut self, name: &str) -> Result<(), Stop> {
+        if self.leads(name) {
+            return Ok(());
+        }
+        let Some(lead) = self.server.crowds.lead(name) else { return Err(Stop::Need(Need::Join(name.to_string()))) };
+        self.facts.leads.push(lead);
+        Ok(())
+    }
+
+    /// The table has it, or will not get it from this job. Whoever waits for it goes on.
+    pub fn is_found(&mut self, name: &str) {
+        self.facts.leads.retain(|lead| lead.name() != name);
+        if self.facts.own.as_ref().is_some_and(|own| own.0 == name) {
+            self.facts.own = None;
+        }
+    }
+
+    /// Makes the DID known to the PLC directory, before the account that is to have it exists.
+    pub fn publish(&self, genesis: Genesis, writer: Writer) -> Result<(), Stop> {
+        match &self.facts.publication {
+            Publication::None => {
+                let question = genesis.question(writer);
+                Err(Stop::Need(Need::Publish(Box::new(genesis), question)))
+            }
+            Publication::Refused | Publication::Unclear => {
+                Err(Fault::internal("the PLC directory didn't take a genesis operation").into())
+            }
+            Publication::Done(published) => {
+                if published.did() == genesis.did() {
+                    Ok(())
+                } else {
+                    Err(Fault::internal("a second run made another DID").into())
+                }
+            }
+        }
+    }
+
+    /// Puts the request's body into the file of this blob, before the batch that has its row.
+    pub fn keep(&self, account: u32, cid: &Cid) -> Result<(), Stop> {
+        match &self.facts.file {
+            Some((number, known, _)) if *number == account && known == cid => Ok(()),
+            _ => Err(Stop::Need(Need::Keep(account, *cid))),
+        }
+    }
+
+    /// Keeps others from asking for the same name until this job ends. `false`: somebody else is at it.
+    pub fn hold(&mut self, name: Vec<u8>) -> bool {
+        if self.has_hold(&name) {
+            return true;
+        }
+        match self.server.holds.take(name, 1, self.now) {
+            Some(hold) => {
+                self.kept.push(hold);
+                self.look_again();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The same for one of several uses of a name. `count` reads how many are left from the server's rows, which don't know yet of
+    /// those that others hold. `false`: those are all.
+    pub fn hold_one<F: Fn(&View) -> Result<u64, Stop>>(&mut self, name: Vec<u8>, count: F) -> Result<bool, Stop> {
+        if self.has_hold(&name) {
+            return Ok(true);
+        }
+        for _ in 0..MOST_LOOKS {
+            let left = count(&self.root)?;
+            let Some(hold) = self.server.holds.take(name.clone(), left, self.now) else { return Ok(false) };
+            self.look_again();
+            // Whoever spent one and let it go in between was neither in that number nor among the holds.
+            if count(&self.root)? == left {
+                self.kept.push(hold);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this job has it, from an earlier run.
+    fn has_hold(&mut self, name: &[u8]) -> bool {
+        let Some(at) = self.kept.iter().position(|hold| hold.name() == name) else { return false };
+        if self.kept[at].renew(self.now) {
+            return true;
+        }
+        // Nothing was heard of this job for so long that others may have it.
+        self.kept.remove(at);
+        false
+    }
+
+    /// Whoever had a name before may have written its row since this run began.
+    fn look_again(&mut self) {
+        if let Some(root) = self.view(0) {
+            self.root = root;
+        }
+    }
+}
+
+/// An empty batch.
+pub fn batch() -> Batch {
+    Batch {
+        expect: Vec::new(),
+        accounts: Vec::new(),
+        commits: Vec::new(),
+        meta: Vec::new(),
+        deletions: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+impl From<Fault> for Stop {
+    fn from(fault: Fault) -> Stop {
+        Stop::Fault(fault)
+    }
+}
+
+impl From<ReadError> for Stop {
+    fn from(error: ReadError) -> Stop {
+        match error {
+            ReadError::Cold => Stop::Cold,
+            ReadError::Failed => Stop::Fault(Fault::internal("a read failed")),
+        }
+    }
+}
+
+impl From<MstError> for Stop {
+    fn from(error: MstError) -> Stop {
+        match error {
+            MstError::Block(BlockError::Cold, _) => Stop::Cold,
+            MstError::Block(BlockError::Missing, cid) => {
+                Stop::Fault(Fault::internal(&format!("a repository lacks its block {}", cid.to_text())))
+            }
+            _ => Stop::Fault(Fault::internal("a repository's tree can't be read")),
+        }
+    }
+}
+
+impl From<RepoError> for Stop {
+    fn from(error: RepoError) -> Stop {
+        match error {
+            RepoError::Tree(error) => error.into(),
+            RepoError::TooBig => {
+                Stop::Late(Fault::invalid("Too many writes. Max event size: 2MB"), Weight { records: 0, rest: repo::MAX_SLICE })
+            }
+            // Whoever writes records says which of them it was.
+            RepoError::BadKey(_) | RepoError::Exists(_) | RepoError::Absent(_) => {
+                Stop::Fault(Fault::internal("a repository refused a write"))
+            }
+        }
+    }
+}

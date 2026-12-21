@@ -1,0 +1,249 @@
+//! What every answer gets on its way out: CORS, `Vary`, an `ETag`, gzip, and 304 where the client has it already. And the
+//! answers that aren't XRPC's.
+
+use crate::account;
+use crate::clock;
+use crate::fault::Fault;
+use crate::oauth;
+use crate::obj::Obj;
+use crate::packing::{self, Packer};
+use crate::route::Route;
+use crate::turn::Server;
+use encoding::base64_encode;
+use hash::TagKey;
+use http::{Body, Head, Method, Response};
+use std::sync::{Arc, OnceLock};
+use store::Reads;
+
+pub const VERSION: &str = "diamondback 0.1.0";
+
+/// What the answer depends on in the request's head, which is gone by then.
+pub struct Asker {
+    is_read: bool,
+    if_none_match: Option<String>,
+    wants_fresh: bool,
+    /// If the answer may be compressed.
+    packer: Option<Arc<Packer>>,
+}
+
+impl Asker {
+    pub fn of(head: &Head) -> Asker {
+        Asker {
+            is_read: head.method == Method::Get || head.method == Method::Head,
+            if_none_match: head.headers.get("if-none-match").map(|text| text.to_string()),
+            wants_fresh: match head.headers.get("cache-control") {
+                Some(text) => text.contains("no-cache"),
+                None => false,
+            },
+            packer: None,
+        }
+    }
+
+    /// For the answer of a method: compressed if the client wants that and there is nothing in it that its length could give
+    /// away.
+    pub fn of_method(head: &Head, route: &Route, packer: &Arc<Packer>) -> Asker {
+        let packer = if !route.is_secret && packing::is_wanted(head) { Some(packer.clone()) } else { None };
+        Asker { packer, ..Asker::of(head) }
+    }
+
+    pub fn finish(&self, mut response: Response) -> Response {
+        // The page with the password isn't for pages elsewhere to read.
+        if response.headers.get("cross-origin-resource-policy") != Some("same-origin") {
+            response.headers.set("Access-Control-Allow-Origin", "*");
+        }
+        let kind = response.headers.get("content-type").unwrap_or("").to_string();
+        let is_text = kind.starts_with("application/json") || kind.starts_with("text/");
+        // What nobody may keep needs no name.
+        let is_kept = !response.headers.get("cache-control").unwrap_or("").starts_with("no-store");
+        if is_text && is_kept && let Body::Bytes(bytes) = &response.body {
+            let tag = tag_of(bytes);
+            response.headers.set("ETag", &tag);
+            if self.has(&tag) && response.status >= 200 && response.status < 300 {
+                response.status = 304;
+                response.body = Body::Empty;
+                response.headers.remove("content-type");
+                return response;
+            }
+        }
+        if is_text || kind == "application/vnd.ipld.car" {
+            add_vary(&mut response, "Accept-Encoding");
+            if let Some(packer) = &self.packer {
+                return packing::pack(packer, response);
+            }
+        }
+        response
+    }
+
+    /// The same for another server's answer. That gets no `ETag`, for which all of it would have to be there. An error stays as it
+    /// is, since it is short, but one that comes in pieces doesn't say so.
+    pub fn pass_on(&self, mut response: Response) -> Response {
+        response.headers.set("Access-Control-Allow-Origin", "*");
+        if !is_compressible(&response) {
+            return response;
+        }
+        add_vary(&mut response, "Accept-Encoding");
+        match &self.packer {
+            Some(packer) if response.status < 400 => packing::pack(packer, response),
+            _ => response,
+        }
+    }
+
+    /// Whether the client has the answer with this tag, and only wants to hear that it is still the same.
+    fn has(&self, tag: &str) -> bool {
+        match &self.if_none_match {
+            Some(known) if self.is_read && !self.wants_fresh => {
+                known.trim() == "*" || known.split(',').any(|one| is_same_tag(one, tag))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether another server's answer is of a type that gets shorter. Pictures and the like don't.
+fn is_compressible(response: &Response) -> bool {
+    let kind = response.headers.get("content-type").unwrap_or("").to_ascii_lowercase();
+    let kind = kind.split(';').next().unwrap_or("").trim();
+    kind.starts_with("text/") || kind.ends_with("/json") || kind.ends_with("+json")
+}
+
+/// It looks like the reference's: the length, and 27 characters. Theirs are of a SHA-1, which would take longer than making the
+/// answer. Ours mean nothing to another process, or to this one after a restart.
+fn tag_of(bytes: &[u8]) -> String {
+    static KEY: OnceLock<TagKey> = OnceLock::new();
+    let key = KEY.get_or_init(|| TagKey::new(&<[u8; 48]>::try_from(clock::random(48).as_slice()).unwrap()));
+    format!("W/\"{:x}-{}\"", bytes.len(), base64_encode(&key.tag(bytes)[..20]))
+}
+
+fn is_same_tag(one: &str, other: &str) -> bool {
+    let bare = |tag: &str| tag.trim().trim_start_matches("W/").to_string();
+    bare(one) == bare(other)
+}
+
+/// For what another server wrote. Its page would be one of ours to a browser. It isn't: it runs no scripts, has an origin of its own, and is
+/// what its type says.
+pub fn wall_off(response: &mut Response) {
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    response.headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+}
+
+/// For whoever sent this `Authorization`, and no cache in between.
+pub fn set_private(response: &mut Response) {
+    let rules = match response.headers.get("cache-control") {
+        Some(others) => format!("private, {}", others),
+        None => "private".to_string(),
+    };
+    response.headers.set("Cache-Control", &rules);
+    add_vary(response, "Authorization");
+}
+
+pub fn add_vary(response: &mut Response, name: &str) {
+    let list = match response.headers.get("vary") {
+        Some(list) if list.split(',').any(|one| one.trim().eq_ignore_ascii_case(name)) => return,
+        Some(list) => format!("{}, {}", list, name),
+        None => name.to_string(),
+    };
+    response.headers.set("Vary", &list);
+}
+
+/// For bytes that a client checks against a CID. Proxies like to improve what passes through them: Cloudflare rewrites
+/// e-mail addresses in HTML unless it is told not to.
+pub fn keep_as_is(response: &mut Response) {
+    response.headers.set("Cache-Control", "no-transform");
+}
+
+/// To a browser that asks what it may send.
+fn preflight(head: &Head) -> Response {
+    let mut response = Response::new(204, Body::Empty);
+    response.headers.add("Access-Control-Allow-Origin", "*");
+    response.headers.add("Access-Control-Allow-Methods", "GET,HEAD,PUT,PATCH,POST,DELETE");
+    if let Some(wanted) = head.headers.get("access-control-request-headers") {
+        response.headers.add("Access-Control-Allow-Headers", wanted);
+    }
+    response.headers.add("Vary", "Access-Control-Request-Headers");
+    response.headers.add("Access-Control-Max-Age", "86400");
+    response
+}
+
+const BANNER: &str = "diamondback, an AT Protocol Personal Data Server\n\nMost API routes are under /xrpc/\n";
+const ROBOTS: &str = "# Hello!\n\n# Crawling the public API is allowed\nUser-agent: *\nAllow: /";
+
+/// Says that we are alive.
+pub const HEALTH: &str = "/xrpc/_health";
+
+/// The path as it was sent, without what follows a `?`.
+pub fn path_of(head: &Head) -> &str {
+    head.target.split('?').next().unwrap_or("")
+}
+
+/// The name of the method that a path under `/xrpc/` asks for, or `None` if it can't be one.
+pub fn method_of(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/xrpc/")?;
+    let name = name.strip_suffix('/').unwrap_or(name);
+    let mut follows_mark = true;
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            follows_mark = false;
+        } else if (byte == b'-' || byte == b'.') && !follows_mark {
+            follows_mark = true;
+        } else {
+            return None;
+        }
+    }
+    if follows_mark || name.len() < 2 { None } else { Some(name) }
+}
+
+/// The answer to a request that isn't for a handler, if this is one. None of them waits for anything, but for
+/// atproto-did's rows, whose answer is `Err` if they aren't in memory.
+pub fn aside(server: &Server, head: &Head, reads: Reads) -> Result<Option<Response>, NotYet> {
+    if head.method == Method::Options {
+        return Ok(Some(preflight(head)));
+    }
+    let path = path_of(head);
+    if path.starts_with("/xrpc/") && path != HEALTH || oauth::has(server, path) {
+        return Ok(None);
+    }
+    let known = ["/", "/robots.txt", HEALTH, "/.well-known/atproto-did"];
+    let document = oauth::document(server, path);
+    if document.is_none() && !known.contains(&path) {
+        return Ok(Some(Fault::new(404, "NotFound", "Not Found").response()));
+    }
+    if head.method != Method::Get && head.method != Method::Head {
+        let mut response = Fault::new(405, "MethodNotAllowed", "Method Not Allowed").response();
+        response.headers.add("Allow", "OPTIONS, GET, HEAD");
+        return Ok(Some(response));
+    }
+    if document.is_some() {
+        return Ok(document);
+    }
+    Ok(Some(match path {
+        "/" => Response::text(200, BANNER),
+        "/robots.txt" => Response::text(200, ROBOTS),
+        _ if path == HEALTH => Obj::new().text("version", VERSION).response(),
+        _ => match account::of_host(server, host_of(head), reads)? {
+            Some(did) => Response::text(200, &did),
+            None => Response::text(404, "User not found"),
+        },
+    }))
+}
+
+/// A read has to wait for the disk.
+pub struct NotYet;
+
+fn host_of(head: &Head) -> &str {
+    let host = head.headers.get("host").unwrap_or("");
+    host.split(':').next().unwrap_or("")
+}
+
+/// Of a request for a method, which is one of these three.
+pub fn verb_of(head: &Head) -> &'static str {
+    match head.method {
+        Method::Get => "GET",
+        Method::Head => "HEAD",
+        _ => "POST",
+    }
+}
+
+/// The answer to a GET, HEAD or POST for a method that takes another of them.
+pub fn wrong_verb(head: &Head, expected: &str) -> Response {
+    Fault::invalid(&format!("Incorrect HTTP method ({}) expected {}", verb_of(head), expected)).response()
+}

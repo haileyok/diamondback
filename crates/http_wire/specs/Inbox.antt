@@ -1,0 +1,124 @@
+-- THE BYTES OF A CONNECTION, EACH ONCE AND IN ORDER. A read ends anywhere: in a head, in a body, or behind both and in the middle of the next request. What
+-- couldn't be used yet has to stand before what comes with the next read, with no byte lost, none twice, and none in another place. If one gets lost, or is
+-- seen twice, we take the client's bytes for other requests than it sent, or than a proxy before us has let through.
+--
+-- `Inbox` in src/inbox.rt sees to that. `show` gives what there is to look at, and `keep` hears how much of that was used. The claims are at the end:
+-- `EachByteOnce`, about any number of reads and whatever is done with their bytes, and `EachRequestIsFound`, which joins it with the claims of Bodies.antt: a
+-- client's request is found as it was sent, though any number of reads bring it. `Lemmas/Reads` has their proofs, and proofs/Calls.antt shows that the
+-- contracts of `show` and `keep` are the ones meant here.
+--
+-- WHAT THIS LEAVES OPEN: that the loop in crates/http calls `keep` after each `show`, with the same new bytes and with the place where it stopped; that each
+-- call within one read goes on where the last one did; and that it starts to read a body right behind its head. In `AreRounds`, `AreSteps` and
+-- `EachRequestIsFound` these are premises. They are tested and not proved. Nor is it said here that a head is found as soon as it is whole: the loop asks
+-- `may_end` first, from the place up to which it has looked in vain, and has to count that from the first byte that is left over. If it were wrong there, the
+-- client would wait for its answer until its time is up, but no byte would be taken for another request's.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.http_wire.specs.Bodies use
+    BodyReader, Call, Data, Done, IsReadAs, More, Promises, Refused, Standing, goes_on, has_ended, is_refused, limit, start_of, waits
+from Rattle.http_wire.specs.Machine use AreWithin, payloads
+from Rattle.http_wire.specs.Request use
+    Body, Framing, Head, IsRequest, Request, StartsWith, chunked, chunks, empty, framing, nothing, sized, whole, write_head, write_request
+from Rattle.http_wire.specs.Response use End, after, after_chunks, at_once
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ---- One read
+
+-- What there is to look at once `show` was called for these new bytes: what it put together, or the new ones alone, if nothing was left over.
+abbrev pub shown : (inbox new : List ℕ) → List ℕ
+shown [] new = new
+shown (byte ∷ more) new = byte ∷ more
+
+-- ---- One read after another
+
+pub record Round : Type 0 where
+  -- What came, which is nothing if somebody else woke the connection
+  pub new : List ℕ
+  pub showing : List ℕ
+  -- How much of that was used. If this is more than there is, all of it was.
+  pub used : ℕ
+
+-- `waiting` was left over before these rounds, and `left` is after them.
+abbrev pub AreRounds : (waiting : List ℕ) → List Round → (left : List ℕ) → Type 0
+AreRounds waiting [] left = left ≡ waiting
+AreRounds waiting (it ∷ rest) left = (it.showing ≡ waiting ++ it.new) × AreRounds (drop it.used it.showing) rest left
+
+abbrev pub all_new : List Round → List ℕ
+all_new [] = []
+all_new (it ∷ rest) = it.new ++ all_new rest
+
+abbrev pub all_used : List Round → List ℕ
+all_used [] = []
+all_used (it ∷ rest) = take it.used it.showing ++ all_used rest
+
+-- ---- A body that comes with several reads
+
+-- What the loop does: it asks the reader for the next part, or it gets more bytes.
+pub data Step : Type 0 where
+  part : Call → Step
+  read : (new showing : List ℕ) → Step
+
+-- `showing` is what the loop looks at, and `at` is where it stands in that. In the end `left` is behind it. The rest is as in `AreCalls`.
+abbrev pub AreSteps : BodyReader → (showing : List ℕ) (at : ℕ) → (so_far : Standing) → List Step → Standing → (payload left : List ℕ) → Type 0
+AreSteps it showing at so_far [] standing payload left = (standing ≡ so_far) × (payload ≡ []) × (left ≡ drop at showing)
+AreSteps it showing at so_far (read new next ∷ rest) standing payload left =
+  (next ≡ drop at showing ++ new) × AreSteps it next 0 so_far rest standing payload left
+AreSteps it showing at so_far (part call ∷ rest) standing payload left =
+  (call.old ≡ it)
+  × (call.bytes ≡ showing)
+  × (call.from ≡ at)
+  × Promises call
+  × elim call.part [
+      More ↦ AreSteps call.new showing call.to waits rest standing payload left
+    | Data found ↦ (others : List ℕ) × (payload ≡ found ++ others) × AreSteps call.new showing call.to goes_on rest standing others left
+    | Done ↦ (rest ≡ []) × (standing ≡ has_ended) × (payload ≡ []) × (left ≡ drop call.to showing)
+    | Refused ↦ (rest ≡ []) × (standing ≡ is_refused) × (payload ≡ []) × (left ≡ drop at showing) ]
+
+-- What comes with the reads among these steps
+abbrev pub all_read : List Step → List ℕ
+all_read [] = []
+all_read (part _ ∷ rest) = all_read rest
+all_read (read new _ ∷ rest) = new ++ all_read rest
+
+-- ---- The claims
+
+-- What a request's head says of the end of its body
+abbrev pub announced : Framing → End
+announced empty = at_once
+announced (sized count) = after count
+announced chunked = after_chunks
+
+abbrev pub payload_of : Body → List ℕ
+payload_of nothing = []
+payload_of (whole it) = it
+payload_of (chunks them _) = payloads them
+
+abbrev pub IsShortBetween : Body → Type 0
+IsShortBetween (chunks them ending) = AreWithin limit 0 them ending
+IsShortBetween _ = Unit
+
+-- What came with all reads is what was used of each, one after the other, and then what is left over. The last read shows all that wasn't used before.
+abbrev pub EachByteOnce : Type 0
+EachByteOnce =
+  (rounds : List Round) (last : Round) (left : List ℕ)
+  → AreRounds [] (rounds ++ last ∷ []) left
+  → (all_new (rounds ++ last ∷ []) ≡ all_used rounds ++ last.showing)
+    × (all_new (rounds ++ last ∷ []) ≡ all_used (rounds ++ last ∷ []) ++ left)
+
+-- A client sends a request and then `later`, which may be its next one. Its bytes begin at `at` in what the loop looks at, and come with any number of reads;
+-- `unseen` never came or wasn't read yet. `parse_request` says that a head stands there (`StartsWith`, its contract), and the steps read the body that this head
+-- announces, from right behind it. Then the head and the body are those that the client sent, and what is left begins where `later` does.
+abbrev pub EachRequestIsFound : Type 0
+EachRequestIsFound =
+  (it : Request) (later showing unseen : List ℕ) (at most_bytes most_fields : ℕ) (head : Head) (kind : Framing)
+  (steps : List Step) (standing : Standing) (found left : List ℕ)
+  → IsRequest it
+  → IsShortBetween it.body
+  → write_request it ++ later ≡ drop at showing ++ (all_read steps ++ unseen)
+  → StartsWith most_bytes most_fields (drop at showing) head
+  → framing head.minor head.fields ≡ some kind
+  → AreSteps (start_of (announced kind)) showing (at + length (write_head head)) goes_on steps standing found left
+  → (head ≡ it.head) × IsReadAs (payload_of it.body) later standing found (left ++ unseen)

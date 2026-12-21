@@ -1,0 +1,312 @@
+//! Keys, each of which knows its curve.
+
+use crate::der::{self, DerError};
+use crate::ecdsa::{self, Signature, from_compact};
+use crate::group::{Affine, Group, multiply_base};
+use crate::limbs::{Limbs, from_bytes, to_bytes};
+use crate::{k256, p256};
+use encoding::{base58_decode, base58_encode};
+use std::marker::Model;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    K256,
+    P256,
+}
+
+impl Model for Curve {
+    ghost Value = { specs.Name };
+    ghost K256 = { specs.K256 };
+    ghost P256 = { specs.P256 };
+}
+
+impl Curve {
+    /// The name in a JWT's header (RFC 8812 and RFC 7518).
+    pub fn jwt_algorithm(self) -> &'static str
+        ensures { result.now ≡ specs.jwt_algorithm self }
+    {
+        match self {
+            Curve::K256 => "ES256K",
+            Curve::P256 => "ES256",
+        }
+    }
+
+    /// The multicodec in front of a compressed public key, as a varint.
+    fn multicodec(self) -> [u8; 2]
+        ensures { result ≡ specs.multicodec self }
+    {
+        match self {
+            Curve::K256 => [0xe7, 0x01],
+            Curve::P256 => [0x80, 0x24],
+        }
+    }
+}
+
+/// A secret key, parsed once so that a signature needn't.
+#[derive(Clone, Drop)]
+pub struct SecretKey {
+    curve: Curve,
+    bytes: [u8; 32],
+    /// The same number in the Montgomery form of its order.
+    scalar: Limbs,
+
+    ghost in_range: { (0 < specs.of_big_endian bytes) × (specs.of_big_endian bytes < specs.order curve) },
+    ghost same: { specs.value scalar ≡ specs.of_big_endian bytes * 2 ^ 256 % specs.order curve },
+}
+
+impl Model for SecretKey {
+    ghost Value = { specs.Secret };
+    ghost SecretKey = { λ curve bytes scalar. record { curve = curve; bytes = bytes } };
+}
+
+/// The key in Montgomery form, if it is in range.
+fn parse_secret<G: Group>(bytes: &[u8; 32]) -> Option<Limbs>
+    ensures {
+        elim result [
+          | Some scalar ↦ (0 < specs.of_big_endian bytes.now) × (specs.of_big_endian bytes.now < G-Group.curve.n)
+              × (specs.value scalar ≡ specs.of_big_endian bytes.now * 2 ^ 256 % G-Group.curve.n)
+          | None ↦ (specs.of_big_endian bytes.now ≡ 0) ⊎ (G-Group.curve.n ≤ specs.of_big_endian bytes.now)
+        ]
+    }
+{
+    let number = from_bytes(bytes);
+    if G::order().is_unit(number) { Some(G::order().to_montgomery(number)) } else { None }
+}
+
+impl SecretKey {
+    /// `None` for 0 and from the curve's order up.
+    pub fn from_bytes(curve: Curve, bytes: &[u8; 32]) -> Option<SecretKey>
+        ensures {
+            elim result [
+              | Some key ↦ (key.curve ≡ curve) × (key.bytes ≡ bytes.now)
+              | None ↦ (specs.of_big_endian bytes.now ≡ 0) ⊎ (specs.order curve ≤ specs.of_big_endian bytes.now)
+            ]
+        }
+    {
+        let scalar = match curve {
+            Curve::K256 => parse_secret::<k256::Point>(bytes)?,
+            Curve::P256 => parse_secret::<p256::Point>(bytes)?,
+        };
+        Some(SecretKey { curve, bytes: *bytes, scalar })
+    }
+
+    /// For storing the key.
+    pub fn to_bytes(&self) -> [u8; 32]
+        ensures { result ≡ self.now.bytes }
+    {
+        self.bytes
+    }
+
+    pub fn curve(&self) -> Curve
+        ensures { result ≡ self.now.curve }
+    {
+        self.curve
+    }
+
+    /// This multiplies the base point, which costs about half as much as a signature.
+    pub fn public(&self) -> PublicKey
+        ensures { result ≡ specs.public_of self.now }
+    {
+        let number = from_bytes(&self.bytes);
+        let point = match self.curve {
+            Curve::K256 => multiply_base::<k256::Point>(number),
+            Curve::P256 => multiply_base::<p256::Point>(number),
+        };
+        match point {
+            Some(point) => PublicKey { curve: self.curve, point },
+            // A number from 1 to the order less 1 never leads to infinity.
+            None => unreachable!(),
+        }
+    }
+
+    /// ECDSA with the nonce of RFC 6979 and a low S, as r and s of 32 bytes each. `digest` is the SHA-256 of what is signed.
+    #[partial]
+    pub fn sign(&self, digest: &[u8; 32]) -> [u8; 64]
+        ensures { specs.ecdsa.IsSignature (specs.parameters self.now.curve) self.now.bytes digest.now result }
+        panics_only_if { ⊥ }
+    {
+        match self.curve {
+            Curve::K256 => ecdsa::sign::<k256::Point>(self.scalar, &self.bytes, digest),
+            Curve::P256 => ecdsa::sign::<p256::Point>(self.scalar, &self.bytes, digest),
+        }
+    }
+}
+
+/// A public key: a point on its curve, and not the one at infinity.
+#[derive(Clone, Copy)]
+pub struct PublicKey {
+    curve: Curve,
+    /// In the form of its curve's field, so two equal keys have equal limbs.
+    point: Affine,
+
+    ghost on_curve: { specs.IsKept curve point.x point.y },
+}
+
+impl Model for PublicKey {
+    ghost Value = { specs.Public };
+    ghost PublicKey = { λ curve point. record { curve = curve; point = specs.stored curve point.x point.y } };
+}
+
+impl PublicKey {
+    /// A key as SEC 1 compresses it: 2 or 3 for an even or an odd y, and then x. `None` if x is from p up, or no point has it.
+    ///
+    /// P-256 has two points whose x is 0. SEC 1 allows them and so does this. Nobody
+    /// knows a secret key for either.
+    pub fn from_compressed(curve: Curve, bytes: &[u8; 33]) -> Option<PublicKey>
+        ensures {
+            elim result [
+              | Some key ↦ (key.curve ≡ curve) × specs.IsOnCurve (specs.parameters curve) key.point
+                  × (specs.compressed key.point ≡ bytes.now)
+              | None ↦ (point : specs.Point) → specs.IsOnCurve (specs.parameters curve) point → specs.compressed point ≢ bytes.now
+            ]
+        }
+    {
+        let is_odd = match bytes[0] {
+            2 => false,
+            3 => true,
+            _ => return None,
+        };
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&bytes[1..]);
+        let x = from_bytes(&x);
+        let point = match curve {
+            Curve::K256 => k256::Point::lift(x, is_odd)?,
+            Curve::P256 => p256::Point::lift(x, is_odd)?,
+        };
+        Some(PublicKey { curve, point })
+    }
+
+    /// A key as SEC 1 writes a point: 33 bytes, as above, or 4 and then x and y. The verification methods that DID documents had
+    /// before Multikey (`EcdsaSecp256k1VerificationKey2019` and `EcdsaSecp256r1VerificationKey2019`) hold either.
+    pub fn from_sec1(curve: Curve, bytes: &[u8]) -> Option<PublicKey>
+        ensures {
+            elim result [
+              | Some key ↦ (key.curve ≡ curve) × specs.IsOnCurve (specs.parameters curve) key.point
+                  × ((specs.compressed key.point ≡ bytes.now) ⊎ (specs.uncompressed key.point ≡ bytes.now))
+              | None ↦ (point : specs.Point) → specs.IsOnCurve (specs.parameters curve) point → point ≢ specs.infinity
+                  → (specs.compressed point ≢ bytes.now) × (specs.uncompressed point ≢ bytes.now)
+            ]
+        }
+    {
+        if let Ok(bytes) = <&[u8; 33]>::try_from(bytes) {
+            return PublicKey::from_compressed(curve, bytes);
+        }
+        let bytes = <&[u8; 65]>::try_from(bytes).ok()?;
+        if bytes[0] != 4 {
+            return None;
+        }
+        let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
+        x.copy_from_slice(&bytes[1..33]);
+        y.copy_from_slice(&bytes[33..]);
+        let (x, y) = (from_bytes(&x), from_bytes(&y));
+        let point = match curve {
+            Curve::K256 => k256::Point::check(x, y)?,
+            Curve::P256 => p256::Point::check(x, y)?,
+        };
+        Some(PublicKey { curve, point })
+    }
+
+    pub fn to_compressed(&self) -> [u8; 33]
+        ensures { result ≡ specs.compressed self.now.point }
+    {
+        let (x, is_odd) = match self.curve {
+            Curve::K256 => (k256::Point::x_of(&self.point), k256::Point::has_odd_y(&self.point)),
+            Curve::P256 => (p256::Point::x_of(&self.point), p256::Point::has_odd_y(&self.point)),
+        };
+        let mut bytes = [0u8; 33];
+        bytes[0] = if is_odd { 3 } else { 2 };
+        bytes[1..].copy_from_slice(&to_bytes(x));
+        bytes
+    }
+
+    pub fn curve(&self) -> Curve
+        ensures { result ≡ self.now.curve }
+    {
+        self.curve
+    }
+
+    fn check(&self, digest: &[u8; 32], signature: &Signature) -> bool
+        ensures { result ≡ specs.ecdsa.verifies (specs.parameters self.now.curve) self.now.point digest.now signature.now }
+    {
+        match self.curve {
+            Curve::K256 => ecdsa::verify::<k256::Point>(&self.point, digest, signature),
+            Curve::P256 => ecdsa::verify::<p256::Point>(&self.point, digest, signature),
+        }
+    }
+
+    fn has_high_s(&self, signature: &Signature) -> bool
+        ensures { result ≡ ltb (specs.order self.now.curve / 2) signature.now.1 }
+    {
+        match self.curve {
+            Curve::K256 => k256::Point::order().is_high(signature.s),
+            Curve::P256 => p256::Point::order().is_high(signature.s),
+        }
+    }
+
+    /// Whether r and s, 32 bytes each, sign the digest, and s is the lower of the two that would.
+    pub fn verify(&self, digest: &[u8; 32], signature: &[u8; 64]) -> bool
+        ensures { result ≡ specs.verifies_strictly self.now digest.now signature.now }
+    {
+        let signature = from_compact(signature);
+        !self.has_high_s(&signature) && self.check(digest, &signature)
+    }
+
+    /// For service tokens only. This takes either s, and r and s in DER as well as side by side, because the reference does.
+    ///
+    /// Like noble, it tries DER first, and reads the bytes as r and s only if they aren't DER at all.
+    pub fn verify_malleable(&self, digest: &[u8; 32], signature: &[u8]) -> bool
+        ensures { result ≡ specs.verifies_either_way self.now digest.now signature.now }
+    {
+        let signature = match der::parse(signature) {
+            Ok((r, s)) => Signature { r: from_bytes(&r), s: from_bytes(&s) },
+            Err(DerError::Range) => return false,
+            Err(DerError::Syntax) => {
+                let Ok(bytes) = <&[u8; 64]>::try_from(signature) else { return false };
+                from_compact(bytes)
+            }
+        };
+        self.check(digest, &signature)
+    }
+
+    pub fn to_did_key(&self) -> String
+        ensures { result ≡ specs.did_key self.now }
+    {
+        let mut bytes = [0u8; 35];
+        bytes[..2].copy_from_slice(&self.curve.multicodec());
+        bytes[2..].copy_from_slice(&self.to_compressed());
+        let mut text = String::from("did:key:z");
+        text.push_str(&base58_encode(&bytes));
+        text
+    }
+
+    /// Only what `to_did_key` writes: base58btc, and a compressed key of one of the two curves.
+    pub fn from_did_key(text: &str) -> Option<PublicKey>
+        ensures {
+            elim result [
+              | Some key ↦ specs.IsOnCurve (specs.parameters key.curve) key.point × (text.now ≡ specs.did_key key)
+              | None ↦ (key : specs.Public)
+                  → specs.IsOnCurve (specs.parameters key.curve) key.point → key.point ≢ specs.infinity
+                  → text.now ≢ specs.did_key key
+            ]
+        }
+    {
+        let bytes = base58_decode(text.strip_prefix("did:key:z")?)?;
+        let bytes: &[u8; 35] = bytes.as_slice().try_into().ok()?;
+        let curve = match bytes {
+            [0xe7, 0x01, ..] => Curve::K256,
+            [0x80, 0x24, ..] => Curve::P256,
+            _ => return None,
+        };
+        let mut compressed = [0u8; 33];
+        compressed.copy_from_slice(&bytes[2..]);
+        PublicKey::from_compressed(curve, &compressed)
+    }
+}
+
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &PublicKey) -> bool {
+        self.curve == other.curve && self.point.x == other.point.x && self.point.y == other.point.y
+    }
+}
+
+impl Eq for PublicKey {}

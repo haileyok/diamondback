@@ -1,0 +1,338 @@
+-- A byte string that starts with a request starts with one only: the request, its length and all that follows are settled by the
+-- bytes. So bytes that come later don't change a request, and two servers that keep to `IsRequest` see the same ones.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.http_wire.specs.Bytes use
+    all_are, are_same, ascii, hexadecimal, is_empty, is_hex, is_target, is_token, is_value
+from Rattle.http_wire.specs.Request use
+    AreChunks, AreFields, AreRequests, Chunk, Ending, Field, Fits, Framing, Head, IsEnding, IsHead, IsRequest, Request,
+    StartsWith, chunked, chunks, crlf, empty, framing, is_extension, is_target_for, nothing, sized, whole, write_body,
+    write_chunks, write_ending, write_fields, write_head, write_request, write_requests, write_size
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, cons-eq-cons, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Two ways to split one text
+
+pub cons-injective : {a b : ℕ} {xs ys : List ℕ} → a ∷ xs ≡ b ∷ ys → (a ≡ b) × (xs ≡ ys)
+cons-injective p = cons-eq-cons.0 p
+
+cons-same : {a b : ℕ} {xs ys : List ℕ} → a ≡ b → xs ≡ ys → a ∷ xs ≡ b ∷ ys
+cons-same p q = cc
+
+true-is-not-false : ¬ (true ≡ false)
+true-is-not-false p = grind
+
+absurd : {A : Type 0} → ⊥ → A
+absurd p = elim p [ ]
+
+and-true : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true {a = true} p = (refl, p)
+and-true {a = false} p = absurd (true-is-not-false (sym p))
+
+-- A stretch of one class ends where the class does.
+pub run-ends :
+    (test : ℕ → Bool) (xs ys : List ℕ) {c d : ℕ} {r s : List ℕ}
+    → all_are test xs ≡ true
+    → all_are test ys ≡ true
+    → test c ≡ false
+    → test d ≡ false
+    → xs ++ c ∷ r ≡ ys ++ d ∷ s
+    → (xs ≡ ys) × (c ∷ r ≡ d ∷ s)
+run-ends test [] [] _ _ _ _ p = (refl, p)
+run-ends test [] (y ∷ ys) {c} _ ok out _ p = absurd (true-is-not-false (sym (and-true ok).0 ∙ ap test (sym (cons-injective p).0) ∙ out))
+run-ends test (x ∷ xs) [] {d = d} ok _ _ out p = absurd (true-is-not-false (sym (and-true ok).0 ∙ ap test (cons-injective p).0 ∙ out))
+run-ends test (x ∷ xs) (y ∷ ys) ok ok' out out' p =
+    let rest : (xs ≡ ys) × _ = run-ends test xs ys (and-true ok).1 (and-true ok').1 out out' (cons-injective p).1
+    in (cons-same (cons-injective p).0 rest.0, rest.1)
+
+pub same-length :
+    (xs ys : List ℕ) {r s : List ℕ} → length xs ≡ length ys → xs ++ r ≡ ys ++ s → (xs ≡ ys) × (r ≡ s)
+same-length [] [] _ p = (refl, p)
+same-length [] (y ∷ ys) q _ = absurd omega
+same-length (x ∷ xs) [] q _ = absurd omega
+same-length (x ∷ xs) (y ∷ ys) q p =
+    let rest : (xs ≡ ys) × _ = same-length xs ys omega (cons-injective p).1
+    in (cons-same (cons-injective p).0 rest.0, rest.1)
+
+-- ---- Settled: what is written of one kind can be told from what follows it.
+
+abbrev pub Settled : {A : Type 0} (Valid : A → Type 0) (write : A → List ℕ) → Type 0
+Settled {A} Valid write =
+    (x y : A) (r s : List ℕ) → Valid x → Valid y → write x ++ r ≡ write y ++ s → (x ≡ y) × (r ≡ s)
+
+pub after-crlf : {r s : List ℕ} → 13 ∷ 10 ∷ r ≡ 13 ∷ 10 ∷ s → r ≡ s
+after-crlf p = (cons-injective (cons-injective p).1).1
+
+pub starts-otherwise :
+    (test : ℕ → Bool) (xs : List ℕ) {c : ℕ} {r s : List ℕ}
+    → all_are test xs ≡ true
+    → is_empty xs ≡ false
+    → test c ≡ false
+    → ¬ (c ∷ r ≡ xs ++ s)
+starts-otherwise test [] _ some' _ _ = true-is-not-false some'
+starts-otherwise test (x ∷ xs) ok _ out p =
+    true-is-not-false (sym (and-true ok).0 ∙ ap test (sym (cons-injective p).0) ∙ out)
+
+pub field-same : {f g : Field} → f.name ≡ g.name → f.text ≡ g.text → f ≡ g
+field-same p q = λ i. record { name = p i; text = q i }
+
+pub fields-settled : Settled AreFields write_fields
+fields-settled [] [] _ _ _ _ p = (refl, after-crlf p)
+fields-settled [] (g ∷ gs) r s _ ok' p =
+    absurd (starts-otherwise is_token g.name ok'.0.0 ok'.0.1 refl (simp append_assoc at p))
+fields-settled (f ∷ fs) [] r s ok _ p =
+    absurd (starts-otherwise is_token f.name ok.0.0 ok.0.1 refl (simp append_assoc at (sym p)))
+fields-settled (f ∷ fs) (g ∷ gs) r s ok ok' p =
+    let names : (f.name ≡ g.name) × _ =
+          run-ends is_token f.name g.name ok.0.0 ok'.0.0 refl refl (simp append_assoc at p)
+    in let texts : (f.text ≡ g.text) × _ =
+             run-ends is_value f.text g.text ok.0.2 ok'.0.2 refl refl (cons-injective names.1).1
+    in let more : (fs ≡ gs) × (r ≡ s) = fields-settled fs gs r s ok.1 ok'.1 (after-crlf texts.1)
+    in (λ i. field-same names.0 texts.0 i ∷ more.0 i, more.1)
+
+semicolon : {c : ℕ} {e : List ℕ} → is_extension (c ∷ e) ≡ true → c ≡ b';'
+semicolon {c} good = let q : eqb c b';' ≡ true = (and-true {a = eqb c b';'} good).0 in grind
+
+semicolon-ends : {c : ℕ} {e : List ℕ} → is_extension (c ∷ e) ≡ true → is_hex c ≡ false
+semicolon-ends {c} {e} good = ap is_hex (semicolon {c = c} {e = e} good)
+
+not-return : {c : ℕ} {e : List ℕ} → is_extension (c ∷ e) ≡ true → ¬ (13 ≡ c)
+not-return {c} {e} good p = let q : c ≡ b';' = semicolon {c = c} {e = e} good in omega
+
+pub size-line :
+    (size size' extension extension' : List ℕ) {r s : List ℕ}
+    → all_are is_hex size ≡ true
+    → all_are is_hex size' ≡ true
+    → is_extension extension ≡ true
+    → is_extension extension' ≡ true
+    → write_size size extension ++ r ≡ write_size size' extension' ++ s
+    → (size ≡ size') × (extension ≡ extension') × (r ≡ s)
+size-line size size' [] [] ok ok' _ _ p =
+    let sizes : (size ≡ size') × _ = run-ends is_hex size size' ok ok' refl refl (simp append_assoc at p)
+    in (sizes.0, refl, after-crlf sizes.1)
+size-line size size' [] (c ∷ e) ok ok' _ good p =
+    let sizes : (size ≡ size') × _ =
+          run-ends is_hex size size' ok ok' refl (semicolon-ends {e = e} good) (simp append_assoc at p)
+    in absurd (not-return {e = e} good (cons-injective sizes.1).0)
+size-line size size' (c ∷ e) [] ok ok' good _ p =
+    let sizes : (size ≡ size') × _ =
+          run-ends is_hex size size' ok ok' (semicolon-ends {e = e} good) refl (simp append_assoc at p)
+    in absurd (not-return {e = e} good (sym (cons-injective sizes.1).0))
+size-line size size' (c ∷ e) (c' ∷ e') ok ok' good good' p =
+    let sizes : (size ≡ size') × _ =
+          run-ends is_hex size size' ok ok' (semicolon-ends {e = e} good) (semicolon-ends {e = e'} good') (simp append_assoc at p)
+    in let extensions : (e ≡ e') × _ =
+             run-ends is_value e e' (and-true {a = eqb c b';'} good).1 (and-true {a = eqb c' b';'} good').1 refl refl (cons-injective sizes.1).1
+    in (sizes.0, cons-same (cons-injective sizes.1).0 extensions.0, after-crlf extensions.1)
+
+-- ---- Chunks
+
+chunk-same : {c d : Chunk} → c.size ≡ d.size → c.extension ≡ d.extension → c.payload ≡ d.payload → c ≡ d
+chunk-same p q r = λ i. record { size = p i; extension = q i; payload = r i }
+
+ending-same : {c d : Ending} → c.size ≡ d.size → c.extension ≡ d.extension → c.trailers ≡ d.trailers → c ≡ d
+ending-same p q r = λ i. record { size = p i; extension = q i; trailers = r i }
+
+pub ending-settled : Settled IsEnding write_ending
+ending-settled x y r s ok ok' p =
+    let sizes : (x.size ≡ y.size) × (x.extension ≡ y.extension) × _ =
+          size-line x.size y.size x.extension y.extension ok.0.0 ok'.0.0 ok.0.4 ok'.0.4
+            (sym (append_assoc (write_size x.size x.extension) (write_fields x.trailers) r)
+              ∙ p
+              ∙ append_assoc (write_size y.size y.extension) (write_fields y.trailers) s)
+    in let trailers : (x.trailers ≡ y.trailers) × (r ≡ s) = fields-settled x.trailers y.trailers r s ok.1 ok'.1 sizes.2
+    in (ending-same sizes.0 sizes.1 trailers.0, trailers.1)
+
+chunk-opens :
+    (c : Chunk) (more r : List ℕ)
+    → write_size c.size c.extension ++ c.payload ++ crlf ++ more ++ r
+      ≡ write_size c.size c.extension ++ (c.payload ++ (13 ∷ 10 ∷ more ++ r))
+chunk-opens c more r = simp append_assoc
+
+data-is-no-end :
+    {end size : List ℕ} {count : ℕ}
+    → hexadecimal end ≡ 0
+    → hexadecimal size ≡ count
+    → end ≡ size
+    → ¬ (0 < count)
+data-is-no-end {end} {size} {count} none' some' same positive =
+    let q : 0 ≡ count = sym none' ∙ ap hexadecimal same ∙ some' in omega
+
+-- A chunk's data makes its size more than 0, which tells it from the end.
+pub chunks-settled :
+    (xs ys : List Chunk) (x y : Ending) (r s : List ℕ)
+    → AreChunks xs
+    → AreChunks ys
+    → IsEnding x
+    → IsEnding y
+    → write_chunks xs (write_ending x) ++ r ≡ write_chunks ys (write_ending y) ++ s
+    → (xs ≡ ys) × (x ≡ y) × (r ≡ s)
+chunks-settled [] [] x y r s _ _ ok ok' p =
+    let ends : (x ≡ y) × (r ≡ s) = ending-settled x y r s ok ok' p in (refl, ends.0, ends.1)
+chunks-settled [] (d ∷ ys) x y r s _ ok' end _ p =
+    let sizes : (x.size ≡ d.size) × (x.extension ≡ d.extension) × _ =
+          size-line x.size d.size x.extension d.extension end.0.0 ok'.0.0.0 end.0.4 ok'.0.0.4
+            (sym (append_assoc (write_size x.size x.extension) (write_fields x.trailers) r)
+              ∙ p
+              ∙ chunk-opens d (write_chunks ys (write_ending y)) s)
+    in absurd (data-is-no-end end.0.3 ok'.0.0.3 sizes.0 ok'.0.1)
+chunks-settled (c ∷ xs) [] x y r s ok _ _ end p =
+    let sizes : (y.size ≡ c.size) × (y.extension ≡ c.extension) × _ =
+          size-line y.size c.size y.extension c.extension end.0.0 ok.0.0.0 end.0.4 ok.0.0.4
+            (sym (append_assoc (write_size y.size y.extension) (write_fields y.trailers) s)
+              ∙ sym p
+              ∙ chunk-opens c (write_chunks xs (write_ending x)) r)
+    in absurd (data-is-no-end end.0.3 ok.0.0.3 sizes.0 ok.0.1)
+chunks-settled (c ∷ xs) (d ∷ ys) x y r s ok ok' end end' p =
+    let sizes : (c.size ≡ d.size) × (c.extension ≡ d.extension) × _ =
+          size-line c.size d.size c.extension d.extension ok.0.0.0 ok'.0.0.0 ok.0.0.4 ok'.0.0.4
+            (sym (chunk-opens c (write_chunks xs (write_ending x)) r)
+              ∙ p
+              ∙ chunk-opens d (write_chunks ys (write_ending y)) s)
+    in let payloads : (c.payload ≡ d.payload) × _ =
+             same-length c.payload d.payload (sym ok.0.0.3 ∙ ap hexadecimal sizes.0 ∙ ok'.0.0.3) sizes.2
+    in let more : (xs ≡ ys) × (x ≡ y) × (r ≡ s) =
+             chunks-settled xs ys x y r s ok.1 ok'.1 end end' (after-crlf payloads.1)
+    in (λ i. chunk-same sizes.0 sizes.1 payloads.0 i ∷ more.0 i, more.1, more.2)
+
+-- ---- Bodies
+
+pub body-settled : (kind : Option Framing) → Settled (Fits kind) write_body
+body-settled none _ _ _ _ ok _ _ = elim ok [ ]
+body-settled (some empty) nothing nothing _ _ _ _ p = (refl, p)
+body-settled (some empty) nothing (whole _) _ _ _ ok _ = elim ok [ ]
+body-settled (some empty) nothing (chunks _ _) _ _ _ ok _ = elim ok [ ]
+body-settled (some empty) (whole _) _ _ _ ok _ _ = elim ok [ ]
+body-settled (some empty) (chunks _ _) _ _ _ ok _ _ = elim ok [ ]
+body-settled (some (sized _)) nothing _ _ _ ok _ _ = elim ok [ ]
+body-settled (some (sized _)) (chunks _ _) _ _ _ ok _ _ = elim ok [ ]
+body-settled (some (sized _)) (whole _) nothing _ _ _ ok _ = elim ok [ ]
+body-settled (some (sized _)) (whole _) (chunks _ _) _ _ _ ok _ = elim ok [ ]
+body-settled (some (sized count)) (whole x) (whole y) r s ok ok' p =
+    let same : (x ≡ y) × (r ≡ s) = same-length x y (ok ∙ sym ok') p in (ap whole same.0, same.1)
+body-settled (some chunked) nothing _ _ _ ok _ _ = elim ok [ ]
+body-settled (some chunked) (whole _) _ _ _ ok _ _ = elim ok [ ]
+body-settled (some chunked) (chunks _ _) nothing _ _ _ ok _ = elim ok [ ]
+body-settled (some chunked) (chunks _ _) (whole _) _ _ _ ok _ = elim ok [ ]
+body-settled (some chunked) (chunks xs x) (chunks ys y) r s ok ok' p =
+    let same : (xs ≡ ys) × (x ≡ y) × (r ≡ s) = chunks-settled xs ys x y r s ok.0 ok'.0 ok.1 ok'.1 p
+    in (λ i. chunks (same.0 i) (same.1 i), same.2)
+
+-- ---- Requests
+
+all-of-empty : (test : ℕ → Bool) (xs : List ℕ) → is_empty xs ≡ true → all_are test xs ≡ true
+all-of-empty test [] _ = refl
+all-of-empty test (_ ∷ _) p = absurd (true-is-not-false (sym p))
+
+both : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both p q = cc
+
+pub target-bytes : (method target : List ℕ) → is_target_for method target ≡ true → all_are is_target target ≡ true
+target-bytes method [] ok = refl
+target-bytes method (byte ∷ rest) ok = by_first (eqb byte b'*') refl ok
+  where
+    by_first :
+        (is_star : Bool)
+        → eqb byte b'*' ≡ is_star
+        → cond is_star (is_empty rest && are_same method (ascii "OPTIONS")) (eqb byte b'/' && all_are is_target rest)
+          ≡ true
+        → all_are is_target (byte ∷ rest) ≡ true
+    by_first true star good =
+        both (ap is_target ((eqb-eq-true_iff byte b'*').0 star)) (all-of-empty is_target rest (and-true good).0)
+    by_first false _ good =
+        both (ap is_target ((eqb-eq-true_iff byte b'/').0 (and-true good).0)) (and-true good).1
+
+pub head-opens :
+    (it : Head) (r : List ℕ)
+    → write_head it ++ r
+      ≡ it.method
+        ++ (32 ∷ (it.target
+              ++ (32 ∷ 72 ∷ 84 ∷ 84 ∷ 80 ∷ 47 ∷ 49 ∷ 46 ∷ (48 + it.minor) ∷ 13 ∷ 10 ∷ (write_fields it.fields ++ r))))
+head-opens it r = simp append_assoc
+
+same-minor : {m n : ℕ} → 48 + m ≡ 48 + n → m ≡ n
+same-minor p = omega
+
+pub head-same :
+    {x y : Head} → x.method ≡ y.method → x.target ≡ y.target → x.minor ≡ y.minor → x.fields ≡ y.fields → x ≡ y
+head-same p q r s = λ i. record { method = p i; target = q i; minor = r i; fields = s i }
+
+pub one_head : Settled IsHead write_head
+one_head x y r s ok ok' p =
+    let methods : (x.method ≡ y.method) × _ =
+          run-ends is_token x.method y.method ok.0 ok'.0 refl refl (sym (head-opens x r) ∙ p ∙ head-opens y s)
+    in let targets : (x.target ≡ y.target) × _ =
+             run-ends is_target x.target y.target (target-bytes x.method x.target ok.2) (target-bytes y.method y.target ok'.2)
+               refl refl (cons-injective methods.1).1
+    in let versions : (48 + x.minor) ∷ _ ≡ (48 + y.minor) ∷ _ = ap (drop 8) targets.1
+    in let fields : (x.fields ≡ y.fields) × (r ≡ s) =
+             fields-settled x.fields y.fields r s ok.4 ok'.4 (after-crlf (cons-injective versions).1)
+    in (head-same methods.0 targets.0 (same-minor (cons-injective versions).0) fields.0, fields.1)
+
+pub one_start :
+    {bytes_x fields_x bytes_y fields_y : ℕ} (x y : Head) (input more : List ℕ)
+    → StartsWith bytes_x fields_x input x
+    → StartsWith bytes_y fields_y (input ++ more) y
+    → y ≡ x
+one_start x y input more (ok, _, (r, p)) (ok', _, (s, q)) =
+    (one_head y x s (r ++ more) ok' ok (sym q ∙ ap (λ it. it ++ more) p ∙ append_assoc (write_head x) r more)).0
+
+-- The one reading: whatever comes after it, a byte string starts with one request at most.
+pub one_reading : Settled IsRequest write_request
+one_reading x y r s ok ok' p =
+    let heads : (x.head ≡ y.head) × _ =
+          one_head x.head y.head _ _ ok.0 ok'.0
+            (sym (append_assoc (write_head x.head) (write_body x.body) r)
+              ∙ p
+              ∙ append_assoc (write_head y.head) (write_body y.body) s)
+    in let kinds : framing x.head.minor x.head.fields ≡ framing y.head.minor y.head.fields =
+             ap (λ it. framing it.minor it.fields) heads.0
+    in let bodies : (x.body ≡ y.body) × (r ≡ s) =
+             body-settled (framing x.head.minor x.head.fields) x.body y.body r s ok.1
+               (subst (λ kind. Fits kind y.body) (sym kinds) ok'.1) heads.1
+    in (λ i. record { head = heads.0 i; body = bodies.0 i }, bodies.1)
+
+-- So its length is settled,
+pub one_length :
+    (x y : Request) (input r s : List ℕ)
+    → IsRequest x
+    → IsRequest y
+    → input ≡ write_request x ++ r
+    → input ≡ write_request y ++ s
+    → length (write_request x) ≡ length (write_request y)
+one_length x y input r s ok ok' p q =
+    ap (λ it. length (write_request it)) (one_reading x y r s ok ok' (sym p ∙ q)).0
+
+-- and what comes later changes nothing.
+pub later_bytes :
+    (x y : Request) (input more r s : List ℕ)
+    → IsRequest x
+    → IsRequest y
+    → input ≡ write_request x ++ r
+    → input ++ more ≡ write_request y ++ s
+    → (y ≡ x) × (s ≡ r ++ more)
+later_bytes x y input more r s ok ok' p q =
+    one_reading y x s (r ++ more) ok' ok
+      (sym q ∙ ap (λ it. it ++ more) p ∙ append_assoc (write_request x) r more)
+
+pub not-empty : (xs : List ℕ) {c : ℕ} {r : List ℕ} → ¬ ([] ≡ xs ++ c ∷ r)
+not-empty [] p = cc
+not-empty (_ ∷ _) p = cc
+
+is-something : (it : Request) (r : List ℕ) → ¬ ([] ≡ write_request it ++ r)
+is-something it r p = not-empty it.head.method
+      (p ∙ append_assoc (write_head it.head) (write_body it.body) r ∙ head-opens it.head (write_body it.body ++ r))
+
+-- A connection's bytes are one sequence of requests at most.
+pub one_sequence :
+    (xs ys : List Request) → AreRequests xs → AreRequests ys → write_requests xs ≡ write_requests ys → xs ≡ ys
+one_sequence [] [] _ _ _ = refl
+one_sequence [] (y ∷ ys) _ _ p = absurd (is-something y (write_requests ys) p)
+one_sequence (x ∷ xs) [] _ _ p = absurd (is-something x (write_requests xs) (sym p))
+one_sequence (x ∷ xs) (y ∷ ys) ok ok' p =
+    let first : (x ≡ y) × (write_requests xs ≡ write_requests ys) = one_reading x y _ _ ok.0 ok'.0 p
+    in λ i. first.0 i ∷ one_sequence xs ys ok.1 ok'.1 first.1 i

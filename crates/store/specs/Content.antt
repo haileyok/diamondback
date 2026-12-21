@@ -1,0 +1,249 @@
+-- What the log has of an account after its batches: for each key the place of its value, and the last commit. And the theorem that whoever asks for a record or a row
+-- after a batch is given what the batch says: `Applied` further down.
+--
+-- The code. apply.rt's contracts say that `commit` and `row` do to a map what `after_changes` and `after_row` say here, and tail.rt's that `get` gives what the map
+-- has in a state. That `apply` in index.rt does so with each part, in the order in which `decode` gives these, and that a view asks the newest map first, is proved too:
+-- `Remembers` and `ReadsWhatWasWritten` in Types.antt.later have this theorem's `Follows` for the index of the program, and for whoever asks a view.
+
+from Prim.Native.Nat use min
+from Rattle.store.specs.Accounts use code
+from Rattle.cbor.specs use Cid, cid_bytes
+from Rattle.store.specs.Batch use
+    Block, Change, GrantsThere, Match, Part, Wish, account_part, account_wish, blocks_part, commit_part, commit_wish, deletion_part, deletion_wish, event_part,
+    event_wish, files_part, files_wish, row_part, row_wish
+from Rattle.store.specs.Fields use part
+from Rattle.store.specs.Read use TellsDamage, logged, read
+from Rattle.store.specs.Replay use put
+from Rattle.store.specs.Sum use checksum
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, eqb, length, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- Places
+
+-- Where a value stands in the log. `at` 0 says that the key went away.
+pub record Entry : Type 0 where
+  pub at : ℕ
+  pub length : ℕ
+  -- The commit's, or 0 for a row.
+  pub rev : ℕ
+  pub sum : ℕ
+
+-- The digests of the last commit's block and of its MST's root.
+pub record Head : Type 0 where
+  pub commit : List ℕ
+  pub rev : ℕ
+  pub root : List ℕ
+
+-- By a key's number, `code`: `None` if the log says nothing of it.
+abbrev pub Entries : Type 0
+Entries = ℕ → Option Entry
+
+-- What else is known of a block that stands in the log: for whoever has only its CID.
+pub record Copy : Type 0 where
+  pub length : ℕ
+  pub key_length : ℕ
+  pub rev : ℕ
+  pub sum : ℕ
+
+-- By the number of its place, `copy_key`.
+abbrev pub Copies : Type 0
+Copies = ℕ → Option Copy
+
+-- The first 8 bytes of the block's digest, where the block stands, and where its key does, or 0 for a block without one.
+abbrev pub copy_key : (prefix at key_at : ℕ) → ℕ
+copy_key prefix at key_at = code (prefix ∷ at ∷ key_at ∷ [])
+
+-- Rows and records share the keys of an account, so a byte in front tells them apart.
+abbrev pub row_key : List ℕ → ℕ
+row_key key = code (0 ∷ key)
+
+abbrev pub record_key : List ℕ → ℕ
+record_key key = code (1 ∷ key)
+
+-- ---- What a part does. Its places count from `start`, where its batch begins in the log.
+
+abbrev pub wrote : (start rev : ℕ) → Option Block → Entry
+wrote start rev None = record { at = 0; length = 0; rev = rev; sum = 0 }
+wrote start rev (Some it) = record { at = start + it.at; length = it.length; rev = rev; sum = it.sum }
+
+abbrev pub after_changes : (start rev : ℕ) → List Change → Entries → Entries
+after_changes _ _ [] was = was
+after_changes start rev (it ∷ rest) was = after_changes start rev rest (put was (record_key it.key) (Some (wrote start rev it.block)))
+
+-- Each record that a commit brings, and then its other blocks.
+abbrev pub copies_of_changes : (start rev : ℕ) → List Change → Copies → Copies
+copies_of_changes _ _ [] was = was
+copies_of_changes start rev (it ∷ rest) was =
+    copies_of_changes start rev rest (elim it.block [
+      | None ↦ was
+      | Some block ↦
+          put was (copy_key block.prefix (start + block.at) (start + it.key_at))
+            (Some (record { length = block.length; key_length = min (length it.key) (2 ^ 16 - 1); rev = rev; sum = block.sum }))
+    ])
+
+abbrev pub copies_of_blocks : (start rev : ℕ) → List Block → Copies → Copies
+copies_of_blocks _ _ [] was = was
+copies_of_blocks start rev (it ∷ rest) was =
+    copies_of_blocks start rev rest
+      (put was (copy_key it.prefix (start + it.at) 0) (Some (record { length = it.length; key_length = 0; rev = rev; sum = it.sum })))
+
+abbrev pub after_row : (start : ℕ) (key : List ℕ) (at length sum : ℕ) → Entries → Entries
+after_row start key at length sum was =
+    put was (row_key key) (Some (record { at = cond (eqb at 0) 0 (start + at); length = length; rev = 0; sum = sum }))
+
+-- ---- An account, as the index has it from the log
+
+pub record Account : Type 0 where
+  pub head : Option Head
+  pub entries : Entries
+
+abbrev pub new : Account
+new = record { head = None; entries = λ _. None }
+
+-- What one part of a batch does to the account `owner`. An event does nothing to an account. New files take the place of what the log has, and change no value:
+-- tail.rt's `forget` says what is left then.
+abbrev pub after : (start owner : ℕ) → Part → Account → Account
+after start owner (account_part number _) was = cond (eqb number owner) new was
+after start owner (commit_part it) was = cond (eqb it.account owner)
+    (record {
+      head = Some (record { commit = it.commit; rev = it.rev; root = it.root });
+      entries = after_changes start it.rev it.changes was.entries;
+    })
+    was
+after start owner (row_part it) was = cond (eqb it.owner owner)
+    (record was { entries = after_row start it.key it.at it.length it.sum was.entries })
+    was
+after start owner (deletion_part account) was = cond (eqb account owner) new was
+after _ _ (event_part _) was = was
+after _ _ (blocks_part _) was = was
+after _ _ (files_part _) was = was
+
+abbrev pub after_all : (start owner : ℕ) → List Part → Account → Account
+after_all _ _ [] was = was
+after_all start owner (it ∷ rest) was = after_all start owner rest (after start owner it was)
+
+-- ---- What the batch says of it
+
+-- What a key holds then.
+pub data Held : Type 0 where
+  gone : Held
+  record_held : (cid : Cid) (block : List ℕ) (rev : ℕ) → Held
+  row_held : (value : List ℕ) → Held
+
+-- What a batch says of a key: nothing, or that nobody has it as the account is new or gone, or what it holds.
+pub data Said : Type 0 where
+  unsaid : Said
+  cleared : Said
+  said : Held → Said
+
+pub record Words : Type 0 where
+  -- `None` if the batch says nothing of it.
+  pub head : Option (Option Head)
+  pub keys : ℕ → Said
+
+abbrev pub silence : Words
+silence = record { head = None; keys = λ _. unsaid }
+
+abbrev pub clearing : Words
+clearing = record { head = Some None; keys = λ _. cleared }
+
+abbrev pub record_said : (rev : ℕ) → Option (Cid × List ℕ) → Held
+record_said _ None = gone
+record_said rev (Some it) = record_held it.0 it.1 rev
+
+abbrev pub row_said : Option (List ℕ) → Held
+row_said None = gone
+row_said (Some value) = row_held value
+
+abbrev pub changes_said : (rev : ℕ) → List (List ℕ × Option (Cid × List ℕ)) → (ℕ → Said) → ℕ → Said
+changes_said _ [] was = was
+changes_said rev (it ∷ rest) was = changes_said rev rest (put was (record_key it.0) (said (record_said rev it.1)))
+
+-- The last word on each key counts.
+abbrev pub say : (owner : ℕ) → Wish → Words → Words
+say owner (account_wish number _) was = cond (eqb number owner) clearing was
+say owner (commit_wish it) was = cond (eqb it.account owner)
+    (record {
+      head = Some (Some (record { commit = it.cid.digest; rev = it.rev; root = it.root.digest }));
+      keys = changes_said it.rev it.changes was.keys;
+    })
+    was
+say owner (row_wish of_whom key value) was = cond (eqb of_whom owner) (record was { keys = put was.keys (row_key key) (said (row_said value)) }) was
+say owner (deletion_wish account) was = cond (eqb account owner) clearing was
+say _ (event_wish _) was = was
+say _ (files_wish _) was = was
+
+abbrev pub say_all : (owner : ℕ) → List Wish → Words → Words
+say_all _ [] was = was
+say_all owner (it ∷ rest) was = say_all owner rest (say owner it was)
+
+-- ---- Written, then read back
+
+-- What the log has at a place, so many bytes. It only grows, so a batch that was written stays as it is.
+abbrev pub Log : Type 0
+Log = (at length : ℕ) → List ℕ
+
+abbrev pub HasBatch : Log → (start : ℕ) (bytes : List ℕ) → Type 0
+HasBatch log start bytes = (at long : ℕ) → at + long ≤ length bytes → log (start + at) long ≡ part long at bytes
+
+-- An entry leads to `text`, `extra` of whose bytes aren't in the length, and has its sum.
+pub record Leads (secret : ℕ) (log : Log) (extra : ℕ) (text : List ℕ) (it : Entry) : Type 0 where
+  pub real : 0 < it.at
+  pub long : extra + it.length ≡ length text
+  pub there : log it.at (extra + it.length) ≡ text
+  pub sum : length text + 1 < 2 ^ 32 → it.sum ≡ checksum secret (logged text)
+
+abbrev pub Holds : (secret : ℕ) → Log → Held → Entry → Type 0
+Holds _ _ gone it = it.at ≡ 0
+Holds secret log (record_held cid block rev) it = Leads secret log 36 (cid_bytes cid ++ block) it × (it.rev ≡ rev)
+Holds secret log (row_held value) it = Leads secret log 0 value it
+
+-- What the index has of a key after the batch, by what the batch says of it.
+abbrev pub Obeys : (secret : ℕ) → Log → Said → (was now : Option Entry) → Type 0
+Obeys _ _ unsaid was now = now ≡ was
+Obeys _ _ cleared _ now = now ≡ None
+Obeys secret log (said held) _ now = (it : Entry) × (now ≡ Some it) × Holds secret log held it
+
+abbrev pub HeadObeys : Option (Option Head) → (was now : Option Head) → Type 0
+HeadObeys None was now = now ≡ was
+HeadObeys (Some head) _ now = now ≡ head
+
+pub record Follows (secret : ℕ) (log : Log) (words : Words) (was now : Account) : Type 0 where
+  pub head : HeadObeys words.head was.head now.head
+  pub keys : (key : ℕ) → Obeys secret log (words.keys key) (was.entries key) (now.entries key)
+
+-- A batch that stands in the log from `start` on, with the positions of its events in it. `encode` wrote it for `wishes`, and `decode` gives these parts of it:
+-- `GivesBackThere` of Batch.antt says that they grant the wishes. (In front of a batch there is always the header of its group, so none stands at 0.)
+pub record Standing (secret : ℕ) (log : Log) : Type 0 where
+  pub start : ℕ
+  pub wishes : List Wish
+  pub bytes : List ℕ
+  pub parts : List Part
+  pub inside : 0 < start
+  pub there : HasBatch log start bytes
+  pub grant : Match (GrantsThere secret start bytes) wishes parts
+
+abbrev pub say_batches : {secret : ℕ} {log : Log} → (owner : ℕ) → List (Standing secret log) → Words → Words
+say_batches _ [] was = was
+say_batches owner (it ∷ rest) was = say_batches owner rest (say_all owner it.wishes was)
+
+abbrev pub after_batches : {secret : ℕ} {log : Log} → (owner : ℕ) → List (Standing secret log) → Account → Account
+after_batches _ [] was = was
+after_batches owner (it ∷ rest) was = after_batches owner rest (after_all it.start owner it.parts was)
+
+-- THE THEOREM. The index applies so many batches of the log, one or a million. Then each account's last commit is that of the last word on it. A key that any of
+-- them names is where the last of these has its value, with the right CID, rev and sum, whatever came behind it. Every other key is as it was.
+abbrev pub Applied : Type 0
+Applied =
+    (secret owner : ℕ) (log : Log) (batches : List (Standing secret log)) (was : Account)
+    → Follows secret log (say_batches owner batches silence) was (after_batches owner batches was)
+
+-- Whoever then reads at the entry's place is given the bytes that were written, or nothing. Nothing only if they aren't there any more, as the disk is damaged.
+-- That another text has the same sum is what the checksum is trusted with, as in `Reads`.
+abbrev pub ReadsBack : Type 0
+ReadsBack =
+    (secret extra : ℕ) (log : Log) (text found : List ℕ) (it : Entry)
+    → Leads secret log extra text it
+    → length text + 1 < 2 ^ 32
+    → TellsDamage (checksum secret) logged text found
+    → (read (checksum secret) logged it.sum found ≡ Some text) ⊎ ((read (checksum secret) logged it.sum found ≡ None) × (found ≢ text))

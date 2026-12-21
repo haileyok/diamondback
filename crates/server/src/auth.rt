@@ -1,0 +1,670 @@
+//! Who sent a request.
+
+use crate::account::{self, Found};
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::limits;
+use crate::oauth::{self, App, grants};
+use crate::route::Route;
+use crate::rows;
+use crate::service;
+use crate::tokens::{self, Scope};
+use crate::turn::{Server, Stop, Turn};
+use cbor::Limits;
+use curve::PublicKey;
+use encoding::{base64_decode, base64url_decode, hex_decode};
+use hash::sha256;
+use ::oauth::Need;
+use http::Head;
+use json::Json;
+use syntax::is_did;
+use token::{ServiceToken, TokenError, has_type, milliseconds, parse_service};
+
+/// For the claims of a token. The token crate has the same limits.
+const CLAIMS: Limits = Limits { depth: 32, items: 16 * 1024 };
+
+/// The scopes that most methods take
+const USUAL: &[Scope] = &[Scope::Access, Scope::AppPass, Scope::AppPassPrivileged];
+/// For what an app password isn't enough
+const FULL: &[Scope] = &[Scope::Access];
+
+pub enum Who {
+    Nobody,
+    Admin,
+    /// An account's session. `epoch` is what the account had when the token was made, and `verify` lets nobody through who has another one than the account
+    /// has now. `app`: the mark of the app password that the session began with, and that nobody has revoked.
+    User { did: String, scope: Scope, epoch: u64, app: Option<String> },
+    /// An app that an account has let in, by OAuth. It isn't a `User` with one more scope, so whatever is for a session's owner refuses it, unless
+    /// it says otherwise.
+    App(App),
+    /// Somebody who has a refresh token, whether or not it still counts.
+    Refresher { did: String, jti: String },
+    /// Another server, or an account that lives on one, by a token signed with its own key.
+    Service { did: String },
+    /// Somebody whose token says that they are this DID. That takes a question to others, and `prove` asks it.
+    Unproven { claimed: String },
+}
+
+impl Who {
+    /// The account or the service that it is.
+    pub fn did(&self) -> Option<&str> {
+        match self {
+            Who::Nobody | Who::Admin | Who::Unproven { .. } => None,
+            Who::User { did, .. } | Who::Refresher { did, .. } | Who::Service { did } => Some(did),
+            Who::App(app) => Some(&app.did),
+        }
+    }
+
+    /// What the account's epoch was when the token of this session was made. None for whoever has none like that, apps among them.
+    pub fn epoch(&self) -> Option<u64> {
+        match self {
+            Who::User { epoch, .. } => Some(*epoch),
+            _ => None,
+        }
+    }
+
+    /// Refuses an app that wasn't allowed this. What anybody else may do is for the method's `Auth` to say.
+    pub fn ask(&self, need: &Need) -> Result<(), Fault> {
+        match self {
+            Who::App(app) => app.ask(need),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether it may see what others may not of this account.
+    pub fn owns(&self, account: &str) -> bool {
+        match self {
+            Who::Admin => true,
+            _ => self.did() == Some(account),
+        }
+    }
+}
+
+/// What a method takes. The names are those of docs/SURFACE.md.
+#[derive(Clone, Copy)]
+pub enum Auth {
+    /// The header isn't looked at.
+    None,
+    /// `extra` is a scope that isn't one of the usual three.
+    Access { extra: Option<Scope> },
+    /// A session that began with the account's own password, or with `extra`. `is_checked`: the account has to be there, and not taken down.
+    Owner { extra: Option<Scope>, is_checked: bool },
+    Refresh { allows_expired: bool },
+    /// Access, the admin, or nobody.
+    AccessOrAdmin { extra: Option<Scope> },
+    /// The admin's password
+    Admin,
+    /// The admin's password, or a token of the moderation service.
+    Moderator,
+    /// Access, or a token of the moderation service.
+    AccessOrModerator { extra: Option<Scope> },
+    /// A session of an account that isn't taken down, or a service token.
+    AccessOrService,
+    /// A service token, or nobody. Anybody can send a token in the name of any DID, and make us ask whatever host that names. So
+    /// the handler gets `Who::Unproven`, looks at all that it can see for itself, and then calls `prove`.
+    ServiceOrNobody,
+}
+
+enum Header<'a> {
+    None,
+    Basic(&'a str),
+    Bearer(&'a str),
+    /// OAuth's, for an app.
+    Dpop(&'a str),
+    /// A credential for a space, which nothing that we have takes.
+    Space,
+}
+
+fn header(head: &Head) -> Result<Header<'_>, Fault> {
+    let Some(text) = head.headers.get("authorization") else {
+        return match head.headers.bytes("authorization") {
+            Some(_) => Err(Fault::named("InvalidToken", "Malformed authorization header")),
+            None => Ok(Header::None),
+        };
+    };
+    if text.is_empty() {
+        return Ok(Header::None);
+    }
+    let parts: Vec<&str> = text.split(' ').collect();
+    if parts.len() != 2 {
+        return Err(Fault::named("InvalidToken", "Malformed authorization header"));
+    }
+    let kind = parts[0].to_ascii_lowercase();
+    match kind.as_str() {
+        "basic" => Ok(Header::Basic(parts[1])),
+        "bearer" => Ok(Header::Bearer(parts[1])),
+        "dpop" => Ok(Header::Dpop(parts[1])),
+        "atproto-space-credential" => Ok(Header::Space),
+        _ => Err(Fault::named("InvalidToken", &format!("Unsupported authorization type: {}", parts[0]))),
+    }
+}
+
+pub fn verify(turn: &mut Turn, route: &Route) -> Result<Who, Stop> {
+    match route.auth {
+        Auth::None => Ok(Who::Nobody),
+        Auth::Refresh { allows_expired } => {
+            *turn.is_private = true;
+            match header(turn.head)? {
+                Header::Bearer(token) => refresh(turn, token, allows_expired),
+                _ => Err(missing().into()),
+            }
+        }
+        Auth::Access { extra } => {
+            let found = header(turn.head)?;
+            access(turn, route.nsid, found, USUAL, extra)
+        }
+        Auth::Owner { extra, is_checked } => {
+            let found = header(turn.head)?;
+            let who = access(turn, route.nsid, found, FULL, extra)?;
+            if is_checked {
+                account::usable(turn, who.did().unwrap_or(""), false)?;
+            }
+            Ok(who)
+        }
+        Auth::AccessOrAdmin { extra } => match header(turn.head)? {
+            Header::None => {
+                *turn.is_private = true;
+                Ok(Who::Nobody)
+            }
+            Header::Basic(credentials) => {
+                *turn.is_private = true;
+                admin(turn, credentials)
+            }
+            Header::Space => {
+                *turn.is_private = true;
+                Err(unwelcome().into())
+            }
+            found => access(turn, route.nsid, found, USUAL, extra),
+        },
+        Auth::Admin => {
+            *turn.is_private = true;
+            match header(turn.head) {
+                Ok(Header::Basic(credentials)) => admin(turn, credentials),
+                // The same for a header that nobody can read, as in the reference
+                Ok(_) | Err(_) => Err(Fault::unauthorized("Authentication Required").into()),
+            }
+        }
+        Auth::Moderator => {
+            let found = header(turn.head)?;
+            *turn.is_private = true;
+            match found {
+                Header::Bearer(token) => moderator(turn, route, token),
+                Header::Basic(credentials) => admin(turn, credentials),
+                Header::None | Header::Dpop(_) | Header::Space => Err(Fault::unauthorized("Authentication Required").into()),
+            }
+        }
+        Auth::AccessOrModerator { extra } => {
+            *turn.is_private = true;
+            let found = header(turn.head)?;
+            if let Header::Bearer(token) = &found {
+                match moderator(turn, route, token) {
+                    // It may be a session's.
+                    Err(Stop::Fault(fault)) if fault.status == 401 => {}
+                    verdict => return verdict,
+                }
+            }
+            access(turn, route.nsid, found, USUAL, extra)
+        }
+        Auth::AccessOrService => {
+            let found = header(turn.head)?;
+            if let Header::Bearer(token) = found
+                && has_method(token)
+            {
+                *turn.is_private = true;
+                let token = service(turn, route, token)?;
+                // The method says the same to a stranger, but their document would have to be asked for.
+                account::usable(turn, token.issuer(), false)?;
+                return proven(turn, &token, false);
+            }
+            let who = access(turn, route.nsid, found, USUAL, None)?;
+            if let Some(did) = who.did() {
+                account::usable(turn, did, false)?;
+            }
+            Ok(who)
+        }
+        Auth::ServiceOrNobody => {
+            let found = header(turn.head)?;
+            *turn.is_private = true;
+            match found {
+                Header::None => Ok(Who::Nobody),
+                Header::Bearer(token) => {
+                    let token = service(turn, route, token)?;
+                    Ok(Who::Unproven { claimed: token.issuer().to_string() })
+                }
+                Header::Basic(_) | Header::Dpop(_) | Header::Space => Err(unwelcome().into()),
+            }
+        }
+    }
+}
+
+/// Whether others may be asked for what isn't here, by a method that takes anybody's requests (`Auth::None`). `Config::lookups_accounts_only` can keep that for whoever is signed
+/// in: with a session, or as an app that an account has let in. The method asks this only once it knows that it's not about something of ours, as nobody's token counts there.
+///
+/// Whoever brings a token that isn't good hears what it hears everywhere. "There is no such record" would be wrong, and an app wouldn't know that its session is over, or which nonce
+/// it needs. Any other header is as good as none.
+pub fn may_look_elsewhere(turn: &mut Turn, method: &str) -> Result<bool, Stop> {
+    if !turn.server.config.lookups_accounts_only {
+        return Ok(true);
+    }
+    *turn.is_private = true;
+    let found = match header(turn.head) {
+        Ok(Header::Bearer(token)) => Header::Bearer(token),
+        Ok(Header::Dpop(token)) => Header::Dpop(token),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    turn.who = access(turn, method, found, USUAL, None)?;
+    // As for all that is passed on: the account has to be here, and not taken down.
+    service::asker(turn, false)?;
+    Ok(true)
+}
+
+/// The request comes from this account, by a token that we made when its epoch was this. A new password, a takedown and its end add 1 to that, and end all sessions. But an
+/// access token says of itself that it is good for two hours, and it may be one that somebody stole. So no method takes one from before. If it counts, it does until the
+/// account's row changes (`Job::submit`).
+fn has_session(turn: &mut Turn, found: &Found, epoch: u64) -> Result<(), Fault> {
+    if !found.account.still_has(epoch) {
+        return Err(if found.account.takedown.is_some() { account::taken_down() } else { revoked() });
+    }
+    *turn.session = Some((found.number, found.version()));
+    Ok(())
+}
+
+/// The same for the app password that the session began with, by the mark in its token. Whoever revokes it removes this row (`apps::mark`), and the epoch stays as it is.
+fn has_app(turn: &mut Turn, found: &Found, mark: &str) -> Result<(), Stop> {
+    let key = rows::mark_key(mark);
+    if found.view.meta(&key)?.is_none() {
+        return Err(revoked().into());
+    }
+    *turn.grant = Some(key);
+    Ok(())
+}
+
+/// What a token of ours says about the epoch. None from epoch 0 says anything.
+fn epoch_in(claims: &Json) -> Option<u64> {
+    match claims.get("epoch") {
+        Some(Json::Number(epoch)) => epoch.parse::<u64>().ok(),
+        Some(_) => None,
+        None => Some(0),
+    }
+}
+
+/// An app that hears this refreshes its session. That fails with the same words, and then it asks for the password.
+pub fn revoked() -> Fault {
+    Fault::named("ExpiredToken", "Token has been revoked")
+}
+
+/// The same for whoever's request is under way, with a session, or as an app that this row lets in (`Turn::grant`).
+pub fn over(grant: Option<&[u8]>) -> Fault {
+    if grant.is_some_and(|key: &[u8]| key.starts_with(rows::GRANTS)) { oauth::over() } else { revoked() }
+}
+
+/// Whether this head says that it has an app's token, whatever that is.
+pub fn is_by_app(head: &Head) -> bool {
+    matches!(header(head), Ok(Header::Dpop(_)))
+}
+
+/// An app's token, if there is one in this head and `verify` would look at it for this method.
+pub fn app_token<'a>(server: &Server, route: &Route, head: &'a Head) -> Option<&'a str> {
+    let takes_apps = match route.auth {
+        Auth::Access { .. } | Auth::Owner { .. } | Auth::AccessOrAdmin { .. } | Auth::AccessOrModerator { .. } | Auth::AccessOrService => true,
+        Auth::None | Auth::Refresh { .. } | Auth::Admin | Auth::Moderator | Auth::ServiceOrNobody => false,
+    };
+    match header(head) {
+        Ok(Header::Dpop(token)) if takes_apps && server.config.has_oauth => Some(token),
+        _ => None,
+    }
+}
+
+/// Whether somebody may have a session, or be an app, by the header alone. If not, `verify` refuses them wherever it takes a session, and nobody has
+/// to read their body first.
+pub fn may_have_session(server: &Server, head: &Head) -> bool {
+    let Some((kind, token)) = head.headers.get("authorization").and_then(|text| text.split_once(' ')) else { return false };
+    match kind.to_ascii_lowercase().as_str() {
+        "bearer" => token::verify_hs256(&server.session_key, token).is_ok(),
+        "dpop" => server.config.has_oauth && oauth::is_ours(server, token),
+        _ => false,
+    }
+}
+
+fn missing() -> Fault {
+    Fault::denied("AuthMissing", "Authentication Required")
+}
+
+/// Of a kind that the method doesn't take, where it takes requests without any.
+fn unwelcome() -> Fault {
+    Fault::unauthorized("Invalid authorization header")
+}
+
+fn untrusted() -> Fault {
+    Fault::denied("UntrustedIss", "Untrusted issuer")
+}
+
+fn unverified() -> Fault {
+    Fault::named("InvalidToken", "Token could not be verified")
+}
+
+/// Why this isn't an app's token. If we made it, it is a session's, and comes with the wrong scheme.
+pub fn not_oauths(turn: &Turn, token: &str) -> Fault {
+    let problem = match token::verify_hs256(&turn.server.session_key, token) {
+        Ok((header, _)) if !has_type(&header, "at+jwt") => "unexpected \"typ\" JWT header value",
+        Ok(_) => "missing required \"iss\" claim",
+        Err(TokenError::BadSignature) => "signature verification failed",
+        Err(TokenError::Malformed) | Err(TokenError::WrongAlgorithm) => "Malformed token",
+    };
+    Fault::denied("invalid_token", problem)
+}
+
+fn access(turn: &mut Turn, method: &str, found: Header, usual: &[Scope], extra: Option<Scope>) -> Result<Who, Stop> {
+    *turn.is_private = true;
+    let token = match found {
+        Header::Bearer(token) => token,
+        Header::None => return Err(missing().into()),
+        Header::Basic(_) | Header::Space => {
+            return Err(Fault::named("InvalidToken", "Unexpected authorization type").into());
+        }
+        Header::Dpop(token) if turn.server.config.has_oauth => return Ok(Who::App(oauth::verify(turn, method, token)?)),
+        Header::Dpop(token) => return Err(not_oauths(turn, token).into()),
+    };
+    let claims = session(turn, token, "at+jwt", false)?;
+    // Whether the session is over comes first. An app that hears of that asks for the password. "Bad token scope" leaves it where it is, and one that signed in during a
+    // takedown would hear nothing else at most methods once that has ended.
+    // If the account isn't here any more the method says so in its own words.
+    if let Some(found) = account::find(turn, &claims.did)? {
+        has_session(turn, &found, claims.epoch)?;
+        match &claims.app {
+            Some(mark) => has_app(turn, &found, mark)?,
+            // One that an older version made. The app refreshes, and the next one says it.
+            None if matches!(claims.scope, Some(Scope::AppPass | Scope::AppPassPrivileged)) => return Err(revoked().into()),
+            None => {}
+        }
+    }
+    let scope = match claims.scope {
+        Some(scope) if usual.contains(&scope) || Some(scope) == extra => scope,
+        _ => return Err(Fault::named("InvalidToken", "Bad token scope").into()),
+    };
+    Ok(Who::User { did: claims.did, scope, epoch: claims.epoch, app: claims.app })
+}
+
+fn refresh(turn: &Turn, token: &str, allows_expired: bool) -> Result<Who, Stop> {
+    let claims = session(turn, token, "refresh+jwt", allows_expired)?;
+    if claims.scope != Some(Scope::Refresh) {
+        return Err(Fault::named("InvalidToken", "Bad token scope").into());
+    }
+    match claims.jti {
+        Some(jti) => Ok(Who::Refresher { did: claims.did, jti }),
+        None => Err(Fault::denied("MissingTokenId", "Unexpected missing refresh token id").into()),
+    }
+}
+
+struct Claims {
+    did: String,
+    jti: Option<String>,
+    scope: Option<Scope>,
+    epoch: u64,
+    app: Option<String>,
+}
+
+/// One of the tokens that we make ourselves.
+fn session(turn: &Turn, token: &str, kind: &str, allows_expired: bool) -> Result<Claims, Fault> {
+    let config = &turn.server.config;
+    if token.is_empty() {
+        return Err(missing());
+    }
+    let Ok((header, claims)) = token::verify_hs256(&turn.server.session_key, token) else {
+        return Err(unverified());
+    };
+    let is_for_us = |name: &Json| matches!(name, Json::Text(name) if *name == config.did);
+    let has_audience = match claims.get("aud") {
+        Some(Json::Array(names)) => names.iter().any(is_for_us),
+        Some(name) => is_for_us(name),
+        None => false,
+    };
+    if !has_type(&header, kind) || !has_audience {
+        return Err(unverified());
+    }
+    // Whole seconds, as in the reference
+    let now = turn.now / 1000 * 1000;
+    let is_too_early = match claims.get("nbf") {
+        Some(from) => !milliseconds(from).is_some_and(|from| allows_expired || from <= now),
+        None => false,
+    };
+    if is_too_early || claims.get("iat").is_some_and(|made| milliseconds(made).is_none()) {
+        return Err(unverified());
+    }
+    let Some(expires) = claims.get("exp").and_then(milliseconds) else { return Err(unverified()) };
+    if !allows_expired && expires <= now {
+        return Err(Fault::named("ExpiredToken", "Token has expired"));
+    }
+    let malformed = || Fault::named("InvalidToken", "Malformed token");
+    // A service token or one that is bound to a key isn't a session's, even if our secret signed it.
+    if claims.get("lxm").is_some() || claims.get("cnf").is_some() {
+        return Err(malformed());
+    }
+    // For us and for others too
+    if text(&claims, "aud").is_none() {
+        return Err(malformed());
+    }
+    let did = match text(&claims, "sub") {
+        Some(did) if is_did(did.as_bytes()) => did.to_string(),
+        _ => return Err(malformed()),
+    };
+    let jti = match claims.get("jti") {
+        Some(Json::Text(jti)) if jti.is_empty() => None,
+        Some(Json::Text(jti)) => Some(jti.clone()),
+        Some(_) => return Err(malformed()),
+        None => None,
+    };
+    let scope = match text(&claims, "scope") {
+        Some(scope) => tokens::scope(scope),
+        None => None,
+    };
+    let Some(epoch) = epoch_in(&claims) else { return Err(malformed()) };
+    let app = text(&claims, "app").map(|mark| mark.to_string());
+    Ok(Claims { did, jti, scope, epoch, app })
+}
+
+fn text<'a>(object: &'a Json, key: &str) -> Option<&'a str> {
+    match object.get(key) {
+        Some(Json::Text(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Compares digests, so the time it takes says nothing about where the two differ.
+fn is_same(one: &str, other: &str) -> bool {
+    let (one, other) = (sha256(one.as_bytes()), sha256(other.as_bytes()));
+    let mut difference = 0u8;
+    for i in 0..32 {
+        difference |= one[i] ^ other[i];
+    }
+    difference == 0
+}
+
+fn admin(turn: &mut Turn, credentials: &str) -> Result<Who, Stop> {
+    let is_right = is_admins(turn, credentials);
+    let (server, client, now) = (turn.server, turn.client, turn.now);
+    // Once for each request: while it waits for something, others behind the same address may use up what they have.
+    let may_learn = turn.drawn("a try at the operator's password", || vec![server.limits.may_be_admin(client, is_right, now) as u8]);
+    if may_learn != [1] {
+        return Err(limits::exceeded().into());
+    }
+    if is_right { Ok(Who::Admin) } else { Err(Fault::unauthorized("Authentication Required").into()) }
+}
+
+fn is_admins(turn: &Turn, credentials: &str) -> bool {
+    let Some(bytes) = base64_decode(credentials) else { return false };
+    let Ok(text) = String::from_utf8(bytes) else { return false };
+    let Some((name, password)) = text.split_once(':') else { return false };
+    let is_password_right = is_same(password, &turn.server.config.admin_password);
+    name == "admin" && is_password_right
+}
+
+/// Whether this token names a method, which only a service's does. The rest of it isn't looked at, as in the reference.
+fn has_method(token: &str) -> bool {
+    let Some(bytes) = token.split('.').nth(1).and_then(|part: &str| base64url_decode(part)) else { return false };
+    match json::parse(&bytes, &CLAIMS) {
+        Ok(claims) => !matches!(claims.get("lxm"), None | Some(Json::Null)),
+        Err(_) => false,
+    }
+}
+
+// ---- Service tokens
+
+/// Who sent the request, if their token says so and that is true. Asks for the issuer's document. Nothing for a request without a
+/// service token.
+///
+/// Whoever moves here has perhaps only just put their document where it belongs, and anybody can have asked for it a moment too early, by a sign-up in their
+/// name. So that there was none counts for nothing here, but as often as a wrong token would.
+pub fn prove(turn: &mut Turn) -> Result<(), Stop> {
+    if !matches!(&turn.who, Who::Unproven { .. }) {
+        return Ok(());
+    }
+    let Header::Bearer(token) = header(turn.head)? else { return Err(missing().into()) };
+    let Ok(token) = parse_service(token) else { return Err(poor().into()) };
+    let is_fresh = match names(token.issuer()) {
+        Some((did, _)) => did::is_lacking(turn, did) && did::may_ask_again(turn, did),
+        None => false,
+    };
+    turn.who = proven(turn, &token, is_fresh)?;
+    Ok(())
+}
+
+fn poor() -> Fault {
+    Fault::denied("BadJwt", "poorly formatted jwt")
+}
+
+/// The DID of an issuer, and which of its services it is. `atproto` is the account.
+fn names(issuer: &str) -> Option<(&str, &str)> {
+    let (did, name) = match issuer.split_once('#') {
+        Some((did, name)) if !name.is_empty() && !name.contains('#') => (did, name),
+        Some(_) => return None,
+        None => (issuer, "atproto"),
+    };
+    if is_did(did.as_bytes()) { Some((did, name)) } else { None }
+}
+
+/// A token that is right as far as anybody can see without its issuer's key.
+fn service(turn: &Turn, route: &Route, token: &str) -> Result<ServiceToken, Fault> {
+    if token.is_empty() {
+        return Err(Fault::denied("MissingJwt", "missing jwt"));
+    }
+    let Ok(parsed) = parse_service(token) else { return Err(poor()) };
+    // Before the claims, as an account's own session token has others.
+    if let Some(kind) = parsed.other_type() {
+        return Err(Fault::denied("BadJwtType", &format!("Invalid jwt type \"{}\"", kind)));
+    }
+    if !parsed.has_service_claims() {
+        return Err(poor());
+    }
+    if turn.now > parsed.expires() {
+        return Err(Fault::denied("JwtExpired", "jwt expired"));
+    }
+    let claims = parsed.claims();
+    let method = text(claims, "lxm");
+    if method != Some(route.nsid) {
+        let problem = if claims.get("lxm").is_some() { "bad" } else { "missing" };
+        let message = format!("{} jwt lexicon method (\"lxm\"). must match: {}", problem, route.nsid);
+        return Err(Fault::denied("BadJwtLexiconMethod", &message));
+    }
+    if names(parsed.issuer()).is_none() {
+        return Err(Fault::denied("BadJwtIss", "jwt iss is not a valid did"));
+    }
+    Ok(parsed)
+}
+
+/// Whoever has a token of the moderation service.
+fn moderator(turn: &mut Turn, route: &Route, token: &str) -> Result<Who, Stop> {
+    let Some(moderator) = &turn.server.config.moderation else { return Err(untrusted().into()) };
+    let token = service(turn, route, token)?;
+    let Some((did, name)) = names(token.issuer()) else { return Err(untrusted().into()) };
+    // Before anybody is asked for a stranger's document
+    if did != moderator.did || token.issuer().contains('#') && name != "atproto_labeler" {
+        return Err(untrusted().into());
+    }
+    proven(turn, &token, false)
+}
+
+/// Whose token it is, by the key in the issuer's document, which `is_fresh` asks for anew.
+fn proven(turn: &mut Turn, token: &ServiceToken, is_fresh: bool) -> Result<Who, Stop> {
+    let issuer = token.issuer();
+    let Some((did, name)) = names(issuer) else { return Err(poor().into()) };
+    let key_name = if name == "atproto_labeler" { "atproto_label" } else { "atproto" };
+    let mut verdict = signature(turn, token, did, key_name, is_fresh)?;
+    // The account may have another key by now, and one on the other curve has another algorithm, so that is asked about too. Anybody
+    // can send a token that is wrong, so each is worth one question at most, and none if no key has its algorithm.
+    let may_change = match verdict {
+        Err(TokenError::BadSignature) => true,
+        Err(TokenError::WrongAlgorithm) => matches!(text(token.header(), "alg"), Some("ES256" | "ES256K")),
+        Ok(_) | Err(TokenError::Malformed) => false,
+    };
+    if may_change && did::may_ask_again(turn, did) {
+        verdict = signature(turn, token, did, key_name, true)?;
+    }
+    let key = match verdict {
+        Ok(key) => key,
+        Err(TokenError::BadSignature) => {
+            return Err(Fault::denied("BadJwtSignature", "jwt signature does not match jwt issuer").into());
+        }
+        Err(TokenError::Malformed) | Err(TokenError::WrongAlgorithm) => {
+            return Err(Fault::denied("BadJwtSignature", "could not verify jwt signature").into());
+        }
+    };
+    // Last, as in the reference: whoever gets this far has shown who they are.
+    // Letter by letter, and it has to stay so. `service::sign` ends a token with the sessions only if its `aud` is our DID to the letter, and `is_moderators` keeps app
+    // passwords from the moderation service's methods by the same comparison. If this took other letters, or a `#` and what follows, a token would get in for which nobody
+    // has looked at either.
+    if text(token.claims(), "aud") != Some(turn.server.config.did.as_str()) {
+        return Err(Fault::denied("BadJwtAudience", "jwt audience does not match service did").into());
+    }
+    // With a key that only we have: somebody with a session here had it made (`service::sign`), and it is good for no longer than that session. What another server signed,
+    // or the moderation service with a key of its own, has its time in it, and nothing else ends it.
+    if let Some(found) = account::find(turn, did)?
+        && found.signs_with(&key)?
+    {
+        has_session(turn, &found, epoch_in(token.claims()).ok_or_else(poor)?)?;
+        // It says which program of the account had it made, if one did, and it is good for no longer than what that has.
+        match (token.claims().get("app"), token.claims().get("grant")) {
+            (None, None) => {}
+            (Some(Json::Text(mark)), None) => has_app(turn, &found, mark)?,
+            (None, Some(Json::Text(grant))) => {
+                let id = hex_decode(grant).and_then(|id| <[u8; 8]>::try_from(id.as_slice()).ok()).ok_or_else(poor)?;
+                let held = if turn.server.config.has_oauth { grants::find(turn, found.number, id)? } else { None };
+                held.ok_or_else(revoked)?.signs_in(turn);
+            }
+            _ => return Err(poor().into()),
+        }
+    }
+    Ok(Who::Service { did: issuer.to_string() })
+}
+
+/// The issuer's key, if the token was signed with it.
+fn signature(turn: &Turn, token: &ServiceToken, did: &str, key_name: &str, is_fresh: bool) -> Result<Result<PublicKey, TokenError>, Stop> {
+    let document = match did::resolve(turn, did, is_fresh)? {
+        Resolved::Found(document) => document,
+        // It may be a good token, and whoever sent it should try again.
+        Resolved::Failed(reason) if did::may_pass(reason) => {
+            return Err(Fault::internal(&format!("could not resolve the issuer {}: {}", did, reason)).into());
+        }
+        Resolved::Missing | Resolved::Failed(_) => {
+            return Err(Fault::unauthorized("could not resolve iss did").into());
+        }
+    };
+    let Some(key) = document.key(did, key_name) else {
+        return Err(Fault::unauthorized("missing or bad key in did doc").into());
+    };
+    Ok(token.verify(&key).map(|_: ()| key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_has_not_proved_a_did_does_not_have_it() {
+        let did = "did:web:a.zz".to_string();
+        let claimed = Who::Unproven { claimed: did.clone() };
+        assert!(claimed.did().is_none() && !claimed.owns(&did));
+        let proven = Who::Service { did: did.clone() };
+        assert!(proven.did() == Some(did.as_str()) && proven.owns(&did));
+    }
+}

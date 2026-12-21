@@ -1,0 +1,96 @@
+//! A new password for somebody who forgot the old one, or from the operator. Nobody who asks for a code is signed in, so everybody may be a stranger.
+
+use crate::account::{self, Found};
+use crate::apps;
+use crate::fault::Fault;
+use crate::mail;
+use crate::networks;
+use crate::obj::text_of;
+use crate::pay::Payer;
+use crate::rows::{self, Account};
+use crate::signup::{LONGEST, salt_of};
+use crate::status;
+use crate::turn::{Done, Stop, Turn, batch};
+use http::{Body, Response};
+
+/// com.atproto.server.requestPasswordReset
+pub fn request(turn: &mut Turn) -> Result<Done, Stop> {
+    let email = text_of(turn.input, "email").unwrap_or_default().to_lowercase();
+    // This tells who has an account. createAccount tells it too, with "Email already taken".
+    let Some(found) = account::find_by_email(turn, &email)? else {
+        return Err(Fault::invalid("account does not have an email address").into());
+    };
+    // With the address from before, too: its owner should hear why no mail comes.
+    found.trust_mails(turn.now)?;
+    // Before the mail, which costs a point ahead.
+    *turn.payer = Some(Payer::account(found.number));
+    let (handle, name) = (&found.account.handle, &turn.server.config.hostname);
+    let before = format!("To choose a new password for your account {} on {}, enter this code in the app:", handle, name);
+    // Somebody who only forgot their password can still think about it.
+    let also = match apps::count(&found)? {
+        0 => String::new(),
+        1 => "A new password also removes your app password. Programs that sign in with it will need a new one. ".to_string(),
+        many => format!("A new password also removes your {} app passwords. Programs that sign in with one will need a new one. ", many),
+    };
+    let after = format!("{}If it wasn't you who asked for the code, give it to nobody. Then everything stays as it is.", also);
+    let batch = mail::send_code(turn, &found, mail::RESET, "password reset", &before, &after)?;
+    Ok(Done { batch, ..Done::read(Response::new(200, Body::Empty)) })
+}
+
+/// com.atproto.server.resetPassword
+pub fn reset(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let (password, code) = (input("password"), input("token"));
+    if json::utf16_len(password.as_bytes()) > LONGEST {
+        return Err(bad_length().into());
+    }
+    let found = mail::check_reset(turn, &code)?;
+    // Another address ends all codes from before, and there are no new ones. So this can't be, and it is what counts.
+    found.trust_mails(turn.now)?;
+    // With an empty one everybody could sign in who doesn't give any.
+    if password.is_empty() {
+        return Err(bad_length().into());
+    }
+    // The code was right, and no stranger has one.
+    *turn.trusted = Some(found.did.clone());
+    renew(turn, &found, &password, true)
+}
+
+fn bad_length() -> Fault {
+    Fault::invalid("Invalid password length.")
+}
+
+/// com.atproto.admin.updateAccountPassword
+pub fn set(turn: &mut Turn) -> Result<Done, Stop> {
+    let input = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let (did, password) = (input("did"), input("password"));
+    if password.is_empty() || json::utf16_len(password.as_bytes()) > LONGEST {
+        return Err(bad_length().into());
+    }
+    // Whoever does this for somebody whose account was stolen has to hear of a DID that is wrong.
+    let Some(found) = account::find(turn, &did)? else { return Err(Fault::invalid("Account not found").into()) };
+    renew(turn, &found, &password, false)
+}
+
+/// Gives an account another password, and ends what whoever knew the old one may have got with it: codes for a new one, app passwords, which are all that would
+/// outlive this otherwise, and sessions, with the epoch also their access tokens. What was uploaded with these and no record names goes too, and no network is known
+/// any more from which somebody signed in with the old one (networks.rs). `is_owner`: with a code from a mail, and not the operator.
+fn renew(turn: &mut Turn, found: &Found, password: &str, is_owner: bool) -> Result<Done, Stop> {
+    *turn.about = found.did.clone();
+    let salt = salt_of(&turn.draw("the password's salt", 16));
+    let stored = turn.hash(password, salt)?;
+    let mut batch = batch();
+    mail::spend_resets(found, &mut batch)?;
+    apps::clear(found, &mut batch)?;
+    let mut account = Account { epoch: found.account.epoch + 1, ..found.account.clone() };
+    if is_owner {
+        // Whoever has just chosen it signs in with it next, and strangers must not keep them from that.
+        networks::begin(turn, found.number, &found.did, stored.as_bytes(), &mut batch);
+        // The code came to the address that the account has, so its owner reads what is sent there. If that weren't written down, any new session
+        // would do to give the account another address and then, with a code from there, another password.
+        account.confirmed = account.confirmed.or(Some(turn.now));
+    }
+    batch.meta.push((found.number, rows::PASSWORD.to_vec(), Some(stored.into_bytes())));
+    status::put(found, &account, &mut batch);
+    Ok(Done { ended: Some(found.number), ..Done::write(Response::new(200, Body::Empty), batch) })
+}

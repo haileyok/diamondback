@@ -1,0 +1,254 @@
+-- What opening a store gives after a crash, and after any number of starts that a crash ended too: `SurvivesStarts` in Writing.antt and `Restarts` in Replay.antt
+-- in one theorem, from "somebody was told that his batch is durable" to "the accounts after the start are those with this batch".
+--
+-- READ THIS BEFORE YOU SAY "the store is proved to survive a crash".
+-- - IT DOESN'T SPEAK OF RECORDS. An account is its number, its DID, and `Kept`, which stands for all else that the index has of it: its head, and WHERE its
+--   records and rows are. That a base or a top in `accounts/` has the records that it stands for is in no statement. It is tested only.
+-- - THE LOCKS ARE NOT IN IT. That each image of a checkpoint is of one moment, while batches go on, is the premise `taken`.
+-- - THE PLACES. Where a batch stands is counted twice in the code: by `Log::put` in log.rt when it is submitted, and by `Again::all` in recovery.rt at a start. Both
+--   use `place`, `behind` and `room_of` in log.rt, whose contracts name what `steps_in` and `history` use here, and `Places` says that the bytes stand there. That
+--   both go through a group's batches in order, from 0 on, is read and tested, not proved.
+-- - THE INDEX IS A MODEL, the one of Replay.antt. For the accounts, their numbers and the DIDs the contracts of accounts.rt say that the code does the same.
+--   That index.rt goes over all parts of a batch in their order is in the contracts of `apply` there, the one for a start too. That recovery.rt gives it the batches in
+--   theirs is tested, not proved.
+-- - OF A START that a crash ends only the log is in it. That a start leaves the mark and the checkpoints as true as they were is read and tested. So is the first
+--   start of all, which makes the log.
+-- - Old events are never forgotten here.
+--
+-- What a batch's bytes mean is left open: `means` may be anything. In the code it is `decode` in batch.rt and what `apply` in index.rt makes of each part. Durable.antt
+-- says it for real batches, with what becomes of records and rows.
+
+from Rattle.store.specs.Crash use AllFit, end_of
+from Rattle.store.specs.Disk use RenameKeeps
+from Rattle.store.specs.Log use Group, Segment, behind, fine, join, log, page, pages, place, recover_all
+from Rattle.store.specs.Replay use
+    All, Allowed, Checkpoint, Index, Part, Same, Step, Taken, apply, empty, image, run, start, up_to
+from Rattle.store.specs.Writing use Holds, Leaves, Left, MayAll, Start, Written, after, groups_in, groups_of, writes, Step as Written_step
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, length, take, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use replicate
+from std.List use map
+
+-- ---- From groups of bytes to a history
+
+-- Whether bytes are a batch doesn't depend on where they stand. What its parts do may: an entry says where a record is in the log.
+abbrev pub Means : Type 0 → Type 0
+Means Kept = List ℕ → Option ((start : ℕ) → List (Part Kept))
+
+-- If a batch means nothing, the store doesn't open. `AllMean` says that this doesn't happen.
+abbrev pub parts_of : {Kept : Type 0} → Means Kept → (start : ℕ) → List ℕ → List (Part Kept)
+parts_of means start batch = elim (means batch) [ None ↦ [] | Some parts ↦ parts start ]
+
+abbrev pub AllMean : {Kept : Type 0} → Means Kept → List Group → Type 0
+AllMean _ [] = Unit {0}
+AllMean {Kept} means (group ∷ rest) = All (λ batch. (parts : ℕ → List (Part Kept)) × (means batch ≡ Some parts)) group × AllMean means rest
+
+-- How much of the log a group takes. `room_of` in log.rt.
+abbrev pub room : Group → ℕ
+room group = page * pages (32 + length (join group))
+
+abbrev pub rooms : List Group → ℕ
+rooms [] = 0
+rooms (group ∷ rest) = room group + rooms rest
+
+-- The batches of the group at `at`, behind `before` bytes of others, and the place of each.
+abbrev pub steps_in : {Kept : Type 0} → Means Kept → (at before : ℕ) → Group → List (Step Kept)
+steps_in _ _ _ [] = []
+steps_in means at before (batch ∷ rest) =
+    let begins = place at before in
+    map (λ part. record { start = begins; end = begins + length batch; part = part }) (parts_of means begins batch)
+      ++ steps_in means at (behind before (length batch)) rest
+
+abbrev pub history : {Kept : Type 0} → Means Kept → (at : ℕ) → List Group → List (Step Kept)
+history _ _ [] = []
+history means at (group ∷ rest) = steps_in means at 0 group ++ history means (at + room group) rest
+
+-- And the batch is what the log has at that place, so whoever reads there gets it. `bytes` are those from `first` on.
+abbrev pub AllStand : (bytes : List ℕ) (first at before : ℕ) → Group → Type 0
+AllStand _ _ _ _ [] = Unit {0}
+AllStand bytes first at before (batch ∷ rest) =
+    (take (length batch) (drop (place at before - first) bytes) ≡ batch) × AllStand bytes first at (behind before (length batch)) rest
+
+abbrev pub AllThere : (bytes : List ℕ) (first at : ℕ) → List Group → Type 0
+AllThere _ _ _ [] = Unit {0}
+AllThere bytes first at (group ∷ rest) = AllStand bytes first at 0 group × AllThere bytes first (at + room group) rest
+
+abbrev pub Places : (sum : List ℕ → ℕ) → Type 0
+Places sum = (first : ℕ) (groups : List Group) → AllThere (log sum first groups) first first groups
+
+-- Each part is allowed where it comes.
+abbrev pub AllAllowed : {Kept : Type 0} (new : Kept) → List (Step Kept) → Index Kept → Type 0
+AllAllowed _ [] _ = Unit {0}
+AllAllowed new (step ∷ rest) index = Allowed index step.part × AllAllowed new rest (apply new step index)
+
+-- What a start takes that finds no checkpoint: the log from its beginning.
+abbrev pub no_checkpoint : {Kept : Type 0} (new : Kept) (origin : ℕ) → Checkpoint Kept
+no_checkpoint new origin = record {
+  from = origin;
+  end = 0;
+  images = λ number. image 0 ((empty new).accounts number);
+  next_account = 1;
+  events = [];
+  deletions = λ _. None;
+}
+
+-- ---- The life of a store, up to a crash
+
+pub record Life (Kept : Type 0) : Type 0 where
+  -- Where the log began, once. The groups from there up to `position`, where the file begins with which a start begins to read. It passes over older files,
+  -- and some of them may have been removed.
+  pub origin : ℕ
+  pub passed : List Group
+  pub position : ℕ
+  -- The files from there on, as they were when the store was last opened, and the steps that were taken since then.
+  pub opened : Written
+  pub steps : List Written_step
+  -- What was submitted and isn't synced: a group that is being written, and those that wait.
+  pub writing : Option Group
+  pub waiting : List Group
+  -- The newest checkpoint that is whole, or `no_checkpoint`.
+  pub checkpoint : Checkpoint Kept
+  -- The last position of which somebody was told that all before it is durable.
+  pub told : ℕ
+  -- The starts since then that a crash ended before the store was open, the last one first.
+  pub starts : List Start
+  -- What the last crash leaves of these files, and the position that a start takes for surely synced.
+  pub left : List ℕ × List Segment
+  pub floor : ℕ
+
+abbrev pub now : {Kept : Type 0} (sum : List ℕ → ℕ) → Life Kept → Written
+now sum life = after sum life.opened life.steps
+
+-- The groups that were synced, from `position` on.
+abbrev pub synced : {Kept : Type 0} → Life Kept → List Group
+synced life = groups_in life.opened ++ groups_of life.steps
+
+abbrev pub if_any : Option Group → List Group
+if_any None = []
+if_any (Some group) = [ group ]
+
+-- All that anybody ever submitted.
+abbrev pub submitted : {Kept : Type 0} → Life Kept → List Group
+submitted life = life.passed ++ synced life ++ if_any life.writing ++ life.waiting
+
+-- ---- THE PREMISES
+
+-- What is taken for granted, one by one. Of each: why we believe it, and what would notice if it were wrong. The tests are in tools/tests. Each was tried: a fault
+-- in the code that breaks the premise makes the tests fail that are named here.
+pub record Trusted {Kept : Type 0} (sum : List ℕ → ℕ) (new : Kept) (means : Means Kept) (life : Life Kept) : Type 0 where
+  -- What the crashes left. Three assumptions are in this, by these names:
+  -- `DiskKeeps`: THE DISK keeps what was synced. Disk.antt says why. No test of ours can notice if a real one doesn't: the tests' disk does just this, and a process that is
+  -- killed loses nothing that the kernel has. Only a power cut would. That the code asks for the syncs that this counts on: `a_crash_at_every_operation`.
+  -- `RenameKeeps`: A NAME leads to the old file or to the new one, and to the new one once the folder is synced. The same holds for the tests of it. That a start
+  -- writes the last file again and asks for these syncs, unless the store was closed in order: `a_start_that_crashes`, `a_clean_stop_and_then_a_crash`, `any_crash`.
+  -- `TellsTorn`: THE CHECKSUM tells a torn group. It can fail by chance, once in 2^25 power cuts or more seldom: "The crash model" in DESIGN.md. That it isn't
+  -- weaker than that: with only 8 bits of it `a_torn_group` and `torn_groups_and_damage` fail, with 16 bits only `every_byte` does. `read`'s contract has all 64.
+  pub crashes : Leaves sum life.position (now sum life) life.writing life.starts life.left
+
+  -- THE LOG WAS WRITTEN as Writing.antt says. This is proved of the code: `Reopens` says it of what a start takes, and the contracts of pen.rt of each step. But
+  -- that a file which was finished has only zeros behind its groups, for which `May` asks, is read and tested: `any_crash`, `a_clean_stop_and_then_a_crash`,
+  -- `agrees_with_the_model`. If the zeros of a new file are other bytes, only `a_group_that_was_synced_is_gone` fails, as the checksum tells those from a group too.
+  pub holds : Holds sum life.position life.opened
+  pub may : MayAll sum life.opened life.steps
+  -- Each group stands where the one before it ends, also those that are gone. `Holds` says it of the files that are there; the first page of each names the one
+  -- before it, and only whole files are removed, from the oldest on: `a_store_and_its_housekeeper`. Each is gone for sure before the next one goes:
+  -- `a_crash_at_every_operation`.
+  pub joined : life.position ≡ life.origin + rooms life.passed
+
+  -- NOBODY CLAIMS MORE THAN WAS SYNCED. `Synced` in pen.rt has the contracts for it. That a mark and a checkpoint come back as they were written is for their
+  -- checksums and the disk: `the_mark_tells_the_truth`.
+  pub claimed : life.floor ≤ (now sum life).at
+  -- Whoever is told that a batch is durable is told after its sync. That is `sync` in engine.rt, some lines: `a_crash_at_every_operation`.
+  pub heard : life.told ≤ (now sum life).at
+
+  -- WHAT IS SUBMITTED MEANS SOMETHING, and `check` in accounts.rt has allowed it. `a_batch_comes_back` and `a_did_of_any_length_comes_back`, and
+  -- `agrees_with_the_model` for the second.
+  pub meant : AllMean means (submitted life)
+  pub allowed : AllAllowed new (history means life.origin (submitted life)) (empty new)
+
+  -- THE CHECKPOINT was taken as `Taken` says, of batches that are synced by now, and reading gives what was written. That is about the state's lock, which index.rt
+  -- holds for each image and for the outline; about `write` in checkpoints.rs, which waits for the sync before the outline goes out; and about checkpoint.rt:
+  -- `somebody_submits_while_the_housekeeper_writes`, `any_history_survives_crashes`, and `round_trips` for the format. It is proved of `no_checkpoint`.
+  pub taken : Taken new (history means life.origin (life.passed ++ synced life)) life.checkpoint
+  -- It has nothing that wasn't synced: `write` in checkpoints.rs asks for the sync before it names the end, and it was begun at a position that was synced:
+  -- `a_crash_at_every_operation` and `any_crash`, and `any_history_survives_crashes` for the second.
+  pub ended : life.checkpoint.end ≤ (now sum life).at
+  pub begun : life.checkpoint.from ≤ (now sum life).at
+  -- The log still has all that comes behind it. `Walk::new` asks for this and has a contract, so a store of which it isn't true says that it is damaged:
+  -- `a_start_from_the_older_checkpoint`.
+  pub kept : life.position ≤ life.checkpoint.from
+
+-- ---- THE THEOREM
+
+-- What a start gives. `last` is the group that was being written, if it is there, whole. Nobody was told of it.
+pub record Opened {Kept : Type 0} (sum : List ℕ → ℕ) (new : Kept) (means : Means Kept) (life : Life Kept) : Type 0 where
+  pub last : List Group
+  pub is_last : (last ≡ []) ⊎ ((group : Group) × (life.writing ≡ Some group) × (last ≡ [ group ]))
+  pub end : ℕ
+  -- It finds these groups, and takes nothing for damage.
+  pub found : recover_all sum life.floor life.position life.left.0 life.left.1 ≡ fine (synced life ++ last) end
+  -- They mean something, so it opens.
+  pub meant : AllMean means (synced life ++ last)
+  -- What it makes of the checkpoint and of them is what all batches make up to there, from the first one on: the accounts, whom a DID leads to, the events and
+  -- which of them are visible.
+  pub same :
+      Same life.checkpoint
+        (start new life.checkpoint (history means life.position (synced life ++ last)))
+        (run new (history means life.origin (life.passed ++ synced life ++ last)) (empty new))
+  -- These batches are the first ones of all that were submitted: none is left out in the middle.
+  pub in_order : (rest : List Group) × (submitted life ≡ (life.passed ++ synced life ++ last) ++ rest)
+  -- And everything is among them that somebody was told of.
+  pub none_lost :
+      up_to life.told (history means life.origin (submitted life))
+      ≡ up_to life.told (history means life.origin (life.passed ++ synced life ++ last))
+  -- It is a log again on which one can go on, so the next life begins here: this is `opened` then.
+  pub goes_on : (it : Written) × Holds sum life.position it × (groups_in it ≡ synced life ++ last) × (it.at ≡ end)
+  -- AND IT STAYS. Once this start has written the last file again and synced the folder (`true`), a crash leaves all that it found. So the store may show it to
+  -- somebody, also `last`, which nobody may count on before that. Without the sync of the folder this would be false: the old file could come back.
+  pub stays :
+      (floor : ℕ) (after : List ℕ × List Segment)
+      → RenameKeeps true (Leaves sum life.position (now sum life) life.writing life.starts) (Left sum life.position goes_on.0 None) after
+      → floor ≤ end
+      → recover_all sum floor life.position after.0 after.1 ≡ fine (synced life ++ last) end
+
+-- THE THEOREM. Refuses, for example: a checkpoint that has a batch which wasn't synced, a log that no longer has all that comes behind the checkpoint, and a
+-- `steps_in` in which two batches of a group have the same place.
+abbrev pub Opens : (sum : List ℕ → ℕ) → Type 1
+Opens sum = (Kept : Type 0) (new : Kept) (means : Means Kept) (life : Life Kept) → Trusted sum new means life → Opened sum new means life
+
+-- A store without a checkpoint is one of these.
+abbrev pub TakenAtFirst : Type 1
+TakenAtFirst =
+    (Kept : Type 0) (new : Kept) (means : Means Kept) (origin : ℕ) (groups : List Group)
+    → Taken new (history means origin groups) (no_checkpoint new origin)
+
+-- Premises that can't all be true would make the theorem say nothing, and no proof would notice. So this is proved: with whatever groups, a store without a
+-- checkpoint that was killed between two of them fulfils them all, and then in `killed` starts, before the sync of the folder or behind it.
+abbrev pub killed_between : {Kept : Type 0} (sum : List ℕ → ℕ) (new : Kept) (origin zeros killed : ℕ) (is_synced : Bool) → List Group → Life Kept
+killed_between sum new origin zeros killed is_synced groups = record {
+  origin = origin;
+  passed = [];
+  position = origin;
+  opened = record { older = []; synced = []; first = origin; at = origin };
+  steps = map writes groups;
+  writing = None;
+  waiting = [];
+  checkpoint = no_checkpoint new origin;
+  told = end_of sum origin groups;
+  starts =
+      replicate killed (record {
+        found = (log sum origin groups ++ replicate zeros 0, []);
+        floor = end_of sum origin groups;
+        it = record { older = []; synced = groups; first = origin; at = end_of sum origin groups };
+        is_synced = is_synced;
+      });
+  left = (log sum origin groups ++ replicate zeros 0, []);
+  floor = end_of sum origin groups;
+}
+
+abbrev pub CanBe : (sum : List ℕ → ℕ) → Type 1
+CanBe sum =
+    (Kept : Type 0) (new : Kept) (means : Means Kept) (origin zeros killed : ℕ) (is_synced : Bool) (groups : List Group)
+    → AllFit groups
+    → AllMean means groups
+    → AllAllowed new (history means origin groups) (empty new)
+    → Trusted sum new means (killed_between sum new origin zeros killed is_synced groups)

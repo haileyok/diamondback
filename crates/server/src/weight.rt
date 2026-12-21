@@ -1,0 +1,104 @@
+//! What a batch adds to the store's log. The points of whoever sent the request go by that (limits.rt).
+
+use store::Batch;
+
+// What the log has beside the bytes themselves (`encode` in store's batch.rt). tools/rig/tests/tests/weight.rs compares the sum with what the store's
+// files really grow by.
+/// Before a block that isn't in an event of the same batch
+const CID: usize = 36;
+/// Where a node or the commit's block is
+const PLACE: usize = 16;
+const COMMIT: usize = 85;
+const CHANGE: usize = 26;
+const ROW: usize = 20;
+const EVENT: usize = 29;
+
+#[derive(Clone, Copy)]
+pub struct Weight {
+    /// The blocks of the records that come or change.
+    pub records: usize,
+    /// All else: the tree's nodes, the commit, the rows, and what an event has beside the blocks.
+    pub rest: usize,
+}
+
+pub fn weigh(batch: &Batch) -> Weight {
+    let mut weight = Weight { records: 0, rest: 0 };
+    let mut blocks = 0;
+    for commit in &batch.commits {
+        weight.rest += COMMIT + PLACE;
+        blocks += CID + commit.commit_block.len();
+        for change in &commit.changes {
+            weight.rest += CHANGE + change.key.len();
+            if let Some((_, record)) = &change.record {
+                weight.records += record.len();
+                blocks += CID + record.len();
+            }
+        }
+        for node in &commit.new_nodes {
+            weight.rest += PLACE;
+            blocks += CID + node.1.len();
+        }
+    }
+    for (_, key, value) in &batch.meta {
+        weight.rest += ROW + key.len() + value.as_ref().map_or(0, |value| value.len());
+    }
+    let mut events = 0;
+    for event in &batch.events {
+        events += EVENT + event.bytes.len();
+    }
+    // A block that an event has isn't there a second time. A #commit has all of them, and a #sync only the commit.
+    weight.rest += if events >= blocks { events - weight.records } else { events + blocks - weight.records };
+    weight
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbor::{Cid, Codec};
+    use store::{Change, Commit, Event};
+    use syntax::Tid;
+
+    fn block(byte: u8, length: usize) -> (Cid, Vec<u8>) {
+        let bytes = vec![byte; length];
+        (Cid::of(Codec::DagCbor, &bytes), bytes)
+    }
+
+    fn batch(events: &[usize]) -> Batch {
+        let (cid, commit_block) = block(1, 200);
+        let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
+        let changes = vec![
+            Change { key: vec![b'a'; 30], record: Some(block(2, 1000)) },
+            Change { key: vec![b'b'; 40], record: Some(block(3, 5000)) },
+            Change { key: vec![b'c'; 50], record: None },
+        ];
+        let new_nodes = vec![block(4, 300), block(5, 700)];
+        let commit = Commit { account: 1, cid, commit_block, rev, prev: None, data: cid, changes, new_nodes };
+        let meta = vec![(1, vec![b'x'; 10], Some(vec![0; 90])), (1, vec![b'y'; 15], None)];
+        let events = events.iter().map(|length| Event { account: 1, bytes: vec![0; *length], seq_at: 0, time_ms: 0 }).collect();
+        Batch { expect: vec![], accounts: vec![], commits: vec![commit], meta, deletions: vec![], events }
+    }
+
+    #[test]
+    fn everything_counts_once() {
+        // The commit, its three changes, and its two nodes
+        let commit = 85 + 16 + 3 * 26 + 30 + 40 + 50 + 2 * 16;
+        let rows = 2 * 20 + 10 + 90 + 15;
+        let blocks = 200 + 300 + 700 + 5 * 36;
+        // An event that has all blocks: they are in the log once, and that event has the records too.
+        let weight = weigh(&batch(&[9000]));
+        assert_eq!((weight.records, weight.rest), (6000, commit + rows + 29 + 9000 - 6000));
+        // One that has only the commit, as after an import, and none
+        let weight = weigh(&batch(&[400]));
+        assert_eq!((weight.records, weight.rest), (6000, commit + rows + blocks + 29 + 400));
+        let weight = weigh(&batch(&[]));
+        assert_eq!((weight.records, weight.rest), (6000, commit + rows + blocks));
+
+        let mut rows = batch(&[]);
+        rows.commits.clear();
+        let weight = weigh(&rows);
+        assert_eq!((weight.records, weight.rest), (0, 2 * 20 + 10 + 90 + 15));
+        rows.meta.clear();
+        let weight = weigh(&rows);
+        assert_eq!((weight.records, weight.rest), (0, 0));
+    }
+}

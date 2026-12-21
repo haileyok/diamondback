@@ -1,0 +1,184 @@
+//! What many have to find out at the same time. When this server starts again, everybody who uses an app comes back at once, and each needs to know the same about it. So one of them
+//! goes and asks other servers. The others wait until that one has put what it learned into a table, and then run again. They ask nobody, take no place among the questions
+//! (shares.rt), and count for no limit of questions.
+//!
+//! A run looks into the table by `Turn::seek`. If there is nothing, either this job is now the one that asks, or the run ends, and the driver keeps the job here. The one who asks
+//! calls `Turn::is_found` once the table has the answer. If its job ends before that, whatever the reason, the others go on too, and one of them asks.
+
+use crate::lanes::{Lane, More};
+use crate::shares::{Outgoing, Passing};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Whoever waits gives their place back when they go on. This is longer than anybody waits, and for one that was lost.
+const LONGEST: Duration = Duration::from_secs(600);
+
+pub struct Crowds {
+    shared: Arc<Shared>,
+    places: Outgoing,
+}
+
+struct Shared {
+    /// Who waits, and from which address, by the name of what they want to know. Strangers choose those.
+    waiting: Mutex<HashMap<String, Vec<(IpAddr, More)>, RandomState>>,
+    /// Where they go on. The addresses take turns there, so a crowd holds up nobody else.
+    lane: Lane,
+}
+
+/// The one who finds it out. The others go on when it is dropped.
+pub struct Lead {
+    name: String,
+    shared: Arc<Shared>,
+}
+
+/// What there is for somebody who has to know something.
+pub enum Sought<T> {
+    Found(T),
+    /// Nothing, and they are the one to find it out.
+    Leads(Lead),
+    /// Nothing yet, but somebody else is at it.
+    Waits,
+}
+
+/// What became of somebody who wanted to wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Joined {
+    Waits,
+    /// Nobody is at it any more. They found it just now.
+    Over,
+    /// There is no place to wait, for all or for this address.
+    Full,
+}
+
+impl Crowds {
+    pub fn new(lane: Lane) -> Crowds {
+        let waiting = Mutex::new(HashMap::with_hasher(RandomState::new()));
+        Crowds { shared: Arc::new(Shared { waiting, lane }), places: Outgoing::crowds() }
+    }
+
+    /// `look` says what the table has.
+    pub fn seek<T, F: Fn() -> Option<T>>(&self, name: &str, look: F) -> Sought<T> {
+        if let Some(found) = look() {
+            return Sought::Found(found);
+        }
+        let Some(lead) = self.lead(name) else { return Sought::Waits };
+        // Since that look somebody else may have put it there and been done. In a crowd that happens.
+        match look() {
+            Some(found) => Sought::Found(found),
+            None => Sought::Leads(lead),
+        }
+    }
+
+    /// `None`: somebody else is at it.
+    pub fn lead(&self, name: &str) -> Option<Lead> {
+        let mut waiting = self.shared.waiting.lock().unwrap();
+        if waiting.contains_key(name) {
+            return None;
+        }
+        waiting.insert(name.to_string(), Vec::new());
+        Some(Lead { name: name.to_string(), shared: self.shared.clone() })
+    }
+
+    /// `wait` gives what is to go on then. It is called only for one that waits, and what it gets is their place.
+    pub fn join<F: FnOnce(Passing) -> More>(&self, name: &str, client: IpAddr, wait: F) -> Joined {
+        let now = Instant::now();
+        // It counts for the address, also if somebody is signed in.
+        let place = self.places.take(None, client, now, now + LONGEST);
+        let mut waiting = self.shared.waiting.lock().unwrap();
+        match (waiting.get_mut(name), place) {
+            (Some(crowd), Some(place)) => {
+                crowd.push((client, wait(place)));
+                Joined::Waits
+            }
+            (Some(_), None) => Joined::Full,
+            (None, _) => Joined::Over,
+        }
+    }
+}
+
+impl Lead {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for Lead {
+    fn drop(&mut self) {
+        let crowd = self.shared.waiting.lock().unwrap().remove(&self.name);
+        for (client, more) in crowd.into_iter().flatten() {
+            self.shared.lane.go_on(client, None, more);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::mpsc::channel;
+
+    const ONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+    #[test]
+    fn who_looks_a_second_time() {
+        let crowds = Crowds::new(Lane::start("test", 1, 0, 0, 1));
+        let looks = Cell::new(0);
+        // It is there from this look on.
+        let seek = |first: u32| {
+            looks.set(0);
+            let look = || {
+                looks.set(looks.get() + 1);
+                if looks.get() >= first { Some(looks.get()) } else { None }
+            };
+            match crowds.seek("a", look) {
+                Sought::Found(at) => (format!("found at {}", at), None),
+                Sought::Leads(lead) => (format!("nothing in {}", looks.get()), Some(lead)),
+                Sought::Waits => (format!("waits after {}", looks.get()), None),
+            }
+        };
+        assert_eq!(seek(1).0, "found at 1");
+        // Somebody has put it there between the look and the lead. Nobody has to find it out then, so the next one can lead.
+        assert_eq!(seek(2).0, "found at 2");
+        let (what, lead) = seek(3);
+        assert!(what == "nothing in 2" && lead.is_some());
+        assert_eq!((seek(1).0, seek(2).0), ("found at 1".to_string(), "waits after 1".to_string()));
+        drop(lead);
+        assert_eq!(seek(2).0, "found at 2");
+    }
+
+    #[test]
+    fn who_waits_for_whom() {
+        let crowds = Crowds::new(Lane::start("test", 2, 0, 0, 2));
+        let (sender, gone) = channel();
+        let join = |name: &'static str| {
+            let sender = sender.clone();
+            crowds.join(name, ONE, move |place| {
+                Box::new(move || {
+                    drop(place);
+                    sender.send(name).unwrap();
+                })
+            })
+        };
+        // How many go on, and that no other does.
+        let count = |name: &str, most: usize| (0..most).take_while(|_| gone.recv_timeout(Duration::from_secs(20)).unwrap() == name).count();
+        assert_eq!(join("a"), Joined::Over);
+        let first = crowds.lead("a").unwrap();
+        assert!(first.name() == "a" && crowds.lead("a").is_none());
+        let second = crowds.lead("b").unwrap();
+        assert_eq!((join("a"), join("b")), (Joined::Waits, Joined::Waits));
+        assert_eq!((1..).take_while(|_| join("a") == Joined::Waits).count(), 148);
+        // Who can't wait hears that, and who has to ask for themselves needs no place.
+        assert_eq!((join("a"), join("b"), join("c")), (Joined::Full, Joined::Full, Joined::Over));
+        assert!(gone.try_recv().is_err());
+
+        drop(first);
+        assert_eq!((count("a", 149), gone.try_recv().is_err()), (149, true));
+        assert_eq!((join("a"), crowds.lead("b").is_none()), (Joined::Over, true));
+        assert_eq!((1..).take_while(|_| join("b") == Joined::Waits).count(), 149);
+        drop(second);
+        assert_eq!((count("b", 150), crowds.lead("b").is_some()), (150, true));
+    }
+}

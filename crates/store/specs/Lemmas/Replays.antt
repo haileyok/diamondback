@@ -1,0 +1,947 @@
+-- `restarts`: a start from a checkpoint gives the same as applying every batch.
+
+from Rattle.store.specs.Log use is_some
+from Rattle.store.specs.Replay use
+    Accepted, Account, All, Allowed, Checkpoint, Index, Part, Replay, Step, apply, change, changed,
+    deleted, empty, image, in_image, index_at, is_due, made, put, replay_all, replay_one, restore,
+    run, start, told, unknown_after, up_to
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, not, true, ℕ, ◌&&◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Option use none-ne-some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- numbers and maps
+
+pub eqb-same : (n : ℕ) → eqb n n ≡ true
+eqb-same n = grind_qf
+
+pub eqb-yes : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb-yes a b same = grind
+
+pub leb-yes : (a b : ℕ) → leb a b ≡ true → a ≤ b
+leb-yes a b is = grind
+
+pub leb-no : (a b : ℕ) → leb a b ≡ false → b < a
+leb-no a b isnt = grind
+
+pub leb-is : (a b : ℕ) → a ≤ b → leb a b ≡ true
+leb-is a b less = grind
+
+pub leb-isnt : (a b : ℕ) → b < a → leb a b ≡ false
+leb-isnt a b less = grind
+
+pub ltb-is : (a b : ℕ) → a < b → ltb a b ≡ true
+ltb-is a b less = grind
+
+pub ltb-isnt : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+ltb-isnt a b less = grind
+
+pub ltb-yes : (a b : ℕ) → ltb a b ≡ true → a < b
+ltb-yes a b is = grind
+
+pub ltb-no : (a b : ℕ) → ltb a b ≡ false → b ≤ a
+ltb-no a b isnt = grind
+
+pub behind-too : (end from seen : ℕ) → (end ≤ from → end ≤ seen) → seen < end → from < end
+behind-too end from seen early less = go (leb end from) refl
+  where
+    go : (b : Bool) → leb end from ≡ b → from < end
+    go true is = let less_too = early (leb-yes end from is) in omega
+    go false isnt = leb-no end from isnt
+
+pub put-same : {A : Type 0} (map : ℕ → A) (key : ℕ) (value : A) → put map key value key ≡ value
+put-same map key value = ap (λ b. cond b value (map key)) (eqb-same key)
+
+pub put-other : {A : Type 0} (map : ℕ → A) (key : ℕ) (value : A) (other : ℕ)
+    → eqb other key ≡ false
+    → put map key value other ≡ map other
+put-other map key value other apart = ap (λ b. cond b value (map other)) apart
+
+pub put-cases : {A : Type 0} (map : ℕ → A) (key : ℕ) (value : A) (other : ℕ)
+    → ((other ≡ key) × (put map key value other ≡ value))
+      ⊎ ((eqb other key ≡ false) × (put map key value other ≡ map other))
+put-cases map key value other = go (eqb other key) refl
+  where
+    go : (b : Bool)
+        → eqb other key ≡ b
+        → ((other ≡ key) × (put map key value other ≡ value))
+          ⊎ ((eqb other key ≡ false) × (put map key value other ≡ map other))
+    go true same =
+        let is = eqb-yes other key same in
+        inl (is, ap (put map key value) is ∙ put-same map key value)
+    go false apart = inr (apart, put-other map key value other apart)
+
+-- ---- the history up to a position
+
+-- One batch more or less, as long as it ends at or before the position. Behind it nothing counts, as no later batch ends earlier.
+pub up-to-more :
+    {Kept : Type 0} (new : Kept) (position : ℕ) (step : Step Kept) (rest : List (Step Kept))
+    (index : Index Kept)
+    → step.end ≤ position
+    → run new (up_to position (step ∷ rest)) index
+      ≡ run new (up_to position rest) (apply new step index)
+up-to-more new position step rest index less =
+    ap (λ b. run new (cond b (step ∷ up_to position rest) []) index) (leb-is step.end position less)
+
+pub up-to-none :
+    {Kept : Type 0} (new : Kept) (position at : ℕ) (rest : List (Step Kept))
+    (index other : Index Kept)
+    → Accepted new at rest other
+    → position < at
+    → run new (up_to position rest) index ≡ index
+up-to-none new position at [] index other accepted less = refl
+up-to-none new position at (step ∷ rest) index other accepted less =
+    ap (λ b. run new (cond b (step ∷ up_to position rest) []) index)
+      (leb-isnt step.end position (omega only (less, accepted.0)))
+
+pub picked : {A X : Type 0} (f : A → X) (b : Bool) (one other : A)
+    → f (cond b one other) ≡ cond b (f one) (f other)
+picked f true one other = refl
+picked f false one other = refl
+
+pub both-same : {A : Type 0} (b : Bool) (it : A) → cond b it it ≡ it
+both-same true it = refl
+both-same false it = refl
+
+and-false : (b : Bool) → b && false ≡ false
+and-false true = refl
+and-false false = refl
+
+-- What is asked about `other` matters only if this is the number.
+only-own : {X : Type 0} (number other : ℕ) (ask : ℕ → Bool) (then_is before : X)
+    → cond (ask other) (cond (eqb number other) then_is before) before
+      ≡ cond (ask number) (cond (eqb number other) then_is before) before
+only-own {X} number other ask then_is before = go (eqb number other) refl
+  where
+    not-this :
+        eqb number other ≡ false
+        → (b : Bool) → cond b (cond (eqb number other) then_is before) before ≡ before
+    not-this apart b =
+        ap (λ own. cond b (cond own then_is before) before) apart ∙ both-same b before
+
+    go : (b : Bool)
+        → eqb number other ≡ b
+        → cond (ask other) (cond (eqb number other) then_is before) before
+          ≡ cond (ask number) (cond (eqb number other) then_is before) before
+    go true same =
+        ap (λ n. cond (ask n) (cond (eqb number other) then_is before) before)
+          (sym (eqb-yes number other same))
+    go false apart = not-this apart (ask other) ∙ sym (not-this apart (ask number))
+
+mod _ {Kept : Type 0} (new : Kept) (checkpoint : Checkpoint Kept) where
+  -- ---- What the replay does with a batch: it leaves it out, or takes each part.
+
+  pub taken-in : (step : Step Kept) (rest : List (Step Kept)) (replay : Replay Kept)
+      → checkpoint.from < step.end
+      → replay_all (apply new) checkpoint (step ∷ rest) replay
+        ≡ replay_all (apply new) checkpoint rest (replay_one (apply new) checkpoint step replay)
+  taken-in step rest replay less =
+      ap
+        (λ b.
+          replay_all (apply new) checkpoint rest
+            (cond b (replay_one (apply new) checkpoint step replay) replay))
+        (ltb-is checkpoint.from step.end less)
+
+  pub left-out : (step : Step Kept) (rest : List (Step Kept)) (replay : Replay Kept)
+      → step.end ≤ checkpoint.from
+      → replay_all (apply new) checkpoint (step ∷ rest) replay
+        ≡ replay_all (apply new) checkpoint rest replay
+  left-out step rest replay less =
+      ap
+        (λ b.
+          replay_all (apply new) checkpoint rest
+            (cond b (replay_one (apply new) checkpoint step replay) replay))
+        (ltb-isnt checkpoint.from step.end less)
+
+  -- What ends at or before `from` ends at or before `seen`.
+  abbrev pub Early : (seen : ℕ) → List (Step Kept) → Type 0
+  Early seen steps = All (λ step. step.end ≤ checkpoint.from → step.end ≤ seen) steps
+
+  -- ---- What comes from the outline: `of index`, which is right up to `checkpoint.end` and stays right.
+  --
+  -- `As now then`: the replay has `now` where the history has `then`. Whatever a part does that ends at or before `checkpoint.end`, the outline has it
+  -- already, so `now` stays as it is for the history at `checkpoint.end`. Behind that the two go on together.
+
+  abbrev pub Within : {X : Type 0} (of : Index Kept → X) (As : X → X → Type 0) → Type 0
+  Within of As =
+      (at : ℕ) (step : Step Kept) (rest : List (Step Kept)) (index : Index Kept)
+      (replay : Replay Kept)
+      → Accepted new at (step ∷ rest) index
+      → step.end ≤ checkpoint.end
+      → let outline = run new (up_to checkpoint.end rest) (apply new step index) in
+        As (of replay.index) (of outline)
+        → As (of (replay_one (apply new) checkpoint step replay).index) (of outline)
+
+  abbrev pub Behind : {X : Type 0} (of : Index Kept → X) (As : X → X → Type 0) → Type 0
+  Behind of As =
+      (step : Step Kept) (index : Index Kept) (replay : Replay Kept)
+      → checkpoint.end < step.end
+      → As (of replay.index) (of index)
+      → As (of (replay_one (apply new) checkpoint step replay).index) (of (apply new step index))
+
+  pub outline-all :
+      {X : Type 0} (of : Index Kept → X) (As : X → X → Type 0) (within : Within of As)
+      (behind : Behind of As) (at : ℕ) (rest : List (Step Kept)) (index : Index Kept)
+      (replay : Replay Kept)
+      → Accepted new at rest index
+      → Early checkpoint.end rest
+      → As (of replay.index) (of (run new (up_to checkpoint.end rest) index))
+      → As (of (replay_all (apply new) checkpoint rest replay).index) (of (run new rest index))
+  outline-all of As within behind at [] index replay accepted early same = same
+  outline-all of As within behind at (step ∷ rest) index replay accepted early same =
+      go
+        (λ then same.
+          outline-all of As within behind step.end rest (apply new step index) then accepted.2
+            early.1 same)
+        (leb step.end checkpoint.end) refl
+    where
+      Goal : Replay Kept → Type 0
+      Goal then = As (of then.index) (of (run new (step ∷ rest) index))
+
+      then : Replay Kept
+      then = replay_one (apply new) checkpoint step replay
+
+      go :
+          ((then : Replay Kept)
+            → As (of then.index) (of (run new (up_to checkpoint.end rest) (apply new step index)))
+            → Goal (replay_all (apply new) checkpoint rest then))
+          → (b : Bool) → leb step.end checkpoint.end ≡ b
+          → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+      go again true less = by (ltb checkpoint.from step.end) refl
+        where
+          less_too : step.end ≤ checkpoint.end
+          less_too = leb-yes step.end checkpoint.end less
+
+          now :
+              As (of replay.index) (of (run new (up_to checkpoint.end rest) (apply new step index)))
+          now =
+              subst (λ index. As (of replay.index) (of index))
+                (up-to-more new checkpoint.end step rest index less_too) same
+
+          by : (b : Bool)
+              → ltb checkpoint.from step.end ≡ b
+              → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+          by true is =
+              subst Goal (sym (taken-in step rest replay (ltb-yes checkpoint.from step.end is)))
+                (again then (within at step rest index replay accepted less_too now))
+          by false is =
+              subst Goal (sym (left-out step rest replay (ltb-no checkpoint.from step.end is)))
+                (again replay now)
+      go again false less =
+          subst Goal
+            (sym (
+              taken-in step rest replay
+                (behind-too step.end checkpoint.from checkpoint.end early.0 more)))
+            (again then (
+              subst (λ index. As (of then.index) (of index))
+                (sym (
+                  up-to-none new checkpoint.end step.end rest (apply new step index)
+                    (apply new step index) accepted.2 more))
+                (behind step index replay more (
+                  subst (λ index. As (of replay.index) (of index))
+                    (up-to-none new checkpoint.end step.end (step ∷ rest) index index
+                      (omega, accepted.1, accepted.2) more)
+                    same))))
+        where
+          more : checkpoint.end < step.end
+          more = leb-no step.end checkpoint.end less
+
+mod _ {Kept : Type 0} (new : Kept) (checkpoint : Checkpoint Kept) (number : ℕ) where
+  -- ---- What happens to one number. A step does something to it, and the replay does the same or leaves it out.
+
+  abbrev pub is_late : (end : ℕ) → Bool
+  is_late end = not (in_image checkpoint number end)
+
+  abbrev fresh : (did : ℕ) → Option (Account Kept)
+  fresh did = Some (record { did = did; kept = new })
+
+  abbrev account_after : Step Kept → Option (Account Kept) → Option (Account Kept)
+  account_after step account = elim step.part [
+    | made other did ↦ cond (eqb number other) (fresh did) account
+    | changed other act ↦ cond (eqb number other) (change act account) account
+    | deleted other ↦ cond (eqb number other) None account
+    | told _ _ ↦ account
+  ]
+
+  account-is-for : (start end : ℕ) (part : Part Kept) (index : Index Kept)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        (apply new step index).accounts number ≡ account_after step (index.accounts number)
+  account-is-for start end (made other did) index = refl
+  account-is-for start end (changed other act) index = go (eqb number other) refl
+    where
+      go : (b : Bool)
+          → eqb number other ≡ b
+          → put index.accounts other (change act (index.accounts other)) number
+            ≡ cond (eqb number other) (change act (index.accounts number)) (index.accounts number)
+      go false apart = grind
+      go true same = grind
+  account-is-for start end (deleted other) index = refl
+  account-is-for start end (told _ _) index = refl
+
+  account-is : (step : Step Kept) (index : Index Kept)
+      → (apply new step index).accounts number ≡ account_after step (index.accounts number)
+  account-is step index = account-is-for step.start step.end step.part index
+
+  -- What `replay_one` does to it: that, if its image doesn't have the batch.
+  account-replayed-for : (start end : ℕ) (part : Part Kept) (replay : Replay Kept)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        (replay_one (apply new) checkpoint step replay).index.accounts number
+        ≡ cond
+            (is_late end)
+            (account_after step (replay.index.accounts number))
+            (replay.index.accounts number)
+  account-replayed-for start end (made other did) replay =
+      let step : Step Kept = record { start = start; end = end; part = made other did } in
+      picked (λ index. index.accounts number) (is_due checkpoint step) (apply new step replay.index)
+        replay.index
+      ∙ only-own number other (λ n. not (in_image checkpoint n end)) (fresh did)
+          (replay.index.accounts number)
+  account-replayed-for start end (changed other act) replay =
+      let step : Step Kept = record { start = start; end = end; part = changed other act } in
+      picked (λ index. index.accounts number) (is_due checkpoint step) (apply new step replay.index)
+        replay.index
+      ∙ ap (λ account. cond (is_due checkpoint step) account (replay.index.accounts number))
+          (account-is step replay.index)
+      ∙ only-own number other (λ n. not (in_image checkpoint n end))
+          (change act (replay.index.accounts number)) (replay.index.accounts number)
+  account-replayed-for start end (deleted other) replay =
+      let step : Step Kept = record { start = start; end = end; part = deleted other } in
+      picked (λ index. index.accounts number) (is_due checkpoint step) (apply new step replay.index)
+        replay.index
+      ∙ only-own number other (λ n. not (in_image checkpoint n end)) None
+          (replay.index.accounts number)
+  account-replayed-for start end (told other at) replay =
+      let step : Step Kept = record { start = start; end = end; part = told other at } in
+      picked (λ index. index.accounts number) (is_due checkpoint step) (apply new step replay.index)
+        replay.index
+      ∙ both-same (ltb checkpoint.end end) (replay.index.accounts number)
+      ∙ sym (both-same (is_late end) (replay.index.accounts number))
+
+  account-replayed : (step : Step Kept) (replay : Replay Kept)
+      → (replay_one (apply new) checkpoint step replay).index.accounts number
+        ≡ cond
+            (is_late step.end)
+            (account_after step (replay.index.accounts number))
+            (replay.index.accounts number)
+  account-replayed step replay = account-replayed-for step.start step.end step.part replay
+
+  abbrev deletion_after : Step Kept → Option ℕ → Option ℕ
+  deletion_after step deletion = elim step.part [
+    | made _ _ ↦ deletion
+    | changed _ _ ↦ deletion
+    | deleted other ↦ cond (eqb number other) (Some step.start) deletion
+    | told _ _ ↦ deletion
+  ]
+
+  deletion-is-for : (start end : ℕ) (part : Part Kept) (index : Index Kept)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        (apply new step index).deletions number ≡ deletion_after step (index.deletions number)
+  deletion-is-for start end (made _ _) index = refl
+  deletion-is-for start end (changed _ _) index = refl
+  deletion-is-for start end (deleted _) index = refl
+  deletion-is-for start end (told _ _) index = refl
+
+  deletion-is : (step : Step Kept) (index : Index Kept)
+      → (apply new step index).deletions number ≡ deletion_after step (index.deletions number)
+  deletion-is step index = deletion-is-for step.start step.end step.part index
+
+  deletion-replayed-for : (start end : ℕ) (part : Part Kept) (replay : Replay Kept)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        (replay_one (apply new) checkpoint step replay).index.deletions number
+        ≡ cond
+            (is_late end)
+            (deletion_after step (replay.index.deletions number))
+            (replay.index.deletions number)
+  deletion-replayed-for start end (made other did) replay =
+      let step : Step Kept = record { start = start; end = end; part = made other did } in
+      picked (λ index. index.deletions number) (is_due checkpoint step)
+        (apply new step replay.index) replay.index
+      ∙ both-same (is_due checkpoint step) (replay.index.deletions number)
+      ∙ sym (both-same (is_late end) (replay.index.deletions number))
+  deletion-replayed-for start end (changed other act) replay =
+      let step : Step Kept = record { start = start; end = end; part = changed other act } in
+      picked (λ index. index.deletions number) (is_due checkpoint step)
+        (apply new step replay.index) replay.index
+      ∙ both-same (is_due checkpoint step) (replay.index.deletions number)
+      ∙ sym (both-same (is_late end) (replay.index.deletions number))
+  deletion-replayed-for start end (deleted other) replay =
+      let step : Step Kept = record { start = start; end = end; part = deleted other } in
+      picked (λ index. index.deletions number) (is_due checkpoint step)
+        (apply new step replay.index) replay.index
+      ∙ only-own number other (λ n. not (in_image checkpoint n end)) (Some start)
+          (replay.index.deletions number)
+  deletion-replayed-for start end (told other at) replay =
+      let step : Step Kept = record { start = start; end = end; part = told other at } in
+      picked (λ index. index.deletions number) (is_due checkpoint step)
+        (apply new step replay.index) replay.index
+      ∙ both-same (is_due checkpoint step) (replay.index.deletions number)
+      ∙ sym (both-same (is_late end) (replay.index.deletions number))
+
+  deletion-replayed : (step : Step Kept) (replay : Replay Kept)
+      → (replay_one (apply new) checkpoint step replay).index.deletions number
+        ≡ cond
+            (is_late step.end)
+            (deletion_after step (replay.index.deletions number))
+            (replay.index.deletions number)
+  deletion-replayed step replay = deletion-replayed-for step.start step.end step.part replay
+
+  -- Whether it is unknown.
+  abbrev unknown_then : Step Kept → Option (Account Kept) → Bool → Bool
+  unknown_then step account unknown = elim step.part [
+    | made _ _ ↦ unknown
+    | changed other _ ↦
+        cond (is_late step.end && not (is_some account)) (cond (eqb number other) true unknown)
+          unknown
+    | deleted other ↦ cond (eqb number other) false unknown
+    | told _ _ ↦ unknown
+  ]
+
+  unknown-is-for : (start end : ℕ) (part : Part Kept) (replay : Replay Kept)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        unknown_after checkpoint step replay number
+        ≡ unknown_then step (replay.index.accounts number) (replay.unknown number)
+  unknown-is-for start end (made _ _) replay = refl
+  unknown-is-for start end (changed other act) replay =
+      let ask : ℕ → Bool =
+        λ n. not (in_image checkpoint n end) && not (is_some (replay.index.accounts n)) in
+      picked (λ unknown. unknown number) (ask other) (put replay.unknown other true) replay.unknown
+      ∙ only-own number other ask true (replay.unknown number)
+  unknown-is-for start end (deleted _) replay = refl
+  unknown-is-for start end (told _ _) replay = refl
+
+  unknown-is : (step : Step Kept) (replay : Replay Kept)
+      → unknown_after checkpoint step replay number
+        ≡ unknown_then step (replay.index.accounts number) (replay.unknown number)
+  unknown-is step replay = unknown-is-for step.start step.end step.part replay
+
+  -- ---- One step for one number
+
+  -- An account that is there stays known.
+  still-known-for : (start end : ℕ) (part : Part Kept) (index : Index Kept)
+      → Allowed index part
+      → unknown_then
+          (record { start = start; end = end; part = part })
+          (index.accounts number)
+          false
+        ≡ false
+  still-known-for start end (made _ _) index allowed = refl
+  still-known-for start end (changed other act) index (account, there) = go (eqb number other) refl
+    where
+      go : (b : Bool)
+          → eqb number other ≡ b
+          → cond
+              (is_late end && not (is_some (index.accounts number)))
+              (cond (eqb number other) true false)
+              false
+            ≡ false
+      go false apart =
+          ap
+            (λ b.
+              cond (is_late end && not (is_some (index.accounts number))) (cond b true false) false)
+            apart
+          ∙ both-same (is_late end && not (is_some (index.accounts number))) false
+      go true same =
+          let is_there : index.accounts number ≡ Some account =
+            ap index.accounts (eqb-yes number other same) ∙ there in
+          ap (λ a. cond (is_late end && not (is_some a)) (cond (eqb number other) true false) false)
+            is_there
+          ∙ ap (λ b. cond b (cond (eqb number other) true false) false) (and-false (is_late end))
+  still-known-for start end (deleted other) index allowed = both-same (eqb number other) false
+  still-known-for start end (told _ _) index allowed = refl
+
+  -- And one whose image has the batch.
+  quiet-for : (start end : ℕ) (part : Part Kept) (account : Option (Account Kept))
+      → is_late end ≡ false
+      → unknown_then (record { start = start; end = end; part = part }) account false ≡ false
+  quiet-for start end (made _ _) account early = refl
+  quiet-for start end (changed other act) account early =
+      ap (λ b. cond (b && not (is_some account)) (cond (eqb number other) true false) false) early
+  quiet-for start end (deleted other) account early = both-same (eqb number other) false
+  quiet-for start end (told _ _) account early = refl
+
+  abbrev pub Agree : Replay Kept → Index Kept → Type 0
+  Agree replay index =
+      (replay.index.accounts number ≡ index.accounts number) × (replay.unknown number ≡ false)
+
+  agree-step : (step : Step Kept) (index : Index Kept) (replay : Replay Kept)
+      → Allowed index step.part
+      → is_late step.end ≡ true
+      → Agree replay index
+      → Agree (replay_one (apply new) checkpoint step replay) (apply new step index)
+  agree-step step index replay allowed late (same, known) =
+      (account-replayed step replay
+          ∙ ap
+              (λ b.
+                cond b (account_after step (replay.index.accounts number))
+                  (replay.index.accounts number))
+              late
+          ∙ ap (account_after step) same
+          ∙ sym (account-is step index),
+        unknown-is step replay
+          ∙ ap (unknown_then step (replay.index.accounts number)) known
+          ∙ ap (λ account. unknown_then step account false) same
+          ∙ still-known-for step.start step.end step.part index allowed)
+
+  -- Once both have the same, and no image has anything of what follows, they go on together.
+  agree-all : (at : ℕ) (rest : List (Step Kept)) (index : Index Kept) (replay : Replay Kept)
+      → Accepted new at rest index
+      → checkpoint.from < at
+      → ((end : ℕ) → at ≤ end → is_late end ≡ true)
+      → Agree replay index
+      → Agree (replay_all (apply new) checkpoint rest replay) (run new rest index)
+  agree-all at [] index replay accepted behind late agree = agree
+  agree-all at (step ∷ rest) index replay (order, allowed, accepted) behind late agree =
+      let later =
+        agree-all step.end rest (apply new step index)
+          (replay_one (apply new) checkpoint step replay) accepted (omega only (behind, order))
+          (λ end less. late end (omega only (order, less)))
+          (agree-step step index replay allowed (late step.end order) agree) in
+      let is = taken-in new checkpoint step rest replay (omega only (behind, order)) in
+      (ap (λ r. r.index.accounts number) is ∙ later.0, ap (λ r. r.unknown number) is ∙ later.1)
+
+  -- ---- A number that has an image: it stays as it is until the replay has come to `seen`.
+
+  held-all :
+      (seen : ℕ) (account : Account Kept) (at : ℕ) (rest : List (Step Kept)) (index : Index Kept)
+      (replay : Replay Kept)
+      → checkpoint.images number ≡ Some (seen, account)
+      → Accepted new at rest index
+      → Early new checkpoint seen rest
+      → replay.index.accounts number ≡ (run new (up_to seen rest) index).accounts number
+      → replay.unknown number ≡ false
+      → Agree (replay_all (apply new) checkpoint rest replay) (run new rest index)
+  held-all seen account at [] index replay has accepted early same known = (same, known)
+  held-all seen account at (step ∷ rest) index replay has accepted early same known =
+      go
+        (λ then same known.
+          held-all seen account step.end rest (apply new step index) then has accepted.2 early.1
+            same known)
+        (leb step.end seen) refl
+    where
+      asked : (end : ℕ) → is_late end ≡ not (leb end seen)
+      asked end = ap (λ found. not (elim found [ None ↦ false | Some found ↦ leb end found.0 ])) has
+
+      Goal : Replay Kept → Type 0
+      Goal then = Agree then (run new (step ∷ rest) index)
+
+      go :
+          ((then : Replay Kept)
+            → then.index.accounts number
+              ≡ (run new (up_to seen rest) (apply new step index)).accounts number
+            → then.unknown number ≡ false
+            → Goal (replay_all (apply new) checkpoint rest then))
+          → (b : Bool) → leb step.end seen ≡ b
+          → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+      go again true less = by (ltb checkpoint.from step.end) refl
+        where
+          is_early : is_late step.end ≡ false
+          is_early = asked step.end ∙ ap not less
+
+          now :
+              replay.index.accounts number
+              ≡ (run new (up_to seen rest) (apply new step index)).accounts number
+          now =
+              same
+              ∙ ap (λ index. index.accounts number)
+                  (up-to-more new seen step rest index (leb-yes step.end seen less))
+
+          by : (b : Bool)
+              → ltb checkpoint.from step.end ≡ b
+              → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+          by true behind =
+              subst Goal
+                (sym (
+                  taken-in new checkpoint step rest replay
+                    (ltb-yes checkpoint.from step.end behind)))
+                (again (replay_one (apply new) checkpoint step replay)
+                  (account-replayed step replay
+                    ∙ ap
+                        (λ b.
+                          cond b (account_after step (replay.index.accounts number))
+                            (replay.index.accounts number))
+                        is_early
+                    ∙ now)
+                  (unknown-is step replay
+                    ∙ ap (unknown_then step (replay.index.accounts number)) known
+                    ∙ quiet-for step.start step.end step.part (replay.index.accounts number)
+                        is_early))
+          by false before =
+              subst Goal
+                (sym (
+                  left-out new checkpoint step rest replay
+                    (ltb-no checkpoint.from step.end before)))
+                (again replay now known)
+      go again false less =
+          agree-all step.end (step ∷ rest) index replay (omega, accepted.1, accepted.2)
+            (behind-too step.end checkpoint.from seen early.0 (leb-no step.end seen less))
+            (λ end later.
+              asked end
+              ∙ ap not (leb-isnt end seen (omega only (later, leb-no step.end seen less))))
+            (same
+                ∙ ap (λ index. index.accounts number)
+                    (up-to-none new seen step.end (step ∷ rest) index index
+                      (omega, accepted.1, accepted.2) (leb-no step.end seen less)),
+              known)
+
+  -- ---- A number that has no image. If its account was there at `from`, it was deleted before the scan came to it. So the replay may speak of an account
+  -- that isn't there, until it comes to that deletion.
+
+  -- What is unknown is there in the history.
+  abbrev Waits : Bool → Option (Account Kept) → Type 0
+  Waits unknown account = (unknown ≡ false) ⊎ ((there : Account Kept) × (account ≡ Some there))
+
+  waits-as : {unknown other : Bool} {account another : Option (Account Kept)}
+      → other ≡ unknown
+      → another ≡ account
+      → Waits unknown account
+      → Waits other another
+  waits-as is same (inl known) = inl (is ∙ known)
+  waits-as is same (inr (there, found)) = inr (there, same ∙ found)
+
+  -- After one step the replay has the same as the history, or it goes on without the account.
+  wait-step : (start end : ℕ) (part : Part Kept) (index : Index Kept) (unknown : Bool)
+      → Allowed index part
+      → is_late end ≡ true
+      → Waits unknown (index.accounts number)
+      → let step : Step Kept = record { start = start; end = end; part = part } in
+        ((account_after step None ≡ account_after step (index.accounts number))
+          × (unknown_then step None unknown ≡ false))
+        ⊎ ((account_after step None ≡ None)
+            × Waits (unknown_then step None unknown) (account_after step (index.accounts number)))
+  wait-step start end (made other did) index unknown allowed late waits =
+      go (eqb number other) refl waits
+    where
+      go : (b : Bool)
+          → eqb number other ≡ b
+          → Waits unknown (index.accounts number)
+          → ((cond (eqb number other) (fresh did) None
+                ≡ cond (eqb number other) (fresh did) (index.accounts number))
+              × (unknown ≡ false))
+            ⊎ ((cond (eqb number other) (fresh did) None ≡ None)
+                × Waits unknown (cond (eqb number other) (fresh did) (index.accounts number)))
+      go false apart waits = inr (ap (λ b. cond b (fresh did) None) apart,
+          waits-as refl (ap (λ b. cond b (fresh did) (index.accounts number)) apart) waits)
+      go true same (inl known) =
+          inl
+            (ap (λ b. cond b (fresh did) None) same
+                ∙ sym (ap (λ b. cond b (fresh did) (index.accounts number)) same),
+              known)
+      go true same (inr (there, is)) = absurd (
+          none-ne-some there
+            (sym allowed.2 ∙ ap index.accounts (sym (eqb-yes number other same)) ∙ is))
+  wait-step start end (changed other act) index unknown (there, is) late waits =
+      inr (both-same (eqb number other) None, go (eqb number other) refl)
+    where
+      unknown-is :
+          cond (is_late end && true) (cond (eqb number other) true unknown) unknown
+          ≡ cond (eqb number other) true unknown
+      unknown-is = ap (λ b. cond (b && true) (cond (eqb number other) true unknown) unknown) late
+
+      go : (b : Bool)
+          → eqb number other ≡ b
+          → Waits
+              (cond (is_late end && true) (cond (eqb number other) true unknown) unknown)
+              (cond (eqb number other) (change act (index.accounts number)) (index.accounts number))
+      go true same = inr (record there { kept = act there.kept },
+          ap (λ b. cond b (change act (index.accounts number)) (index.accounts number)) same
+            ∙ ap (change act) (ap index.accounts (eqb-yes number other same) ∙ is))
+      go false apart =
+          waits-as (unknown-is ∙ ap (λ b. cond b true unknown) apart)
+            (ap (λ b. cond b (change act (index.accounts number)) (index.accounts number)) apart)
+            waits
+  wait-step start end (deleted other) index unknown allowed late waits =
+      inr (both-same (eqb number other) None, go (eqb number other) refl)
+    where
+      go : (b : Bool)
+          → eqb number other ≡ b
+          → Waits
+              (cond (eqb number other) false unknown)
+              (cond (eqb number other) None (index.accounts number))
+      go true same = inl (ap (λ b. cond b false unknown) same)
+      go false apart =
+          waits-as (ap (λ b. cond b false unknown) apart)
+            (ap (λ b. cond b None (index.accounts number)) apart) waits
+  wait-step start end (told _ _) index unknown allowed late waits = inr (refl, waits)
+
+  waiting-all : (seen at : ℕ) (rest : List (Step Kept)) (index : Index Kept) (replay : Replay Kept)
+      → checkpoint.images number ≡ None
+      → Accepted new at rest index
+      → Early new checkpoint seen rest
+      → replay.index.accounts number ≡ None
+      → (run new (up_to seen rest) index).accounts number ≡ None
+      → (replay.unknown number ≡ false)
+        ⊎ ((checkpoint.from < at) × Waits (replay.unknown number) (index.accounts number))
+      → Agree (replay_all (apply new) checkpoint rest replay) (run new rest index)
+  waiting-all seen at [] index replay has accepted early none gone (inl known) =
+      (none ∙ sym gone, known)
+  waiting-all seen at [] index replay has accepted early none gone (inr (_, inl known)) =
+      (none ∙ sym gone, known)
+  waiting-all seen at [] index replay has accepted early none gone (inr (_, inr (there, is))) =
+      absurd (none-ne-some there (sym gone ∙ is))
+  waiting-all seen at (step ∷ rest) index replay has accepted early none gone waits =
+      go
+        (λ then none gone waits.
+          waiting-all seen step.end rest (apply new step index) then has accepted.2 early.1 none
+            gone waits)
+        (leb step.end seen) refl waits
+    where
+      late : (end : ℕ) → is_late end ≡ true
+      late end = ap (λ found. not (elim found [ None ↦ false | Some found ↦ leb end found.0 ])) has
+
+      Goal : Replay Kept → Type 0
+      Goal then = Agree then (run new (step ∷ rest) index)
+
+      Now : Type 0
+      Now =
+          (replay.unknown number ≡ false)
+          ⊎ ((checkpoint.from < at) × Waits (replay.unknown number) (index.accounts number))
+
+      waits-now : Now → Waits (replay.unknown number) (index.accounts number)
+      waits-now (inl known) = inl known
+      waits-now (inr (_, waits)) = waits
+
+      go :
+          ((then : Replay Kept)
+            → then.index.accounts number ≡ None
+            → (run new (up_to seen rest) (apply new step index)).accounts number ≡ None
+            → (then.unknown number ≡ false)
+              ⊎ ((checkpoint.from < step.end)
+                  × Waits (then.unknown number) ((apply new step index).accounts number))
+            → Goal (replay_all (apply new) checkpoint rest then))
+          → (b : Bool) → leb step.end seen ≡ b
+          → Now
+          → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+      go again true less waits = by (ltb checkpoint.from step.end) refl waits
+        where
+          now : (run new (up_to seen rest) (apply new step index)).accounts number ≡ None
+          now =
+              ap (λ index. index.accounts number)
+                (sym (up-to-more new seen step rest index (leb-yes step.end seen less)))
+              ∙ gone
+
+          then : Replay Kept
+          then = replay_one (apply new) checkpoint step replay
+
+          then-account : then.index.accounts number ≡ account_after step None
+          then-account =
+              account-replayed step replay
+              ∙ ap
+                  (λ b.
+                    cond b (account_after step (replay.index.accounts number))
+                      (replay.index.accounts number))
+                  (late step.end)
+              ∙ ap (account_after step) none
+
+          then-unknown : then.unknown number ≡ unknown_then step None (replay.unknown number)
+          then-unknown =
+              unknown-is step replay ∙ ap (λ a. unknown_then step a (replay.unknown number)) none
+
+          by : (b : Bool)
+              → ltb checkpoint.from step.end ≡ b
+              → Now
+              → Goal (replay_all (apply new) checkpoint (step ∷ rest) replay)
+          by true behind waits =
+              let from_there : checkpoint.from < step.end =
+                ltb-yes checkpoint.from step.end behind in
+              subst Goal (sym (taken-in new checkpoint step rest replay from_there))
+                (elim (wait-step step.start step.end step.part index (replay.unknown number)
+                  accepted.1 (late step.end) (waits-now waits)) [
+                    | inl (same, known) ↦
+                        agree-all step.end rest (apply new step index) then accepted.2 from_there
+                          (λ end _. late end)
+                          (then-account ∙ same ∙ sym (account-is step index), then-unknown ∙ known)
+                    | inr (still, waits) ↦
+                        again then (then-account ∙ still) now
+                          (inr (from_there, waits-as then-unknown (account-is step index) waits))
+                  ])
+          by false before (inl known) =
+              subst Goal
+                (sym (
+                  left-out new checkpoint step rest replay
+                    (ltb-no checkpoint.from step.end before)))
+                (again replay none now (inl known))
+          by false before (inr (behind, _)) =
+              let less = ltb-no checkpoint.from step.end before in
+              absurd (omega only (behind, less, accepted.0))
+      go again false less waits =
+          agree-all step.end (step ∷ rest) index replay (omega, accepted.1, accepted.2)
+            (behind-too step.end checkpoint.from seen early.0 (leb-no step.end seen less))
+            (λ end _. late end) (none ∙ sym nothing, known (waits-now waits))
+        where
+          nothing : index.accounts number ≡ None
+          nothing =
+              ap (λ index. index.accounts number)
+                (sym (
+                  up-to-none new seen step.end (step ∷ rest) index index
+                    (omega, accepted.1, accepted.2) (leb-no step.end seen less)))
+              ∙ gone
+
+          known :
+              Waits (replay.unknown number) (index.accounts number) → replay.unknown number ≡ false
+          known (inl is) = is
+          known (inr (there, is)) = absurd (none-ne-some there (sym nothing ∙ is))
+
+  -- ---- The account of this number at the end, and whether it is unknown
+
+  abbrev restored : Replay Kept
+  restored = record { index = restore checkpoint; unknown = λ _. false }
+
+  pub agree : (history : List (Step Kept)) (seen : ℕ)
+      → Accepted new 0 history (empty new)
+      → Early new checkpoint seen history
+      → checkpoint.images number ≡ image seen ((index_at new history seen).accounts number)
+      → Agree (replay_all (apply new) checkpoint history restored) (run new history (empty new))
+  agree history seen accepted early has = go ((index_at new history seen).accounts number) refl
+    where
+      restored-is : (found : Option (ℕ × Account Kept))
+          → checkpoint.images number ≡ found
+          → restored.index.accounts number ≡ elim found [ None ↦ None | Some found ↦ Some found.1 ]
+      restored-is found is = ap (λ found. elim found [ None ↦ None | Some found ↦ Some found.1 ]) is
+
+      go : (account : Option (Account Kept))
+          → (index_at new history seen).accounts number ≡ account
+          → Agree (replay_all (apply new) checkpoint history restored) (run new history (empty new))
+      go None is =
+          let has_none : checkpoint.images number ≡ None = has ∙ ap (image seen) is in
+          waiting-all seen 0 history (empty new) restored has_none accepted early
+            (restored-is None has_none) is (inl refl)
+      go (Some account) is =
+          let has_it : checkpoint.images number ≡ Some (seen, account) = has ∙ ap (image seen) is in
+          held-all seen account 0 history (empty new) restored has_it accepted early
+            (restored-is (Some (seen, account)) has_it ∙ sym is) refl
+
+  -- ---- Where it was deleted. The outline has this up to `checkpoint.end`, so the replay writes some of it again.
+
+  -- An account that was deleted never comes back, so it is deleted once.
+  stays-deleted : (position at where_ : ℕ) (rest : List (Step Kept)) (index : Index Kept)
+      → Accepted new at rest index
+      → index.accounts number ≡ None
+      → index.deletions number ≡ Some where_
+      → (run new (up_to position rest) index).deletions number ≡ Some where_
+  stays-deleted position at where_ [] index accepted gone is = is
+  stays-deleted position at where_ (step ∷ rest) index accepted gone is =
+      go (leb step.end position) refl λ gone is.
+        stays-deleted position step.end where_ rest (apply new step index) accepted.2 gone is
+    where
+      never : (start end : ℕ) (part : Part Kept)
+          → Allowed index part
+          → let step : Step Kept = record { start = start; end = end; part = part } in
+            (account_after step None ≡ None) × (deletion_after step (Some where_) ≡ Some where_)
+      never start end (made other did) allowed = no (eqb number other) refl
+        where
+          no : (b : Bool)
+              → eqb number other ≡ b
+              → (cond (eqb number other) (fresh did) None ≡ None) × (Some where_ ≡ Some where_)
+          no true same = absurd (
+              none-ne-some where_
+                (sym allowed.3 ∙ ap index.deletions (sym (eqb-yes number other same)) ∙ is))
+          no false apart = (ap (λ b. cond b (fresh did) None) apart, refl)
+      never start end (changed other act) allowed = (both-same (eqb number other) None, refl)
+      never start end (deleted other) (_, there, found) = no (eqb number other) refl
+        where
+          no : (b : Bool)
+              → eqb number other ≡ b
+              → (cond {A = Option (Account Kept)} (eqb number other) None None ≡ None)
+                × (cond (eqb number other) (Some start) (Some where_) ≡ Some where_)
+          no true same = absurd (
+              none-ne-some there (sym gone ∙ ap index.accounts (eqb-yes number other same) ∙ found))
+          no false apart =
+              (both-same (eqb number other) None, ap (λ b. cond b (Some start) (Some where_)) apart)
+      never start end (told _ _) allowed = (refl, refl)
+
+      go : (b : Bool)
+          → leb step.end position ≡ b
+          → ((apply new step index).accounts number ≡ None
+              → (apply new step index).deletions number ≡ Some where_
+              → (run new (up_to position rest) (apply new step index)).deletions number
+                ≡ Some where_)
+          → (run new (up_to position (step ∷ rest)) index).deletions number ≡ Some where_
+      go true less again =
+          let stays = never step.start step.end step.part accepted.1 in
+          ap (λ index. index.deletions number)
+            (up-to-more new position step rest index (leb-yes step.end position less))
+          ∙ again (account-is step index ∙ ap (account_after step) gone ∙ stays.0)
+              (deletion-is step index ∙ ap (deletion_after step) is ∙ stays.1)
+      go false less again =
+          ap (λ steps. (run new steps index).deletions number)
+            (ap (λ b. cond b (step ∷ up_to position rest) []) less)
+          ∙ is
+
+  -- What a part writes at or before `checkpoint.end` is what the outline has.
+  written-again : (at : ℕ) (step : Step Kept) (rest : List (Step Kept)) (index : Index Kept)
+      → Accepted new at (step ∷ rest) index
+      → deletion_after step
+          ((run new (up_to checkpoint.end rest) (apply new step index)).deletions number)
+        ≡ (run new (up_to checkpoint.end rest) (apply new step index)).deletions number
+  written-again at step rest index accepted = go step.start step.end step.part accepted.2
+    where
+      go : (start end : ℕ) (part : Part Kept)
+          → let step : Step Kept = record { start = start; end = end; part = part } in
+            Accepted new end rest (apply new step index)
+            → deletion_after step
+                ((run new (up_to checkpoint.end rest) (apply new step index)).deletions number)
+              ≡ (run new (up_to checkpoint.end rest) (apply new step index)).deletions number
+      go start end (made _ _) accepted = refl
+      go start end (changed _ _) accepted = refl
+      go start end (told _ _) accepted = refl
+      go start end (deleted other) accepted = by (eqb number other) refl
+        where
+          after : Index Kept
+          after = apply new (record { start = start; end = end; part = deleted other }) index
+
+          by : (b : Bool)
+              → eqb number other ≡ b
+              → cond
+                  (eqb number other)
+                  (Some start)
+                  ((run new (up_to checkpoint.end rest) after).deletions number)
+                ≡ (run new (up_to checkpoint.end rest) after).deletions number
+          by false apart =
+              ap
+                (λ b.
+                  cond b (Some start)
+                    ((run new (up_to checkpoint.end rest) after).deletions number))
+                apart
+          by true same =
+              ap
+                (λ b.
+                  cond b (Some start)
+                    ((run new (up_to checkpoint.end rest) after).deletions number))
+                same
+              ∙ sym (
+                  stays-deleted checkpoint.end end start rest after accepted
+                    (ap (λ b. cond b None (index.accounts number)) same)
+                    (ap (λ b. cond b (Some start) (index.deletions number)) same))
+
+  pub deletion-all : (rest : List (Step Kept)) (index : Index Kept) (replay : Replay Kept)
+      → Accepted new 0 rest index
+      → Early new checkpoint checkpoint.end rest
+      → ((end : ℕ) → checkpoint.end < end → is_late end ≡ true)
+      → replay.index.deletions number ≡ (run new (up_to checkpoint.end rest) index).deletions number
+      → (replay_all (apply new) checkpoint rest replay).index.deletions number
+        ≡ (run new rest index).deletions number
+  deletion-all rest index replay accepted early late same =
+      outline-all new checkpoint (λ index. index.deletions number) (λ now then. now ≡ then)
+        (λ at step rest index replay accepted less same.
+          deletion-replayed step replay
+          ∙ one-or-other step (replay.index.deletions number)
+              ((run new (up_to checkpoint.end rest) (apply new step index)).deletions number)
+              (is_late step.end) same (written-again at step rest index accepted))
+        (λ step index replay more same.
+          deletion-replayed step replay
+          ∙ ap
+              (λ b.
+                cond b (deletion_after step (replay.index.deletions number))
+                  (replay.index.deletions number))
+              (late step.end more)
+          ∙ ap (deletion_after step) same
+          ∙ sym (deletion-is step index))
+        0 rest index replay accepted early same
+    where
+      one-or-other : (step : Step Kept) (now then : Option ℕ) (b : Bool)
+          → now ≡ then
+          → deletion_after step then ≡ then
+          → cond b (deletion_after step now) now ≡ then
+      one-or-other step now then true same again = ap (deletion_after step) same ∙ again
+      one-or-other step now then false same again = same

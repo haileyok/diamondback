@@ -1,0 +1,100 @@
+//! What has to wait for its time: answers, whoever wants to look at the clock again, and jobs for which the store has no room yet.
+
+use crate::lanes::More;
+use http::{Reply, Response, Waker};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+/// A thread that does each thing when it is due.
+#[derive(Clone)]
+pub struct Later(Arc<Due>);
+
+struct Due {
+    /// By time, and then in the order in which they came.
+    waiting: Mutex<BTreeMap<(Instant, u64), What>>,
+    has_sooner: Condvar,
+}
+
+enum What {
+    Answer(Reply, Response),
+    Wake(Waker),
+    Go(More),
+}
+
+impl Later {
+    pub fn start() -> Later {
+        let due = Arc::new(Due { waiting: Mutex::new(BTreeMap::new()), has_sooner: Condvar::new() });
+        let shared = due.clone();
+        if let Err(error) = thread::Builder::new().name("later".to_string()).spawn(move || shared.run()) {
+            panic!("can't start a thread: {}", error);
+        }
+        Later(due)
+    }
+
+    /// At once if the time has come or there is none.
+    pub fn answer(&self, reply: Reply, response: Response, due: Option<Instant>) {
+        match due {
+            Some(due) if due > Instant::now() => self.add(due, What::Answer(reply, response)),
+            _ => reply.answer(response),
+        }
+    }
+
+    /// It is woken even if it no longer waits, so nobody should ask for more than one wake at a time.
+    pub fn wake(&self, waker: Waker, due: Instant) {
+        self.add(due, What::Wake(waker));
+    }
+
+    /// `more` only hands something on, since all others wait meanwhile.
+    pub fn go(&self, more: More, due: Instant) {
+        self.add(due, What::Go(more));
+    }
+
+    fn add(&self, due: Instant, what: What) {
+        let is_first = {
+            let mut waiting = self.0.waiting.lock().unwrap();
+            let mut number = 0;
+            while waiting.contains_key(&(due, number)) {
+                number += 1;
+            }
+            waiting.insert((due, number), what);
+            match waiting.first_key_value() {
+                Some((first, _)) => *first == (due, number),
+                None => false,
+            }
+        };
+        if is_first {
+            self.0.has_sooner.notify_one();
+        }
+    }
+}
+
+impl Due {
+    fn run(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        loop {
+            let first = match waiting.first_key_value() {
+                Some((first, _)) => first.0,
+                None => {
+                    waiting = self.has_sooner.wait(waiting).unwrap();
+                    continue;
+                }
+            };
+            let wait = first.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                waiting = self.has_sooner.wait_timeout(waiting, wait).unwrap().0;
+                continue;
+            }
+            let next = waiting.pop_first();
+            drop(waiting);
+            match next {
+                Some((_, What::Answer(reply, response))) => reply.answer(response),
+                Some((_, What::Wake(waker))) => waker.wake(),
+                Some((_, What::Go(more))) => more(),
+                None => {}
+            }
+            waiting = self.waiting.lock().unwrap();
+        }
+    }
+}

@@ -1,0 +1,1052 @@
+//! Threads for slow work, such as hashing passwords and reading from the disk. `DESIGN.md` says which lanes there are, and why.
+//!
+//! In each lane those who have work take turns. So whoever has much there waits for themselves, and somebody with one piece waits for one of each of the others at the most.
+//! And when there is no room left, whoever has more than their share makes room for others.
+//!
+//! A lane has as few threads as its work needs, since each thread keeps memory of its own: Rattle's allocator has a heap for each of them, with pages for every size that it ever
+//! asked for, and nobody else can empty those. So whichever thread rested last gets the next work, others come only if all are busy, and one that nobody has called for `IDLE` ends.
+
+use say::say;
+use std::alloc::release_kept;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// After this a thread that has had nothing to do ends, but for the last one. Long enough that a client who asks for something each second doesn't pay for a thread each time.
+const IDLE: Duration = Duration::from_secs(10);
+
+/// A thread gives back what its heap keeps after so many pieces of work. What others have freed of a thread's memory only it can give back.
+const PIECES: u32 = 1000;
+
+/// Work that has a place. `true`: a thread does it now. `false`: somebody else got the place, so it isn't done, and has to say so to whoever waits for it.
+pub type Work = Box<dyn FnOnce(bool) + Send>;
+/// The next piece of something that goes on.
+pub type More = Box<dyn FnOnce() + Send>;
+
+/// How much of something is taken, by everybody and by each client.
+struct Taken {
+    all: usize,
+    clients: HashMap<IpAddr, usize, RandomState>,
+}
+
+impl Taken {
+    fn none() -> Taken {
+        Taken { all: 0, clients: HashMap::with_hasher(RandomState::new()) }
+    }
+
+    /// `false` if there is no room, for everybody or for this client.
+    fn add(&mut self, client: IpAddr, most: usize, most_each: usize) -> bool {
+        let count = self.clients.get(&client).copied().unwrap_or(0);
+        if self.all >= most || count >= most_each {
+            return false;
+        }
+        self.all += 1;
+        self.clients.insert(client, count + 1);
+        true
+    }
+
+    fn remove(&mut self, client: IpAddr) {
+        self.all -= 1;
+        let count = self.clients.get(&client).copied().unwrap_or(0);
+        if count > 1 {
+            self.clients.insert(client, count - 1);
+        } else {
+            self.clients.remove(&client);
+        }
+    }
+}
+
+/// Who goes first, where that isn't the same for all.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Rank {
+    /// Has done nothing but harm so far.
+    Last,
+    Usual,
+    /// Is in all likelihood somebody whom we know.
+    Known,
+}
+
+const RANKS: [Rank; 3] = [Rank::Last, Rank::Usual, Rank::Known];
+
+impl Rank {
+    fn at(self) -> usize {
+        match self {
+            Rank::Last => 0,
+            Rank::Usual => 1,
+            Rank::Known => 2,
+        }
+    }
+
+    /// How many of all places are left for these, however many others want one. The last have only what nobody else wants.
+    fn kept(self, most: usize) -> usize {
+        match self {
+            Rank::Last => 0,
+            Rank::Usual | Rank::Known => most * 3 / 8,
+        }
+    }
+}
+
+/// Who is looked at first for the next piece of work, and who if there is none. If all have some, four of eight are for those whom we know, and one for the last.
+fn order(turn: usize) -> [Rank; 3] {
+    match turn % 8 {
+        7 => [Rank::Last, Rank::Usual, Rank::Known],
+        1 | 3 | 5 => [Rank::Usual, Rank::Known, Rank::Last],
+        _ => [Rank::Known, Rank::Usual, Rank::Last],
+    }
+}
+
+/// Who takes turns with others of the same rank: an account, whatever its sessions and their addresses are, or an address, if nobody is signed in there.
+type Whose = String;
+
+/// Of an IPv6 address only the first 48 bits count here, as whoever has a network has that many, with 65,536 addresses that are clients of their own.
+pub fn address(client: IpAddr) -> String {
+    match client {
+        IpAddr::V6(ip) => {
+            let parts = ip.segments();
+            Ipv6Addr::new(parts[0], parts[1], parts[2], 0, 0, 0, 0, 0).to_string()
+        }
+        IpAddr::V4(ip) => ip.to_string(),
+    }
+}
+
+/// Who has a place.
+#[derive(Clone)]
+struct Holder {
+    client: IpAddr,
+    account: Option<Whose>,
+    rank: Rank,
+    whose: Whose,
+}
+
+/// For whom there is no room, beside that for everybody.
+#[derive(Clone, Copy)]
+struct Full {
+    client: bool,
+    account: bool,
+}
+
+impl Holder {
+    fn new(client: IpAddr, account: Option<&str>) -> Holder {
+        let account = account.map(|did: &str| did.to_string());
+        let whose = account.clone().unwrap_or_else(|| address(client));
+        Holder { client, account, rank: Rank::Usual, whose }
+    }
+
+    /// Whether this one's place would do for the other.
+    fn is_in_the_way(&self, full: Full, other: &Holder) -> bool {
+        (!full.client || self.client == other.client) && (!full.account || self.account == other.account)
+    }
+
+    /// With what it shares alike with others. The places of an account are for the networks that its sessions are in, so a stolen session somewhere else can't have them all.
+    fn share(&self, full: Full) -> Whose {
+        if full.account { address(self.client) } else { self.whose.clone() }
+    }
+}
+
+enum Piece {
+    Work(Place, Work),
+    More(More),
+}
+
+/// What waits of one rank.
+struct Queue {
+    /// In the order in which each brought it.
+    waiting: HashMap<Whose, VecDeque<Piece>, RandomState>,
+    /// Those who have something in `waiting`, each once. Whoever comes first is next, and then the last.
+    turns: VecDeque<Whose>,
+}
+
+impl Queue {
+    fn empty() -> Queue {
+        Queue { waiting: HashMap::with_hasher(RandomState::new()), turns: VecDeque::new() }
+    }
+
+    fn push(&mut self, whose: Whose, piece: Piece) {
+        match self.waiting.get_mut(&whose) {
+            Some(queue) => queue.push_back(piece),
+            None => {
+                self.turns.push_back(whose.clone());
+                self.waiting.insert(whose, VecDeque::from([piece]));
+            }
+        }
+    }
+
+    /// The next piece, and whose it is. `None` if there is none, or only of those who have as many threads as they may have.
+    fn next(&mut self, busy: &HashMap<Whose, usize, RandomState>, most_busy: usize) -> Option<(Whose, Piece)> {
+        for _ in 0..self.turns.len() {
+            let whose = self.turns.pop_front()?;
+            if busy.get(&whose).copied().unwrap_or(0) >= most_busy {
+                self.turns.push_back(whose);
+                continue;
+            }
+            let Some(queue) = self.waiting.get_mut(&whose) else { continue };
+            let next = queue.pop_front();
+            if queue.is_empty() {
+                self.waiting.remove(&whose);
+            } else {
+                self.turns.push_back(whose.clone());
+            }
+            if let Some(piece) = next {
+                return Some((whose, piece));
+            }
+        }
+        None
+    }
+
+    /// Takes out the work that has this place.
+    fn remove(&mut self, whose: &str, number: u64) -> Option<Piece> {
+        let queue = self.waiting.get_mut(whose)?;
+        let at = queue.iter().position(|piece| matches!(piece, Piece::Work(place, _) if place.number == Some(number)))?;
+        let piece = queue.remove(at);
+        if queue.is_empty() {
+            self.waiting.remove(whose);
+            self.turns.retain(|other| other.as_str() != whose);
+        }
+        piece
+    }
+}
+
+struct State {
+    /// By rank.
+    queues: [Queue; 3],
+    /// How often a piece was taken from them.
+    taken: usize,
+    /// How many threads work for each now.
+    busy: HashMap<Whose, usize, RandomState>,
+    /// Who has the places, of work that waits or is done now, by the order in which they came.
+    held: BTreeMap<u64, Holder>,
+    next: u64,
+    /// The threads that have nothing to do. The last of them gets the next work.
+    resting: Vec<Resting>,
+    /// How many threads there are, with those that are about to begin.
+    threads: usize,
+    /// How many there have ever been.
+    begun: u64,
+    /// The last one that was wanted couldn't be had, and that has been said.
+    is_short: bool,
+}
+
+struct Resting {
+    /// The thread's.
+    number: u64,
+    /// Whoever takes it out of the list calls it by this.
+    called: Arc<Condvar>,
+}
+
+impl State {
+    /// The next work, and whose it is.
+    fn next(&mut self, most_busy: usize) -> Option<(Whose, Piece)> {
+        for rank in order(self.taken) {
+            if let Some((whose, piece)) = self.queues[rank.at()].next(&self.busy, most_busy) {
+                self.taken = self.taken.wrapping_add(1);
+                let count = self.busy.get(&whose).copied().unwrap_or(0);
+                self.busy.insert(whose.clone(), count + 1);
+                return Some((whose, piece));
+            }
+        }
+        None
+    }
+
+    /// One of them is done.
+    fn is_done(&mut self, whose: &str) {
+        match self.busy.get(whose).copied() {
+            Some(count) if count > 1 => {
+                self.busy.insert(whose.to_string(), count - 1);
+            }
+            _ => {
+                self.busy.remove(whose);
+            }
+        }
+    }
+
+    /// `None`: there is room for one more.
+    fn full_for(&self, new: &Holder, most: usize, most_each: usize) -> Option<Full> {
+        let (mut client, mut account) = (0, 0);
+        for held in self.held.values() {
+            client += (held.client == new.client) as usize;
+            account += (new.account.is_some() && held.account == new.account) as usize;
+        }
+        let full = Full { client: client >= most_each, account: account >= most_each };
+        if full.client || full.account || self.held.len() >= most { Some(full) } else { None }
+    }
+
+    fn has(&self, rank: Rank) -> usize {
+        self.held.values().filter(|held| held.rank == rank).count()
+    }
+
+    /// Whether somebody of this rank has to make room for one of another. Among a client's own places the higher rank always goes first.
+    fn gives_way(&self, rank: Rank, full: Full, new: Rank, most: usize) -> bool {
+        if full.client || full.account {
+            return rank < new;
+        }
+        self.has(rank) > rank.kept(most) && (rank < new || self.has(new) < new.kept(most))
+    }
+
+    /// Whom to ask for a place, one after the other: a rank's own come last, as others may have taken what is kept for it.
+    fn givers(new: Rank) -> [Rank; 3] {
+        let mut ranks = RANKS;
+        ranks[new.at()..].rotate_left(1);
+        ranks
+    }
+
+    /// Takes away work that waits, so that this one gets its place. That of a lower rank goes first, if those have more than what is kept for them, then that of a higher one that has taken what
+    /// is kept for this one's, and then that of whoever has the most places in the same rank, if they then still have as many as this one gets. The newest goes. So those who come and go have the
+    /// same share in the end, and nobody gets a place by asking more often.
+    fn make_room(&mut self, full: Full, new: &Holder, most: usize) -> Option<Work> {
+        for rank in State::givers(new.rank) {
+            let is_same = rank == new.rank;
+            if !is_same && !self.gives_way(rank, full, new.rank, most) {
+                continue;
+            }
+            let mut shares: HashMap<Whose, usize, RandomState> = HashMap::with_hasher(RandomState::new());
+            for held in self.held.values().filter(|held| held.rank == rank && held.is_in_the_way(full, new)) {
+                *shares.entry(held.share(full)).or_insert(0) += 1;
+            }
+            let least = if is_same { shares.get(&new.share(full)).copied().unwrap_or(0) + 2 } else { 1 };
+            let mut found: Option<(usize, u64, Whose)> = None;
+            for (whose, queue) in &self.queues[rank.at()].waiting {
+                for piece in queue {
+                    let Piece::Work(Place { number: Some(number), .. }, _) = piece else { continue };
+                    let Some(held) = self.held.get(number).filter(|held| held.is_in_the_way(full, new)) else { continue };
+                    let count = shares.get(&held.share(full)).copied().unwrap_or(0);
+                    if count >= least && found.as_ref().is_none_or(|best| (count, *number) > (best.0, best.1)) {
+                        found = Some((count, *number, whose.clone()));
+                    }
+                }
+            }
+            let Some((_, number, whose)) = found else { continue };
+            if let Some(Piece::Work(mut place, work)) = self.queues[rank.at()].remove(&whose, number) {
+                self.held.remove(&number);
+                // It has none any more to give back.
+                place.number = None;
+                return Some(work);
+            }
+        }
+        None
+    }
+}
+
+struct Shared {
+    name: String,
+    state: Mutex<State>,
+    /// How many there may be.
+    threads: usize,
+    idle: Duration,
+    most: usize,
+    most_each: usize,
+    most_busy: usize,
+}
+
+/// Work that a few threads do.
+#[derive(Clone)]
+pub struct Lane(Arc<Shared>);
+
+/// Room for one piece of work. Dropping it gives the room back.
+pub struct Place {
+    shared: Arc<Shared>,
+    rank: Rank,
+    whose: Whose,
+    /// `None`: somebody else has got it.
+    number: Option<u64>,
+}
+
+impl Lane {
+    /// `most` pieces of work at a time, and `most_each` from one client and of one account. No more than `most_busy` of the `threads` work for the same one.
+    pub fn start(name: &str, threads: usize, most: usize, most_each: usize, most_busy: usize) -> Lane {
+        Lane::with(name, threads, most, most_each, most_busy, IDLE)
+    }
+
+    fn with(name: &str, threads: usize, most: usize, most_each: usize, most_busy: usize, idle: Duration) -> Lane {
+        let state = State {
+            queues: [Queue::empty(), Queue::empty(), Queue::empty()],
+            taken: 0,
+            busy: HashMap::with_hasher(RandomState::new()),
+            held: BTreeMap::new(),
+            next: 0,
+            resting: Vec::new(),
+            threads: threads.min(1),
+            begun: 1,
+            is_short: false,
+        };
+        let shared = Arc::new(Shared { name: name.to_string(), state: Mutex::new(state), threads, idle, most, most_each, most_busy });
+        // The others come when they are needed. One always stays, so whatever waits is done even if no other can be had.
+        if threads > 0
+            && let Err(error) = begin(&shared, 0)
+        {
+            panic!("can't start a thread: {}", error);
+        }
+        Lane(shared)
+    }
+
+    /// `None` if there is no room, for everybody, for this client or for this account, and nobody has more than their share of it. If somebody has, their newest work that waits
+    /// ends here, with `false`.
+    pub fn place(&self, client: IpAddr, account: Option<&str>) -> Option<Place> {
+        self.take(Holder::new(client, account))
+    }
+
+    /// The same for somebody who goes before strangers. `name`: who that is, as all that have the same one share what there is.
+    pub fn place_known(&self, client: IpAddr, name: &str) -> Option<Place> {
+        self.take(Holder { rank: Rank::Known, whose: name.to_string(), ..Holder::new(client, None) })
+    }
+
+    /// The same for somebody who comes after all others.
+    pub fn place_last(&self, client: IpAddr) -> Option<Place> {
+        self.take(Holder { rank: Rank::Last, ..Holder::new(client, None) })
+    }
+
+    fn take(&self, new: Holder) -> Option<Place> {
+        let mut state = self.0.state.lock().unwrap();
+        let ended = match state.full_for(&new, self.0.most, self.0.most_each) {
+            Some(full) => Some(state.make_room(full, &new, self.0.most)?),
+            None => None,
+        };
+        let number = state.next;
+        state.next += 1;
+        let place = Place { shared: self.0.clone(), rank: new.rank, whose: new.whose.clone(), number: Some(number) };
+        state.held.insert(number, new);
+        drop(state);
+        if let Some(work) = ended {
+            work(false);
+        }
+        Some(place)
+    }
+
+    /// How many places are taken, by everybody. Looking doesn't take one from somebody who wants it right then.
+    pub fn taken(&self) -> usize {
+        self.0.state.lock().unwrap().held.len()
+    }
+
+    /// The place is free again when the work is done, or when somebody else gets it.
+    pub fn run(&self, place: Place, work: Work) {
+        self.push(place.rank, place.whose.clone(), Piece::Work(place, work));
+    }
+
+    /// For what has started, such as a stream: it is never refused, and has at most one piece here.
+    pub fn go_on(&self, client: IpAddr, account: Option<&str>, more: More) {
+        self.push(Rank::Usual, Holder::new(client, account).whose, Piece::More(more));
+    }
+
+    /// Every piece has a thread that comes to look for it: one that rested, a new one, or, if there may be no more, each of those that are busy, once it is done.
+    fn push(&self, rank: Rank, whose: Whose, piece: Piece) {
+        let mut state = self.0.state.lock().unwrap();
+        state.queues[rank.at()].push(whose, piece);
+        if let Some(thread) = state.resting.pop() {
+            drop(state);
+            thread.called.notify_one();
+            return;
+        }
+        if state.threads >= self.0.threads {
+            return;
+        }
+        state.threads += 1;
+        let number = state.begun;
+        state.begun += 1;
+        drop(state);
+        let begun = begin(&self.0, number);
+
+        // Without it the others do the work: none of them rested when this piece came, so each still looks at what waits.
+        let mut state = self.0.state.lock().unwrap();
+        let was_short = state.is_short;
+        state.is_short = begun.is_err();
+        if let Err(error) = begun {
+            state.threads -= 1;
+            drop(state);
+            if !was_short {
+                say!("the lane {} can't have another thread now: {}", self.0.name, error);
+            }
+        }
+    }
+}
+
+fn begin(shared: &Arc<Shared>, number: u64) -> io::Result<()> {
+    let own = shared.clone();
+    thread::Builder::new().name(format!("{}-{}", shared.name, number)).spawn(move || work(&own, number))?;
+    Ok(())
+}
+
+impl Shared {
+    /// Waits until somebody calls this thread. `None`: nobody has for a while, and it has left the lane.
+    fn rest<'a>(&'a self, mut state: MutexGuard<'a, State>, number: u64, called: &Arc<Condvar>) -> Option<MutexGuard<'a, State>> {
+        state.resting.push(Resting { number, called: called.clone() });
+        let since = Instant::now();
+        let mut stays = false;
+        // It is in the list as long as nobody has called, and it leaves the list and the lane under one lock. So whoever has something finds it here, or knows that it's gone.
+        while state.resting.iter().any(|thread| thread.number == number) {
+            let left = self.idle.saturating_sub(since.elapsed());
+            if stays {
+                state = called.wait(state).unwrap();
+            } else if !left.is_zero() {
+                state = called.wait_timeout(state, left).unwrap().0;
+            } else if state.threads > 1 {
+                state.resting.retain(|thread| thread.number != number);
+                state.threads -= 1;
+                return None;
+            } else {
+                stays = true;
+                drop(state);
+                release_kept();
+                state = self.state.lock().unwrap();
+            }
+        }
+        Some(state)
+    }
+}
+
+fn work(shared: &Shared, number: u64) {
+    let called = Arc::new(Condvar::new());
+    let mut pieces = 0;
+    loop {
+        if pieces == PIECES {
+            pieces = 0;
+            release_kept();
+        }
+        let mut state = shared.state.lock().unwrap();
+        let (whose, piece) = loop {
+            if let Some(next) = state.next(shared.most_busy) {
+                break next;
+            }
+            match shared.rest(state, number, &called) {
+                Some(again) => state = again,
+                None => return,
+            }
+        };
+        drop(state);
+        pieces += 1;
+        let place = match piece {
+            Piece::Work(place, work) => {
+                work(true);
+                Some(place)
+            }
+            Piece::More(more) => {
+                more();
+                None
+            }
+        };
+        // Whatever this makes possible, the thread itself does next.
+        shared.state.lock().unwrap().is_done(&whose);
+        drop(place);
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(number) = self.number {
+            self.shared.state.lock().unwrap().held.remove(&number);
+        }
+    }
+}
+
+/// Memory that several pieces of work have together, in bytes.
+#[derive(Clone)]
+pub struct Memory(Arc<Mutex<usize>>);
+
+/// What one of them has of it. Dropping it gives it back.
+pub struct Portion {
+    left: Arc<Mutex<usize>>,
+    bytes: usize,
+}
+
+impl Memory {
+    pub fn new(bytes: usize) -> Memory {
+        Memory(Arc::new(Mutex::new(bytes)))
+    }
+
+    /// `None` if so much isn't left.
+    pub fn take(&self, bytes: usize) -> Option<Portion> {
+        let mut left = self.0.lock().unwrap();
+        *left = left.checked_sub(bytes)?;
+        Some(Portion { left: self.0.clone(), bytes })
+    }
+}
+
+impl Portion {
+    /// It turns out that no more than this is needed.
+    pub fn shrink(&mut self, bytes: usize) {
+        let rest = self.bytes.saturating_sub(bytes);
+        self.bytes -= rest;
+        *self.left.lock().unwrap() += rest;
+    }
+}
+
+impl Drop for Portion {
+    fn drop(&mut self) {
+        *self.left.lock().unwrap() += self.bytes;
+    }
+}
+
+/// Counts what may be open at once.
+#[derive(Clone)]
+pub struct Slots {
+    taken: Arc<Mutex<Taken>>,
+    most: usize,
+    most_each: usize,
+}
+
+/// Dropping it gives it back.
+pub struct Slot {
+    taken: Arc<Mutex<Taken>>,
+    client: IpAddr,
+}
+
+impl Slots {
+    /// `most` may be open at once, and `most_each` for one client.
+    pub fn new(most: usize, most_each: usize) -> Slots {
+        Slots { taken: Arc::new(Mutex::new(Taken::none())), most, most_each }
+    }
+
+    /// `None` if there is none left, for everybody or for this client.
+    pub fn take(&self, client: IpAddr) -> Option<Slot> {
+        let has_room = self.taken.lock().unwrap().add(client, self.most, self.most_each);
+        if has_room { Some(Slot { taken: self.taken.clone(), client }) } else { None }
+    }
+}
+
+impl Slot {
+    pub fn client(&self) -> IpAddr {
+        self.client
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.taken.lock().unwrap().remove(self.client);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::thread::ThreadId;
+
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    fn address(number: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, number])
+    }
+
+    /// Work that says its name as it begins, and goes on until it hears something.
+    fn begin(lane: &Lane, client: IpAddr, account: Option<&str>, name: &'static str, said: &Sender<&'static str>) -> Sender<()> {
+        let (end, until) = channel();
+        let said = said.clone();
+        let work = move |is_on: bool| {
+            said.send(if is_on { name } else { "refused" }).unwrap();
+            if is_on {
+                let _ = until.recv();
+            }
+        };
+        lane.run(lane.place(client, account).unwrap(), Box::new(work));
+        end
+    }
+
+    fn next(said: &Receiver<&'static str>) -> &'static str {
+        said.recv_timeout(PATIENCE).unwrap()
+    }
+
+    #[test]
+    fn whoever_has_much_waits_for_themselves() {
+        let lane = Lane::start("test", 1, 100, 10, 1);
+        let (say, said) = channel();
+        let first = begin(&lane, address(1), None, "first", &say);
+        assert_eq!(next(&said), "first");
+        // An account from two addresses is one, and two accounts at one address are two.
+        for (client, account, name) in [
+            (address(2), Some("a"), "a1"),
+            (address(3), Some("a"), "a2"),
+            (address(2), Some("a"), "a3"),
+            (address(2), Some("b"), "b1"),
+            (address(4), None, "c1"),
+            (address(4), None, "c2"),
+        ] {
+            drop(begin(&lane, client, account, name, &say));
+        }
+        lane.go_on(address(9), Some("b"), Box::new({
+            let say = say.clone();
+            move || say.send("b2").unwrap()
+        }));
+        drop(first);
+        let order: Vec<&str> = (0..7).map(|_| next(&said)).collect();
+        assert_eq!(order, ["a1", "b1", "c1", "a2", "b2", "c2", "a3"]);
+    }
+
+    #[test]
+    fn some_threads_are_left_for_others() {
+        let lane = Lane::start("test", 3, 100, 10, 2);
+        let (say, said) = channel();
+        let mut ends: Vec<Sender<()>> = (0..5).map(|number| begin(&lane, address(number), Some("a"), "a", &say)).collect();
+        assert_eq!((next(&said), next(&said)), ("a", "a"));
+        // There is a thread for whoever comes now, again and again, and the first one doesn't get it.
+        for _ in 0..20 {
+            drop(begin(&lane, address(9), Some("b"), "b", &say));
+            assert_eq!(next(&said), "b");
+        }
+        assert!(said.try_recv().is_err());
+        // Two have a thread. As one ends, the next begins.
+        while !ends.is_empty() {
+            drop(ends.remove(0));
+            if ends.len() > 1 {
+                assert_eq!(next(&said), "a");
+            }
+        }
+        assert!(said.try_recv().is_err());
+    }
+
+    /// Work that says which thread does it, and goes on until it hears something.
+    fn who(lane: &Lane, client: u8, said: &Sender<ThreadId>) -> Sender<()> {
+        let (end, until) = channel();
+        let said = said.clone();
+        lane.run(lane.place(address(client), None).unwrap(), Box::new(move |_| {
+            said.send(thread::current().id()).unwrap();
+            let _ = until.recv();
+        }));
+        end
+    }
+
+    /// Waits until all threads are at rest, and says how many there are.
+    fn all_rest(lane: &Lane) -> usize {
+        let since = Instant::now();
+        loop {
+            let state = lane.0.state.lock().unwrap();
+            if state.resting.len() == state.threads {
+                return state.threads;
+            }
+            assert!(since.elapsed() < PATIENCE, "{} threads, {} at rest", state.threads, state.resting.len());
+            drop(state);
+            thread::yield_now();
+        }
+    }
+
+    fn wait_for_one(lane: &Lane) {
+        let since = Instant::now();
+        while all_rest(lane) > 1 {
+            assert!(since.elapsed() < PATIENCE);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_lane_has_as_few_threads_as_it_needs() {
+        let lane = Lane::with("test", 4, 100, 100, 4, Duration::from_millis(200));
+        let (say, said) = channel();
+        // One after another is work for one thread.
+        for _ in 0..50 {
+            all_rest(&lane);
+            drop(who(&lane, 1, &say));
+        }
+        let mut threads: Vec<ThreadId> = (0..50).map(|_| said.recv_timeout(PATIENCE).unwrap()).collect();
+        threads.dedup();
+        assert_eq!(threads.len(), 1);
+        // Four at once need four, and the fifth waits for one of them.
+        let mut ends: Vec<Sender<()>> = (0..5).map(|number| who(&lane, number, &say)).collect();
+        let mut four: Vec<ThreadId> = (0..4).map(|_| said.recv_timeout(PATIENCE).unwrap()).collect();
+        assert!(four.contains(&threads[0]) && (1..4).all(|i| !four[..i].contains(&four[i])));
+        assert!(said.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(lane.0.state.lock().unwrap().threads, 4);
+        ends.drain(..4);
+        assert!(four.contains(&said.recv_timeout(PATIENCE).unwrap()));
+        drop(ends);
+        // As soon as one is enough again, whichever rested last does it all, and the others end.
+        four.clear();
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(600) {
+            all_rest(&lane);
+            drop(who(&lane, 1, &say));
+            four.push(said.recv_timeout(PATIENCE).unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+        four.dedup();
+        assert_eq!((four.len(), lane.0.state.lock().unwrap().threads), (1, 1));
+        // And that one stays.
+        thread::sleep(Duration::from_millis(500));
+        drop(who(&lane, 1, &say));
+        assert_eq!(said.recv_timeout(PATIENCE).unwrap(), four[0]);
+    }
+
+    /// Whoever holds a thread for long keeps nobody else waiting: the next work has one at once, whether one rests or has to be made.
+    #[test]
+    fn nothing_waits_while_a_thread_could_have_it() {
+        let lane = Lane::with("test", 3, 100, 100, 3, Duration::from_millis(20));
+        let (say, said) = channel();
+        let mut longest = Duration::ZERO;
+        for round in 0..40 {
+            // After every other pause only one is left.
+            thread::sleep(Duration::from_millis([5, 60][round % 2]));
+            let first = who(&lane, 1, &say);
+            let one = said.recv_timeout(PATIENCE).unwrap();
+            for _ in 0..3 {
+                let since = Instant::now();
+                let second = who(&lane, 2, &say);
+                assert!(said.recv_timeout(PATIENCE).unwrap() != one);
+                longest = longest.max(since.elapsed());
+                drop(second);
+            }
+            drop(first);
+        }
+        // The first would hold it for ever. It was 3 to 10 ms here, on a busy machine that may need much longer at any moment.
+        assert!(longest < Duration::from_secs(5), "{:?}", longest);
+    }
+
+    /// Work that comes at the moment at which a thread ends.
+    #[test]
+    fn nothing_is_lost_between_two_threads() {
+        // A client alone notices each piece that nobody comes for. With several the next one's thread would do it.
+        for (clients, idle) in [(1, 0), (1, 100), (1, 300), (3, 0), (3, 50), (3, 1000)] {
+            let lane = Lane::with("test", 4, 1000, 1000, 3, Duration::from_micros(idle));
+            let (say, said) = channel();
+            thread::scope(|scope| {
+                for client in 0..clients {
+                    let (lane, say) = (lane.clone(), say.clone());
+                    scope.spawn(move || {
+                        for number in 0..2000u64 {
+                            let say = say.clone();
+                            let (done, is_done) = channel();
+                            lane.run(lane.place(address(client), None).unwrap(), Box::new(move |_| {
+                                say.send(()).unwrap();
+                                let _ = done.send(());
+                            }));
+                            // Mostly the next one comes once this one is done and its thread is about to rest or to end.
+                            if number % 8 != 0 {
+                                is_done.recv_timeout(PATIENCE).expect("nobody does it");
+                            }
+                            thread::sleep(Duration::from_micros(number * 7 % 11 * idle / 8));
+                        }
+                    });
+                }
+            });
+            for _ in 0..clients as usize * 2000 {
+                said.recv_timeout(PATIENCE).expect("nobody does it");
+            }
+            assert!(said.try_recv().is_err());
+            wait_for_one(&lane);
+            assert!(lane.0.state.lock().unwrap().held.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_account_has_as_many_places_as_an_address() {
+        let lane = Lane::start("test", 0, 6, 2, 1);
+        let mut all = vec![lane.place(address(1), Some("a")).unwrap(), lane.place(address(2), Some("a")).unwrap()];
+        assert!(lane.place(address(3), Some("a")).is_none());
+        // A refusal takes nothing.
+        all.push(lane.place(address(3), Some("b")).unwrap());
+        all.push(lane.place(address(3), None).unwrap());
+        assert!(lane.place(address(3), Some("c")).is_none() && lane.place(address(3), None).is_none());
+        all.push(lane.place(address(1), Some("c")).unwrap());
+        all.push(lane.place(address(4), None).unwrap());
+        // For everybody
+        assert!(lane.place(address(5), Some("d")).is_none() && lane.taken() == 6);
+        drop(all.remove(0));
+        all.push(lane.place(address(5), Some("a")).unwrap());
+        assert!(lane.place(address(1), Some("a")).is_none());
+        drop(all);
+        assert_eq!(lane.taken(), 0);
+    }
+
+    /// Those who have the places at the end, if all of these ask one after another and none of their work begins.
+    fn left<'a>(most: usize, most_each: usize, all: &[(IpAddr, Option<&str>, &'a str)]) -> Vec<&'a str> {
+        let lane = Lane::start("test", 0, most, most_each, 1);
+        let (gone, went) = channel();
+        let mut names = Vec::new();
+        for (number, (client, account, name)) in all.iter().enumerate() {
+            let Some(place) = lane.place(*client, *account) else { continue };
+            let gone = gone.clone();
+            lane.run(place, Box::new(move |is_on: bool| gone.send((number, is_on)).unwrap()));
+            names.push((number, *name));
+            for (number, is_on) in went.try_iter() {
+                assert!(!is_on);
+                names.retain(|other| other.0 != number);
+            }
+        }
+        assert_eq!(lane.taken(), names.len());
+        let state = lane.0.state.lock().unwrap();
+        assert_eq!(state.queues.iter().flat_map(|queue| queue.waiting.values()).map(|queue| queue.len()).sum::<usize>(), names.len());
+        for queue in &state.queues {
+            assert!(queue.waiting.len() == queue.turns.len() && queue.turns.iter().all(|whose| queue.waiting.contains_key(whose)));
+        }
+        names.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn whoever_has_most_makes_room() {
+        let (one, two, three) = (address(1), address(2), address(3));
+        // The newest goes, of whoever has the most.
+        let four = [(one, None, "a1"), (one, None, "a2"), (two, None, "b1"), (one, None, "a3")];
+        assert_eq!(left(4, 3, &[&four[..], &[(three, None, "c1")]].concat()), ["a1", "a2", "b1", "c1"]);
+        // It has to have two more, or they would take it from each other for ever.
+        assert_eq!(left(4, 3, &[&four[..], &[(three, None, "c1"), (three, None, "c2"), (two, None, "b2")]].concat()), ["a1", "a2", "b1", "c1"]);
+        let two_each = [(one, None, "a1"), (two, None, "b1"), (one, None, "a2"), (two, None, "b2")];
+        assert_eq!(left(4, 3, &[&two_each[..], &[(three, None, "c1"), (three, None, "c2")]].concat()), ["a1", "b1", "a2", "c1"]);
+        // Two have enough to lose one, and the one with more of them does.
+        assert_eq!(left(5, 3, &[&four[..], &[(two, None, "b2"), (three, None, "c1")]].concat()), ["a1", "a2", "b1", "b2", "c1"]);
+        // Everybody has one.
+        assert_eq!(left(2, 3, &[(one, None, "a1"), (two, None, "b1"), (three, None, "c1")]), ["a1", "b1"]);
+        // An account is somebody else than whoever isn't signed in at the same address, and the same one wherever it is.
+        assert_eq!(left(3, 3, &[(one, Some("a"), "a1"), (two, Some("a"), "a2"), (one, None, "b1"), (three, None, "c1")]), ["a1", "b1", "c1"]);
+        // An address has no more room for others, or an account for its other sessions.
+        assert_eq!(left(9, 3, &[(one, Some("a"), "a1"), (one, Some("a"), "a2"), (one, None, "b1"), (one, Some("c"), "c1"), (one, Some("c"), "c2")]), ["a1", "b1", "c1"]);
+        assert_eq!(left(9, 3, &[(one, Some("a"), "a1"), (one, Some("a"), "a2"), (two, Some("a"), "a3"), (three, Some("a"), "a4"), (two, Some("a"), "a5")]), ["a1", "a3", "a4"]);
+        // And those who are somewhere else have nothing to do with that, however much they have.
+        let elsewhere = [(two, None, "b1"), (two, None, "b2"), (two, None, "b3")];
+        let clients = [(one, Some("a"), "a1"), (one, Some("c"), "c1"), (one, Some("d"), "d1"), (one, Some("e"), "e1")];
+        assert_eq!(left(9, 3, &[&elsewhere[..], &clients[..]].concat()), ["b1", "b2", "b3", "a1", "c1", "d1"]);
+        let sessions = [(one, Some("a"), "a1"), (three, Some("a"), "a2"), (address(4), Some("a"), "a3"), (address(5), Some("a"), "a4")];
+        assert_eq!(left(9, 3, &[&elsewhere[..], &sessions[..]].concat()), ["b1", "b2", "b3", "a1", "a2", "a3"]);
+        // Nobody's work goes for one that would have no room all the same.
+        let both = [(one, Some("a"), "a1"), (two, Some("a"), "a2"), (two, Some("a"), "a3"), (one, None, "b1"), (one, None, "b2"), (one, Some("a"), "a4")];
+        assert_eq!(left(9, 3, &both), ["a1", "a2", "a3", "b1", "b2"]);
+        // A whole network of IPv6 is one, though each 64 bits of it have places of their own.
+        let six = |net: u16, part: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, net, part, 0, 0, 0, 0));
+        assert_eq!(left(3, 1, &[(six(1, 1), None, "a1"), (six(1, 1), None, "a2"), (six(1, 2), None, "a3"), (six(1, 3), None, "a4"), (six(2, 1), None, "b1")]), ["a1", "a3", "b1"]);
+    }
+
+    /// The names of those who have places at the end, if all of these come one after another.
+    fn left_by_rank(most: usize, most_each: usize, all: &[(Rank, IpAddr, &str, usize)]) -> Vec<(Rank, usize)> {
+        let lane = Lane::start("test", 0, most, most_each, 1);
+        for (rank, client, name, count) in all {
+            for _ in 0..*count {
+                let place = match rank {
+                    Rank::Last => lane.place_last(*client),
+                    Rank::Usual => lane.place(*client, None),
+                    Rank::Known => lane.place_known(*client, name),
+                };
+                if let Some(place) = place {
+                    lane.run(place, Box::new(|_| ()));
+                }
+            }
+        }
+        let state = lane.0.state.lock().unwrap();
+        assert!(state.held.len() <= most);
+        RANKS.into_iter().map(|rank| (rank, state.held.values().filter(|held| held.rank == rank).count())).filter(|pair| pair.1 > 0).collect()
+    }
+
+    #[test]
+    fn a_rank_has_places_of_its_own() {
+        // Of 16 places, six are kept for strangers, six for those whom we know, and none for the last.
+        let many = |rank: Rank, from: u8, count: u8| (from..from + count).map(move |number| (rank, address(number), ["a", "b", "c", "d"][number as usize % 4], 1)).collect::<Vec<_>>();
+        let (last, usual, known) = (many(Rank::Last, 0, 20), many(Rank::Usual, 50, 20), many(Rank::Known, 100, 20));
+        let after = |parts: &[&Vec<(Rank, IpAddr, &'static str, usize)>]| left_by_rank(16, 4, &parts.iter().flat_map(|part| part.iter().copied()).collect::<Vec<_>>());
+        assert_eq!(after(&[&last]), [(Rank::Last, 16)]);
+        // Whoever comes later makes the last go.
+        assert_eq!(after(&[&last, &usual]), [(Rank::Usual, 16)]);
+        assert_eq!(after(&[&last, &known]), [(Rank::Known, 16)]);
+        // But those get nothing from anybody.
+        assert_eq!(after(&[&usual, &last]), [(Rank::Usual, 16)]);
+        assert_eq!(after(&[&known, &last]), [(Rank::Known, 16)]);
+        // Strangers keep theirs, however many come whom we know, and get them back if they weren't there.
+        assert_eq!(after(&[&usual, &known]), [(Rank::Usual, 6), (Rank::Known, 10)]);
+        assert_eq!(after(&[&known, &usual]), [(Rank::Usual, 6), (Rank::Known, 10)]);
+        assert_eq!(after(&[&known, &usual, &last, &known, &usual]), [(Rank::Usual, 6), (Rank::Known, 10)]);
+        // As long as others have some of a rank's places, nobody of that rank loses one.
+        let (one, other) = (vec![(Rank::Usual, address(50), "", 2)], vec![(Rank::Usual, address(51), "", 1)]);
+        assert_eq!(after(&[&known, &one, &other]), [(Rank::Usual, 3), (Rank::Known, 13)]);
+        // All places of one address: the higher rank goes first, and nobody else has to go for it.
+        assert_eq!(left_by_rank(16, 4, &[(Rank::Last, address(1), "", 9), (Rank::Usual, address(1), "", 9)]), [(Rank::Usual, 4)]);
+        assert_eq!(left_by_rank(16, 4, &[(Rank::Usual, address(2), "", 3), (Rank::Usual, address(1), "", 9), (Rank::Known, address(1), "a", 1)]), [(Rank::Usual, 6), (Rank::Known, 1)]);
+        assert_eq!(left_by_rank(16, 4, &[(Rank::Known, address(1), "a", 9), (Rank::Usual, address(1), "", 1)]), [(Rank::Known, 4)]);
+    }
+
+    #[test]
+    fn whom_we_know_keep_theirs_from_strangers() {
+        // Of eight places three are kept for each. The last have three too, which nobody can take from them, as threads are at them.
+        let lane = Lane::start("test", 3, 8, 8, 1);
+        let (say, said) = channel();
+        let ends: Vec<Sender<()>> = (0..3).map(|number| {
+            let (end, until) = channel::<()>();
+            let say = say.clone();
+            lane.run(lane.place_last(address(number)).unwrap(), Box::new(move |_| {
+                say.send("last").unwrap();
+                let _ = until.recv();
+            }));
+            assert_eq!(next(&said), "last");
+            end
+        }).collect();
+        for (number, name) in [(10, "a"), (11, "b"), (12, "c")] {
+            lane.run(lane.place_known(address(number), name).unwrap(), Box::new(|_| ()));
+        }
+        for number in [20, 21] {
+            lane.run(lane.place(address(number), None).unwrap(), Box::new(|_| ()));
+        }
+        // The third stranger's place is there only once one of the last is done.
+        assert!(lane.place(address(22), None).is_none());
+        drop(ends);
+    }
+
+    /// Those whom we know share by name, wherever they are.
+    #[test]
+    fn a_name_is_one() {
+        let lane = Lane::start("test", 0, 4, 4, 1);
+        let (say, went) = channel();
+        let mut come = |number: u8, name: &'static str| match lane.place_known(address(number), name) {
+            Some(place) => {
+                let say = say.clone();
+                lane.run(place, Box::new(move |_| say.send(name).unwrap()));
+                true
+            }
+            None => false,
+        };
+        assert!(come(1, "a") && come(2, "a") && come(3, "a") && come(4, "b"));
+        assert!(!come(5, "a"));
+        assert!(come(5, "b") && !come(6, "b") && !come(6, "a"));
+        assert!(come(6, "c") && !come(7, "c"));
+        assert_eq!(went.try_iter().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn whom_we_know_goes_first() {
+        let lane = Lane::start("test", 1, 100, 100, 1);
+        let (say, said) = channel();
+        let first = begin(&lane, address(1), None, "first", &say);
+        assert_eq!(next(&said), "first");
+        let work = |name: &'static str| {
+            let say = say.clone();
+            Box::new(move |_: bool| say.send(name).unwrap())
+        };
+        for _ in 0..8 {
+            lane.run(lane.place_last(address(2)).unwrap(), work("last"));
+            lane.run(lane.place(address(3), None).unwrap(), work("stranger"));
+            lane.run(lane.place_known(address(4), "a").unwrap(), work("known"));
+        }
+        drop(first);
+        let order: Vec<&str> = (0..24).map(|_| next(&said)).collect();
+        let count = |from: usize, to: usize, name: &str| order[from..to].iter().filter(|other| **other == name).count();
+        // Of each eight, but the first piece was one of them.
+        assert_eq!((count(0, 15, "known"), count(0, 15, "stranger"), count(0, 15, "last")), (7, 6, 2));
+        // Nobody waits for those who have nothing.
+        assert_eq!((count(15, 24, "known"), count(15, 24, "stranger"), count(15, 24, "last")), (1, 2, 6));
+    }
+
+    #[test]
+    fn what_a_thread_is_at_stays() {
+        let lane = Lane::start("test", 1, 2, 2, 1);
+        let (say, said) = channel();
+        let first = begin(&lane, address(1), None, "first", &say);
+        assert_eq!(next(&said), "first");
+        let second = begin(&lane, address(1), None, "second", &say);
+        let third = begin(&lane, address(2), None, "third", &say);
+        assert_eq!(next(&said), "refused");
+        // Of the two that are left one is under way.
+        assert!(lane.place(address(3), None).is_none());
+        // What goes on has no place that it could lose.
+        lane.go_on(address(1), None, Box::new({
+            let say = say.clone();
+            move || say.send("more").unwrap()
+        }));
+        assert!(lane.place(address(3), None).is_none());
+        drop((first, second, third));
+        assert_eq!((next(&said), next(&said)), ("third", "more"));
+        // Nothing is left, once the thread has seen to that.
+        loop {
+            let state = lane.0.state.lock().unwrap();
+            if state.busy.is_empty() {
+                assert!(state.held.is_empty() && state.queues.iter().all(|queue| queue.waiting.is_empty() && queue.turns.is_empty()));
+                break;
+            }
+            drop(state);
+            thread::yield_now();
+        }
+    }
+}

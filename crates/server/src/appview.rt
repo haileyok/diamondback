@@ -1,0 +1,118 @@
+//! Three methods of app.bsky that go on to another server, but with a token for somebody that the request itself names. All of them are
+//! ours only if there is an AppView.
+
+use crate::config::Service;
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::obj::{text_of, text_param};
+use crate::proxy;
+use crate::service;
+use crate::turn::{Done, Question, Stop, Turn};
+use cbor::Limits;
+use json::Json;
+use oauth::Need;
+use syntax::is_did;
+
+pub const FEED: &str = "app.bsky.feed.getFeed";
+pub const REGISTER: &str = "app.bsky.notification.registerPush";
+pub const UNREGISTER: &str = "app.bsky.notification.unregisterPush";
+
+/// What the AppView asks of whoever makes a feed.
+const SKELETON: &str = "app.bsky.feed.getFeedSkeleton";
+/// The record of a feed, which is small.
+const RECORD: Limits = Limits { depth: 32, items: 10_000 };
+/// How long the AppView may take to find it.
+const PATIENCE: u64 = 10_000;
+
+/// app.bsky.feed.getFeed
+///
+/// The AppView asks the feed's own server, and hands it the token that it got from us. So that is for whom the feed's record names, and
+/// for what the AppView asks there, and good for nothing at the AppView itself.
+pub fn get_feed(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some(appview) = &turn.server.config.appview else { return proxy::pass_as(turn, FEED, false) };
+    // Before anybody is asked
+    service::asker(turn, false)?;
+    proxy::may_ask(turn, FEED, Some(SKELETON))?;
+    let feed = text_param(turn.params, "feed").unwrap_or("");
+    let path = feed.split('#').next().unwrap_or("").strip_prefix("at://").unwrap_or("");
+    let parts: Vec<&str> = path.split('/').collect();
+    let [repo, collection, rkey] = parts.as_slice() else {
+        return Err(Fault::invalid("feed must be the URI of a record").into());
+    };
+    let Some(origin) = proxy::origin_of(&appview.url) else { return Err(proxy::unreachable().into()) };
+    let query = format!("repo={}&collection={}&rkey={}", escaped(repo), escaped(collection), escaped(rkey));
+    let mut question = Question::get(format!("{}/xrpc/com.atproto.repo.getRecord?{}", origin, query));
+    question.headers.push(("Accept".to_string(), "application/json".to_string()));
+    question.timeout_ms = PATIENCE;
+    let answer = match turn.fetch(question)? {
+        Ok(answer) => answer,
+        Err(_) => return Err(proxy::unreachable().into()),
+    };
+    if answer.status >= 400 {
+        return Ok(Done::read(proxy::error_from(answer.status, &answer.body)));
+    }
+    let record = match json::parse(&answer.body, &RECORD) {
+        Ok(record) if answer.status >= 200 && answer.status < 300 => record,
+        _ => return Err(proxy::unreachable().into()),
+    };
+    let nothing = Json::Null;
+    match text_of(record.get("value").unwrap_or(&nothing), "did") {
+        Some(did) if is_did(did.as_bytes()) => proxy::pass_with(turn, FEED, false, Some((&did, SKELETON))),
+        _ => Err(Fault::named("UnknownFeed", "could not resolve feed did").into()),
+    }
+}
+
+/// As `URLSearchParams` writes it. A URI that `is_at_uri` takes has only characters of ASCII, and no space.
+pub fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// app.bsky.notification.registerPush
+pub fn register_push(turn: &mut Turn) -> Result<Done, Stop> {
+    push(turn, REGISTER)
+}
+
+/// app.bsky.notification.unregisterPush
+pub fn unregister_push(turn: &mut Turn) -> Result<Done, Stop> {
+    push(turn, UNREGISTER)
+}
+
+/// These are older than `atproto-proxy`, and name the service that sends the notifications in the body instead.
+fn push(turn: &mut Turn, method: &str) -> Result<Done, Stop> {
+    let config = &turn.server.config;
+    let Some(appview) = &config.appview else { return proxy::pass_as(turn, method, false) };
+    // Before anybody is asked
+    service::asker(turn, false)?;
+    let did = text_of(turn.input, "serviceDid").unwrap_or_default();
+    turn.who.ask(&Need::Rpc { method, service: &format!("{}#bsky_notif", did) })?;
+    if did == appview.did {
+        return proxy::tell(turn, appview, method);
+    }
+    proxy::may_name(config, &did)?;
+    let document = match did::resolve(turn, &did, false)? {
+        Resolved::Found(document) => document,
+        Resolved::Failed(reason) if did::is_nonsense(reason) => {
+            return Err(Fault::invalid(&format!("invalid did document: {}", did)).into());
+        }
+        // It may be a good DID, and whoever sent it should try again.
+        Resolved::Failed(reason) if did::may_pass(reason) => {
+            return Err(Fault::internal(&format!("could not resolve a service's DID {}: {}", did, reason)).into());
+        }
+        Resolved::Missing | Resolved::Failed(_) => {
+            return Err(Fault::invalid(&format!("could not resolve did document: {}", did)).into());
+        }
+    };
+    let Some(url) = document.service_of(&did, "bsky_notif", "BskyNotificationService") else {
+        return Err(Fault::invalid(&format!("invalid notification service details in did document: {}", did)).into());
+    };
+    let service = Service { did: did.clone(), url: url.to_string() };
+    proxy::tell(turn, &service, method)
+}

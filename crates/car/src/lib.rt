@@ -1,0 +1,147 @@
+//! CAR files, version 1. The writers append to what the caller has, and the reader borrows from what it reads.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use cbor::{Cid, Cursor, Item, write_array, write_int, write_link, write_map, write_text};
+use encoding::{varint_decode, varint_encode};
+
+ghost { from Rattle.car.specs.Types use next_data, reader_data };
+ghost { from Rattle.cbor.specs use cid_data, found, optional };
+ghost { from std.List use map };
+
+/// Starts a file with one root.
+pub fn write_header(root: &Cid, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.header [ cid_data root.now ] }
+{
+    write_header_of(&[*root], out);
+}
+
+/// Starts a file with any number of roots. `com.atproto.sync.getBlocks` answers with none.
+pub fn write_header_of(roots: &[Cid], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.header (map cid_data roots.now) }
+{
+    let mut header = Vec::with_capacity(64);
+    write_map(2, &mut header);
+    write_text("roots", &mut header);
+    write_array(roots.len(), &mut header);
+    'roots: for root in roots {
+        write_link(root, &mut header);
+    }
+    write_text("version", &mut header);
+    write_int(1, &mut header);
+
+    varint_encode(header.len() as u64, out);
+    out.extend_from_slice(&header);
+}
+
+/// Appends a block. That `cid` is its content's is for the caller to know, who has mostly just computed it.
+pub fn write_block(cid: &Cid, content: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.block (cid_data cid.now) content.now }
+{
+    varint_encode(36 + content.len() as u64, out);
+    out.extend_from_slice(&cid.to_bytes());
+    out.extend_from_slice(content);
+}
+
+/// Why a file can't be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarError {
+    /// It ends inside a part, or a part's size isn't a varint.
+    Size,
+    /// The header is something else than its roots, all of them CIDs, and version 1.
+    Header,
+    /// A block starts with no CID of the kind that `Cid` holds.
+    Cid,
+    /// A block's content has another CID than it says.
+    Digest,
+}
+
+/// A file being read. Its blocks may repeat, and may leave out the roots.
+#[derive(Clone, Drop)]
+pub struct Reader<'a> {
+    roots: Vec<Cid>,
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(file: &'a [u8]) -> Result<Reader<'a>, CarError>
+        ensures { specs.Opens file.now (found reader_data result) }
+    {
+        let (header, rest) = part(file)?;
+        let roots = roots_of(header).ok_or(CarError::Header)?;
+        Ok(Reader { roots, rest })
+    }
+
+    pub fn roots(&self) -> &[Cid]
+        ensures { result.now ≡ self.now.roots }
+    {
+        &self.roots
+    }
+
+    /// The next block, with its content checked against its CID, or nothing at the end of the file.
+    pub fn next(&mut self) -> Result<Option<(Cid, &'a [u8])>, CarError>
+        ensures { specs.Reads self.old.rest.now (next_data result) self.new.rest.now }
+        ensures roots { self.new.roots ≡ self.old.roots }
+    {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let (block, rest) = part(self.rest)?;
+        let (cid, content) = block.split_first_chunk::<36>().ok_or(CarError::Cid)?;
+        let cid = Cid::from_bytes(cid).ok_or(CarError::Cid)?;
+        if cid != Cid::of(cid.codec, content) {
+            return Err(CarError::Digest);
+        }
+        self.rest = rest;
+        Ok(Some((cid, content)))
+    }
+}
+
+/// The part at the front, without its size, and what follows it.
+fn part(file: &[u8]) -> Result<(&[u8], &[u8]), CarError>
+    ensures {
+        specs.CutsPart file.now (found (λ it. (it.0.now, it.1.now)) result)
+    }
+{
+    let (size, start) = varint_decode(file).ok_or(CarError::Size)?;
+    let (_, rest) = file.split_at(start);
+    if size > rest.len() as u64 {
+        return Err(CarError::Size);
+    }
+    Ok(rest.split_at(size as usize))
+}
+
+/// The roots that a header names. It has to have its one form, with nothing else in it.
+fn roots_of(header: &[u8]) -> Option<Vec<Cid>>
+    ensures { specs.IsHeader header.now (optional (map cid_data) result) }
+{
+    let mut cursor = Cursor::new(header);
+    let Ok(Item::Map(2)) = cursor.next() else {
+        return None;
+    };
+    let Ok(Item::Text("roots")) = cursor.next() else {
+        return None;
+    };
+    let Ok(Item::Array(count)) = cursor.next() else {
+        return None;
+    };
+    // A root takes 41 bytes, and the count isn't checked against that, so there is no allocating for it at once.
+    let mut roots = Vec::new();
+    'roots: for _ in 0..count {
+        let Ok(Item::Link(root)) = cursor.next() else {
+            return None;
+        };
+        roots.push(root);
+    }
+    let Ok(Item::Text("version")) = cursor.next() else {
+        return None;
+    };
+    let Ok(Item::Int(1)) = cursor.next() else {
+        return None;
+    };
+    if !cursor.rest().is_empty() {
+        return None;
+    }
+    Some(roots)
+}

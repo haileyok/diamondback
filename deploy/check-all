@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Runs those lines of docs/PUBLIC.md's list that open nothing, on the build that deploy/build made last. Takes about
+# 50 minutes. Whole outputs: $DIAMONDBACK_STATE/checks. Exit status 0 only if all passed.
+#
+#   deploy/check-all --again 11     that line alone once more, on the same build, if it has failed for a reason that wasn't the build's: a mistake in a script
+#
+# What failed stays written down: `failed` keeps the number, and the output from then stays. Beside it `again` says when the line was run once more, with which
+# commit of the scripts, and how that ended. deploy/quick goes by the last word on each line. It wants the whole list to have run to its end on this build,
+# no change in the scripts that isn't committed, and crates/ as in the build's own commit, since some lines compile them.
+#
+# It starts a sandbox of its own, with new data and new secrets, so it doesn't matter whether another one runs, or which build made the
+# data of that one. deploy/quick looks at its own instance's walls and rules itself; for a named tunnel lines 13, 14, 15 and 17 are run once more.
+export NAME=diamondback-list
+. "$(dirname "$0")/common.sh"
+out=$STATE/checks
+tag=$(cat "$STATE/tag")
+only=
+if [[ ${1:-} == --again ]]; then
+	only=${2:-}
+	case $only in 1[3-7] | 16b) die "line $only wants the sandbox that the whole list starts: deploy/check-all" ;; esac
+	[[ $(cat "$out/tag" 2>/dev/null) == "$tag" ]] || die "the whole list hasn't run to its end on $tag"
+	grep -qxF -- "$only" "$out/failed" || die "line $only hasn't failed on $tag"
+	git -C "$root" diff --quiet HEAD -- deploy tools crates || die "deploy/, tools/ or crates/ has changes that aren't committed, so nobody could say later what has run"
+	git -C "$root" diff --quiet "${tag%%-*}" HEAD -- crates || die "crates/ isn't that of $tag"
+	scripts=$(git -C "$root" rev-parse --short=10 HEAD)
+elif [[ -n ${1:-} ]]; then
+	die "usage: deploy/check-all [--again LINE]"
+else
+	rm -rf "$out" && mkdir -p "$out"
+	touch "$out/failed"
+fi
+bad=0
+# Others may use this machine too. A line that failed because one of them had its port or its name gets a second try after a while, and says so.
+taken='address already in use|port is already allocated|is already in use by container|^something of [a-z0-9-]+ is there'
+line() { # number, command...
+	local number=$1 status=0 again=
+	shift
+	if [[ -n $only ]]; then
+		[[ $number == "$only" ]] || return 0
+		"$@" >"$out/$number.again" 2>&1 || status=$?
+		again=$(grep . "$out/$number.again" | tail -1 | cut -c1-200) || true
+		echo "$number $tag $([[ $status == 0 ]] && echo pass || echo FAIL) $(date -u +%FT%RZ) with the scripts of $scripts: $again; before that it had failed: $(grep . "$out/$number" | tail -1 | cut -c1-200)" | tee -a "$out/again"
+		exit "$status"
+	fi
+	"${@}" >"$out/$number" 2>&1 || status=$?
+	if [[ $status != 0 ]] && again=$(grep -iEm1 "$taken" "$out/$number"); then
+		mv "$out/$number" "$out/$number.first"
+		sleep "${CHECK_PAUSE:-90}"
+		status=0
+		"${@}" >"$out/$number" 2>&1 || status=$?
+	fi
+	if [[ $status == 0 ]]; then printf 'pass  '; else printf 'FAIL  ' && bad=1 && echo "$number" >>"$out/failed"; fi
+	printf '%3s  %-55s %s\n' "$number" "$*" "$(grep . "$out/$number" | tail -1 | cut -c1-110)"
+	[[ -z $again ]] || printf '           this was the second try. The first found something taken: %s\n' "${again:0:200}"
+}
+cd "$root"
+echo "build $tag, $(date -u +%F\ %R) UTC${only:+, line $only once more}"
+line 1 cmp "$STATE/tag" "$STATE/tag.whole"
+line 1b deploy/check-names
+line 2 deploy/check-conformance
+line 3 deploy/check-server --only survive
+# shellcheck disable=SC2206
+crash=($GENTLY tools/rig/crash.py --rounds 20 --binary "$STATE/context/diamondback")
+line 3b "${crash[@]}"
+number=4
+for one in uploads memory query,language descriptors slow visitors signups; do
+	line $number deploy/check-server --only $one
+	number=$((number + 1))
+done
+line 5b deploy/check-server --only sandbox
+line 5c deploy/check-server --only room
+line 11 deploy/check-slot
+line 12 deploy/attack
+nothing_left() {
+	"$here/stop" --remove --quiet
+	for one in data secrets in out tunnel; do docker volume rm -f "$NAME-$one" >/dev/null 2>&1 || true; done
+	for one in egress tunnel; do docker network rm "$NAME-$one" >/dev/null 2>&1 || true; done
+}
+if [[ -z $only ]]; then
+	nothing_left
+	trap nothing_left EXIT
+	"$here/start" >"$out/start" 2>&1 || true
+fi
+line 13 deploy/check-walls
+line 14 deploy/check-answers
+line 15 deploy/check-plc
+line 16 deploy/measure --during deploy/check-conformance ""
+line 16b deploy/measure --during deploy/check-server --only survive,uploads
+line 17 deploy/tunnel-up --check
+[[ -n $only ]] || deploy/edge/build >"$out/edge" 2>&1 || true
+line 17b deploy/check-quick --only tunnel
+line 17c deploy/check-quick --only account
+line 17d deploy/check-update
+line 17e deploy/check-connected --only apps
+line 17f deploy/check-fence
+line 17g deploy/check-connected --only writes
+line 17h deploy/check-connected --only joins
+[[ -z $only ]] || die "there is no line $only"
+# deploy/quick asks for these two.
+[[ $(cat "$STATE/tag") != "$tag" ]] || echo "$tag" >"$out/tag"
+exit $bad

@@ -1,0 +1,158 @@
+//! Names that a request is about to take, and uses of an invite code. The store's rows decide who gets them; a hold only keeps
+//! two requests from both going to the PLC directory for the same one.
+
+use crate::clock::MINUTE;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::{Arc, Mutex};
+
+/// How long a hold lasts after the last run of its job. No step of a job takes as long, so only a job that was lost loses it.
+const LONGEST: u64 = MINUTE;
+
+struct Held {
+    number: u64,
+    until: u64,
+}
+
+struct Names {
+    /// Who has each name. A name that nobody has isn't here.
+    all: HashMap<Vec<u8>, Vec<Held>, RandomState>,
+    next: u64,
+}
+
+pub struct Holds(Arc<Mutex<Names>>);
+
+/// Dropping it lets the name go.
+pub struct Hold {
+    names: Arc<Mutex<Names>>,
+    name: Vec<u8>,
+    number: u64,
+}
+
+impl Holds {
+    pub fn new() -> Holds {
+        Holds(Arc::new(Mutex::new(Names { all: HashMap::with_hasher(RandomState::new()), next: 0 })))
+    }
+
+    /// `None` if as many as `most` others have it.
+    pub fn take(&self, name: Vec<u8>, most: u64, now: u64) -> Option<Hold> {
+        let mut names = self.0.lock().unwrap();
+        let mut held = names.all.remove(&name).unwrap_or_default();
+        held.retain(|one| one.until > now);
+        let is_free = (held.len() as u64) < most;
+        let number = names.next;
+        if is_free {
+            names.next += 1;
+            held.push(Held { number, until: now + LONGEST });
+        }
+        if !held.is_empty() {
+            names.all.insert(name.clone(), held);
+        }
+        if is_free { Some(Hold { names: self.0.clone(), name, number }) } else { None }
+    }
+
+    pub fn is_held(&self, name: &[u8], now: u64) -> bool {
+        let names = self.0.lock().unwrap();
+        names.all.get(name).is_some_and(|held: &Vec<Held>| held.iter().any(|one| one.until > now))
+    }
+
+    pub fn count(&self) -> usize {
+        let names = self.0.lock().unwrap();
+        let mut count = 0;
+        for held in names.all.values() {
+            count += held.len();
+        }
+        count
+    }
+}
+
+impl Hold {
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// Makes it last from now on. `false`: it ended, and somebody else may have the name.
+    pub fn renew(&self, now: u64) -> bool {
+        let mut names = self.names.lock().unwrap();
+        let Some(held) = names.all.get_mut(&self.name) else { return false };
+        for one in held.iter_mut() {
+            if one.number == self.number && one.until > now {
+                one.until = now + LONGEST;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut names = self.names.lock().unwrap();
+        let Some(held) = names.all.get_mut(&self.name) else { return };
+        held.retain(|one| one.number != self.number);
+        if held.is_empty() {
+            names.all.remove(&self.name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name() -> Vec<u8> {
+        b"i/code".to_vec()
+    }
+
+    #[test]
+    fn as_many_as_there_are() {
+        let holds = Holds::new();
+        assert!(holds.take(name(), 0, 1).is_none());
+        let one = holds.take(name(), 2, 1);
+        let two = holds.take(name(), 2, 1);
+        assert!(one.is_some() && two.is_some() && holds.take(name(), 2, 1).is_none());
+        assert!(holds.take(b"i/other".to_vec(), 1, 1).is_some());
+        assert_eq!(holds.count(), 2);
+        drop(one);
+        // One is left, which is too many for whoever knows of a single use.
+        assert!(holds.take(name(), 1, 1).is_none());
+        assert!(holds.take(name(), 2, 1).is_some());
+        drop(two);
+        assert_eq!(holds.count(), 0);
+        assert!(holds.0.lock().unwrap().all.is_empty());
+    }
+
+    /// Or a job that was lost with the right of way would keep an account's sessions from writing for ever.
+    #[test]
+    fn who_looks_sees_no_lost_one() {
+        let holds = Holds::new();
+        assert!(!holds.is_held(&name(), 1000));
+        let lost = holds.take(name(), 1, 1000).unwrap();
+        assert!(holds.is_held(&name(), 999 + LONGEST) && !holds.is_held(b"i/other", 1000));
+        assert!(!holds.is_held(&name(), 1000 + LONGEST));
+        let next = holds.take(name(), 1, 1000 + LONGEST).unwrap();
+        drop(lost);
+        assert!(holds.is_held(&name(), 1000 + LONGEST));
+        drop(next);
+        assert!(!holds.is_held(&name(), 1000 + LONGEST));
+    }
+
+    #[test]
+    fn a_lost_one_ends() {
+        let holds = Holds::new();
+        let lost = holds.take(name(), 1, 1000).unwrap();
+        assert!(holds.take(name(), 1, 999 + LONGEST).is_none());
+        // Whoever is still at it keeps it.
+        assert!(lost.renew(999 + LONGEST));
+        assert!(holds.take(name(), 1, 1000 + LONGEST).is_none());
+        let end = 999 + 2 * LONGEST;
+        assert!(!lost.renew(end));
+        let next = holds.take(name(), 1, end).unwrap();
+        assert!(!lost.renew(end));
+        // What is late to go doesn't take the next one's away.
+        drop(lost);
+        assert!(next.renew(end) && holds.take(name(), 1, end).is_none());
+        drop(next);
+        assert_eq!(holds.count(), 0);
+    }
+}

@@ -1,0 +1,342 @@
+-- The keys in an account's file, and what it says of each. They stand in pages. An entry has only what its key doesn't share with the one before it in the page, and
+-- the first key of each page is once more in the fences. So a reader that has the fences needs one page for a key.
+--
+-- table.rt's contracts say that its writer makes these bytes, and what its readers make of them. The theorems at the end join the two: `Leads`, `Finds`, `Lists` and `Names`.
+-- They are about bytes that are as they were written. That a page is that, or the read fails, is what its sum is for: `Reads` in Read.antt.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Traits.Cmp use Greater, Less, text_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, lookup
+from Rattle.std.specs.Collections.KeyRanges use below, not_below, tie_as
+from Rattle.store.specs.Log use little
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ⊤, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map, reverse
+
+-- ---- What a file says of a key
+
+-- Where its value stands in the file, or a CID and the block behind it.
+pub record Place : Type 0 where
+  pub at : ℕ
+  pub length : ℕ
+  -- The commit's, or 0 for a row.
+  pub rev : ℕ
+  pub sum : ℕ
+
+-- `None`: the record that the base has is deleted. A key that isn't in the file has no entry.
+abbrev pub Said : Type 0
+Said = Option Place
+
+abbrev pub Entry : Type 0
+Entry = List ℕ × Said
+
+-- The byte in front is 0 for a row and 1 for a record.
+abbrev pub is_key : List ℕ → Bool
+is_key [] = false
+is_key (first ∷ rest) = leb first 1 && leb (length rest) 1024
+
+abbrev pub Small : Said → Type 0
+Small None = ⊤
+Small (Some it) = (it.at < 2 ^ 64) × (it.length < 2 ^ 32) × (it.rev < 2 ^ 64) × (it.sum < 2 ^ 64)
+
+-- Nothing stands at 0, where the file's header is: there an entry would say that its record is deleted.
+abbrev pub IsReal : Said → Type 0
+IsReal None = ⊤
+IsReal (Some it) = 0 < it.at
+
+-- What can be written.
+abbrev pub Sized : Entry → Type 0
+Sized it = (is_key it.0 ≡ true) × Small it.1 × IsReal it.1
+
+-- And what a reader takes: a record's block lies among the blocks, which end at `car`, and a row's value behind them and before `rows`. Only a record can be deleted.
+abbrev pub IsThere : (car rows : ℕ) → Entry → Type 0
+IsThere car rows it = elim it.1 [
+    | None ↦ get_elem? it.0 0 ≡ Some 1
+    | Some place ↦
+        ((get_elem? it.0 0 ≡ Some 1) × (256 ≤ place.at) × (place.at + (36 + place.length) ≤ car))
+        ⊎ ((get_elem? it.0 0 ≡ Some 0) × (car ≤ place.at) × (place.at + place.length ≤ rows))
+  ]
+
+abbrev pub Stands : (car rows : ℕ) → Entry → Type 0
+Stands car rows it = Sized it × IsThere car rows it
+
+-- ---- Their bytes
+
+-- How many bytes the two start with in common.
+abbrev pub common : (one other : List ℕ) → ℕ
+common [] _ = 0
+common (_ ∷ _) [] = 0
+common (a ∷ one) (b ∷ other) = cond (eqb a b) (suc (common one other)) 0
+
+abbrev pub numbers : Said → Place
+numbers None = record { at = 0; length = 0; rev = 0; sum = 0 }
+numbers (Some it) = it
+
+abbrev pub entry_front : (same more : ℕ) → Place → List ℕ
+entry_front same more it =
+    little 2 same ++ little 2 more ++ little 4 it.length ++ little 8 it.at ++ little 8 it.rev ++ little 8 it.sum
+
+-- Behind an entry with the key `before`.
+abbrev pub entry : (before : List ℕ) → Entry → List ℕ
+entry before it =
+    let same = common before it.0 in
+    entry_front same (length it.0 - same) (numbers it.1) ++ drop same it.0
+
+abbrev pub entries : (before : List ℕ) → List Entry → List ℕ
+entries _ [] = []
+entries before (it ∷ rest) = entry before it ++ entries it.0 rest
+
+-- The first one in a page shares nothing.
+abbrev pub page : List Entry → List ℕ
+page them = entries [] them
+
+-- What a reader makes of the bytes behind an entry with the key `before`: `it` is what it gives, and `rest` is what is left. No other entry fits these bytes.
+pub record Next (car rows : ℕ) (before bytes : List ℕ) (it : Entry) (rest : List ℕ) : Type 0 where
+  pub is : bytes ≡ entry before it ++ rest
+  pub comes : text_cmp before it.0 ≡ Less
+  pub stands : Stands car rows it
+
+abbrev pub NoNext : (car rows : ℕ) (before bytes : List ℕ) → Type 0
+NoNext car rows before bytes = (it : Entry) (rest : List ℕ) → Next car rows before bytes it rest → ⊥
+
+-- What a reader of a page may count on.
+pub record IsPage (them : List Entry) (bytes : List ℕ) : Type 0 where
+  pub is : bytes ≡ page them
+  pub ascends : Ascends text_cmp them
+  pub sized : Each Sized them
+
+-- What a page's entries from a key on are, or with `reversed` those before it. Whoever asked wants the last one first, and takes them from there.
+abbrev pub listed : (from : List ℕ) (reversed : Bool) → List Entry → List Entry
+listed from reversed them = cond reversed (below (text_cmp from) them) (reverse (not_below (text_cmp from) them))
+
+-- ---- Many pages
+
+abbrev pub together : {A : Type 0} → List (List A) → List A
+together [] = []
+together (them ∷ rest) = them ++ together rest
+
+abbrev pub starts : (at : ℕ) → List (List Entry) → List ℕ
+starts _ [] = []
+starts at (them ∷ rest) = at ∷ starts (at + length (page them)) rest
+
+-- The key that an entry behind these comes after.
+abbrev pub last_key : (before : List ℕ) → List Entry → List ℕ
+last_key before [] = before
+last_key before (it ∷ rest) = last_key it.0 rest
+
+abbrev pub last_page : List (List Entry) → List Entry
+last_page [] = []
+last_page (them ∷ []) = them
+last_page (_ ∷ next ∷ rest) = last_page (next ∷ rest)
+
+-- Whether an entry has room in a page of 4096 bytes behind these.
+abbrev pub has_room : List Entry → Entry → Bool
+has_room them it = leb (length (page them) + 32 + (length it.0 - common (last_key [] them) it.0)) 4096
+
+-- With one more entry: in the last page, or in a new one.
+abbrev pub added : Entry → List (List Entry) → List (List Entry)
+added it [] = (it ∷ []) ∷ []
+added it (them ∷ []) = cond (has_room them it) ((them ++ it ∷ []) ∷ []) (them ∷ (it ∷ []) ∷ [])
+added it (them ∷ next ∷ rest) = them ∷ added it (next ∷ rest)
+
+-- A place in the pages as one number, which is how an entry by digest names a key.
+abbrev pub last_place : List (List Entry) → ℕ
+last_place pages = (length pages - 1) * 256 + (length (last_page pages) - 1)
+
+abbrev pub Some_in : List Entry → Type 0
+Some_in them = 0 < length them
+
+abbrev pub Short : List Entry → Type 0
+Short them = length (page them) ≤ 4096
+
+-- What the writer has made: the bytes, where each page starts in them, how many entries the last one has, and the last key.
+pub record Written (pages : List (List Entry)) (bytes : List ℕ) (starts_are : List ℕ) (count : ℕ) (last : List ℕ) : Type 0 where
+  pub bytes_are : bytes ≡ together (map page pages)
+  pub starts_there : starts_are ≡ starts 0 pages
+  pub count_is : count ≡ length (last_page pages)
+  pub last_is : last ≡ last_key [] (last_page pages)
+  pub ascends : Ascends text_cmp (together pages)
+  pub sized : Each Sized (together pages)
+  pub some : Each Some_in pages
+  pub short : Each Short pages
+
+-- ---- The fences
+
+abbrev pub first_key : List Entry → List ℕ
+first_key [] = []
+first_key (it ∷ _) = it.0
+
+abbrev pub fence_bytes : (count : ℕ) (first : List ℕ) → List ℕ
+fence_bytes count first = little 2 (length first) ++ little 2 count ++ first
+
+abbrev pub fence : List Entry → List ℕ
+fence them = fence_bytes (length (page them)) (first_key them)
+
+-- A page as the fences lead to it: where it stands in the file, how long it is without its sum, and its first key.
+pub record Fence : Type 0 where
+  pub at : ℕ
+  pub length : ℕ
+  pub first : List ℕ
+
+-- Each page has a sum of 8 bytes behind it.
+abbrev pub fences : (at : ℕ) → List (List Entry) → List Fence
+fences _ [] = []
+fences at (them ∷ rest) =
+    record { at = at; length = length (page them); first = first_key them } ∷ fences (at + (length (page them) + 8)) rest
+
+-- What the fences' bytes say, from a place in the file on and behind a key, if they lead up to `end`. A page has at least one entry, which holds its whole key.
+abbrev pub Fenced : (at : ℕ) (before bytes : List ℕ) (end : ℕ) → List Fence → Type 0
+Fenced at _ bytes end [] = (bytes ≡ []) × (at ≡ end)
+Fenced at before bytes end (it ∷ more) =
+    (it.at ≡ at)
+    × (text_cmp before it.first ≡ Less)
+    × (is_key it.first ≡ true)
+    × (it.length ≤ 4096)
+    × (32 + length it.first ≤ it.length)
+    × ((rest : List ℕ) × (bytes ≡ fence_bytes it.length it.first ++ rest) × Fenced (at + (it.length + 8)) it.first rest end more)
+
+-- The fences as entries: what a page has instead of a value is its place.
+abbrev pub by_first : List Fence → List (List ℕ × ℕ)
+by_first them = map (λ (it : Fence). (it.first, it.at)) them
+
+-- Where the last one ends.
+abbrev pub fences_end : (at : ℕ) → List (List Entry) → ℕ
+fences_end at [] = at
+fences_end at (them ∷ rest) = fences_end (at + (length (page them) + 8)) rest
+
+-- How many pages start before the key, or, with `or_there`, before it or with it.
+abbrev pub starting_before : (key : List ℕ) (or_there : Bool) → List Fence → ℕ
+starting_before key or_there them =
+    length (below (tie_as (cond or_there Greater Less) (text_cmp key)) (by_first them))
+
+-- ---- Reading
+
+-- What `find` in files.rt does: it looks only in the last of the pages that start before the key or with it.
+abbrev pub find_in : (key : List ℕ) (count : ℕ) → List (List Entry) → Option Said
+find_in _ zero _ = None
+find_in key (suc number) pages = elim (get_elem? pages number) [ | None ↦ None | Some them ↦ lookup (text_cmp key) them ]
+
+abbrev pub find : (key : List ℕ) (at : ℕ) → List (List Entry) → Option Said
+find key at pages = find_in key (starting_before key true (fences at pages)) pages
+
+-- What `cursor` and `next` there do: they list the page where `from` may be, and then those on one side of it. `list` gives a page's from its end on, since `next` takes
+-- them from there.
+abbrev pub turned : (from : List ℕ) (reversed : Bool) → List (List Entry) → List Entry
+turned from reversed pages = together (map (λ them. reverse (listed from reversed them)) pages)
+
+abbrev pub cursor : (from : List ℕ) (reversed : Bool) (at : ℕ) → List (List Entry) → List Entry
+cursor from reversed at pages =
+    cond reversed
+      (turned from true (reverse (take (starting_before from false (fences at pages)) pages)))
+      (turned from false (drop (starting_before from true (fences at pages) - 1) pages))
+
+-- What `key_of` there does with a place that `add` gave.
+abbrev pub named_in : (page number : ℕ) → List (List Entry) → Option (List ℕ)
+named_in page number pages =
+    elim (get_elem? pages page) [
+      | None ↦ None
+      | Some them ↦ elim (get_elem? them number) [ | None ↦ None | Some it ↦ Some it.0 ]
+    ]
+
+abbrev pub named : (place : ℕ) → List (List Entry) → Option (List ℕ)
+named place pages = named_in (place / 256) (place % 256) pages
+
+-- What a cursor has left: of the last page that it read, and the pages that it hasn't read. The last one of `entries` comes next.
+abbrev pub left : (from : List ℕ) (reversed : Bool) (number : ℕ) (entries : List Entry) → List (List Entry) → List Entry
+left from reversed number entries pages =
+    reverse entries ++ cond reversed (turned from true (reverse (take number pages))) (turned from false (drop number pages))
+
+abbrev pub page_before : (number : ℕ) → List (List Entry) → Option (List Entry)
+page_before zero _ = None
+page_before (suc number) pages = get_elem? pages number
+
+-- The page that a cursor takes next, if `number` is its own.
+abbrev pub next_page : (reversed : Bool) (number : ℕ) → List (List Entry) → Option (List Entry)
+next_page reversed number pages = cond reversed (page_before number pages) (get_elem? pages number)
+
+-- ---- What an answer from the disk rests on
+
+-- The bytes of a page by its number are those that were written.
+abbrev pub IsRight : (pages : List (List Entry)) → ℕ × List ℕ → Type 0
+IsRight pages it = elim (get_elem? pages it.0) [ | None ↦ ⊥ | Some them ↦ it.1 ≡ page them ]
+
+-- Nobody can say what a disk gives. `gave` holds of bytes that came from it for a place, and `opened` is what stands in them before their sum, if that is theirs.
+mod _ (gave : (at : ℕ) → List ℕ → Type 0) (opened : (at : ℕ) → List ℕ → Option (List ℕ)) where
+  abbrev pub Came : (at : ℕ) → List ℕ → Type 0
+  Came at bytes = (got : List ℕ) × gave at got × (opened at got ≡ Some bytes)
+
+  -- A page by its number came from its place, with its sum.
+  abbrev pub IsRead : (them : List Fence) → ℕ × List ℕ → Type 0
+  IsRead them it = elim (get_elem? them it.0) [ | None ↦ ⊥ | Some fence ↦ Came fence.at it.1 ]
+
+  -- `Holds` is said of an answer that was given. These pages came for it, each with its sum, and if they are those that were written, it holds.
+  -- So it holds unless the disk gave a page with other bytes and yet with their sum, which is what the CHECKSUM is trusted with (`TellsDamage` in Read.antt).
+  pub record Rests (at : ℕ) (pages : List (List Entry)) (Holds : Type 0) : Type 0 where
+    pub read : List (ℕ × List ℕ)
+    pub came : Each (IsRead (fences at pages)) read
+    pub holds : Each (IsRight pages) read → Holds
+
+  -- Whatever comes for a page with its sum is that page. A disk may still damage it, or give an old one, as long as its sum tells.
+  abbrev pub Keeps : (at : ℕ) → List (List Entry) → Type 0
+  Keeps at pages = (number : ℕ) (fence : Fence) (bytes : List ℕ) → get_elem? (fences at pages) number ≡ Some fence → Came fence.at bytes → IsRight pages (number, bytes)
+
+  -- THE THEOREM for answers from such a disk: they hold.
+  -- Refuses, for example: a `Rests` that forgets which page came from which place.
+  abbrev pub Answers : Type 1
+  Answers = (at : ℕ) (pages : List (List Entry)) (Holds : Type 0) → Keeps at pages → Rests at pages Holds → Holds
+
+-- Pages that a writer made, whatever came between.
+pub record InOrder (pages : List (List Entry)) : Type 0 where
+  pub ascends : Ascends text_cmp (together pages)
+  pub some : Each Some_in pages
+
+-- A file that was written from these pages, by the fences that its reader has. They come from `write_fence` and `Fences::read`, and `Leads` says that they are these.
+pub record IsFile (at : ℕ) (pages : List (List Entry)) (them : List Fence) : Type 0 where
+  pub fences_are : them ≡ fences at pages
+  pub in_order : InOrder pages
+  pub sized : Each Sized (together pages)
+  pub short : Each Short pages
+
+mod _ (gave : (at : ℕ) → List ℕ → Type 0) where
+  -- What opening a file rests on: these bytes came from the place `end` of its fences, with their sum. If they are those that were written, the file is that of the pages.
+  pub record Opened (opened : (at : ℕ) → List ℕ → Option (List ℕ)) (at end : ℕ) (them : List Fence) : Type 0 where
+    pub read : List ℕ
+    pub came : Came gave opened end read
+    pub leads : (pages : List (List Entry)) → InOrder pages → Each Sized (together pages) → Each Short pages → fences_end at pages ≡ end
+        → read ≡ together (map fence pages) → IsFile at pages them
+
+  -- A value, or a CID and its block: as many bytes as were asked for came from there,
+  abbrev pub Stood : (at count : ℕ) → List ℕ → Type 0
+  Stood at count bytes = gave at bytes × (length bytes ≡ count)
+
+  -- and they have the sum that the reader was told. So they are what was written, by `Reads` in Read.antt.
+  abbrev pub StoodWhole : (sum_of : (at : ℕ) → List ℕ → ℕ) (at count sum : ℕ) → List ℕ → Type 0
+  StoodWhole sum_of at count sum bytes = Stood at count bytes × (sum_of at bytes ≡ sum)
+
+-- THE THEOREM for the fences: from what `write_fence` writes of each page a reader gets these pages, and nothing else.
+-- Refuses, for example: a length that has no room in its 2 bytes; a fence for a page without entries.
+abbrev pub Leads : Type 0
+Leads = (at : ℕ) (pages : List (List Entry)) → InOrder pages → Each Sized (together pages) → Each Short pages
+    → let bytes = together (map fence pages) in
+      let end = fences_end at pages in
+      Fenced at [] bytes end (fences at pages) × ((them : List Fence) → Fenced at [] bytes end them → them ≡ fences at pages)
+
+-- THE THEOREM for one key: a file gives of it just what the writer was given.
+-- Refuses, for example: a search that doesn't count a page which starts with the key itself; a page whose keys don't come after those of the page before.
+abbrev pub Finds : Type 0
+Finds = (key : List ℕ) (at : ℕ) (pages : List (List Entry)) → InOrder pages → find key at pages ≡ lookup (text_cmp key) (together pages)
+
+-- THE THEOREM for a list: from a key on it gives each key that isn't before that one, in order and once, and in reverse those that are before it, the last one first.
+-- Refuses, for example: a list that starts one page late, so that it leaves out what stands behind `from` in the page before; one in reverse that starts with the page
+-- of `from` only if `from` isn't its first key, and then gives nothing of the page before.
+abbrev pub Lists : Type 0
+Lists = (from : List ℕ) (reversed : Bool) (at : ℕ) (pages : List (List Entry)) → InOrder pages
+    → cursor from reversed at pages ≡ cond reversed (reverse (below (text_cmp from) (together pages))) (not_below (text_cmp from) (together pages))
+
+-- THE THEOREM for an entry by digest, which names a key by its place: with one more key, that one's place names it, and each place names what it named.
+-- Refuses, for example: 256 entries or more in a page.
+abbrev pub Names : Type 0
+Names = (pages : List (List Entry)) (it : Entry) → Each Short (added it pages)
+    → (named (last_place (added it pages)) (added it pages) ≡ Some it.0)
+      × ((place : ℕ) (key : List ℕ) → named place pages ≡ Some key → named place (added it pages) ≡ Some key)

@@ -1,0 +1,189 @@
+//! WebSocket's frames, as RFC 6455 has them, with no extensions.
+
+use std::marker::Model;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl Model for Opcode {
+    ghost Value = { specs.Opcode };
+    ghost Continuation = { specs.continuation };
+    ghost Text = { specs.text };
+    ghost Binary = { specs.binary };
+    ghost Close = { specs.close };
+    ghost Ping = { specs.ping };
+    ghost Pong = { specs.pong };
+}
+
+/// The start of a frame that a client sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FrameHead {
+    /// Its own bytes, before the payload's.
+    pub size: usize,
+    pub is_last: bool,
+    pub opcode: Opcode,
+    pub length: u64,
+    pub mask: [u8; 4],
+}
+
+impl Model for FrameHead {
+    ghost Value = { specs.FrameHead };
+    ghost FrameHead = {
+        λ size is_last opcode length mask. record { size = size; is_last = is_last; opcode = opcode; length = length; mask = mask }
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FrameStart {
+    More,
+    /// The peer broke the protocol, which is close code 1002.
+    Refused,
+    Whole(FrameHead),
+}
+
+#[total]
+fn read_opcode(bits: u8) -> Option<Opcode>
+    ensures some { (opcode : specs.Opcode) → result ≡ Some opcode → specs.opcode_bits opcode ≡ bits }
+    ensures none { result ≡ None → (opcode : specs.Opcode) → specs.opcode_bits opcode ≢ bits }
+{
+    match bits {
+        0 => Some(Opcode::Continuation),
+        1 => Some(Opcode::Text),
+        2 => Some(Opcode::Binary),
+        8 => Some(Opcode::Close),
+        9 => Some(Opcode::Ping),
+        10 => Some(Opcode::Pong),
+        _ => None,
+    }
+}
+
+#[total]
+pub fn is_control(opcode: Opcode) -> bool
+    ensures { result ≡ specs.is_control opcode }
+{
+    match opcode {
+        Opcode::Close | Opcode::Ping | Opcode::Pong => true,
+        _ => false,
+    }
+}
+
+/// Reads the start of a client's frame. It has to be masked, and its length written in the fewest bytes.
+#[total]
+pub fn parse_frame(bytes: &[u8]) -> FrameStart
+    ensures more { result ≡ types.More → length bytes.now < 14 × specs.HasNoFrame bytes.now }
+    ensures refused { result ≡ types.Refused → specs.WillHaveNoFrame bytes.now }
+    ensures whole {
+        (it : specs.FrameHead)
+        → result ≡ types.Whole it
+        → 6 ≤ it.size
+          × it.size ≤ 14
+          × it.size ≤ length bytes.now
+          × specs.IsClientFrame it.is_last it.opcode it.length it.mask
+          × (take it.size bytes.now ≡ specs.client_frame it.is_last it.opcode it.length it.mask)
+    }
+{
+    if bytes.len() < 2 {
+        return FrameStart::More;
+    }
+    let (first, second) = (bytes[0], bytes[1]);
+    if first & 0x70 != 0 || second & 0x80 == 0 {
+        return FrameStart::Refused;
+    }
+    let opcode = match read_opcode(first & 0x0f) {
+        Some(opcode) => opcode,
+        None => return FrameStart::Refused,
+    };
+    let is_last = first & 0x80 != 0;
+    let short = second & 0x7f;
+    if is_control(opcode) && (!is_last || short > 125) {
+        return FrameStart::Refused;
+    }
+    let extra = if short < 126 { 0 } else if short == 126 { 2 } else { 8 };
+    let size = 2 + extra + 4;
+    if bytes.len() < size {
+        return FrameStart::More;
+    }
+    let length = if extra == 0 {
+        short as u64
+    } else {
+        let mut length: u64 = 0;
+        // A first byte of 128 or more would make the length negative elsewhere.
+        if bytes[2] >= 0x80 && extra == 8 {
+            return FrameStart::Refused;
+        }
+        let mut at = 2;
+        while at < 2 + extra {
+            length = length * 256 + bytes[at] as u64;
+            at += 1;
+        }
+        let least = if extra == 2 { 126 } else { 0x1_0000 };
+        if length < least {
+            return FrameStart::Refused;
+        }
+        length
+    };
+    let mask = [bytes[size - 4], bytes[size - 3], bytes[size - 2], bytes[size - 1]];
+    FrameStart::Whole(FrameHead { size, is_last, opcode, length, mask })
+}
+
+/// Takes the mask off a piece of a payload that starts `offset` bytes into it. The same call puts it on.
+#[total]
+pub fn unmask(bytes: &mut [u8], mask: &[u8; 4], offset: usize)
+    ensures { bytes.new ≡ specs.unmask mask.now offset bytes.old }
+{
+    let mut at = 0;
+    while at < bytes.len() {
+        bytes[at] ^= mask[(offset % 4 + at % 4) % 4];
+        at += 1;
+    }
+}
+
+/// The bits of an opcode.
+#[total]
+pub fn opcode_bits(opcode: Opcode) -> u8
+    ensures { result ≡ specs.opcode_bits opcode }
+    ensures small { result ≤ 10 }
+{
+    match opcode {
+        Opcode::Continuation => 0,
+        Opcode::Text => 1,
+        Opcode::Binary => 2,
+        Opcode::Close => 8,
+        Opcode::Ping => 9,
+        Opcode::Pong => 10,
+    }
+}
+
+/// The start of a server's frame, which holds a whole message and has no mask: its bytes and how many of them count.
+#[total]
+pub fn server_frame(opcode: Opcode, length: usize) -> ([u8; 10], usize)
+    ensures { result.1 ≤ 10 × (take result.1 result.0 ≡ specs.server_frame opcode length) }
+{
+    let mut head = [0; 10];
+    head[0] = 0x80 | opcode_bits(opcode);
+    if length < 126 {
+        head[1] = length as u8;
+        return (head, 2);
+    }
+    let long = (length as u64).to_be_bytes();
+    if length < 0x1_0000 {
+        head[1] = 126;
+        head[2] = long[6];
+        head[3] = long[7];
+        return (head, 4);
+    }
+    head[1] = 127;
+    let mut at = 0;
+    while at < 8 {
+        head[at + 2] = long[at];
+        at += 1;
+    }
+    (head, 10)
+}

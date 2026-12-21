@@ -1,0 +1,143 @@
+//! A message's body, taken apart as it comes: where its data is, and where it ends and the next message begins.
+
+use crate::chunks::{ChunkStep, Chunks};
+use crate::head::Framing;
+use std::marker::Model;
+
+/// So many bytes that aren't data may stand in one place among the chunks.
+const BETWEEN: u32 = 8 * 1024;
+
+/// Where a body stands on its connection.
+#[derive(Drop)]
+pub enum BodyReader {
+    /// So many bytes are left.
+    Length(u64),
+    Chunked(Chunks),
+    /// Up to the connection's end.
+    Close,
+}
+
+impl Model for BodyReader {
+    ghost Value = { specs.bodies.BodyReader };
+    ghost Length = { λ left. specs.bodies.Length left };
+    ghost Chunked = { λ reader. specs.bodies.Chunked reader };
+    ghost Close = { specs.bodies.Close };
+}
+
+#[derive(Drop)]
+pub enum Part<'a> {
+    /// All bytes are used up, and more must come.
+    More,
+    Data(&'a [u8]),
+    /// The body ended before the place that comes back.
+    Done,
+    Refused,
+}
+
+impl<'a> Model for Part<'a> {
+    ghost Value = { specs.bodies.Part };
+    ghost More = { specs.bodies.More };
+    ghost Data = { λ piece. specs.bodies.Data piece.now };
+    ghost Done = { specs.bodies.Done };
+    ghost Refused = { specs.bodies.Refused };
+}
+
+impl BodyReader {
+    /// Starts right behind the head that said this.
+    #[total]
+    pub fn new(framing: Framing) -> BodyReader
+        ensures {
+            result ≡ specs.bodies.start_of (elim framing [
+              | types.head-Framing.Empty ↦ specs.at_once
+              | types.head-Framing.Length length ↦ specs.after length
+              | types.head-Framing.Chunked ↦ specs.after_chunks
+              | types.head-Framing.Close ↦ specs.at_close
+            ])
+        }
+    {
+        match framing {
+            Framing::Empty => BodyReader::Length(0),
+            Framing::Length(length) => BodyReader::Length(length),
+            Framing::Chunked => BodyReader::Chunked(Chunks::new(BETWEEN)),
+            Framing::Close => BodyReader::Close,
+        }
+    }
+
+    /// The next part of the body in `bytes` from `at` on, which moves behind what was used. Call it again from there, until it says `More`, also if
+    /// no bytes are left: a body's end is said only then. What comes later goes on where this stopped.
+    #[total]
+    pub fn part<'a>(&mut self, bytes: &'a [u8], at: &mut usize) -> Part<'a>
+        ensures {
+            at.old ≤ length bytes.now
+            → specs.bodies.Promises (record {
+                old = self.old; bytes = bytes.now; from = at.old; part = result; new = self.new; to = at.new
+              })
+        }
+    {
+        let from = *at;
+        match self {
+            BodyReader::Length(left) => {
+                if *left == 0 {
+                    return Part::Done;
+                }
+                if from >= bytes.len() {
+                    return Part::More;
+                }
+                let here = bytes.len() - from;
+                let end = if *left > here as u64 { bytes.len() } else { from + *left as usize };
+                *left -= (end - from) as u64;
+                *at = end;
+                Part::Data(&bytes[from..end])
+            }
+            BodyReader::Chunked(chunks) => match chunks.step(bytes, from) {
+                ChunkStep::More => {
+                    *at = bytes.len();
+                    Part::More
+                }
+                ChunkStep::Data(start, end) => {
+                    *at = end;
+                    Part::Data(&bytes[start..end])
+                }
+                ChunkStep::Done(end) => {
+                    *at = end;
+                    Part::Done
+                }
+                ChunkStep::Refused => Part::Refused,
+            },
+            BodyReader::Close => {
+                if from >= bytes.len() {
+                    return Part::More;
+                }
+                *at = bytes.len();
+                Part::Data(&bytes[from..])
+            }
+        }
+    }
+
+    /// Whether the body is whole if the connection ends now.
+    #[total]
+    pub fn may_end(&self) -> bool
+        ensures { result ≡ specs.bodies.may_end self.now }
+        ensures whole {
+            (end : specs.End) (seen payload : List ℕ)
+            → specs.bodies.HasTaken end seen payload self.now
+            → (result ≡ true → specs.bodies.IsWholeNow end seen payload) × (result ≡ false → ¬ specs.bodies.IsWholeNow end seen payload)
+        }
+    {
+        match self {
+            BodyReader::Close | BodyReader::Length(0) => true,
+            _ => false,
+        }
+    }
+
+    /// How many bytes are left, if that is known.
+    #[total]
+    pub fn left(&self) -> Option<u64>
+        ensures { result ≡ specs.bodies.left_of self.now }
+    {
+        match self {
+            BodyReader::Length(left) => Some(*left),
+            _ => None,
+        }
+    }
+}

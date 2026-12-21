@@ -1,0 +1,107 @@
+//! What a look at an account's map costs behind a plain `Mutex` and through a reader's end of `shared.rt`, in nanoseconds. For ../shared-cost.py.
+
+#![dialect(Rust)]
+
+use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use store::apply::{self, in_records};
+use store::batch::{Block, KeyChange};
+use store::shared::{Own, Shown};
+use store::tail::Map;
+
+/// Records in the map, as many as a busy account has in the log. And how often each reader looks at all of them.
+const KEYS: u64 = 2000;
+const TIMES: u64 = 100;
+const MOMENT: u64 = KEYS * 100;
+
+fn change(kind: &str, number: u64, record: Option<Block>) -> Vec<KeyChange> {
+    vec![KeyChange { key: format!("app.bsky.feed.{}/{:013}", kind, number).into_bytes(), key_at: 60, record }]
+}
+
+fn first(number: u64) -> Vec<KeyChange> {
+    change("post", number, Some(Block { prefix: number, at: 10, length: 100, sum: number }))
+}
+
+enum End {
+    Plain(Arc<Mutex<Map>>),
+    Shown(Shown),
+}
+
+impl End {
+    fn has(&self, key: &[u8]) -> bool {
+        match self {
+            End::Plain(map) => map.lock().unwrap().get(key, MOMENT).is_some(),
+            End::Shown(shown) => shown.get(key, MOMENT).is_some(),
+        }
+    }
+}
+
+/// The nanoseconds of one look, on average over all readers. Meanwhile `write` is called 5,000 times a second, or not at all.
+fn time(ends: Vec<End>, keys: &Arc<Vec<Vec<u8>>>, write: Option<&mut dyn FnMut()>) -> u64 {
+    let (readers, done) = (ends.len(), Arc::new(AtomicUsize::new(0)));
+    let mut threads = Vec::new();
+    for end in ends {
+        let (keys, done) = (keys.clone(), done.clone());
+        threads.push(thread::spawn(move || {
+            let start = Instant::now();
+            for _ in 0..TIMES {
+                for key in keys.iter() {
+                    assert!(black_box(end.has(key)));
+                }
+            }
+            let took = start.elapsed().as_nanos() as u64;
+            done.fetch_add(1, Ordering::Relaxed);
+            took / (TIMES * KEYS)
+        }));
+    }
+    if let Some(write) = write {
+        while done.load(Ordering::Relaxed) < readers {
+            write();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+    let mut sum = 0;
+    for thread in threads {
+        sum += thread.join().unwrap();
+    }
+    sum / readers as u64
+}
+
+fn main() {
+    let (mut plain, mut own) = (Map::new(), Own::new(Map::new()));
+    for number in 0..KEYS {
+        apply::commit(&mut plain, number * 100, number * 100 + 100, 1, first(number), Vec::new());
+        own.commit(number * 100, number * 100 + 100, 1, first(number), Vec::new());
+    }
+    let plain = Arc::new(Mutex::new(plain));
+    let keys: Vec<Vec<u8>> = (0..KEYS).map(|i| in_records(format!("app.bsky.feed.post/{:013}", i * 7919 % KEYS).as_bytes())).collect();
+    let keys = Arc::new(keys);
+    // How many batches each of the two has had since.
+    let (mut plains, mut owns) = (0, 0);
+    println!("readers, writer, Mutex, end");
+    for _ in 0..7 {
+        for readers in [1, 4] {
+            for writes in [false, true] {
+                let old: Vec<End> = (0..readers).map(|_| End::Plain(plain.clone())).collect();
+                let map = plain.clone();
+                let mut write = || {
+                    let start = MOMENT + plains * 100;
+                    apply::commit(&mut map.lock().unwrap(), start, start + 100, 1, change("like", plains % 500, None), Vec::new());
+                    plains += 1;
+                };
+                let old = time(old, &keys, if writes { Some(&mut write) } else { None });
+                let new: Vec<End> = (0..readers).map(|_| End::Shown(own.show(MOMENT + owns * 100))).collect();
+                let mut write = || {
+                    let start = MOMENT + owns * 100;
+                    own.commit(start, start + 100, 1, change("like", owns % 500, None), Vec::new());
+                    owns += 1;
+                };
+                let new = time(new, &keys, if writes { Some(&mut write) } else { None });
+                println!("{}, {}, {}, {}", readers, writes, old, new);
+            }
+        }
+    }
+}

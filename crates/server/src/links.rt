@@ -1,0 +1,172 @@
+//! What a record points at: other records and accounts, and blobs.
+
+use crate::obj::{Obj, text_of};
+use cbor::{Cid, Cursor, Item};
+use json::{Json, Special, special};
+use syntax::{is_at_uri, is_cid_text, is_did};
+
+/// A blob as a record names it.
+pub struct BlobRef {
+    pub cid: Cid,
+    pub mime: String,
+    pub size: u64,
+}
+
+/// The blobs that a client's record names, in the order in which the reference finds them (`enumBlobRefs` in
+/// packages/lex/lex-data/src/blob.ts): it takes the last member of everything first. The error is the CID of a blob in
+/// the old form, `{cid, mimeType}`.
+pub fn blobs_of(record: &Json) -> Result<Vec<BlobRef>, String> {
+    let mut found = Vec::new();
+    let mut waiting = vec![record];
+    while let Some(json) = waiting.pop() {
+        match json {
+            Json::Array(items) => {
+                for item in items {
+                    waiting.push(item);
+                }
+            }
+            Json::Object(members) => match special(members) {
+                Special::Blob => {
+                    if let Some(blob) = read_blob(json) {
+                        found.push(blob);
+                    }
+                }
+                Special::Link(_) | Special::Bytes(_) => {}
+                Special::Plain | Special::Wrong(_) => {
+                    if let Some(cid) = old_blob(json) {
+                        return Err(cid.to_string());
+                    }
+                    for member in members {
+                        waiting.push(&member.1);
+                    }
+                }
+            },
+            Json::Null | Json::Bool(_) | Json::Number(_) | Json::Text(_) | Json::Surrogates(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+fn read_blob(blob: &Json) -> Option<BlobRef> {
+    let Some(Json::Object(link)) = blob.get("ref") else { return None };
+    let Special::Link(cid) = special(link) else { return None };
+    let Some(Json::Number(size)) = blob.get("size") else { return None };
+    Some(BlobRef { cid, mime: text_of(blob, "mimeType")?, size: json::integer(size)? as u64 })
+}
+
+/// A blob in today's form, from what the old one says and how large it is.
+pub fn new_blob(old: &Json, cid: &str, size: u64) -> Json {
+    let mime = old.get("mimeType").cloned().unwrap_or(Json::Null);
+    let link = Obj::new().text("$link", cid).done();
+    Obj::new().text("$type", "blob").put("mimeType", mime).put("ref", link).number("size", size).done()
+}
+
+/// The CID of a blob in the old form.
+pub fn old_blob(json: &Json) -> Option<&str> {
+    let Json::Object(members) = json else { return None };
+    let Some(Json::Text(cid)) = json.get("cid") else { return None };
+    let has_type = match json.get("mimeType") {
+        Some(Json::Text(mime)) => !mime.is_empty(),
+        Some(Json::Surrogates(_)) => true,
+        Some(Json::Null) | Some(Json::Bool(_)) | Some(Json::Number(_)) | Some(Json::Array(_)) | Some(Json::Object(_)) | None => false,
+    };
+    if members.len() == 2 && has_type && is_cid_text(cid.as_bytes()) { Some(cid) } else { None }
+}
+
+/// The blobs that a stored record names. In canonical CBOR a blob's members have only one order, so this looks for a map of
+/// four that starts so, one item after the other. One in the old form has two members, and only an imported record can have one.
+pub fn blobs_in(record: &[u8]) -> Vec<Cid> {
+    let mut found = Vec::new();
+    let mut cursor = Cursor::new(record);
+    while let Ok(item) = cursor.next() {
+        let blob = match item {
+            Item::Map(4) => blob_at(cursor),
+            Item::Map(2) => old_blob_at(cursor),
+            _ => None,
+        };
+        if let Some(cid) = blob {
+            found.push(cid);
+        }
+    }
+    found
+}
+
+/// The blob in the old form whose members start here.
+fn old_blob_at(mut cursor: Cursor) -> Option<Cid> {
+    if !is_next(&mut cursor, "cid") {
+        return None;
+    }
+    let Ok(Item::Text(cid)) = cursor.next() else { return None };
+    if !is_next(&mut cursor, "mimeType") {
+        return None;
+    }
+    match cursor.next() {
+        Ok(Item::Text(mime)) if !mime.is_empty() => Cid::from_text(cid),
+        _ => None,
+    }
+}
+
+/// The blob whose members start here.
+fn blob_at(mut cursor: Cursor) -> Option<Cid> {
+    if !is_next(&mut cursor, "ref") {
+        return None;
+    }
+    let Ok(Item::Link(cid)) = cursor.next() else { return None };
+    if !is_next(&mut cursor, "size") {
+        return None;
+    }
+    let Ok(Item::Int(_)) = cursor.next() else { return None };
+    if is_next(&mut cursor, "$type") && is_next(&mut cursor, "blob") && is_next(&mut cursor, "mimeType") {
+        Some(cid)
+    } else {
+        None
+    }
+}
+
+fn is_next(cursor: &mut Cursor, text: &str) -> bool {
+    cursor.next() == Ok(Item::Text(text))
+}
+
+/// What a like, repost, follow or block is about, if this collection is one of these: `subject`, or its `uri`.
+pub fn subject_of(collection: &str, record: &[u8]) -> Option<String> {
+    let is_account = match collection {
+        "app.bsky.graph.follow" | "app.bsky.graph.block" => true,
+        "app.bsky.feed.like" | "app.bsky.feed.repost" => false,
+        _ => return None,
+    };
+    let mut subject = member(Cursor::new(record), "subject")?;
+    if !is_account {
+        subject = member(subject, "uri")?;
+    }
+    let Ok(Item::Text(subject)) = subject.next() else { return None };
+    let is_right = if is_account { is_did(subject.as_bytes()) } else { is_at_uri(subject.as_bytes()) };
+    if is_right { Some(subject.to_string()) } else { None }
+}
+
+/// The place of a member's value in the map that starts here.
+fn member<'a>(mut cursor: Cursor<'a>, name: &str) -> Option<Cursor<'a>> {
+    let Ok(Item::Map(count)) = cursor.next() else { return None };
+    for _ in 0..count {
+        let Ok(Item::Text(key)) = cursor.next() else { return None };
+        if key == name {
+            return Some(cursor);
+        }
+        skip(&mut cursor)?;
+    }
+    None
+}
+
+/// Goes past one value with all that is in it.
+fn skip(cursor: &mut Cursor) -> Option<()> {
+    let mut left = 1;
+    while left > 0 {
+        left -= 1;
+        match cursor.next() {
+            Ok(Item::Array(count)) => left += count,
+            Ok(Item::Map(count)) => left += 2 * count,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}

@@ -1,0 +1,228 @@
+-- What ECDSA computes, from what the code keeps: some numbers times 2 ^ 256, and others plain. `n` is the order.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.curve.specs.Curves use Curve, Point, add, at, infinity, inverse, multiple
+from Rattle.curve.specs.Ecdsa use has_x, is_unit, lower, sign_after, sign_at, sign_with
+from Rattle.curve.specs.Lemmas.Field use add_same
+from Rattle.curve.specs.Lemmas.Limbs use picks_by, same_test
+from Rattle.curve.specs.Lemmas.Montgomery use Undoes, is_from
+from Rattle.curve.specs.Lemmas.Powers use mul_same, reduced
+from Rattle.curve.specs.Lemmas.Reduction use less_once
+from Rattle.curve.specs.Nonces use State, after, candidate
+from Rattle.curve.specs.Numbers use from_montgomery, of_big_endian, power_mod, value
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt, mod-lt, mod-mul-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Products by an inverse
+
+-- A plain number times a form is a plain number.
+pub plain_times : (n a form c plain : ℕ) → Undoes n → c < n → c * 2 ^ 256 % n ≡ a * form % n → from_montgomery n form ≡ plain
+    → c ≡ a * plain % n
+plain_times n a form c plain undoes fits same is =
+    is_from n (a * form) c undoes fits same ∙ grouped (power_mod (2 ^ 256) (n - 2) n) ∙ ap (λ it. a * it % n) is
+  where
+    grouped : (r : ℕ) → a * form * r % n ≡ a * (form * r % n) % n
+    grouped r =
+        ap (λ it. it % n) {x = a * form * r} {y = a * (form * r)} omega
+        ∙ mul_same {a = a} {b = a} {c = form * r} {d = form * r % n} n refl (sym (reduced (form * r) n))
+
+pub inverted : (n s form back : ℕ) → Undoes n → s < n → form ≡ s * 2 ^ 256 % n
+    → from_montgomery n back ≡ inverse n (from_montgomery n form) → from_montgomery n back ≡ inverse n s
+inverted n s form back undoes fits form_is is =
+    is ∙ ap (inverse n) (sym (is_from n form s undoes fits (sym (ap (λ it. it % n) form_is ∙ reduced (s * 2 ^ 256) n))))
+
+pub unit_fits : (n x : ℕ) → is_unit n x ≡ true → x < n
+unit_fits n x is = grind only is
+
+-- ---- Signing
+
+pub second_part : (n d z r w product sum s : ℕ) → product ≡ r * d % n → sum ≡ (z + product) % n → s ≡ sum * w % n
+    → s ≡ w * (z + r * d) % n
+second_part n d z r w product sum s product_is sum_is s_is =
+    s_is
+    ∙ mul_same {a = sum} {b = z + r * d} {c = w} {d = w} n
+        (ap (λ it. it % n) (sum_is ∙ ap (λ it. (z + it) % n) product_is) ∙ reduced (z + r * d % n) n
+          ∙ add_same {a = z} {b = z} {c = r * d % n} {d = r * d} n refl (reduced (r * d) n))
+        refl
+    ∙ ap (λ it. it % n) {x = (z + r * d) * w} {y = w * (z + r * d)} omega
+
+pub lowered : (n mask : ℕ) (high : Bool) (s negated chosen : List ℕ) → 0 < value s → value s < n → high ≡ ltb (n / 2) (value s)
+    → mask ≡ cond high (2 ^ 64 - 1) 0 → value negated ≡ (n - value s) % n → chosen ≡ cond (eqb mask 0) s negated
+    → value chosen ≡ lower n (value s)
+lowered n mask high s negated chosen positive fits high_is mask_is negated_is chosen_is =
+    ap value chosen_is ∙ picks_by high mask negated s mask_is
+    ∙ ap₂ (λ it less. cond it less (value s)) high_is
+        (negated_is ∙ mod-eq_of_lt {n = n - value s} {m = n} (omega (positive, fits)))
+
+pub signs : (curve : Curve) (n d z k x y r s : ℕ) → n ≡ curve.n → is_unit n k ≡ true → multiple curve k curve.base ≡ at x y
+    → r ≡ x % n → s ≡ inverse n k * (z + r * d) % n
+    → sign_with curve d z k ≡ cond (eqb r 0 || eqb s 0) none (some (r, lower n s))
+signs curve n d z k x y r s same unit point r_is s_is =
+    subst (λ m. cond (is_unit m k) (sign_at m d z k (multiple curve k curve.base)) none ≡ cond (eqb r 0 || eqb s 0) none (some (r, lower n s)))
+      same
+      (ap₂ (λ it R. cond it (sign_at n d z k R) none) unit point
+        ∙ ap₂ (λ a b. cond (eqb a 0 || eqb b 0) none (some (a, lower n b))) (sym r_is)
+            (ap (λ it. inverse n k * (z + it * d) % n) (sym r_is) ∙ sym s_is))
+
+-- The same from what the code has at hand: `secret`, `form` and `back` are times 2 ^ 256.
+pub signing : (curve : Curve) (n secret z k x y r form back product sum s : ℕ) → n ≡ curve.n → Undoes n
+    → is_unit n k ≡ true → multiple curve k curve.base ≡ at x y → r ≡ x % n
+    → form ≡ k * 2 ^ 256 % n → from_montgomery n back ≡ inverse n (from_montgomery n form)
+    → product < n → product * 2 ^ 256 % n ≡ r * secret % n → sum ≡ (z + product) % n
+    → s < n → s * 2 ^ 256 % n ≡ sum * back % n
+    → sign_with curve (from_montgomery curve.n secret) z k ≡ cond (eqb r 0 || eqb s 0) none (some (r, lower n s))
+signing curve n secret z k x y r form back product sum s same undoes unit point r_is form_is back_is product_fits product_is sum_is s_fits s_is =
+    ap (λ m. sign_with curve (from_montgomery m secret) z k) (sym same)
+    ∙ signs curve n (from_montgomery n secret) z k x y r s same unit point r_is
+        (second_part n (from_montgomery n secret) z r (inverse n k) product sum s
+          (plain_times n r secret product (from_montgomery n secret) undoes product_fits product_is refl) sum_is
+          (plain_times n sum back s (inverse n k) undoes s_fits s_is
+            (inverted n k form back undoes (unit_fits n k unit) form_is back_is)))
+
+-- The key and the digest count modulo n only.
+pub same_signature : (curve : Curve) (d e k : ℕ) → sign_with curve (d % curve.n) (e % curve.n) k ≡ sign_with curve d e k
+same_signature curve d e k = ap (λ it. cond (is_unit curve.n k) it none) (from_point (multiple curve k curve.base))
+  where
+    second : (r : ℕ) → inverse curve.n k * (e % curve.n + r * (d % curve.n)) % curve.n ≡ inverse curve.n k * (e + r * d) % curve.n
+    second r =
+        mul_same {a = inverse curve.n k} {b = inverse curve.n k} curve.n refl
+          (add_same {a = e % curve.n} {b = e} {c = r * (d % curve.n)} {d = r * d} curve.n (reduced e curve.n)
+            (mul_same {a = r} {b = r} {c = d % curve.n} {d = d} curve.n refl (reduced d curve.n)))
+
+    from_point : (R : Point) → sign_at curve.n (d % curve.n) (e % curve.n) k R ≡ sign_at curve.n d e k R
+    from_point infinity = refl
+    from_point (at x _) =
+        ap (λ s. cond (eqb (x % curve.n) 0 || eqb s 0) none (some (x % curve.n, lower curve.n s))) (second (x % curve.n))
+
+-- The same from what `sign` has at hand: `secret` is the key times 2 ^ 256, and `z` the digest modulo n.
+pub attempted : (curve : Curve) (d e secret z k : ℕ) → power_mod (2 ^ 256) (curve.n - 2) curve.n * 2 ^ 256 % curve.n ≡ 1
+    → secret ≡ d * 2 ^ 256 % curve.n → z ≡ e % curve.n → z < curve.n
+    → sign_with curve (from_montgomery curve.n secret) z k ≡ sign_with curve d e k
+attempted curve d e secret z k undoes secret_is z_is fits =
+    ap₂ (λ a b. sign_with curve a b k) (sym key_is) z_is ∙ same_signature curve d e k
+  where
+    positive : 0 < curve.n
+    positive = omega fits
+
+    undone : Undoes curve.n
+    undone =
+        undoes ∙ sym (mod-eq_of_lt (subst (λ it. it < curve.n) undoes
+          (mod-lt (power_mod (2 ^ 256) (curve.n - 2) curve.n * 2 ^ 256) positive)))
+
+    key_is : d % curve.n ≡ from_montgomery curve.n secret
+    key_is =
+        is_from curve.n secret (d % curve.n) undone (mod-lt d positive)
+          (mod-mul-mod d (2 ^ 256) curve.n
+            ∙ sym (ap (λ it. it % curve.n) secret_is ∙ reduced (d * 2 ^ 256) curve.n))
+
+-- After `before` refusals the search goes on from `state`.
+abbrev pub GoesOn : (curve : Curve) (d e before : ℕ) (first state : State) → Type 0
+GoesOn curve d e before first state = (more : ℕ) → sign_after (before + more) curve d e first ≡ sign_after more curve d e state
+
+pub begins : (curve : Curve) (d e : ℕ) (first : State) → GoesOn curve d e 0 first first
+begins curve d e first more = ap (λ it. sign_after it curve d e first) {x = 0 + more} {y = more} omega
+
+pub one_refused : (curve : Curve) (d e before : ℕ) (first state : State)
+    → sign_with curve d e (of_big_endian (candidate state)) ≡ none → GoesOn curve d e before first state
+    → GoesOn curve d e (before + 1) first (after state)
+one_refused curve d e before first state is so_far more =
+    ap (λ it. sign_after it curve d e first) {x = before + 1 + more} {y = before + suc more} omega
+    ∙ so_far (suc more)
+    ∙ ap (λ it. elim it [ some _ ↦ none | none ↦ sign_after more curve d e (after state) ]) is
+
+-- ---- Verifying
+
+in_order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+in_order a b = split (ltb a b) refl
+  where
+    split : (less : Bool) → ltb a b ≡ less → (a < b) ⊎ (b ≤ a)
+    split true is = inl (grind only is)
+    split false is = inr (grind only is)
+
+-- The point's x is r modulo n just if it is r or r + n, since it is below 2 n. The second isn't tried if it has more than 256 bits.
+pub either_x : (n r next : ℕ) (over first : Bool) (R : Point) → r < n → next + cond over (2 ^ 256) 0 ≡ r + n
+    → elim R [ at found _ ↦ (found < 2 * n) × (found < 2 ^ 256) | infinity ↦ Unit {0} ]
+    → elim R [ at found _ ↦ first ≡ eqb found r | infinity ↦ first ≡ false ]
+    → (answer : Bool)
+    → (first ≡ true) × (answer ≡ true)
+      ⊎ (first ≡ false) × (over ≡ true) × (answer ≡ false)
+      ⊎ (first ≡ false) × (over ≡ false) × elim R [ at found _ ↦ answer ≡ eqb found next | infinity ↦ answer ≡ false ]
+    → answer ≡ has_x n r R
+either_x n r next over first infinity fits next_is range first_is answer way = elim way [
+    | inl it ↦ absurd (cc only (it.0, first_is))
+    | inr (inl it) ↦ it.2
+    | inr (inr it) ↦ it.2
+  ]
+either_x n r next over first (at found _) fits next_is range first_is answer way = elim (in_order found n) [
+    | inl small ↦
+        let same : found % n ≡ found = mod-eq_of_lt small in
+        (elim way [
+          | inl it ↦ it.1 ∙ sym (it.0) ∙ first_is
+          | inr (inl it) ↦ it.2 ∙ sym (it.0) ∙ first_is
+          | inr (inr it) ↦
+              let is : next ≡ r + n = whole (it.1) in
+              let other : ¬ (found ≡ next) = λ e. omega (e, is, small) in
+              it.2 ∙ (grind only other) ∙ sym (it.0) ∙ first_is
+        ]) ∙ ap (λ it. eqb it r) (sym same)
+    | inr large ↦
+        let less : found - n ≡ found % n = less_once found n large (range.0) in
+        let not_first : ¬ (found ≡ r) = λ e. omega (e, large, fits) in
+        elim way [
+          | inl it ↦ absurd (not_first (grind only (it.0, first_is)))
+          | inr (inl it) ↦
+              let bound : 2 ^ 256 ≤ r + n = above (it.1) in
+              let other : ¬ (found % n ≡ r) = λ e. omega (less ∙ e, bound, range.1, large) in
+              it.2 ∙ sym (grind only other)
+          | inr (inr it) ↦
+              let is : next ≡ r + n = whole (it.1) in
+              it.2 ∙ same_test found next (found % n) r (λ e. sym less ∙ omega (e, is)) (λ e. omega (less ∙ e, is, large))
+        ]
+  ]
+  where
+    whole : over ≡ false → next ≡ r + n
+    whole is = omega (ap (λ o. next + cond o (2 ^ 256) 0) (sym is) ∙ next_is)
+
+    above : over ≡ true → 2 ^ 256 ≤ r + n
+    above is = omega (ap (λ o. next + cond o (2 ^ 256) 0) (sym is) ∙ next_is)
+
+pub verified : (curve : Curve) (n r s e z form back u v : ℕ) (Q point : Point) (answer : Bool) → n ≡ curve.n → Undoes n
+    → is_unit n r ≡ true → is_unit n s ≡ true → s < n
+    → form ≡ s * 2 ^ 256 % n → from_montgomery n back ≡ inverse n (from_montgomery n form)
+    → z ≡ e % n → u < n → u * 2 ^ 256 % n ≡ z * back % n → v < n → v * 2 ^ 256 % n ≡ r * back % n
+    → point ≡ add curve (multiple curve u curve.base) (multiple curve v Q)
+    → answer ≡ has_x n r point
+    → answer ≡ (is_unit curve.n r && is_unit curve.n s
+        && has_x curve.n r (add curve (multiple curve (e * inverse curve.n s % curve.n) curve.base)
+            (multiple curve (r * inverse curve.n s % curve.n) Q)))
+verified curve n r s e z form back u v Q point answer same undoes unit_r unit_s fits form_is back_is z_is u_fits u_is v_fits v_is point_is is =
+    subst (λ m. answer ≡ (is_unit m r && is_unit m s
+        && has_x m r (add curve (multiple curve (e * inverse m s % m) curve.base) (multiple curve (r * inverse m s % m) Q)))) same
+      (is ∙ ap (has_x n r) (point_is ∙ ap₂ (λ a b. add curve (multiple curve a curve.base) (multiple curve b Q)) first second)
+        ∙ ap₂ (λ a b. a && b && has_x n r (add curve (multiple curve (e * inverse n s % n) curve.base) (multiple curve (r * inverse n s % n) Q)))
+            (sym unit_r) (sym unit_s))
+  where
+    plain : from_montgomery n back ≡ inverse n s
+    plain = inverted n s form back undoes fits form_is back_is
+
+    first : u ≡ e * inverse n s % n
+    first =
+        plain_times n z back u (inverse n s) undoes u_fits u_is plain
+        ∙ mul_same {a = z} {b = e} {c = inverse n s} {d = inverse n s} n (ap (λ it. it % n) z_is ∙ reduced e n) refl
+
+    second : v ≡ r * inverse n s % n
+    second = plain_times n r back v (inverse n s) undoes v_fits v_is plain
+
+pub in_range : (one other : Bool) → not one || not other ≡ false → (one ≡ true) × (other ≡ true)
+in_range true true _ = (refl, refl)
+in_range true false is = absurd (cc only is)
+in_range false _ is = absurd (cc only is)
+
+pub out_of_range : (one other rest : Bool) → not one || not other ≡ true → false ≡ (one && other && rest)
+out_of_range false _ _ _ = refl
+out_of_range true false _ _ = refl
+out_of_range true true _ is = absurd (cc only is)

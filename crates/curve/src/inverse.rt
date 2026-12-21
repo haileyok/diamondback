@@ -1,0 +1,191 @@
+//! Inverses by Bernstein and Yang's divsteps ("Fast constant-time gcd computation and modular inversion", 2019).
+//!
+//! `guess` inverts secrets, so it does the same whatever the number is: 10 rounds of 59 divsteps, with no early end, no branch
+//! and no index that depends on the number. That is 590 steps, which is enough for every number of 256 bits if delta begins at
+//! 1/2, as it does here. That bound is from a computation over convex hulls (github.com/sipa/safegcd-bounds), and libsecp256k1
+//! relies on it for the same loop (doc/safegcd_implementation.md, section 6). The paper's own Theorem 11.2 has 741 steps, for a
+//! delta that begins at 1.
+//!
+//! Nothing is promised of the result. Whoever calls this multiplies it with the number, and takes Fermat's power if that isn't 1.
+//! So a mistake here could cost time, and show in it, but never give a wrong inverse. The tests ask for the guess itself to be right.
+
+use crate::limbs::Limbs;
+
+/// A number as limbs of 62 bits, the lowest first. The highest is signed, and has what is left.
+pub(crate) type Wide = [i64; 5];
+
+const LOW: u64 = (1 << 62) - 1;
+
+#[inline(always)]
+fn low(x: i128) -> i64 {
+    ((x.cast_unsigned() & LOW as u128) as u64).cast_signed()
+}
+
+#[inline(always)]
+fn times(a: i64, b: i64) -> i128 {
+    (a as i128).wrapping_mul(b as i128)
+}
+
+#[inline(always)]
+pub(crate) fn widen(a: Limbs) -> Wide {
+    let [a0, a1, a2, a3] = a;
+    [
+        (a0 & LOW).cast_signed(),
+        ((a0 >> 62 | a1 << 2) & LOW).cast_signed(),
+        ((a1 >> 60 | a2 << 4) & LOW).cast_signed(),
+        ((a2 >> 58 | a3 << 6) & LOW).cast_signed(),
+        (a3 >> 56).cast_signed(),
+    ]
+}
+
+/// For a number that isn't negative, and whose limbs are in order.
+#[inline(always)]
+fn narrow(a: Wide) -> Limbs {
+    let [a0, a1, a2, a3, a4] = a;
+    let (a0, a1, a2, a3, a4) =
+        (a0.cast_unsigned(), a1.cast_unsigned(), a2.cast_unsigned(), a3.cast_unsigned(), a4.cast_unsigned());
+    [a0 | a1 << 62, a1 >> 2 | a2 << 60, a2 >> 4 | a3 << 58, a3 >> 6 | a4 << 56]
+}
+
+/// What 59 divsteps do to f and g: they become (u f + v g) / 2 ^ 62 and (q f + r g) / 2 ^ 62.
+#[derive(Clone, Copy)]
+struct Steps {
+    u: i64,
+    v: i64,
+    q: i64,
+    r: i64,
+}
+
+/// 59 divsteps on the lowest bits of f and g. `zeta` is -(delta + 1 / 2).
+#[inline(always)]
+fn divsteps(zeta: i64, f: i64, g: i64) -> (i64, Steps) {
+    let (mut zeta, mut f, mut g) = (zeta, f.cast_unsigned(), g.cast_unsigned());
+    // The identity times 8, since these are 3 steps fewer than the 62 that are divided out.
+    let (mut u, mut v, mut q, mut r) = (8u64, 0u64, 0u64, 8u64);
+    for _ in 0..59 {
+        let negative = (zeta >> 63).cast_unsigned();
+        let odd = 0u64.wrapping_sub(g & 1);
+        // f, u and v, or their opposites if zeta is negative, go onto g, q and r if g is odd.
+        let x = (f ^ negative).wrapping_sub(negative);
+        let y = (u ^ negative).wrapping_sub(negative);
+        let z = (v ^ negative).wrapping_sub(negative);
+        g = g.wrapping_add(x & odd);
+        q = q.wrapping_add(y & odd);
+        r = r.wrapping_add(z & odd);
+        // If both held, f, u and v get what g, q and r were.
+        let swap = negative & odd;
+        zeta = (zeta ^ swap.cast_signed()).wrapping_sub(1);
+        f = f.wrapping_add(g & swap);
+        u = u.wrapping_add(q & swap);
+        v = v.wrapping_add(r & swap);
+        g >>= 1;
+        u <<= 1;
+        v <<= 1;
+    }
+    (zeta, Steps { u: u.cast_signed(), v: v.cast_signed(), q: q.cast_signed(), r: r.cast_signed() })
+}
+
+/// a x + b y, divided by 2 ^ 62, which divides it.
+#[inline(always)]
+fn combine(a: i64, x: &Wide, b: i64, y: &Wide) -> Wide {
+    let (&[x0, x1, x2, x3, x4], &[y0, y1, y2, y3, y4]) = (x, y);
+    let sum = times(a, x0).wrapping_add(times(b, y0)) >> 62;
+    let sum = sum.wrapping_add(times(a, x1)).wrapping_add(times(b, y1));
+    let (z0, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x2)).wrapping_add(times(b, y2));
+    let (z1, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x3)).wrapping_add(times(b, y3));
+    let (z2, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x4)).wrapping_add(times(b, y4));
+    let (z3, sum) = (low(sum), sum >> 62);
+    [z0, z1, z2, z3, low_signed(sum)]
+}
+
+/// The lowest 64 bits.
+#[inline(always)]
+fn low_signed(x: i128) -> i64 {
+    ((x.cast_unsigned() & u64::MAX as u128) as u64).cast_signed()
+}
+
+/// The same modulo the modulus: this first adds the multiple of it that makes the sum divisible, and one more for each of x and
+/// y that is negative, so that the results stay between the modulus and twice its opposite.
+#[inline(always)]
+pub(crate) fn combine_modulo(a: i64, x: &Wide, b: i64, y: &Wide, modulus: &Wide, inverse: u64) -> Wide {
+    let (&[x0, x1, x2, x3, x4], &[y0, y1, y2, y3, y4]) = (x, y);
+    let &[m0, m1, m2, m3, m4] = modulus;
+    let more = (a & x4 >> 63).wrapping_add(b & y4 >> 63);
+    let sum = times(a, x0).wrapping_add(times(b, y0));
+    let excess = inverse.wrapping_mul(low(sum).cast_unsigned()).wrapping_add(more.cast_unsigned()) & LOW;
+    let k = more.wrapping_sub(excess.cast_signed());
+
+    let sum = sum.wrapping_add(times(k, m0)) >> 62;
+    let sum = sum.wrapping_add(times(a, x1)).wrapping_add(times(b, y1)).wrapping_add(times(k, m1));
+    let (z0, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x2)).wrapping_add(times(b, y2)).wrapping_add(times(k, m2));
+    let (z1, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x3)).wrapping_add(times(b, y3)).wrapping_add(times(k, m3));
+    let (z2, sum) = (low(sum), sum >> 62);
+    let sum = sum.wrapping_add(times(a, x4)).wrapping_add(times(b, y4)).wrapping_add(times(k, m4));
+    let (z3, sum) = (low(sum), sum >> 62);
+    [z0, z1, z2, z3, low_signed(sum)]
+}
+
+/// Brings the limbs but the highest between 0 and 2 ^ 62.
+#[inline(always)]
+pub(crate) fn carry(a: Wide) -> Wide {
+    let [a0, a1, a2, a3, a4] = a;
+    let mask = LOW.cast_signed();
+    let a1 = a1.wrapping_add(a0 >> 62);
+    let a2 = a2.wrapping_add(a1 >> 62);
+    let a3 = a3.wrapping_add(a2 >> 62);
+    let a4 = a4.wrapping_add(a3 >> 62);
+    [a0 & mask, a1 & mask, a2 & mask, a3 & mask, a4]
+}
+
+/// Adds the modulus if the number is negative.
+#[inline(always)]
+fn raise(a: Wide, modulus: &Wide) -> Wide {
+    let ([a0, a1, a2, a3, a4], &[m0, m1, m2, m3, m4]) = (a, modulus);
+    let mask = a4 >> 63;
+    [
+        a0.wrapping_add(m0 & mask),
+        a1.wrapping_add(m1 & mask),
+        a2.wrapping_add(m2 & mask),
+        a3.wrapping_add(m3 & mask),
+        a4.wrapping_add(m4 & mask),
+    ]
+}
+
+/// The opposite number if `sign` is all ones, and the same one if it is 0.
+#[inline(always)]
+fn flip(x: i64, sign: i64) -> i64 {
+    (x ^ sign).wrapping_sub(sign)
+}
+
+/// `d`, or its opposite if `sign` is -1, taken below the modulus. `d` is between the modulus and twice its opposite.
+#[inline(always)]
+pub(crate) fn settle(d: Wide, sign: i64, modulus: &Wide) -> Limbs {
+    let [d0, d1, d2, d3, d4] = raise(d, modulus);
+    let d = [flip(d0, sign), flip(d1, sign), flip(d2, sign), flip(d3, sign), flip(d4, sign)];
+    narrow(carry(raise(carry(d), modulus)))
+}
+
+/// The inverse of `a` modulo an odd modulus of 256 bits, unless there is a mistake here. `inverse` is that of the modulus
+/// modulo 2 ^ 62, and may have more bits.
+pub(crate) fn guess(a: Limbs, modulus: Limbs, inverse: u64) -> Limbs {
+    let modulus = widen(modulus);
+    let (mut f, mut g) = (modulus, widen(a));
+    let (mut d, mut e): (Wide, Wide) = ([0; 5], [1, 0, 0, 0, 0]);
+    let mut zeta = -1i64;
+    for _ in 0..10 {
+        let ([f0, _, _, _, _], [g0, _, _, _, _]) = (f, g);
+        let (next, Steps { u, v, q, r }) = divsteps(zeta, f0, g0);
+        zeta = next;
+        (d, e) = (combine_modulo(u, &d, v, &e, &modulus, inverse), combine_modulo(q, &d, r, &e, &modulus, inverse));
+        (f, g) = (combine(u, &f, v, &g), combine(q, &f, r, &g));
+    }
+
+    // Now g is 0 and f is 1 or -1, so the inverse is d or its opposite.
+    let [_, _, _, _, top] = f;
+    settle(d, top >> 63, &modulus)
+}

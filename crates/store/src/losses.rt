@@ -1,0 +1,293 @@
+//! Events that can't be read any more. An event stands in the log once, so if it is damaged there, nobody can have it, and whoever asks for the events in order can't come
+//! past it. So for some minutes the housekeeper tries to read it, and then the feed passes over it, and tells everybody that something is missing there (`Gap::Lost`).
+//!
+//! It looks at all that stands in the same file too, and gives up everything there that couldn't be read at any of its looks. Otherwise consumers would wait for as long
+//! again at the next one. What can be read between two of them is still given.
+//!
+//! A disk that isn't there has lost nothing. So before each look, and once more after the last one, another event of the log has to be read, and something new has to be
+//! written and synced. Otherwise that look doesn't count.
+//!
+//! What was given up is only noted in memory: the next start tries all of it again.
+
+#![dialect(Rust)]
+
+use crate::disk::Disk;
+use crate::engine::{Shared, leave_to_others};
+use crate::events::{Cursor, Look};
+use crate::housekeeper::is_ahead;
+use crate::types::{Gap, ReadError, Reads};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+/// How long after each look the next one is, in milliseconds. After the last one they are given up. That one comes at once, for a disk that fails only now and then.
+const PAUSES: [u64; 4] = [10_000, 50_000, 240_000, 0];
+
+/// If the disk doesn't seem to be there, or there is no room to note more, it is tried again this much later.
+const LATER: u64 = 300_000;
+
+/// Events of so many bytes are looked at together.
+const PIECE: usize = 1 << 20;
+
+/// After so many milliseconds the housekeeper does something else in between. A bad disk may take seconds for a single read.
+const TURN: u128 = 1000;
+
+/// So many events of each file are tried to see if the disk is there. The newest one and those of as many files are tried whatever that takes.
+const TRIES: usize = 3;
+
+/// So many ranges are given up under one lock.
+const RANGES: usize = 1024;
+
+/// So many accounts are named to the owner.
+const NAMES: usize = 10;
+
+pub struct Losses {
+    /// One at a time. Whoever comes to another place that can't be read waits there until it's its turn.
+    stretch: Option<Stretch>,
+    /// The owner knows that there is no room for more.
+    is_full: bool,
+}
+
+/// What stands in the file of an event that couldn't be read, and behind it, until one can be read.
+struct Stretch {
+    /// That event.
+    from: u64,
+    /// Where the first and the last event of each range stands that couldn't be read so far, in their order. Every event between the two is one of these, or one that
+    /// nobody gets. Before the first look it is everything from the file's start on.
+    ranges: Vec<(u64, u64)>,
+    /// From here on a look ends at the first event that isn't one of them.
+    end: u64,
+    /// How often it was looked at, but for the last look.
+    looks: usize,
+    next_ms: u64,
+    pass: Pass,
+}
+
+/// A look at them, as far as it is.
+struct Pass {
+    /// The disk was there when it began.
+    is_begun: bool,
+    from: Cursor,
+    /// These still can't be read.
+    ranges: Vec<(u64, u64)>,
+    /// How many ranges it may find. It ends in front of the next one.
+    most: usize,
+    /// Whether the last event belongs to the last range.
+    is_open: bool,
+    /// How many events they are, and whose.
+    events: u64,
+    accounts: BTreeSet<u32>,
+}
+
+impl Losses {
+    pub fn new() -> Losses {
+        Losses { stretch: None, is_full: false }
+    }
+
+    /// Does the next part of this, and gives in how many milliseconds to go on. `look` is asked before each read. If it says no, the store is being closed.
+    pub fn step<D: Disk>(&mut self, shared: &Shared<D>, look: &dyn Fn() -> bool) -> u64 {
+        let now = shared.now_ms();
+        let mut stretch = match self.stretch.take() {
+            Some(stretch) => stretch,
+            None => {
+                let Some(from) = shared.unread() else { return u64::MAX };
+                if shared.feed.lock().unwrap().room_for_lost() == 0 {
+                    if !std::mem::replace(&mut self.is_full, true) {
+                        shared.report(&format!("the event at {from} can't be read, and too many others can't either. So consumers wait there until it is too old to be kept"));
+                    }
+                    return LATER;
+                }
+                self.is_full = false;
+                Stretch::new(shared, from)
+            }
+        };
+        if !is_ahead(stretch.next_ms, now, LATER) {
+            let Some(pause) = stretch.go_on(shared, look) else {
+                shared.has_tried(stretch.from);
+                return 0;
+            };
+            stretch.next_ms = now + pause;
+        }
+        let pause = stretch.next_ms.saturating_sub(now);
+        self.stretch = Some(stretch);
+        pause
+    }
+}
+
+impl Stretch {
+    fn new<D: Disk>(shared: &Shared<D>, from: u64) -> Stretch {
+        let segments = shared.log.segments();
+        // All of its file: consumers come from different places, and somebody may come to one in front of it after that.
+        let first = segments.iter().map(|segment| segment.first).rfind(|first| *first <= from).unwrap_or(from);
+        // A file may have room behind its last group, and then the next one begins before its end.
+        let next = segments.iter().map(|segment| segment.first).find(|first| from < *first);
+        let end = next.or_else(|| segments.last().map(|segment| segment.end)).unwrap_or(0);
+        Stretch { from, ranges: vec![(first, u64::MAX)], end, looks: 0, next_ms: 0, pass: Pass::new(shared, first) }
+    }
+
+    /// Goes on with this look. If it is through, that is the end of it, or the next one follows after a pause, in milliseconds.
+    fn go_on<D: Disk>(&mut self, shared: &Shared<D>, look: &dyn Fn() -> bool) -> Option<u64> {
+        if !self.pass.is_begun {
+            if !is_disk_there(shared, look) {
+                return Some(LATER);
+            }
+            self.pass.is_begun = true;
+        }
+        let began = Instant::now();
+        while self.look_further(shared, look, began) {
+            if !look() {
+                return Some(LATER);
+            }
+            if began.elapsed().as_millis() >= TURN {
+                return Some(0);
+            }
+            leave_to_others();
+        }
+        let first = self.pass.ranges.first()?.0;
+        let Pass { ranges, events, accounts, .. } = std::mem::replace(&mut self.pass, Pass::new(shared, first));
+        self.end = ranges.last()?.1 + 1;
+        self.ranges = ranges;
+        if let Some(pause) = PAUSES.get(self.looks) {
+            self.looks += 1;
+            return Some(*pause);
+        }
+        // It may have gone away since this look began.
+        if !is_disk_there(shared, look) {
+            return Some(LATER);
+        }
+        // From the back, so that nobody who gets past the first ones has to stop at others.
+        for ranges in self.ranges.rchunks(RANGES) {
+            if !shared.feed.lock().unwrap().lose(ranges) {
+                return Some(LATER);
+            }
+            leave_to_others();
+        }
+        shared.report(&self.lost(shared, events, &accounts));
+        None
+    }
+
+    /// Looks at the next events, until the turn that began then is over. False: these were all.
+    fn look_further<D: Disk>(&mut self, shared: &Shared<D>, look: &dyn Fn() -> bool, began: Instant) -> bool {
+        let (found, segments) = shared.ask(self.pass.from, PIECE);
+        let answer = match found {
+            Look::Further(next) => {
+                self.pass.from = next;
+                return true;
+            }
+            Look::Answer(answer) => answer,
+        };
+        let unread = RefCell::new(Vec::new());
+        let events = answer.read(|note| {
+            if self.is_one(note.position) {
+                if !look() || began.elapsed().as_millis() >= TURN {
+                    return Err(ReadError::Failed);
+                }
+                if shared.event_at(&segments, note.position, note.length as usize, Reads::Wait).is_err() {
+                    unread.borrow_mut().push((note.position, note.account));
+                }
+            }
+            // Only where they stand matters here.
+            Ok(Vec::new())
+        });
+        // Not even one of them.
+        let Ok(events) = events else { return true };
+        let pass = &mut self.pass;
+        if events.gap != Gap::None {
+            // What was lost before is in a range already.
+            pass.is_open = false;
+        }
+        let mut unread = unread.into_inner().into_iter().peekable();
+        for (position, _) in &events.events {
+            let position = position.0;
+            let Some((_, account)) = unread.next_if(|(at, _)| *at == position) else {
+                pass.is_open = false;
+                if position >= self.end {
+                    return false;
+                }
+                continue;
+            };
+            if !pass.is_open {
+                if pass.ranges.len() == pass.most {
+                    return false;
+                }
+                pass.ranges.push((position, position));
+                pass.is_open = true;
+            }
+            if let Some(last) = pass.ranges.last_mut() {
+                last.1 = position;
+            }
+            pass.events += 1;
+            pass.accounts.insert(account);
+        }
+        pass.from = Cursor::new(events.next.0);
+        !events.events.is_empty()
+    }
+
+    /// Whether the event there couldn't be read so far.
+    fn is_one(&self, position: u64) -> bool {
+        self.ranges.get(self.ranges.partition_point(|range| range.1 < position)).is_some_and(|range| range.0 <= position)
+    }
+
+    /// What the owner hears.
+    fn lost<D: Disk>(&self, shared: &Shared<D>, events: u64, accounts: &BTreeSet<u32>) -> String {
+        let (first, last) = (self.ranges.first().map_or(0, |range| range.0), self.ranges.last().map_or(0, |range| range.1));
+        let what = if events == 1 { format!("the event at {first}") } else { format!("{events} events, the first at {first} and the last at {last},") };
+        let mut names = Vec::new();
+        for account in accounts.iter().take(NAMES) {
+            names.push(match shared.did(*account) {
+                Some(did) => format!("{account} ({did})"),
+                None => account.to_string(),
+            });
+        }
+        let more = if accounts.len() > NAMES { format!(" and {} more", accounts.len() - NAMES) } else { String::new() };
+        let names = names.join(", ");
+        format!("{what} can't be read any more, and until the next start consumers are told so and get what is behind. Of account {names}{more}, whose new records are in there too")
+    }
+}
+
+impl Pass {
+    fn new<D: Disk>(shared: &Shared<D>, first: u64) -> Pass {
+        let most = shared.feed.lock().unwrap().room_for_lost();
+        Pass { is_begun: false, from: Cursor::new(first.saturating_sub(1)), ranges: Vec::new(), most, is_open: false, events: 0, accounts: BTreeSet::new() }
+    }
+}
+
+/// Whether some event of the log can be read now, and the disk takes something new. The newest comes first, then the first one of each file, then the second ones: if one
+/// can't be read, that may be all that is wrong with its file.
+fn is_disk_there<D: Disk>(shared: &Shared<D>, look: &dyn Fn() -> bool) -> bool {
+    let began = Instant::now();
+    let newest = shared.feed.lock().unwrap().last().map(|last| last - 1);
+    let files = shared.segments().into_iter().rev().map(|(first, _)| first);
+    let mut places: Vec<u64> = newest.into_iter().chain(files).collect();
+    let mut tries = 0;
+    for _ in 0..TRIES {
+        for place in std::mem::take(&mut places) {
+            if !look() || (tries > TRIES && began.elapsed().as_millis() >= TURN) {
+                return false;
+            }
+            tries += 1;
+            match read_behind(shared, Cursor::new(place)) {
+                None => {}
+                Some((_, true)) => return shared.can_write(),
+                Some((position, false)) => places.push(position),
+            }
+        }
+    }
+    false
+}
+
+/// The next event behind this place, and whether it can be read from the disk, also if it is still in memory.
+fn read_behind<D: Disk>(shared: &Shared<D>, mut from: Cursor) -> Option<(u64, bool)> {
+    loop {
+        let (found, segments) = shared.ask(from, 1);
+        match found {
+            Look::Further(next) => from = next,
+            Look::Answer(answer) => {
+                let events = answer.read(|note| Ok(vec![0; note.length as usize])).ok()?;
+                let (position, bytes) = events.events.first()?;
+                return Some((position.0, shared.event_at(&segments, position.0, bytes.len(), Reads::Wait).is_ok()));
+            }
+        }
+        leave_to_others();
+    }
+}

@@ -1,0 +1,316 @@
+//! What a connection with the proxy does: one request after another, and their responses.
+
+use std::net::TcpStream;
+
+use crate::body::{Incoming, Pipe};
+use crate::client::{ClientError, ClientRequest, Fetch, host_of, method_name};
+use crate::connection::{Connection, Goal, Job, Sending, Stage, Taking};
+use crate::date::push_number;
+use crate::event_loop::{Loop, Step};
+use crate::headers::Headers;
+use crate::mailbox::{Id, Waker};
+use crate::message::{Body, Handler, Response};
+use crate::sys;
+use http_wire::{BodyReader, Framing, HeadLimits, Method, ResponseStart, parse_response};
+use http_wire::head::may_end;
+
+const LIMITS: HeadLimits = HeadLimits { bytes: 64 * 1024, fields: 1000 };
+
+/// A body that came whole with its head, and isn't longer, is handed on as it is.
+const SHORT: usize = 64 * 1024;
+
+impl<H: Handler> Loop<H> {
+    /// Starts a request, on a connection that waits for one or on a new one.
+    pub fn fetch(&mut self, fetch: Fetch) {
+        let Fetch { proxy, options, request, limits, done } = fetch;
+        if host_of(&request.url).is_none() || method_name(request.method).is_none() {
+            return done(Err(ClientError::Url));
+        }
+        let ends_at = match limits.whole_ms {
+            Some(whole) => self.now.saturating_add(whole),
+            None => 0,
+        };
+        let job = Job {
+            proxy,
+            options,
+            limits,
+            done: Some(done),
+            request: Some(request),
+            status: 0,
+            headers: None,
+            is_reused: false,
+            is_sent: false,
+            interim: 0,
+            ends_at,
+        };
+        self.start_job(Box::new(job), true);
+    }
+
+    fn start_job(&mut self, job: Box<Job>, may_reuse: bool) {
+        let mut job = job;
+        if may_reuse {
+            // The one that was used last is the least likely to be closed by now.
+            while let Some(index) = self.idle.iter().rposition(|(proxy, _)| *proxy == job.proxy) {
+                let (_, id) = self.idle.remove(index);
+                if let Some(mut connection) = self.take(id) {
+                    job.is_reused = true;
+                    connection.job = Some(job);
+                    connection.stage = Stage::Waiting;
+                    let is_kept = self.send_request(&mut connection, id);
+                    return self.settle(id, connection, is_kept);
+                }
+            }
+        }
+        job.is_reused = false;
+        job.is_sent = false;
+        job.interim = 0;
+        let (send, receive) = (job.options.send_buffer, job.options.receive_buffer);
+        let socket = match sys::connect(&job.proxy, send, receive) {
+            Ok(socket) => socket,
+            Err(_) => {
+                if let Some(done) = job.done.take() {
+                    done(Err(ClientError::Connect));
+                }
+                return;
+            }
+        };
+        sys::set_nodelay(sys::number(&socket));
+        let peer = job.proxy;
+        let mut connection = Box::new(Connection::new(TcpStream::from(socket), peer, false, self.now));
+        connection.deadline = self.now + job.options.connect_ms;
+        connection.kernel = (2 * send as usize, 2 * receive as usize);
+        connection.job = Some(job);
+        // It is writable once it is connected.
+        connection.is_blocked = true;
+        let id = self.place();
+        let is_kept = self.send_request(&mut connection, id);
+        self.settle(id, connection, is_kept);
+    }
+
+    /// Queues the job's request, and sends it if the connection is there.
+    fn send_request(&mut self, connection: &mut Connection, id: Id) -> bool {
+        let Some(job) = &mut connection.job else {
+            return false;
+        };
+        let Some(request) = job.request.take() else {
+            return false;
+        };
+        let ClientRequest { method, url, headers, body } = request;
+        let (Some(host), Some(name)) = (host_of(&url), method_name(method)) else {
+            return false;
+        };
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(name.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(url.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        out.extend_from_slice(host.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        headers.write_without(&mut out, b"host");
+        let promised = match headers.bytes("content-length") {
+            Some(text) => http_wire::head::read_length(text),
+            None => None,
+        };
+        let mut framing = Sending::Chunked;
+        let length = match &body {
+            Body::Empty => if method == Method::Get || method == Method::Head { None } else { Some(0) },
+            Body::Bytes(bytes) => Some(bytes.len() as u64),
+            Body::Shared(bytes) => Some(bytes.len() as u64),
+            Body::File { length, .. } => Some(*length),
+            Body::Stream(_) => promised,
+        };
+        if let Some(length) = length {
+            framing = Sending::Counted(length);
+            out.extend_from_slice(b"Content-Length: ");
+            push_number(length, &mut out);
+            out.extend_from_slice(b"\r\n");
+        } else if let Body::Stream(_) = &body {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+
+        // It can be sent again only if it changes nothing there and none of it is used up.
+        let is_empty = match &body {
+            Body::Empty => true,
+            _ => false,
+        };
+        if job.is_reused && is_empty && (method == Method::Get || method == Method::Head) {
+            job.request = Some(ClientRequest { method, url, headers, body: Body::Empty });
+        }
+        connection.to_head = method == Method::Head;
+        connection.keeps_alive = true;
+        connection.scanned = 0;
+        connection.begin_transfer(self.now);
+        connection.output.push(out);
+        match body {
+            Body::Empty => {}
+            Body::Bytes(bytes) => connection.output.push(bytes),
+            Body::Shared(bytes) => connection.output.push_shared(bytes),
+            Body::File { file, offset, length } => connection.output.push_file(file, offset, length),
+            Body::Stream(source) => self.pull(connection, id, source, framing),
+        }
+        connection.is_blocked || self.progress(connection, id)
+    }
+
+    /// The proxy takes no more of the request, but may have answered already.
+    pub fn stop_sending(&mut self, connection: &mut Connection) -> bool {
+        connection.output.clear();
+        connection.pull = None;
+        connection.keeps_alive = false;
+        if let Some(job) = &mut connection.job {
+            connection.deadline = self.now + job.limits.head_ms;
+            job.is_sent = true;
+        }
+        true
+    }
+
+    pub fn start_response(&mut self, connection: &mut Connection, id: Id, bytes: &[u8], at: &mut usize) -> Step {
+        let rest = &bytes[*at..];
+        if connection.scanned > 0 && rest.len() < LIMITS.bytes && !may_end(rest, connection.scanned) {
+            connection.scanned = rest.len();
+            return Step::Wait;
+        }
+        let head = match parse_response(rest, &LIMITS, connection.to_head) {
+            ResponseStart::More => {
+                connection.scanned = rest.len();
+                return Step::Wait;
+            }
+            ResponseStart::Refused(_) => {
+                self.fail_job(connection, ClientError::Malformed);
+                return Step::Close;
+            }
+            ResponseStart::Whole(head) => head,
+        };
+        *at += head.size;
+        connection.scanned = 0;
+        // 100 and 103 come before the response. We never ask to change the protocol, as 101 says.
+        if head.status == 101 {
+            self.fail_job(connection, ClientError::Malformed);
+            return Step::Close;
+        }
+        if head.status < 200 {
+            // All of them together are no longer than one head. Else one that sends nothing but these keeps the loop busy until `head_ms`.
+            let Some(job) = &mut connection.job else {
+                return Step::Close;
+            };
+            job.interim += head.size;
+            if job.interim > LIMITS.bytes {
+                self.fail_job(connection, ClientError::Malformed);
+                return Step::Close;
+            }
+            return Step::Again;
+        }
+        connection.begin_transfer(self.now);
+        let Some(job) = &mut connection.job else {
+            return Step::Close;
+        };
+        job.request = None;
+        let headers = Headers::from_head(&rest[..head.size], head.fields);
+        let here = bytes.len() - *at;
+        connection.keeps_alive = connection.keeps_alive && head.keeps_alive;
+        connection.stage = Stage::Receiving;
+
+        let is_here = match head.framing {
+            Framing::Empty => true,
+            Framing::Length(length) => length <= here as u64 && length <= SHORT as u64,
+            _ => false,
+        };
+        let gathers = match job.limits.gather {
+            Some(most) => Some(most),
+            None => if is_here { Some(SHORT) } else { None },
+        };
+        let to = match gathers {
+            Some(most) => {
+                if let Framing::Length(length) = head.framing {
+                    if length > most as u64 {
+                        self.fail_job(connection, ClientError::TooLarge);
+                        return Step::Close;
+                    }
+                }
+                job.status = head.status;
+                job.headers = Some(headers);
+                let room = match head.framing {
+                    Framing::Length(length) => length.min(SHORT as u64) as usize,
+                    _ => 0,
+                };
+                Goal::Gather(Vec::with_capacity(room), most)
+            }
+            None => {
+                let pipe = Pipe::new(Waker::connection(self.mailbox.clone(), id), false);
+                if let Some(done) = job.done.take() {
+                    let body = Body::Stream(Box::new(Incoming::new(pipe.clone())));
+                    done(Ok(Response { status: head.status, headers, body }));
+                }
+                Goal::Pipe(pipe, false)
+            }
+        };
+        connection.incoming = Some(Box::new(Taking { reader: BodyReader::new(head.framing), to }));
+        Step::Again
+    }
+
+    /// The response is there to its end.
+    pub fn end_response(&mut self, connection: &mut Connection, id: Id, taking: Taking) -> Step {
+        let Some(job) = &mut connection.job else {
+            return Step::Close;
+        };
+        match taking.to {
+            Goal::Gather(bytes, _) => if let (Some(done), Some(headers)) = (job.done.take(), job.headers.take()) {
+                let body = if bytes.is_empty() { Body::Empty } else { Body::Bytes(bytes) };
+                done(Ok(Response { status: job.status, headers, body }));
+            },
+            Goal::Pipe(pipe, _) => pipe.end(),
+            Goal::Nowhere(_) => {}
+        }
+        // The next request needs a connection on which nothing is left of this one, on either side.
+        let is_clean = connection.keeps_alive
+            && !connection.has_ended
+            && connection.output.is_empty()
+            && connection.pull.is_none()
+            && self.ends_at == 0
+            && self.idle.len() < job.options.idle_most;
+        if !is_clean {
+            return Step::Close;
+        }
+        connection.stage = Stage::Idle;
+        connection.deadline = self.now + job.options.idle_ms;
+        self.idle.push((job.proxy, id));
+        // Whatever else came is no answer to anything.
+        Step::Again
+    }
+
+    /// The proxy has closed the connection.
+    pub fn end_upstream(&mut self, connection: &mut Connection, id: Id) -> bool {
+        let may_end = match &connection.incoming {
+            Some(taking) => taking.reader.may_end(),
+            None => false,
+        };
+        if may_end {
+            if let Some(taking) = connection.incoming.take() {
+                self.end_response(connection, id, *taking);
+            }
+            return false;
+        }
+        // It may have closed just as the request went out.
+        if connection.stage == Stage::Waiting && connection.inbox.is_empty() {
+            if let Some(mut job) = connection.job.take() {
+                if job.is_reused && job.request.is_some() {
+                    self.start_job(job, false);
+                    return false;
+                }
+                job.request = None;
+                connection.job = Some(job);
+            }
+        }
+        self.fail_job(connection, ClientError::Broken);
+        false
+    }
+
+    /// Tells whoever waits for the response that there will be none.
+    pub fn fail_job(&mut self, connection: &mut Connection, error: ClientError) {
+        if let Some(job) = &mut connection.job {
+            if let Some(done) = job.done.take() {
+                done(Err(error));
+            }
+        }
+    }
+}

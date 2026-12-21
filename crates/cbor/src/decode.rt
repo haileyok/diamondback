@@ -1,0 +1,110 @@
+//! From bytes to values.
+
+use crate::cursor::{CborError, Cursor, Item};
+use crate::value::{Value, key_follows};
+
+ghost { from Prim.Native.Nat use suc };
+
+/// What a value may be at most. Both limits are for bytes from strangers: `depth` bounds the stack, and `items` memory.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// How deep containers are in containers. A value that is no container has depth 0.
+    pub depth: usize,
+    /// How many values all of the containers hold.
+    pub items: usize,
+}
+
+impl Limits {
+    /// For what clients send, and for blocks of repos. The reference takes records of 257 containers in each other, and
+    /// `applyWrites` has three around them.
+    pub const RECORD: Limits = Limits {
+        depth: 260,
+        items: 1 << 19,
+    };
+}
+
+/// The value that is all of `bytes`.
+pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Value, CborError>
+    ensures {
+        specs.Decoded limits.now.depth limits.now.items bytes.now (specs.found specs.value_data result)
+    }
+{
+    let (value, size) = decode_prefix(bytes, limits)?;
+    if size < bytes.len() {
+        return Err(CborError::Trailing);
+    }
+    Ok(value)
+}
+
+/// The value at the front, and how many bytes it takes.
+pub fn decode_prefix(bytes: &[u8], limits: &Limits) -> Result<(Value, usize), CborError>
+    ensures {
+        specs.DecodedFront limits.now.depth limits.now.items bytes.now
+          (specs.found (λ it. (specs.value_data it.0, it.1)) result)
+    }
+{
+    let mut cursor = Cursor::new(bytes);
+    let mut items = limits.items;
+    let value = value(&mut cursor, limits.depth, &mut items)?;
+    Ok((value, bytes.len() - cursor.rest().len()))
+}
+
+/// The value at the cursor, of at most `depth` levels. It takes the values that it holds off `items`.
+fn value(cursor: &mut Cursor<'_>, depth: usize, items: &mut usize) -> Result<Value, CborError>
+    ensures {
+        specs.TakesValue depth items.old cursor.old.rest.now (specs.found specs.value_data result)
+          items.new cursor.new.rest.now
+    }
+{
+    match cursor.next()? {
+        Item::Null => Ok(Value::Null),
+        Item::Bool(it) => Ok(Value::Bool(it)),
+        Item::Int(n) => Ok(Value::Int(n)),
+        Item::Text(text) => Ok(Value::Text(String::from(text))),
+        Item::Bytes(bytes) => Ok(Value::Bytes(bytes.to_vec())),
+        Item::Link(cid) => Ok(Value::Link(cid)),
+        Item::Array(count) => {
+            let depth = open(count, depth, items)?;
+            let mut values = Vec::with_capacity(count);
+            'values: for _ in 0..count {
+                values.push(value(cursor, depth, items)?);
+            }
+            Ok(Value::Array(values))
+        }
+        Item::Map(count) => {
+            let depth = open(count, depth, items)?;
+            let mut entries: Vec<(String, Value)> = Vec::with_capacity(count);
+            'entries: for _ in 0..count {
+                let Item::Text(key) = cursor.next()? else {
+                    return Err(CborError::KeyOrder);
+                };
+                if let Some((previous, _)) = entries.last()
+                    && !key_follows(previous, key)
+                {
+                    return Err(CborError::KeyOrder);
+                }
+                entries.push((String::from(key), value(cursor, depth, items)?));
+            }
+            Ok(Value::Map(entries))
+        }
+    }
+}
+
+/// Checks the limits before anything is allocated for a container, and gives the depth that its values may have.
+fn open(count: usize, depth: usize, items: &mut usize) -> Result<usize, CborError>
+    ensures {
+        elim result [
+          | Ok inside ↦ (depth ≡ suc inside) × (items.old ≡ count + items.new)
+          | Err _ ↦ (depth ≡ 0) ⊎ (items.old < count)
+        ]
+    }
+{
+    if depth == 0 {
+        return Err(CborError::TooDeep);
+    }
+    if count > *items {
+        return Err(CborError::TooMany);
+    }
+    *items -= count;
+    Ok(depth - 1)
+}

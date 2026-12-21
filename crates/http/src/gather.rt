@@ -1,0 +1,109 @@
+//! Takes a body whole, for whoever can't use its parts, and without a thread that waits.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex};
+
+use crate::client::ClientError;
+use crate::mailbox::Waker;
+use crate::message::{Body, Next, Source};
+
+type Gathered = Box<dyn FnOnce(Result<Vec<u8>, ClientError>) + Send>;
+
+struct Work {
+    source: Box<dyn Source + Send>,
+    bytes: Vec<u8>,
+    most: usize,
+    done: Gathered,
+}
+
+struct State {
+    /// `None` while a thread is at it, and once it is done.
+    work: Option<Work>,
+    is_woken: bool,
+}
+
+/// It goes on whenever the source wakes it, on the thread that does.
+pub(crate) struct Gathering(Mutex<State>);
+
+impl Gathering {
+    pub fn go_on(&self) {
+        let mut work = {
+            let mut state = self.0.lock().unwrap();
+            state.is_woken = true;
+            match state.work.take() {
+                Some(work) => work,
+                None => return,
+            }
+        };
+        loop {
+            self.0.lock().unwrap().is_woken = false;
+            if let Some(result) = work.take() {
+                let Work { source, bytes, done, .. } = work;
+                // The rest isn't wanted, so its connection need not wait for what `done` does.
+                drop(source);
+                return done(match result {
+                    Ok(()) => Ok(bytes),
+                    Err(error) => Err(error),
+                });
+            }
+            let mut state = self.0.lock().unwrap();
+            if !state.is_woken {
+                state.work = Some(work);
+                return;
+            }
+        }
+    }
+}
+
+impl Work {
+    /// Takes what is there. `None` if more is to come.
+    fn take(&mut self) -> Option<Result<(), ClientError>> {
+        loop {
+            match self.source.next(self.most - self.bytes.len() + 1) {
+                Next::Data(bytes) => {
+                    if bytes.len() > self.most - self.bytes.len() {
+                        return Some(Err(ClientError::TooLarge));
+                    }
+                    self.bytes.extend_from_slice(&bytes);
+                }
+                Next::Wait => return None,
+                Next::End => return Some(Ok(())),
+                Next::Fail => return Some(Err(self.source.failure())),
+            }
+        }
+    }
+}
+
+impl Body {
+    /// Calls `done` once with all of the body: at once if it is there, and else on the thread that brings its end, which for the
+    /// body of a response or a request is an event loop's, so it must not wait. No lock is held then.
+    ///
+    /// `TooLarge` if there are more than `most` bytes. Their connection closes. `Broken` if the body is cut short, and `Timeout`
+    /// if it pauses for `pause_ms`, or takes longer than that and a second for each 16 KiB.
+    ///
+    /// What has been gathered can't be taken back to make room, so whoever calls this bounds how many there are at a time.
+    pub fn gather(self, most: usize, done: Box<dyn FnOnce(Result<Vec<u8>, ClientError>) + Send>) {
+        let bytes = match self {
+            Body::Empty => Vec::new(),
+            Body::Bytes(bytes) => bytes,
+            Body::Shared(bytes) => bytes.to_vec(),
+            Body::File { length, .. } if length > most as u64 => return done(Err(ClientError::TooLarge)),
+            Body::File { file, offset, length } => {
+                let mut bytes = vec![0; length as usize];
+                if File::from(file).read_exact_at(&mut bytes, offset).is_err() {
+                    return done(Err(ClientError::Broken));
+                }
+                bytes
+            }
+            Body::Stream(source) => {
+                let gathering = Arc::new(Gathering(Mutex::new(State { work: None, is_woken: false })));
+                let mut source = source;
+                source.start(Waker::gathering(gathering.clone()));
+                gathering.0.lock().unwrap().work = Some(Work { source, bytes: Vec::new(), most, done });
+                return gathering.go_on();
+            }
+        };
+        if bytes.len() > most { done(Err(ClientError::TooLarge)) } else { done(Ok(bytes)) }
+    }
+}

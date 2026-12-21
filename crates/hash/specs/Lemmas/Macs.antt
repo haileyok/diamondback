@@ -1,0 +1,224 @@
+-- HMAC's key as a block, and the loops of `padded`, `pbkdf2_block` and `pbkdf2_sha256` in src/mac.rt.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use LendsHalves
+from Rattle.hash.specs.Hmac use block_of, hmac, iterate, pbkdf2, pbkdf2_block, pbkdf2_blocks, xor, xor_each
+from Rattle.hash.specs.Lemmas.Padding use drop_zeros
+from Rattle.hash.specs.Sha256 use
+    big_endian, blocks, compress, compress_all, digest_of, extend, k, padding, plus_each, round, rounds, sha256, start, words
+from RattleOwnership.References use MutValue
+from native.Bits use bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.Bool use leb
+from native.List use
+    drop, length, length-append, length-drop, length-replicate, length-take_of_le, replicate, take, take-append,
+    take_of_length-le
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- How long a digest is
+
+rounds_long : (v ks ws : List ℕ) → length v ≡ 8 → length (rounds v ks ws) ≡ 8
+rounds_long v [] _ long = long
+rounds_long v (_ ∷ _) [] long = long
+rounds_long v (kt ∷ ks) (wt ∷ ws) _ = rounds_long (round v _) ks ws refl
+
+plus_each_long : (xs ys : List ℕ) → length xs ≡ length ys → length (plus_each xs ys) ≡ length xs
+plus_each_long [] _ _ = refl
+plus_each_long (_ ∷ _) [] never = absurd (omega never)
+plus_each_long (_ ∷ xs) (_ ∷ ys) same = ap suc (plus_each_long xs ys (omega same))
+
+compress_all_long : (state : List ℕ) (list : List (List ℕ)) → length state ≡ 8 → length (compress_all state list) ≡ 8
+compress_all_long state [] long = long
+compress_all_long state (block ∷ rest) long =
+    compress_all_long (compress state (words block)) rest
+      (plus_each_long state (rounds state k (extend 48 (words block)))
+        (long ∙ sym (rounds_long state k (extend 48 (words block)) long)) ∙ long)
+
+digest_long : (state : List ℕ) → length (digest_of state) ≡ 4 * length state
+digest_long [] = refl
+digest_long (w ∷ rest) = omega (digest_long rest)
+
+pub sha256_long : (message : List ℕ) → length (sha256 message) ≡ 32
+sha256_long message =
+    omega (digest_long (compress_all start (blocks (message ++ padding (length message)))),
+      compress_all_long start (blocks (message ++ padding (length message))) refl)
+
+-- ---- The key's block
+
+mapped_long : (pad : ℕ) (xs : List ℕ) → length (xor_each pad xs) ≡ length xs
+mapped_long pad [] = refl
+mapped_long pad (_ ∷ xs) = ap suc (mapped_long pad xs)
+
+is_not_above : (one other : ℕ) → other < one → leb one other ≡ false
+is_not_above one other less = grind
+
+is_below : (one other : ℕ) → one ≤ other → leb one other ≡ true
+is_below one other least = grind
+
+filled : List ℕ → List ℕ
+filled short = short ++ replicate (64 - length short) 0
+
+-- What `HmacKey::new` writes into its block of zeros
+pub long_key : (key short block : List ℕ)
+    → 64 < length key
+    → short ≡ sha256 key
+    → block ≡ short ++ drop 32 (replicate 64 0)
+    → block ≡ block_of key
+unfolding filled
+long_key key short block long short_is block_is =
+    block_is
+    ∙ ap₂ ◌++◌ short_is
+      (drop_zeros 32 32 ∙ ap (λ n. replicate n 0) {y = 64 - length (sha256 key)} (omega (sha256_long key)))
+    ∙ ap filled (sym (ap (λ it. cond it key (sha256 key)) (is_not_above (length key) 64 long)))
+
+pub short_key : (key block : List ℕ) (len : ℕ)
+    → length key ≤ 64
+    → len ≡ length key
+    → block ≡ key ++ drop len (replicate 64 0)
+    → block ≡ block_of key
+unfolding filled
+short_key key block len short len_is block_is =
+    block_is
+    ∙ ap (key ++◌) (ap (λ m. drop m (replicate 64 0)) len_is
+      ∙ ap (λ n. drop {A = ℕ} (length key) (replicate n 0)) {x = 64} {y = length key + (64 - length key)} (omega short)
+      ∙ drop_zeros (length key) (64 - length key))
+    ∙ ap filled (sym (ap (λ it. cond it key (sha256 key)) (is_below (length key) 64 short)))
+
+pub pad_long : (pad : ℕ) (key : List ℕ) → length (xor_each pad (block_of key)) ≡ 64
+pad_long pad key =
+    mapped_long pad (block_of key)
+    ∙ length-append short (replicate (64 - length short) 0)
+    ∙ omega (length-replicate {A = ℕ} (64 - length short) 0, fits (leb (length key) 64) refl)
+  where
+    short : List ℕ
+    short = cond (leb (length key) 64) key (sha256 key)
+
+    fits : (it : _) → leb (length key) 64 ≡ it → length (cond it key (sha256 key)) ≤ 64
+    fits true is = grind
+    fits false _ = omega (sha256_long key)
+
+-- ---- xor of digests, word by word
+
+xor_bytes : (count a b : ℕ) → big_endian count (bit_xor a b) ≡ xor (big_endian count a) (big_endian count b)
+xor_bytes zero a b = refl
+xor_bytes (suc count) a b =
+    ap₂ ◌∷◌ (ap (λ it. it % 256) (bit_xor-div-two-pow (8 * count) a b)
+        ∙ bit_xor-mod-two-pow 8 (a / 2 ^ (8 * count)) (b / 2 ^ (8 * count)))
+      (xor_bytes count a b)
+
+pub digest_xor : (xs ys : List ℕ) → digest_of (xor xs ys) ≡ xor (digest_of xs) (digest_of ys)
+digest_xor [] ys = refl
+digest_xor (x ∷ xs) [] = refl
+digest_xor (x ∷ xs) (y ∷ ys) = ap₂ ◌++◌ (xor_bytes 4 x y) (digest_xor xs ys)
+
+-- ---- The rounds of PBKDF2
+
+-- An index of 32 bits wraps, and its bytes don't tell.
+pub index_wraps : (password salt : List ℕ) (rounds n : ℕ)
+    → pbkdf2_block password salt rounds (n % 2 ^ 32) ≡ pbkdf2_block password salt rounds n
+index_wraps password salt rounds n =
+    ap (λ it. iterate password (hmac password (salt ++ it)) (hmac password (salt ++ it)) (rounds - 1)) bytes
+  where
+    bytes : big_endian 4 (n % 2 ^ 32) ≡ big_endian 4 n
+    bytes = λ i. [ at3 i, at2 i, at1 i, at0 i ]
+      where
+        at3 : n % 2 ^ 32 / 2 ^ 24 % 256 ≡ n / 2 ^ 24 % 256
+        at3 = omega
+
+        at2 : n % 2 ^ 32 / 2 ^ 16 % 256 ≡ n / 2 ^ 16 % 256
+        at2 = omega
+
+        at1 : n % 2 ^ 32 / 2 ^ 8 % 256 ≡ n / 2 ^ 8 % 256
+        at1 = omega
+
+        at0 : n % 2 ^ 32 / 2 ^ 0 % 256 ≡ n / 2 ^ 0 % 256
+        at0 = omega
+
+pub one_round : (password u t u' t' : List ℕ) (total done done' : ℕ)
+    → done < total
+    → done' ≡ done + 1
+    → u' ≡ hmac password u
+    → t' ≡ xor t u'
+    → iterate password u' t' (total - done') ≡ iterate password u t (total - done)
+one_round password u t u' t' total done done' less done_is u_is t_is =
+    ap (λ n. iterate password u' t' n) {x = total - done'} {y = total - (done + 1)} (omega done_is)
+    ∙ ap₂ (λ u t. iterate password u t (total - (done + 1))) u_is (t_is ∙ ap (xor t) u_is)
+    ∙ ap (iterate password u t) {x = suc (total - (done + 1))} {y = total - done} (omega less)
+
+-- ---- The blocks of PBKDF2, in pieces of `out`
+
+-- The first `size` bytes from block `n` on
+abbrev pub from_block : (password salt : List ℕ) (rounds n size : ℕ) → List ℕ
+from_block password salt rounds n size = take size (pbkdf2_blocks password salt rounds n ((size + 31) / 32))
+
+-- If what is still lent ends as it should, then so does the whole.
+abbrev pub Filling : (password salt : List ℕ) (rounds index : ℕ) (whole rest : MutValue (List ℕ)) → Type 0
+Filling password salt rounds index whole rest =
+    (n : ℕ)
+    × (index ≡ n % 2 ^ 32)
+    × (rest.new ≡ from_block password salt rounds n (length rest.old)
+      → whole.new ≡ pbkdf2 password salt rounds (length whole.old))
+
+pub filling_next : (password salt : List ℕ) (rounds index index' len : ℕ) (whole rest piece after : MutValue (List ℕ))
+    (block : List ℕ)
+    → 0 < length rest.old
+    → LendsHalves rest 32 piece after
+    → block ≡ pbkdf2_block password salt rounds index
+    → length block ≡ 32
+    → len ≡ length piece.old
+    → piece.new ≡ take len block
+    → index' ≡ (index + 1) % 2 ^ 32
+    → Filling password salt rounds index whole rest
+    → Filling password salt rounds index' whole after
+filling_next password salt rounds index index' len whole rest piece after block some_left (front, back, joined) block_is
+  block_long len_is piece_is index_is (n, n_is, closes) =
+    ( suc n
+    , omega (index_is, n_is)
+    , λ done. closes
+        (joined ∙ ap₂ ◌++◌ (piece_is ∙ piece_all) (done ∙ ap (λ size. from_block password salt rounds (suc n) size) after_long)
+        ∙ both) )
+  where
+    size : ℕ
+    size = length rest.old
+
+    after_long : length after.old ≡ size - 32
+    after_long = ap length back ∙ length-drop 32 rest.old
+
+    block_n : block ≡ pbkdf2_block password salt rounds n
+    block_n = block_is ∙ ap (pbkdf2_block password salt rounds) n_is ∙ index_wraps password salt rounds n
+
+    piece_all : take len block ≡ take size block
+    piece_all = elim (cases size 32) [
+      | inl few ↦ ap (λ n. take n block) (len_is ∙ ap length front ∙ ap length (take_of_length-le rest.old few))
+      | inr many ↦
+          take_of_length-le block (omega (block_long, len_is, ap length front, length-take_of_le 32 rest.old (omega many)))
+          ∙ sym (take_of_length-le block (omega (block_long, many)))
+    ]
+      where
+        cases : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+        cases a b = omega
+
+    more : List ℕ
+    more = pbkdf2_blocks password salt rounds (suc n) ((size - 32 + 31) / 32)
+
+    both : take size block ++ take (size - 32) more ≡ from_block password salt rounds n size
+    both =
+        ap (λ n. take size block ++ take n more) {y = size - length block} (omega block_long)
+        ∙ sym (take-append size block more)
+        ∙ ap (λ it. take size (it ++ more)) block_n
+        ∙ ap (λ count. take size (pbkdf2_blocks password salt rounds n count)) {x = suc ((size - 32 + 31) / 32)}
+          {y = (size + 31) / 32} (omega some_left)
+
+pub filling_last : (password salt : List ℕ) (rounds index : ℕ) (whole rest : MutValue (List ℕ))
+    → length rest.old ≡ 0
+    → rest.new ≡ rest.old
+    → Filling password salt rounds index whole rest
+    → whole.new ≡ pbkdf2 password salt rounds (length whole.old)
+filling_last password salt rounds index whole rest none_left kept (n, _, closes) =
+    closes (kept ∙ empty rest.old none_left ∙ ap (from_block password salt rounds n) (sym none_left))
+  where
+    empty : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+    empty [] _ = refl
+    empty (_ ∷ _) never = absurd (omega never)

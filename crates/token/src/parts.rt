@@ -1,0 +1,96 @@
+//! A token as text: a header, claims and a signature, each in base64url, with dots between them (RFC 7515, section 7.1).
+
+use crate::TokenError;
+use cbor::Limits;
+use encoding::{base64url_decode, base64url_encode};
+use json::Json;
+
+/// The most bytes of a token that is looked at. Node refuses a request whose headers are longer than this together.
+pub const LONGEST: usize = 16 * 1024;
+
+/// Nobody nests claims, so the limit on depth is far above what they need. The length limits the number of values.
+const LIMITS: Limits = Limits { depth: 32, items: LONGEST };
+
+#[derive(Drop)]
+pub(crate) struct Parts<'a> {
+    /// The header and the claims as they came, with their dot. This is what a signature is for.
+    pub(crate) signed: &'a str,
+    pub(crate) header: &'a str,
+    pub(crate) claims: &'a str,
+    pub(crate) signature: Vec<u8>,
+}
+
+/// It only decodes the signature. If there is a third dot then it is in `claims`, which `object` then refuses.
+pub(crate) fn split(token: &str) -> Result<Parts<'_>, TokenError>
+    ensures {
+        elim result [
+          | Ok parts ↦ (token.now ≡ parts.signed.now ++ specs.dot ++ specs.base64url parts.signature)
+              × (parts.signed.now ≡ parts.header.now ++ specs.dot ++ parts.claims.now)
+              × (length token.now ≤ types.parts-LONGEST)
+          | Err error ↦ (error ≡ types.Malformed)
+              × ((length token.now ≤ types.parts-LONGEST) → (header claims signature : List ℕ) → specs.AreBytes signature
+                → token.now ≢ specs.token header claims signature)
+        ]
+    }
+{
+    if token.len() > LONGEST {
+        return Err(TokenError::Malformed);
+    }
+    let Some((signed, signature)) = token.rsplit_once('.') else { return Err(TokenError::Malformed) };
+    let Some((header, claims)) = signed.split_once('.') else { return Err(TokenError::Malformed) };
+    let Some(signature) = base64url_decode(signature) else { return Err(TokenError::Malformed) };
+    Ok(Parts { signed, header, claims, signature })
+}
+
+/// The JSON object that a part has.
+pub(crate) fn object(part: &str) -> Result<Json, TokenError>
+    ensures { specs.IsRead specs.read_claims part.now (specs.found specs.json_data result) }
+    ensures reason { (error : _) → result ≡ Err error → error ≡ types.Malformed }
+{
+    let Some(bytes) = base64url_decode(part) else { return Err(TokenError::Malformed) };
+    match json::parse(bytes.as_slice(), &LIMITS) {
+        Ok(Json::Object(members)) => Ok(Json::Object(members)),
+        _ => Err(TokenError::Malformed),
+    }
+}
+
+/// The same for the header. One with `crit` says that whoever doesn't know the extensions that it lists has to refuse the token
+/// (RFC 7515, section 4.1.11), and we know none.
+pub(crate) fn header(part: &str) -> Result<Json, TokenError>
+    ensures { specs.IsRead specs.read_header part.now (specs.found specs.json_data result) }
+    ensures reason { (error : _) → result ≡ Err error → error ≡ types.Malformed }
+{
+    let header = object(part)?;
+    if header.get("crit").is_some() { Err(TokenError::Malformed) } else { Ok(header) }
+}
+
+/// The header and the claims as text, ready to be signed.
+pub(crate) fn to_sign(header: &Json, claims: &Json) -> String
+    ensures {
+        specs.is_sound (specs.json_data header.now) ≡ true → specs.is_sound (specs.json_data claims.now) ≡ true
+        → result ≡ specs.signed (specs.written (specs.json_data header.now)) (specs.written (specs.json_data claims.now))
+    }
+{
+    let mut text = part_of(header);
+    text.push('.');
+    text.push_str(part_of(claims).as_str());
+    text
+}
+
+fn part_of(json: &Json) -> String
+    ensures {
+        specs.is_sound (specs.json_data json.now) ≡ true → result ≡ specs.base64url (specs.written (specs.json_data json.now))
+    }
+{
+    let mut bytes = Vec::new();
+    json::write(json, &mut bytes);
+    base64url_encode(bytes.as_slice())
+}
+
+pub(crate) fn with_signature(mut signed: String, signature: &[u8]) -> String
+    ensures { result ≡ signed ++ specs.dot ++ specs.base64url signature.now }
+{
+    signed.push('.');
+    signed.push_str(base64url_encode(signature).as_str());
+    signed
+}

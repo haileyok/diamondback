@@ -1,0 +1,202 @@
+-- What each function of `src/edit.rt` does, on what `Types` makes of its values: the same steps, but down the items and the children of a
+-- node together, where the program goes to an index. `Lemmas/Memory/Turns` says that the two are the same.
+--
+-- Where the program says `unreachable!()`, these give `Empty`. No proof needs that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.cbor.specs.Data use Cid, DagCbor, cid_of
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
+from Rattle.mst.specs.Blocks use Block, block
+from Rattle.mst.specs.Keys use Key, compare
+from Rattle.mst.specs.Lemmas.Node.Relinking use relink
+from Rattle.mst.specs.Memory use Child, Children, Empty, Open, Passed, Stored, child_then, no_children, row_of
+from Rattle.mst.specs.Node use is_bare, shown
+from Rattle.mst.specs.Records use Records
+from Rattle.mst.specs.Tree use Tree
+from native.Bool use ltb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A node's keys and what is between them, before it is one.
+abbrev pub Insides : Type 0
+Insides = Records × Children
+
+-- What the children's links say.
+abbrev pub all_shown : Children → List Tree
+all_shown no_children = []
+all_shown (child_then child rest) = shown child ∷ all_shown rest
+
+-- ---- `split`
+
+pub record Cut : Type 0 where
+  pub before : Insides
+  pub after : Insides
+
+abbrev pub halves_of : Option Block → Cut → Child × Child
+halves_of read cut =
+    cond (is_bare cut.after.0 cut.after.1)
+      (cond (is_bare cut.before.0 cut.before.1) Empty (Open cut.before.0 cut.before.1 read), Empty)
+      (cond (is_bare cut.before.0 cut.before.1)
+        (Empty, Open cut.after.0 cut.after.1 read)
+        (Open cut.before.0 cut.before.1 none, Open cut.after.0 cut.after.1 none))
+
+abbrev mutual
+  pub halve : Key → Child → Child × Child
+  halve _ Empty = (Empty, Empty)
+  halve _ (Stored _) = (Empty, Empty)
+  halve key (Open items children read) = halves_of read (halve_in key items children)
+  halve _ (Passed _ _ _ _ _) = (Empty, Empty)
+
+  pub halve_in : Key → Records → Children → Cut
+  halve_in _ items no_children = record { before = ([], no_children); after = (items, no_children) }
+  halve_in key [] (child_then child rest) =
+      record { before = ([], child_then (halve key child).0 no_children); after = ([], child_then (halve key child).1 rest) }
+  halve_in key (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦
+        record { before = ([], child_then (halve key child).0 no_children); after = (it ∷ items, child_then (halve key child).1 rest) }
+    | Equal ↦
+        record { before = ([], child_then (halve key child).0 no_children); after = (it ∷ items, child_then (halve key child).1 rest) }
+    | Greater ↦
+        let cut = halve_in key items rest in
+        record { before = (it ∷ cut.before.0, child_then child cut.before.1); after = cut.after } ]
+
+-- ---- `merge`
+
+abbrev mutual
+  pub join : (before after : Child) → Child
+  join before Empty = before
+  join Empty (Stored name) = Stored name
+  join Empty (Open items children read) = Open items children read
+  join Empty (Passed its_bytes its_cid index at child) = Passed its_bytes its_cid index at child
+  join (Open items children _) (Open more others _) = Open (items ++ more) (join_in children others) none
+  join (Open _ _ _) (Stored _) = Empty
+  join (Open _ _ _) (Passed _ _ _ _ _) = Empty
+  join (Stored _) (Stored _) = Empty
+  join (Stored _) (Open _ _ _) = Empty
+  join (Stored _) (Passed _ _ _ _ _) = Empty
+  join (Passed _ _ _ _ _) (Stored _) = Empty
+  join (Passed _ _ _ _ _) (Open _ _ _) = Empty
+  join (Passed _ _ _ _ _) (Passed _ _ _ _ _) = Empty
+
+  -- The last child of one node becomes one with the first of the other.
+  pub join_in : (before after : Children) → Children
+  join_in no_children others = others
+  join_in (child_then child no_children) no_children = child_then child no_children
+  join_in (child_then child no_children) (child_then other others) = child_then (join child other) others
+  join_in (child_then child (child_then next rest)) others = child_then child (join_in (child_then next rest) others)
+
+-- ---- `lift`
+
+abbrev pub raise : (count : ℕ) → Child → Child
+raise _ Empty = Empty
+raise zero (Stored name) = Stored name
+raise zero (Open items children read) = Open items children read
+raise zero (Passed its_bytes its_cid index at child) = Passed its_bytes its_cid index at child
+raise (suc count) (Stored name) = Open [] (child_then (raise count (Stored name)) no_children) none
+raise (suc count) (Open items children read) = Open [] (child_then (raise count (Open items children read)) no_children) none
+raise (suc count) (Passed its_bytes its_cid index at child) =
+    Open [] (child_then (raise count (Passed its_bytes its_cid index at child)) no_children) none
+
+-- The root of a tree without keys.
+abbrev pub bare : Child
+bare = Open [] (child_then Empty no_children) none
+
+-- ---- `insert`
+
+abbrev pub one_item : Key × Cid → Child
+one_item it = Open [ it ] (child_then Empty (child_then Empty no_children)) none
+
+abbrev mutual
+  pub enter : (own layer : ℕ) → Key × Cid → Child → Child
+  enter own layer new Empty = raise (layer - own) (one_item new)
+  enter _ _ _ (Stored _) = Empty
+  enter own layer new (Open items children _) =
+      let node = enter_in own layer new items children in
+      Open node.0 node.1 none
+  enter own layer new (Passed its_bytes _ index at child) = Passed its_bytes none index at (enter own (layer - 1) new child)
+
+  pub enter_in : (own layer : ℕ) → Key × Cid → Records → Children → Insides
+  enter_in _ _ _ items no_children = (items, no_children)
+  enter_in own layer new [] (child_then child rest) =
+      cond (ltb own layer)
+        ([], child_then (enter own (layer - 1) new child) rest)
+        ([ new ], child_then (halve new.0 child).0 (child_then (halve new.0 child).1 rest))
+  enter_in own layer new (it ∷ items) (child_then child rest) = elim (compare new.0 it.0) [
+      Less ↦
+        cond (ltb own layer)
+          (it ∷ items, child_then (enter own (layer - 1) new child) rest)
+          (new ∷ it ∷ items, child_then (halve new.0 child).0 (child_then (halve new.0 child).1 rest))
+    | Equal ↦
+        cond (ltb own layer)
+          (it ∷ items, child_then (enter own (layer - 1) new child) rest)
+          (new ∷ it ∷ items, child_then (halve new.0 child).0 (child_then (halve new.0 child).1 rest))
+    | Greater ↦
+        let node = enter_in own layer new items rest in
+        (it ∷ node.0, child_then child node.1) ]
+
+-- ---- `replace`
+
+abbrev mutual
+  pub renew : Key → Cid → Child → Child
+  renew _ _ Empty = Empty
+  renew _ _ (Stored _) = Empty
+  renew key value (Open items children _) =
+      let node = renew_in key value items children in
+      Open node.0 node.1 none
+  renew key value (Passed its_bytes _ index at child) = Passed its_bytes none index at (renew key value child)
+
+  pub renew_in : Key → Cid → Records → Children → Insides
+  renew_in _ _ items no_children = (items, no_children)
+  renew_in key value [] (child_then child rest) = ([], child_then (renew key value child) rest)
+  renew_in key value (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦ (it ∷ items, child_then (renew key value child) rest)
+    | Equal ↦ ((it.0, value) ∷ items, child_then child rest)
+    | Greater ↦
+        let node = renew_in key value items rest in
+        (it ∷ node.0, child_then child node.1) ]
+
+-- ---- `remove`
+
+abbrev mutual
+  pub strike : Key → Child → Child
+  strike _ Empty = Empty
+  strike _ (Stored _) = Empty
+  strike key (Open items children _) =
+      let node = strike_in key items children in
+      cond (is_bare node.0 node.1) Empty (Open node.0 node.1 none)
+  strike key (Passed its_bytes _ index at child) = Passed its_bytes none index at (strike key child)
+
+  pub strike_in : Key → Records → Children → Insides
+  strike_in _ items no_children = (items, no_children)
+  strike_in key [] (child_then child rest) = ([], child_then (strike key child) rest)
+  strike_in key (it ∷ items) (child_then child rest) = elim (compare key it.0) [
+      Less ↦ (it ∷ items, child_then (strike key child) rest)
+    | Equal ↦ (items, join_in (child_then child no_children) rest)
+    | Greater ↦
+        let node = strike_in key items rest in
+        (it ∷ node.0, child_then child node.1) ]
+
+-- ---- `write`: a node with no CID yet is written, and then those below it
+
+abbrev mutual
+  pub stow : Child → Child × List Block
+  stow Empty = (Empty, [])
+  stow (Stored name) = (Stored name, [])
+  stow (Open _ _ (some read)) = (Stored read.0, [])
+  stow (Open items children none) =
+      let below = stow_all children in
+      let its_block = block (row_of items (all_shown below.0)) in
+      (Stored (cid_of DagCbor its_block), (cid_of DagCbor its_block, its_block) ∷ below.1)
+  stow (Passed _ (some name) _ _ _) = (Stored name, [])
+  stow (Passed its_bytes none _ at child) =
+      let below = stow child in
+      let its_block = relink its_bytes at (shown below.0) in
+      (Stored (cid_of DagCbor its_block), (cid_of DagCbor its_block, its_block) ∷ below.1)
+
+  pub stow_all : Children → Children × List Block
+  stow_all no_children = (no_children, [])
+  stow_all (child_then child rest) =
+      let one = stow child in
+      let others = stow_all rest in
+      (child_then one.0 others.0, one.1 ++ others.1)
