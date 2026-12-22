@@ -362,6 +362,7 @@ tools/rig/build.py --real store build    # rustc, into $RIG
 tools/surface/life.py                    # one account's whole life, with kills between the scenes. It prints how many checks there were
 tools/surface/pieces.py                  # a repository that comes in pieces past a proxy that takes no large ones, with kills, and lines that break off. 1 minute
 tools/surface/large_blobs.py              # videos of up to 300 MB that go into files as they come: 32 kills, what they take of memory, a backup and a restore with one, and eight slow ones. 2 minutes
+tools/surface/packed.py                   # what is small on its way and becomes 300 MB: uploads, repositories, spaces, JSON, blobs that are fetched, answers and what is passed on, from several accounts at once, with the memory for each. 1 minute
 tools/surface/pull.py                    # an account that one server of ours fetches from another, with kills, breaks and a stop. 1 minute
 tools/surface/older.py OLD NEW           # what a program from before there were spaces leaves of them, and the newer one after it
 tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills

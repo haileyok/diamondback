@@ -1,5 +1,6 @@
 //! Blobs that are too long for memory, and go into a file as they come.
 
+use crate::accounts::proxy::packed;
 use crate::accounts::steps::change;
 use crate::blobs::{UPLOAD, all, cid_of, staged, waiting};
 use crate::moving::CAR;
@@ -49,6 +50,21 @@ fn files(world: &World, owner: &Owner) -> Vec<String> {
     let mut names: Vec<String> = files.map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     names
+}
+
+/// Whatever comes packed is unpacked in memory. So it may be no longer than what comes as it is and stays there, however long a blob may be here.
+#[test]
+fn a_small_one_that_is_large_once_unpacked() {
+    let world = World::with(|config| config.blob_limit = 300_000_000);
+    let alice = Owner::new(&world, "alice");
+    let send = |bytes: &[u8]| world.ask(&Ask::upload(UPLOAD, "text/plain", &packed(bytes)).bearer(&alice.token).header("Content-Encoding", "gzip"));
+    assert_eq!(send(&vec![b'a'; LARGE_BLOB]).ok().at("blob/size"), LARGE_BLOB.to_string());
+    for length in [LARGE_BLOB + 1, 40_000_000] {
+        send(&vec![b'b'; length]).is(413, "PayloadTooLarge", "request entity too large");
+    }
+    let twice = packed(&packed(&vec![b'c'; 40_000_000]));
+    world.ask(&Ask::upload(UPLOAD, "text/plain", &twice).bearer(&alice.token).header("Content-Encoding", "gzip, gzip")).is(413, "PayloadTooLarge", "request entity too large");
+    nothing_is_left(&world);
 }
 
 /// The same blob comes in one piece and as it is sent, and everything is the same afterwards.
