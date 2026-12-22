@@ -1,0 +1,426 @@
+//! What is in the rows of spaces. `rows.rs` has their keys, and DESIGN.md, "Spaces", says what each is for. A later version may add members: what it doesn't know it
+//! reads as absent.
+
+use crate::clock;
+use crate::rows::{self, Members, flag, number, read_map, text};
+use cbor::{Cid, Value};
+use space::{STATE, SetHash};
+use syntax::Tid;
+
+fn small(map: &Value, key: &str) -> Option<u32> {
+    u32::try_from(number(map, key)?).ok()
+}
+
+fn digest(map: &Value, key: &str) -> Option<[u8; 32]> {
+    match map.get(key) {
+        Some(Value::Bytes(bytes)) => bytes.as_slice().try_into().ok(),
+        _ => None,
+    }
+}
+
+fn rev(map: &Value, key: &str) -> Option<Tid> {
+    Tid::parse(&text(map, key)?)
+}
+
+/// `z/all`
+#[derive(Clone, Debug, PartialEq)]
+pub struct All {
+    /// The next number that no row has.
+    pub next: u32,
+    /// How many spaces there are, with those that were deleted lately and whose rows are still there.
+    pub count: u64,
+}
+
+impl All {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new().number("next", self.next as u64).number("count", self.count).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<All> {
+        let map = read_map(bytes)?;
+        Some(All { next: small(&map, "next")?, count: number(&map, "count")? })
+    }
+
+    /// Before there is any.
+    pub fn none() -> All {
+        All { next: 1, count: 0 }
+    }
+}
+
+/// `z/s/<space>`: a space that the account has something of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Space {
+    /// All of its name, with `at:space/`.
+    pub name: String,
+    /// Below it is what the account has as the authority, and what others haven't heard yet of its repository. `None` once the authority has deleted the space.
+    pub number: Option<u32>,
+    /// Below it is the account's repository there, if it has one.
+    pub data: Option<u32>,
+    pub created: u64,
+    pub deleted: Option<u64>,
+    /// There was one with this name before, which was deleted, and credentials for that one are older than this.
+    pub since: Option<u64>,
+}
+
+impl Space {
+    pub fn write(&self) -> Vec<u8> {
+        let is_cut = rows::cut(&self.name) != self.name;
+        Members::new()
+            .maybe_text("name", &if is_cut { Some(self.name.clone()) } else { None })
+            .maybe_number("number", self.number.map(u64::from))
+            .maybe_number("data", self.data.map(u64::from))
+            .number("created", self.created)
+            .maybe_number("deleted", self.deleted)
+            .maybe_number("since", self.since)
+            .done()
+    }
+
+    pub fn read(key: &[u8], bytes: &[u8]) -> Option<Space> {
+        let map = read_map(bytes)?;
+        let name = match text(&map, "name") {
+            Some(name) => name,
+            None => format!("at:space/{}", str::from_utf8(key.strip_prefix(rows::SPACES)?).ok()?),
+        };
+        Some(Space { name, number: small(&map, "number"), data: small(&map, "data"), created: number(&map, "created")?, deleted: number(&map, "deleted"), since: number(&map, "since") })
+    }
+}
+
+/// `z/a/<number>`: what an authority counts.
+#[derive(Clone, PartialEq)]
+pub struct Authority {
+    /// The space's rev. None before the first write.
+    pub rev: Option<Tid>,
+    pub members: u64,
+    /// With those that were removed and whose rows are still there.
+    pub writers: u64,
+    pub receivers: u64,
+    /// How often any of it changed. So this row is another one after each change of the policy or a member.
+    pub changes: u64,
+}
+
+impl Authority {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .maybe_text("rev", &self.rev.map(|rev: Tid| rev.to_text()))
+            .number("members", self.members)
+            .number("writers", self.writers)
+            .number("receivers", self.receivers)
+            .number("changes", self.changes)
+            .done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Authority> {
+        let map = read_map(bytes)?;
+        let count = |key: &str| number(&map, key).unwrap_or(0);
+        Some(Authority { rev: rev(&map, "rev"), members: count("members"), writers: count("writers"), receivers: count("receivers"), changes: count("changes") })
+    }
+
+    pub fn none() -> Authority {
+        Authority { rev: None, members: 0, writers: 0, receivers: 0, changes: 0 }
+    }
+}
+
+/// `z/m/<number>/<did>`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub did: String,
+    pub reads: bool,
+    pub writes: bool,
+}
+
+/// The DID that a row is about, by its key's end or its own word if that was cut.
+fn did_of(kind: char, key: &[u8], map: &Value) -> Option<String> {
+    if let Some(did) = text(map, "did") {
+        return Some(did);
+    }
+    let start = rows::space_rows(kind, 0).len();
+    String::from_utf8(key.get(start..)?.to_vec()).ok()
+}
+
+fn did_if_cut(did: &str) -> Option<String> {
+    if rows::cut(did) == did { None } else { Some(did.to_string()) }
+}
+
+impl Member {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new().maybe_text("did", &did_if_cut(&self.did)).flag("read", self.reads).flag("write", self.writes).done()
+    }
+
+    pub fn read(key: &[u8], bytes: &[u8]) -> Option<Member> {
+        let map = read_map(bytes)?;
+        Some(Member { did: did_of('m', key, &map)?, reads: flag(&map, "read"), writes: flag(&map, "write") })
+    }
+}
+
+/// `z/w/<number>/<did>`: a writer, as the authority knows them.
+#[derive(Clone, PartialEq)]
+pub struct Writer {
+    pub did: String,
+    /// The newest rev of their repository that we have heard of, and its digest.
+    pub rev: Tid,
+    pub data: [u8; 32],
+    /// The space's rev when that was, or when they were removed.
+    pub at: Tid,
+    pub removed: Option<u64>,
+}
+
+impl Writer {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .maybe_text("did", &did_if_cut(&self.did))
+            .text("rev", &self.rev.to_text())
+            .bytes("data", &self.data)
+            .text("at", &self.at.to_text())
+            .maybe_number("removed", self.removed)
+            .done()
+    }
+
+    pub fn read(key: &[u8], bytes: &[u8]) -> Option<Writer> {
+        let map = read_map(bytes)?;
+        Some(Writer { did: did_of('w', key, &map)?, rev: rev(&map, "rev")?, data: digest(&map, "data")?, at: rev(&map, "at")?, removed: number(&map, "removed") })
+    }
+}
+
+/// `z/n/<number>/<hash>`: a syncer that wants to hear of writes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Receiver {
+    pub endpoint: String,
+    pub token: String,
+    /// When its credential ends.
+    pub until: u64,
+    /// It reads for an account that the policy names, and not only because anybody may read.
+    pub is_known: bool,
+    /// It was told that its time is over.
+    pub is_told: bool,
+}
+
+impl Receiver {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new().text("endpoint", &self.endpoint).text("token", &self.token).number("until", self.until).flag("known", self.is_known).flag("told", self.is_told).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Receiver> {
+        let map = read_map(bytes)?;
+        Some(Receiver { endpoint: text(&map, "endpoint")?, token: text(&map, "token")?, until: number(&map, "until")?, is_known: flag(&map, "known"), is_told: flag(&map, "told") })
+    }
+}
+
+/// `z/h/<data>`: a repository in a space.
+#[derive(Clone)]
+pub struct Repo {
+    pub rev: Tid,
+    pub hash: SetHash,
+    pub records: u64,
+    /// How many rows `z/o/` it has.
+    pub ops: u64,
+}
+
+impl Repo {
+    pub fn write(&self) -> Vec<u8> {
+        let state: [u8; STATE] = self.hash.state();
+        Members::new().text("rev", &self.rev.to_text()).bytes("hash", &state).number("records", self.records).number("ops", self.ops).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Repo> {
+        let map = read_map(bytes)?;
+        let Some(Value::Bytes(state)) = map.get("hash") else { return None };
+        Some(Repo { rev: rev(&map, "rev")?, hash: SetHash::from_state(state)?, records: number(&map, "records")?, ops: number(&map, "ops")? })
+    }
+}
+
+/// `z/r/<data>/<path>`. It isn't a map, as it has the whole record.
+#[derive(Clone, PartialEq)]
+pub struct Record {
+    pub cid: Cid,
+    /// Of the commit that wrote it.
+    pub rev: Tid,
+    pub bytes: Vec<u8>,
+}
+
+/// A CID and a rev
+const HEAD: usize = 44;
+
+impl Record {
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD + self.bytes.len());
+        out.extend_from_slice(&self.cid.to_bytes());
+        out.extend_from_slice(&self.rev.as_u64().to_be_bytes());
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+
+    pub fn read(mut row: Vec<u8>) -> Option<Record> {
+        let cid = Cid::from_bytes(row.get(..36)?)?;
+        let rev: [u8; 8] = row.get(36..HEAD)?.try_into().ok()?;
+        row.drain(..HEAD);
+        Some(Record { cid, rev: Tid::from_u64(u64::from_be_bytes(rev)), bytes: row })
+    }
+}
+
+/// `z/o/<data>/<rev>/<index>`: what one write did.
+#[derive(Clone, PartialEq)]
+pub struct Op {
+    /// The collection and the record key.
+    pub path: String,
+    pub cid: Option<Cid>,
+    pub prev: Option<Cid>,
+}
+
+impl Op {
+    pub fn write(&self) -> Vec<u8> {
+        let name = |cid: &Option<Cid>| cid.as_ref().map(|cid: &Cid| cid.to_text());
+        Members::new().text("key", &self.path).maybe_text("cid", &name(&self.cid)).maybe_text("prev", &name(&self.prev)).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Op> {
+        let map = read_map(bytes)?;
+        let cid = |key: &str| match text(&map, key) {
+            Some(cid) => Cid::from_text(&cid).map(Some),
+            None => Some(None),
+        };
+        Some(Op { path: text(&map, "key")?, cid: cid("cid")?, prev: cid("prev")? })
+    }
+}
+
+const LEAST: u64 = 4;
+
+/// When to try once more to tell somebody something.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tries {
+    /// How often it was tried in vain.
+    pub count: u64,
+    /// The next time, which is in the note's key too.
+    pub due: u64,
+    /// A failure after this is the last.
+    pub ends: u64,
+}
+
+impl Tries {
+    /// Whether nobody goes on with them, which last for so long from their beginning. However late it is by the clock, it was tried a few times: the server may have been away for long.
+    pub fn are_over(&self, now: u64, lasts: u64) -> bool {
+        self.count >= LEAST && clock::is_over(self.ends, now, lasts)
+    }
+
+    fn write(&self, members: Members) -> Members {
+        members.number("tries", self.count).number("due", self.due).number("ends", self.ends)
+    }
+
+    fn read(map: &Value) -> Option<Tries> {
+        Some(Tries { count: number(map, "tries")?, due: number(map, "due")?, ends: number(map, "ends")? })
+    }
+}
+
+/// `z/t/<number>`: the newest write of the account in a space, of which its host hasn't heard yet.
+#[derive(Clone, PartialEq)]
+pub struct Unheard {
+    pub space: String,
+    pub rev: Tid,
+    pub data: [u8; 32],
+    pub tries: Tries,
+}
+
+impl Unheard {
+    pub fn write(&self) -> Vec<u8> {
+        self.tries.write(Members::new().text("space", &self.space).text("rev", &self.rev.to_text()).bytes("data", &self.data)).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Unheard> {
+        let map = read_map(bytes)?;
+        Some(Unheard { space: text(&map, "space")?, rev: rev(&map, "rev")?, data: digest(&map, "data")?, tries: Tries::read(&map)? })
+    }
+}
+
+/// `z/y/<hash>`: what a syncer has to hear.
+#[derive(Clone, PartialEq)]
+pub struct Owed {
+    pub space: String,
+    pub endpoint: String,
+    pub token: String,
+    /// The space's rev when the syncer's time was over. None: the space was deleted.
+    pub expired: Option<Tid>,
+    pub tries: Tries,
+}
+
+impl Owed {
+    pub fn write(&self) -> Vec<u8> {
+        let members = Members::new()
+            .text("space", &self.space)
+            .text("endpoint", &self.endpoint)
+            .text("token", &self.token)
+            .maybe_text("expired", &self.expired.map(|rev: Tid| rev.to_text()));
+        self.tries.write(members).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Owed> {
+        let map = read_map(bytes)?;
+        let expired = match text(&map, "expired") {
+            Some(rev) => Some(Tid::parse(&rev)?),
+            None => None,
+        };
+        Some(Owed { space: text(&map, "space")?, endpoint: text(&map, "endpoint")?, token: text(&map, "token")?, expired, tries: Tries::read(&map)? })
+    }
+}
+
+/// `z/x/<hash>`: until when a credential counts as revoked.
+pub fn write_until(until: u64) -> Vec<u8> {
+    Members::new().number("until", until).done()
+}
+
+pub fn read_until(bytes: &[u8]) -> Option<u64> {
+    number(&read_map(bytes)?, "until")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbor::Codec;
+
+    fn tid(text: &str) -> Tid {
+        Tid::parse(text).unwrap()
+    }
+
+    /// These are on the disks of servers that run.
+    #[test]
+    fn what_is_written_is_read() {
+        let all = All { next: 7, count: 3 };
+        assert_eq!(All::read(&all.write()), Some(all));
+        let short = Space { name: "at:space/did:web:a.zz/com.example.forum/main".to_string(), number: Some(1), data: Some(2), created: 3, deleted: None, since: Some(5) };
+        assert_eq!(Space::read(&rows::space_key(&short.name), &short.write()), Some(short.clone()));
+        let deleted = Space { name: format!("at:space/did:web:{}/com.example.forum/main", "a".repeat(1000)), number: None, data: None, created: 3, deleted: Some(4), since: None };
+        assert_eq!(Space::read(&rows::space_key(&deleted.name), &deleted.write()), Some(deleted));
+        let authority = Authority { rev: Some(tid("3kaaaaaaaaa2a")), members: 1, writers: 2, receivers: 3, changes: 4 };
+        assert!(Authority::read(&authority.write()) == Some(authority));
+        assert!(Authority::read(&Authority::none().write()) == Some(Authority::none()));
+
+        for did in ["did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".to_string(), format!("did:web:{}", "b".repeat(1200))] {
+            let member = Member { did: did.clone(), reads: true, writes: false };
+            assert_eq!(Member::read(&rows::space_member_key(9, &did), &member.write()), Some(member));
+            let writer = Writer { did: did.clone(), rev: tid("3kaaaaaaaaa2a"), data: [7; 32], at: tid("3kaaaaaaaaa2b"), removed: Some(5) };
+            assert!(Writer::read(&rows::space_writer_key(9, &did), &writer.write()) == Some(writer));
+        }
+        let receiver = Receiver { endpoint: "https://a.zz".to_string(), token: "t".to_string(), until: 5, is_known: true, is_told: true };
+        assert_eq!(Receiver::read(&receiver.write()), Some(receiver));
+
+        let mut hash = SetHash::empty();
+        hash.add(b"com.example.note/a/x");
+        let repo = Repo::read(&Repo { rev: tid("3kaaaaaaaaa2a"), hash: hash.clone(), records: 1, ops: 2 }.write()).unwrap();
+        assert!(repo.rev == tid("3kaaaaaaaaa2a") && repo.hash == hash && (repo.records, repo.ops) == (1, 2));
+        let record = Record { cid: Cid::of(Codec::DagCbor, b"\xa0"), rev: tid("3kaaaaaaaaa2a"), bytes: b"\xa0".to_vec() };
+        assert!(Record::read(record.write()) == Some(record.clone()) && Record::read(vec![1; 43]).is_none());
+        for op in [
+            Op { path: "com.example.note/a".to_string(), cid: Some(record.cid), prev: None },
+            Op { path: "com.example.note/a".to_string(), cid: None, prev: Some(record.cid) },
+        ] {
+            assert!(Op::read(&op.write()) == Some(op));
+        }
+
+        let tries = Tries { count: 1, due: 2, ends: 3 };
+        let unheard = Unheard { space: short.name.clone(), rev: tid("3kaaaaaaaaa2a"), data: [1; 32], tries };
+        assert!(Unheard::read(&unheard.write()) == Some(unheard));
+        for expired in [None, Some(tid("3kaaaaaaaaa2a"))] {
+            let owed = Owed { space: short.name.clone(), endpoint: "https://a.zz".to_string(), token: "t".to_string(), expired, tries };
+            assert!(Owed::read(&owed.write()) == Some(owed));
+        }
+        assert_eq!(read_until(&write_until(9)), Some(9));
+    }
+}

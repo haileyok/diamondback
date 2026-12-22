@@ -2,7 +2,7 @@
 //! has the rows, under "What is stored".
 
 use crate::account::Found;
-use crate::clock::{DAY, HOUR};
+use crate::clock::{self, DAY, HOUR};
 use crate::config::Config;
 use crate::oauth::authorize::CODE_LIVES;
 use crate::pay::{self, Free};
@@ -54,9 +54,9 @@ fn is_over(grant: &Grant, now: u64) -> bool {
     now >= ends_unused(grant)
 }
 
-/// Whether the time of a grant is over that has this row. The row may stay for long after that, until the account lets in another app.
+/// Whether the time of a grant is over that has this row, and nobody has set the clock lately. The row may stay for long after that, until the account lets in another app.
 pub fn has_run_out(row: &[u8], now: u64) -> bool {
-    Grant::read(row).is_none_or(|grant| is_over(&grant, now))
+    Grant::read(row).is_none_or(|grant| clock::is_past(ends_unused(&grant), now))
 }
 
 /// A grant that is good, as it is at one moment.
@@ -143,6 +143,8 @@ pub fn living(view: &View, account: &Account, now: u64) -> Result<Vec<([u8; 8], 
 /// An app that was let in and hasn't come for that yet. Until it does it can act for nobody, but it still can come.
 pub struct Coming {
     pub request: [u8; 16],
+    /// The account's.
+    pub did: String,
     pub client: String,
     pub scope: String,
 }
@@ -162,7 +164,7 @@ pub fn fate(turn: &Turn, request: &[u8; 16], number: u32, account: &Account) -> 
     if let Some(spent) = Spent::read(&row) {
         return Ok(Fate::Used(spent.grant));
     }
-    let waits = |allowed: &Allowed| allowed.account == number && account.still_has(allowed.epoch) && turn.now < allowed.at + CODE_LIVES;
+    let waits = |allowed: &Allowed| allowed.account == number && account.still_has(allowed.epoch) && clock::is_good(allowed.at + CODE_LIVES, turn.now, CODE_LIVES);
     Ok(Allowed::read(&row).filter(waits).map_or(Fate::Over, Fate::Waits))
 }
 
@@ -175,7 +177,7 @@ pub fn coming(turn: &Turn, view: &View, number: u32, account: &Account) -> Resul
         if !is_past(&key, turn.now)
             && let Fate::Waits(allowed) = fate(turn, &request, number, account)?
         {
-            coming.push(Coming { request, client: pending.client, scope: allowed.scope });
+            coming.push(Coming { request, did: allowed.did, client: pending.client, scope: allowed.scope });
         }
     }
     coming.reverse();
@@ -184,7 +186,7 @@ pub fn coming(turn: &Turn, view: &View, number: u32, account: &Account) -> Resul
 
 /// Whether nobody can come any more for what was allowed by this request, whenever that was.
 fn is_past(key: &[u8], now: u64) -> bool {
-    rows::asked_at(key).is_none_or(|at| now >= at.saturating_add(ANSWERED_WITHIN + CODE_LIVES))
+    rows::asked_at(key).is_none_or(|at| clock::is_over(at.saturating_add(ANSWERED_WITHIN + CODE_LIVES), now, ANSWERED_WITHIN + CODE_LIVES))
 }
 
 /// Notes at the account that this app may come, and forgets those that didn't. `batch` is the one of `session::sign_in`, which is only written if the account and its password are as they
@@ -254,7 +256,7 @@ fn make_room(found: &Found, now: u64, batch: &mut Batch) -> Result<(), Stop> {
     let mut living = Vec::new();
     for (key, row) in found.view.scan_meta(rows::GRANTS, None, 2 * MOST)? {
         match Grant::read(&row) {
-            Some(grant) if is_living(&grant, &found.account, now) => living.push((grant.refreshed, key)),
+            Some(grant) if found.account.still_has(grant.epoch) && !clock::is_past(ends_unused(&grant), now) => living.push((grant.refreshed, key)),
             _ => batch.meta.push((found.number, key, None)),
         }
     }
@@ -277,7 +279,7 @@ fn sweep_allowed(server: &Server, now: u64) -> bool {
         let Some((_, found)) = page(server, rows::ALLOWED, None) else { return false };
         let mut batch = batch();
         // They are in the order of their times.
-        let old = found.iter().take_while(|(key, _)| rows::asked_at(key).is_none_or(|at| now >= at.saturating_add(REMEMBERED)));
+        let old = found.iter().take_while(|(key, _)| rows::asked_at(key).is_none_or(|at| clock::is_over(at.saturating_add(REMEMBERED), now, REMEMBERED)));
         for (key, row) in old {
             if let Some(spent) = Spent::read(row) {
                 batch.meta.push((0, rows::challenge_key(&spent.challenge), None));
@@ -302,7 +304,7 @@ fn sweep_apps(server: &Server, now: u64) {
         last = Some(key.clone());
         let mut batch = batch();
         for (key, row) in found {
-            if InUse::read(&row).is_none_or(|app| now >= app.until) {
+            if InUse::read(&row).is_none_or(|app| clock::is_past(app.until, now)) {
                 // Somebody may allow it again at this moment.
                 batch.expect.push((0, key.clone(), root.version()));
                 batch.meta.push((0, key, None));

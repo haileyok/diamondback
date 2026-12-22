@@ -12,7 +12,7 @@ use crate::rows::{self, InUse};
 use crate::turn::{Failure, Fetched, Question, Stop, Turn};
 use cbor::Limits;
 use hash::sha256;
-use oauth::{Client, Keys, Known, Set, Signs, is_about, read_https};
+use oauth::{Client, Keys, Known, Set, Signs, is_about, keys_in, read_https};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::net::IpAddr;
@@ -87,10 +87,34 @@ impl<'a> Place<'a> {
     }
 }
 
+/// An app as a space's host sees it: whoever has one of these keys.
+#[derive(Clone)]
+pub struct Holder {
+    pub app: String,
+    pub attests: Signs,
+}
+
+impl Holder {
+    pub fn of(client: &Client) -> Holder {
+        Holder { app: client.id.clone(), attests: client.attests.clone() }
+    }
+
+    /// Where its keys are said to be: its metadata, unless those name another place.
+    fn place(&self) -> Place<'_> {
+        let keys = match &self.attests {
+            Signs::At(url) => Some(url.as_str()),
+            Signs::Never | Signs::With(_) => None,
+        };
+        Place { app: &self.app, keys, set: None }
+    }
+}
+
 /// What was there.
 #[derive(Clone)]
 enum Said {
     Client(Arc<Client>),
+    /// An app that nobody can sign in with, for this reason. But it says where its keys are.
+    Keyed(Arc<(Holder, String)>),
     Keys(Arc<Keys>),
     Set(Arc<Set>),
 }
@@ -99,6 +123,14 @@ impl Said {
     fn size(&self) -> usize {
         match self {
             Said::Client(client) => client.size(),
+            Said::Keyed(half) => {
+                let keys = match &half.0.attests {
+                    Signs::Never => 0,
+                    Signs::With(keys) => keys.size(),
+                    Signs::At(url) => url.len(),
+                };
+                half.0.app.len() + keys + half.1.len() + 256
+            }
             Said::Keys(keys) => keys.size(),
             Said::Set(set) => set.size(),
         }
@@ -158,9 +190,9 @@ impl Clients {
 
     /// It had a request that was right, so somebody uses it. Not for programs at `http://localhost`: nobody has to fetch those, so an address
     /// could name as many as it likes.
-    pub fn served(&self, client: &Client, now: u64) {
-        if client.id.starts_with("https://") {
-            self.remember(keys_of(client), now);
+    pub fn served(&self, holder: &Holder, now: u64) {
+        if holder.app.starts_with("https://") {
+            self.remember(holder.place(), now);
         }
     }
 
@@ -232,6 +264,9 @@ impl Clients {
         let is_set = place.set.is_some();
         let (found, until, good) = match (found, before) {
             (Ok(said), _) if is_set => (Ok(said), now + SET_LASTS, now + SET_KEEPS),
+            // Nobody can sign in with it any more, but until the time is up they go on. Whoever mends it doesn't wait for long.
+            (Ok(Said::Keyed(_)), Some(Entry { found: Ok(Said::Client(client)), good, .. })) if now < good => (Ok(Said::Client(client)), good, good),
+            (Ok(Said::Keyed(half)), _) => (Ok(Said::Keyed(half)), now + FAILS, now + FAILS),
             (Ok(said), _) => (Ok(said), now + LASTS, now + LASTS),
             // Somebody asked before the time was up. That there is no answer now takes nothing away.
             (Err(_), Some(Entry { found: Ok(said), good, .. })) if now < good => (Ok(said), if is_set { good.min(now + SET_FAILS) } else { good }, good),
@@ -295,15 +330,6 @@ fn as_set(said: Said) -> Result<Arc<Set>, String> {
     if let Said::Set(set) = said { Ok(set) } else { Err("a set's name led to something else".to_string()) }
 }
 
-/// Where the keys of an app are said to be: its metadata, unless those name another place.
-fn keys_of(client: &Client) -> Place<'_> {
-    let keys = match &client.signs {
-        Signs::At(url) => Some(url.as_str()),
-        Signs::Never | Signs::With(_) => None,
-    };
-    Place { app: &client.id, keys, set: None }
-}
-
 /// The app with this name. The first run of a job that needs its metadata ends here, and the next one finds them among the facts.
 pub fn load(turn: &mut Turn, id: &str) -> Result<Arc<Client>, Stop> {
     match Known::read(id) {
@@ -313,16 +339,30 @@ pub fn load(turn: &mut Turn, id: &str) -> Result<Arc<Client>, Stop> {
     }
     match find(turn, Place { app: id, keys: None, set: None })? {
         Said::Client(client) => Ok(client),
+        Said::Keyed(half) => Err(refuse("invalid_client_metadata", &half.1)),
         _ => Err(Fault::internal("an app's name led to something else").into()),
     }
 }
 
-/// The keys with which an app signs. None for one that doesn't.
-pub fn keys(turn: &mut Turn, client: &Client) -> Result<Arc<Keys>, Stop> {
-    match &client.signs {
+/// The app with this name, for a space's host. Its metadata needn't be such that anybody could sign in with it.
+pub fn load_holder(turn: &mut Turn, id: &str) -> Result<Holder, Stop> {
+    if let Ok(Known::At(_)) = Known::read(id) {
+        match find(turn, Place { app: id, keys: None, set: None })? {
+            Said::Client(client) => return Ok(Holder::of(&client)),
+            Said::Keyed(half) => return Ok(half.0.clone()),
+            _ => {}
+        }
+    }
+    let client = load(turn, id)?;
+    Ok(Holder::of(&client))
+}
+
+/// The keys with which an app signs, or could. None for one that has none.
+pub fn keys(turn: &mut Turn, holder: &Holder) -> Result<Arc<Keys>, Stop> {
+    match &holder.attests {
         Signs::Never => Ok(Arc::new(Keys::default())),
         Signs::With(keys) => Ok(keys.clone()),
-        Signs::At(_) => match find(turn, keys_of(client))? {
+        Signs::At(_) => match find(turn, holder.place())? {
             Said::Keys(keys) => Ok(keys),
             _ => Err(Fault::internal("a URL of keys led to something else").into()),
         },
@@ -331,11 +371,11 @@ pub fn keys(turn: &mut Turn, client: &Client) -> Result<Arc<Keys>, Stop> {
 
 /// For an app that signed with a key that we don't know. It may have a new one, so we look again, but only once in a while: anybody can send
 /// such a thing in its name. Comes back if there is nothing newer to be had.
-pub fn look_again(turn: &mut Turn, client: &Client) -> Result<(), Stop> {
-    let place = keys_of(client);
+pub fn look_again(turn: &mut Turn, holder: &Holder) -> Result<(), Stop> {
+    let place = holder.place();
     // One who came before this one may be looking right now.
     turn.lead(&place.name())?;
-    if !turn.server.apps.clients.may_have_changed(place, turn.now) {
+    if !turn.server.apps.clients.may_have_changed(place, turn.steady) {
         turn.is_found(&place.name());
         return Ok(());
     }
@@ -347,7 +387,7 @@ pub fn look_again(turn: &mut Turn, client: &Client) -> Result<(), Stop> {
 
 /// What there is at a place: by what we know, or by what this job was sent to ask.
 fn find(turn: &mut Turn, place: Place) -> Result<Said, Stop> {
-    let (clients, now) = (&turn.server.apps.clients, turn.now);
+    let (clients, now) = (&turn.server.apps.clients, turn.steady);
     let found = match turn.known(&question(place)) {
         Some(answer) => take(turn, place, answer),
         None => match turn.seek(&place.name(), || clients.look(place, now))? {
@@ -364,7 +404,7 @@ fn find(turn: &mut Turn, place: Place) -> Result<Said, Stop> {
 /// Remembers an answer, and gives what we go by now. Whoever waits for it goes on.
 fn take(turn: &mut Turn, place: Place, answer: Result<Fetched, Failure>) -> Result<Said, String> {
     // It counts from when it came, in whichever run of the job this is.
-    let came = answer.as_ref().map_or(turn.now, |fetched| fetched.at);
+    let came = answer.as_ref().map_or(turn.steady, |fetched| fetched.at);
     let found = turn.server.apps.clients.put(place, read(place, answer), turn.client, came);
     keep(turn, place);
     turn.is_found(&place.name());
@@ -429,7 +469,7 @@ fn ask(turn: &mut Turn, place: Place) -> Result<Result<Fetched, Failure>, Stop> 
     if !may_ask(turn, place.app, host, &place.name(), 1)? {
         return Err(limits::exceeded().into());
     }
-    clients.asks(place, turn.now);
+    clients.asks(place, turn.steady);
     if host_of(place.url()).is_some_and(|host| is_spared(&turn.server.config, host)) {
         return Ok(Err(Failure::Unreachable));
     }
@@ -443,7 +483,7 @@ fn ask(turn: &mut Turn, place: Place) -> Result<Result<Fetched, Failure>, Stop> 
 /// counted, since the job may have to start again for that. `name`: what the job is to find out, as `Turn::is_found` hears it. If it finds no place to ask before that, the app's count goes back: or
 /// strangers who take their places with slow documents of their own could use that up, and nobody would have been asked.
 pub fn may_ask(turn: &mut Turn, app: &str, host: Option<&str>, name: &str, questions: u32) -> Result<bool, Stop> {
-    let (server, now) = (turn.server, turn.now);
+    let (server, now) = (turn.server, turn.steady);
     let limits = &server.limits;
     let is_used = is_in_use(turn, app)?;
     let own = if is_used { limits.take_own(app, questions > 1, now) } else { None };
@@ -470,12 +510,12 @@ pub fn may_ask(turn: &mut Turn, app: &str, host: Option<&str>, name: &str, quest
 /// Tells whoever runs this server which app has used up its own bound: once an hour, and without the query.
 fn name_app(turn: &Turn, app: &str) {
     let name = app.split('?').next().unwrap_or(app);
-    turn.server.refusals.name_app(name, || turn.server.limits.is_news(name, turn.now));
+    turn.server.refusals.name_app(name, || turn.server.limits.is_news(name, turn.steady));
 }
 
 /// The host, unless its count is full and what this job asks for is within the app's own bound. Others may have asked for a hundred names there.
 pub fn to_count<'a>(turn: &Turn, host: Option<&'a str>) -> Option<&'a str> {
-    host.filter(|host| !turn.facts.has_own || !turn.server.limits.is_host_full(host, turn.now))
+    host.filter(|host| !turn.facts.has_own || !turn.server.limits.is_host_full(host, turn.steady))
 }
 
 fn is_in_use(turn: &Turn, id: &str) -> Result<bool, Stop> {
@@ -505,8 +545,16 @@ fn read(place: Place, answer: Result<Fetched, Failure>) -> Result<Said, String> 
     if !is_about(&said, id) {
         return Err(unclear());
     }
-    let client = Client::read(id, &said).map_err(|why| format!("Invalid client metadata for \"{}\": {}", id, start(&why)))?;
-    Ok(Said::Client(Arc::new(client)))
+    match Client::read(id, &said) {
+        Ok(client) => Ok(Said::Client(Arc::new(client))),
+        Err(why) => {
+            let why = format!("Invalid client metadata for \"{}\": {}", id, start(&why));
+            match keys_in(&said) {
+                Some(attests) => Ok(Said::Keyed(Arc::new((Holder { app: id.to_string(), attests }, why)))),
+                None => Err(why),
+            }
+        }
+    }
 }
 
 /// As much of a reason as we give.
@@ -555,11 +603,28 @@ mod tests {
     fn says(clients: &Clients, name: &str, now: u64) -> String {
         match clients.look(place(name), now) {
             Some(Ok(Said::Client(client))) => client.id.rsplit("%20").next().unwrap().to_string(),
+            Some(Ok(Said::Keyed(half))) => format!("only keys: {}", half.1),
             Some(Ok(Said::Keys(_))) => "keys".to_string(),
             Some(Ok(Said::Set(_))) => "a set".to_string(),
             Some(Err(why)) => format!("no: {why}"),
             None => format!("ask, {}", clients.is_known(place(name).app)),
         }
+    }
+
+    /// Metadata that nobody can sign in with count as none for those who sign in: they take nothing away before its time, and whoever mends them waits for a minute.
+    #[test]
+    fn an_app_that_has_only_keys() {
+        let clients = Clients::new();
+        let half = || Ok(Said::Keyed(Arc::new((Holder { app: "https://a".to_string(), attests: Signs::At("https://a/keys".to_string()) }, "why".to_string()))));
+        put(&clients, "https://a", half(), ONE, 0);
+        assert_eq!([MINUTE - 1, MINUTE].map(|now| says(&clients, "https://a", now)), ["only keys: why", "ask, false"]);
+        put(&clients, "https://a", client("a"), ONE, MINUTE);
+        put(&clients, "https://a", half(), ONE, 2 * MINUTE);
+        assert_eq!([2 * MINUTE, MINUTE + LASTS - 1, MINUTE + LASTS].map(|now| says(&clients, "https://a", now)), ["a", "a", "ask, false"]);
+        put(&clients, "https://a", half(), ONE, MINUTE + LASTS);
+        assert_eq!(says(&clients, "https://a", MINUTE + LASTS), "only keys: why");
+        let table = clients.0.lock().unwrap();
+        assert_eq!(table.all.values().map(|entry| entry.size).sum::<usize>(), table.size);
     }
 
     #[test]
@@ -788,7 +853,7 @@ mod tests {
         }
         let first = || (says(&clients, "https://0", 0), says(&clients, "https://1", 0));
         clients.remember(place("https://0"), 1 << 20);
-        clients.served(&local("x"), 1 << 20);
+        clients.served(&Holder::of(&local("x")), 1 << 20);
         assert_eq!(first(), ("ask, true".to_string(), "ask, true".to_string()));
         clients.remember(place("https://more"), 1 << 20);
         assert_eq!(first(), ("ask, true".to_string(), "ask, false".to_string()));

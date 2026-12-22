@@ -5,7 +5,7 @@ use crate::points::{self, Meter};
 use crate::records::HELD;
 use crate::world::{Ask, Reply, World, client, reply};
 use http::{Admit, Answered, Body, Handler, Head, Headers, Method, Request, RequestBody, Response};
-use server::{OAUTH, Pds, Step};
+use server::{OAUTH, OPERATOR, Pds, Step};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -371,7 +371,7 @@ fn a_refused_body_costs_by_its_length() {
     let nothing = format!(r#"{{"repo":"{}","collection":"com.example.none","rkey":"a"}}"#, meter.home.did);
     // The delete costs one itself.
     let have = || points::left(&world.ask(&ask("com.atproto.repo.deleteRecord", nothing.as_bytes())).ok()) + 1;
-    let deep = "[".repeat(200) + &"]".repeat(200);
+    let deep = "[".repeat(300) + &"]".repeat(300);
     let mut before = have() - 1;
     for (nsid, body) in [
         (CREATE, "{"),
@@ -1034,4 +1034,55 @@ fn a_repository_is_compressed_while_it_is_read() {
     };
     let kept = [kept(Sent::get(&target)), kept(Sent::get(&target).header("Accept-Encoding", "gzip"))];
     assert!(kept[0] >= 200_000 && kept[0] == kept[1], "{kept:?}");
+}
+
+/// What the operator asks for below `/operator`, that no lexicon has. Nobody hears more than that it takes a password.
+#[test]
+fn the_operators_own_requests() {
+    const RIGHT: (&str, &str) = ("Authorization", "Basic YWRtaW46YWRtaW4tcGFzcw==");
+    let site = Site::new();
+    let token = format!("Bearer {}", site.world.account("alice").at("accessJwt"));
+    let all = site.answer(&Sent { headers: vec![RIGHT], ..Sent::get("/operator") }).ok();
+    assert_eq!((all.headers.get("cache-control"), all.headers.get("vary")), (Some("private"), Some("Authorization, Accept-Encoding")));
+    for (at, route) in OPERATOR.iter().enumerate() {
+        assert_eq!(all.at(&format!("requests/{at}/path")), route.nsid);
+        let verb = if all.at(&format!("requests/{at}/method")) == "GET" { Method::Get } else { Method::Post };
+        for headers in [vec![], vec![("Authorization", token.as_str())], vec![("Authorization", "Basic YWRtaW46YWRtaW4=")]] {
+            let sent = Sent { headers, body: if verb == Method::Post { b"{}" } else { b"" }, ..Sent::new(verb, route.nsid) };
+            site.answer(&sent).is(401, "AuthenticationRequired", "Authentication Required");
+        }
+        for verb in [Method::Put, Method::Delete] {
+            let answer = site.answer(&Sent { headers: vec![RIGHT], ..Sent::new(verb, route.nsid) });
+            answer.is(405, "MethodNotAllowed", "Method Not Allowed");
+            assert!(answer.headers.get("allow").unwrap().starts_with("OPTIONS, "));
+        }
+    }
+    // Neither in another spelling, nor what isn't there. Whoever closes the path at a proxy has closed all of it.
+    for target in ["/operator/", "/operator/x", "//operator", "/Operator", "/OPERATOR", "/%6fperator", "/operator%2Fidentities", "/operators", "/x/../operator"] {
+        site.answer(&Sent { headers: vec![RIGHT], ..Sent::get(target) }).is(404, "NotFound", "Not Found");
+    }
+    // A word that means nothing is said to mean nothing.
+    let answer = site.answer(&Sent { headers: vec![RIGHT], ..Sent::get("/operator?really=true") });
+    answer.is(400, "InvalidRequest", "There is nothing to say here, and \"really\" was said");
+}
+
+/// It is one password, so it doesn't matter where somebody tries it: ten wrong ones in an hour are all, for both together.
+#[test]
+fn the_operators_password_is_guessed_ten_times_wherever() {
+    const RIGHT: (&str, &str) = ("Authorization", "Basic YWRtaW46YWRtaW4tcGFzcw==");
+    const WRONG: (&str, &str) = ("Authorization", "Basic YWRtaW46YWRtaW4=");
+    const ELSEWHERE: &str = "/xrpc/com.atproto.admin.getAccountInfo?did=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    for (guessed, then) in [("/operator", ELSEWHERE), (ELSEWHERE, "/operator"), ("/operator", "/operator")] {
+        let site = Site::of(World::with(|config| config.has_rate_limits = true));
+        let ask = |target: &'static str, header| site.answer(&Sent { headers: vec![header], ..Sent::get(target) });
+        for _ in 0..10 {
+            ask(guessed, WRONG).is(401, "AuthenticationRequired", "Authentication Required");
+        }
+        for header in [WRONG, RIGHT] {
+            assert_eq!(ask(then, header).status, 429, "{guessed}, {then}");
+        }
+        // Somebody at another address has tries of their own.
+        let other = site.answer(&Sent { headers: vec![RIGHT], ..Sent::get("/operator") }.from(Some("192.0.2.77")));
+        assert_eq!(other.status, 200);
+    }
 }

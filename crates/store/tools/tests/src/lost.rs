@@ -112,7 +112,7 @@ fn heard(life: &Life) -> Vec<String> {
 
 #[test]
 fn a_damaged_event_is_passed_over_after_some_minutes() {
-    for seed in 0..40 {
+    for seed in crate::seeds(0, 40) {
         let (life, mut random) = life(seed);
         let mut events = fill(&life, &mut random, 3);
         let which = random.below(events.len() - 5);
@@ -173,7 +173,7 @@ fn a_damaged_event_is_passed_over_after_some_minutes() {
 /// The disk fails now and then, or for some minutes. What can be read at one of the looks stays.
 #[test]
 fn an_event_that_can_be_read_again_stays() {
-    for seed in 0..60 {
+    for seed in crate::seeds(0, 60) {
         let (life, mut random) = life(seed);
         let events = fill(&life, &mut random, 3);
         let bad = events[random.below(events.len() - 5)];
@@ -206,7 +206,7 @@ fn an_event_that_can_be_read_again_stays() {
 /// Two are damaged, and the ones between and behind them after that, before the last look. Those could be read at one, so they aren't given up with the two.
 #[test]
 fn what_fails_later_waits_as_long() {
-    for seed in 0..40 {
+    for seed in crate::seeds(0, 40) {
         let (life, mut random) = life(seed);
         let (events, first) = (fill(&life, &mut random, 2), life.first());
         let mut lost: BTreeSet<u64> = events[..5].iter().copied().step_by(2).take(2).collect();
@@ -236,7 +236,7 @@ fn what_fails_later_waits_as_long() {
 /// Many in one file, and even all of them: they go together, so nobody has to wait five minutes for each. What can be read between them is still given.
 #[test]
 fn a_file_of_damaged_events() {
-    for seed in 0..80 {
+    for seed in crate::seeds(0, 80) {
         let (life, mut random) = life(seed);
         let events = fill(&life, &mut random, 5);
         let life = again(life, NOW);
@@ -281,7 +281,7 @@ fn a_file_of_damaged_events() {
 /// The same if somebody has come to a later one first, and if another one is damaged while the first is looked at.
 #[test]
 fn one_after_the_other() {
-    for seed in 0..40 {
+    for seed in crate::seeds(0, 40) {
         let (life, mut random) = life(seed);
         let (events, first) = (fill(&life, &mut random, 3), life.first());
         let mut lost = BTreeSet::new();
@@ -329,7 +329,7 @@ fn the_first_one_goes_first() {
 /// If nothing of the log can be read, nothing is lost: the disk is away.
 #[test]
 fn a_disk_that_is_away_has_lost_nothing() {
-    for seed in 0..20 {
+    for seed in crate::seeds(0, 20) {
         let (life, mut random) = life(seed);
         let (events, first) = (fill(&life, &mut random, 3), life.first());
         life.disk.fail(What::Read, "log/", 0, usize::MAX);
@@ -379,7 +379,7 @@ fn a_disk_that_takes_nothing_has_lost_nothing() {
 /// It goes away and comes back while the store looks. A look counts only if the disk is there before it, and the last one if it's there behind it too.
 #[test]
 fn a_disk_that_comes_and_goes_has_lost_nothing() {
-    for seed in 0..120 {
+    for seed in crate::seeds(0, 120) {
         let (life, mut random) = life(seed);
         let events = fill(&life, &mut random, 3);
         let life = again(life, NOW);
@@ -413,7 +413,7 @@ fn a_disk_that_comes_and_goes_has_lost_nothing() {
 /// The disk is there if a few events can be read, wherever they are.
 #[test]
 fn one_that_can_be_read_is_enough() {
-    for seed in 0..30 {
+    for seed in crate::seeds(0, 30) {
         let (life, mut random) = life(seed);
         let events = fill(&life, &mut random, 4);
         let (files, first) = (logs(&life), life.first());
@@ -443,6 +443,7 @@ fn slowed(life: Life) -> (Life, Arc<AtomicU64>) {
         std::thread::sleep(Duration::from_millis(sleep.load(Ordering::Relaxed)));
         time.load(Ordering::Relaxed)
     });
+    options.steady = crate::forwards(options.clock.clone());
     let disk = life.disk.kill();
     let engine = Engine::open_on(disk.clone(), &options).unwrap();
     (Life { disk, engine, options, ..life }, slow)
@@ -562,6 +563,8 @@ fn a_clock_that_is_set_back() {
             assert!(all_behind(&life.engine, life.first(), 3000).1.is_some());
             if look == when {
                 life.clock.fetch_sub(2 * HOUR, Ordering::Relaxed);
+                // Whatever passes from here on counts.
+                (life.options.steady)();
             }
             wait(&life, ms);
         }

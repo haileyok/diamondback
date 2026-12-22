@@ -12,7 +12,10 @@ use json::Json;
 use store::Reads;
 
 /// No body is deeper than records may be, and the few levels around them.
-pub const DEPTH: usize = 131;
+pub const DEPTH: usize = 259;
+
+/// What json says to more (`JsonError::TooDeep`).
+const TOO_DEEP: &str = "Input is too deeply nested";
 
 /// An event loop parses no more than this at a time, whatever is in it. A thread of the disk's lane does the rest (DESIGN.md, "The driver", has the numbers).
 pub const MOST_ON_LOOP: usize = 16 << 10;
@@ -32,6 +35,10 @@ pub enum Input {
 }
 
 pub fn params(server: &Server, route: &Route, head: &Head) -> Result<Vec<(String, Json)>, Fault> {
+    if route.kind == Kind::Operator {
+        // Each handler looks at these itself (`operator::only`).
+        return Ok(head.query.iter().map(|(name, value)| (name.clone(), Json::Text(value.clone()))).collect());
+    }
     if route.kind != Kind::Method {
         // No lexicon has them. What apps say is in the body, and the page looks at its URL itself.
         return Ok(Vec::new());
@@ -118,7 +125,7 @@ fn coding_of(head: &Head) -> String {
 fn most_of(server: &Server, route: &Route) -> usize {
     match route.body {
         Body::None | Body::Unread => 0,
-        Body::Json { most, .. } | Body::Car { most } => most,
+        Body::Json { most, .. } | Body::Car { most, .. } => most,
         Body::Any => server.config.blob_limit,
     }
 }
@@ -152,7 +159,7 @@ fn unpack(codings: &[&str], packed: &[u8], most: usize, too_large: &str) -> Resu
 /// unpacked in `sent`. `parsed`: how long the text was that this has parsed, or tried to.
 pub fn read(server: &Server, route: &Route, head: &Head, sent: &mut Sent, reads: Reads, parsed: &mut usize) -> Result<Input, Stop> {
     let is_long = matches!(sent, Sent::Whole(bytes) if bytes.len() > MOST_ON_LOOP);
-    if route.kind != Kind::Method {
+    if route.kind.is_oauths() {
         if is_long && reads == Reads::Cached {
             return Err(Stop::Cold);
         }
@@ -180,8 +187,8 @@ pub fn read(server: &Server, route: &Route, head: &Head, sent: &mut Sent, reads:
         return Err(Fault::invalid("A request body is expected but none was provided").into());
     }
     let mime = mime_of(head)?;
-    if let Body::Car { .. } = route.body
-        && mime != "application/vnd.ipld.car"
+    if let Body::Car { mime: right, .. } = route.body
+        && mime != right
     {
         return Err(Fault::invalid(&format!("Wrong request encoding (Content-Type): {}", mime)).into());
     }
@@ -238,6 +245,8 @@ pub fn read(server: &Server, route: &Route, head: &Head, sent: &mut Sent, reads:
     } else {
         match json::parse_body(bytes, &Limits { depth: DEPTH, items }) {
             Ok(json) => json,
+            // That is no mistake of syntax, and the reference finds it when it has parsed.
+            Err(message) if message == TOO_DEEP => return Err(Fault::invalid(&message).into()),
             Err(message) => return Err(Fault::named("SyntaxError", &message).into()),
         }
     };
@@ -245,6 +254,12 @@ pub fn read(server: &Server, route: &Route, head: &Head, sent: &mut Sent, reads:
         && let Err(error) = json::check(&json, depth)
     {
         return Err(Fault::invalid(&error.message(bytes)).into());
+    }
+    if route.kind == Kind::Operator {
+        return match json {
+            Json::Object(_) => Ok(Input::Json(json)),
+            _ => Err(Fault::invalid("The body has to be a JSON object").into()),
+        };
     }
     match server.lexicons.check_input(route.nsid, json) {
         Ok(json) => Ok(Input::Json(json)),

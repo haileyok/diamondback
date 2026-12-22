@@ -7,6 +7,7 @@
     deploy/check-connected --only late               the account's end while the relay is away, and how it hears of it later
     deploy/check-connected --only apps               not one of all of these: OAuth for any app, with some refused, and for a list (OAUTH_APPS). Without it `quick apps` lets none in
     deploy/check-connected --only writes             nor this: whoever has an invite code gets a DID in the directory, on an instance that isn't connected. Without it `quick plc --write` refuses
+    deploy/check-connected --only again              nor this: an instance whose tunnel has ended comes back under another name, and its accounts' DIDs come after it
     deploy/check-connected --only joins              nor this: such an instance, open and with accounts, is connected to an AppView and a relay, and taken back. Without it `quick connect` refuses
 
 Nothing here can reach anybody. The egress proxy, the relay and the AppView run in networks with loopback and nothing else, where deploy/world stands for all others under names below
@@ -1685,11 +1686,179 @@ def by_joining():
     report("in all of this its server has asked nobody but the directory, the AppView, the relay and those apps", all(allowed.fullmatch(one) for one in sent) and nobody_came(), f"{[one for one in sent if not allowed.fullmatch(one)][:3]}")
 
 
+# ---- An instance that is over, and comes back under another name
+
+
+def comes_back(*words, env={}, takes_place=True):
+    """`quick again`. The new name leads to the edge as soon as there is one, for whoever asks for it."""
+    old = name()
+    going = threading.Thread(target=lambda: until(lambda: name() != old, 90) and takes_place and place(name(), "cloudflared"), daemon=True)
+    going.start()
+    code, text = script("quick", "again", *words, env=env)
+    if code == 0:
+        going.join(30)
+    return code, text
+
+
+def identities(method, more="", body=None):
+    said = script("ask", "--admin", method, f"/operator/identities{more}", *([] if body is None else [json.dumps(body)]), env=quick.instance())[1]
+    return json.loads(said.splitlines()[-1])["round"]
+
+
+def a_round(**words):
+    """Over all accounts, until it is over."""
+    identities("POST", body=words)
+    until(lambda: identities("GET")["state"] in ("over", "stands"), 120)
+    return identities("GET")
+
+
+def home_of(did):
+    last = entries(did)[-1]
+    return last["services"]["atproto_pds"]["endpoint"], last["alsoKnownAs"]
+
+
+def by_another_name():
+    """People have a DID in the directory, and the tunnel ends. The same server goes on elsewhere, and the directory, the relay and the AppView come after it."""
+    global began
+    began = len(seen())
+    (EDGE / "directory").write_text(f"https://{DIRECTORY}\n")
+    code, text = script("quick", "open")
+    if code:
+        raise RuntimeError(text)
+    first = name()
+    place(first, "cloudflared")
+    quick.visitors_come_in()
+    begins, text = first_account(names=True)
+    for file in ("writes", "joins"):
+        (BUILD / file).write_text(TAG + "\n")
+    copy = KEYS / "secrets"
+    KEYS.mkdir(mode=0o700)
+    no_directory = script("quick", "end", "--now")[0], script("quick", "again")
+    report("an instance that writes to no directory doesn't come back: its first account's did:web is gone with its name", begins == 0 and no_directory[0] == 0 and no_directory[1][0] != 0 and "would bring nobody back" in no_directory[1][1] and name() == first, no_directory[1][1][-300:])
+    script("quick", "forget")
+    script("quick", "open")
+    first = name()
+    place(first, "cloudflared")
+    first_account(names=True)
+    identity = (STATE / "identity").read_text().strip()
+    script("backup-secrets", str(copy), env=quick.instance())
+    turned = plc("--write", str(copy))[0], connect(str(network({"PLC_URL": None})))[0]
+    relay_takes(True)
+    (status, one), (also, two) = signs_up("one", invite()), signs_up("two", invite())
+    if (*turned, status, also) != (0, 0, 200, 200):
+        raise RuntimeError(f"nobody can sign up: {turned} {status} {also} {one} {two}")
+    dids = [one["did"], two["did"]]
+    reads = until(lambda: under_way() == 1, 60)
+    earlier = posts(one, "a test, at the first address")
+    heard = until(lambda: in_timeline(one, earlier), 60)
+    report("it is open again, connected, with a first account and two people who have a DID, and the AppView shows a post", reads and heard and [home_of(did) for did in dids] == [(f"https://{first}", [f"at://{who}.{first}"]) for who in ("one", "two")], f"{reads} {heard}")
+    report("  while it is open `quick again` refuses", script("quick", "again")[0] != 0 and name() == first)
+
+    code, _ = script("quick", "end", "--now")
+    refused = script("quick", "again", f"{EDGE}")
+    failing, text = comes_back(env=refuses(f"^run .*--name {NAME}-cloudflared "), takes_place=False)
+    second = name()
+    report("its tunnel is gone. `quick again` can't start one: the instance is over as before", code == 0 and refused[0] != 0 and failing != 0 and (STATE / "over").exists() and not docker("ps", "-q", "--filter", f"name=^{NAME}-") and not list(STATE.glob("*credentials.json")), f"{failing} {text[-300:]}")
+    code, text = comes_back()
+    third = name()
+    settings = settings_of("server")
+    report("the same command once more brings it back under another name, and its server knows the names from before", code == 0 and len({first, second, third}) == 3 and not (STATE / "over").exists() and f"DIAMONDBACK_HOSTNAME={third}" in settings and f"DIAMONDBACK_HOSTNAMES_BEFORE={second},{first}" in settings, f"{text[-500:]}")
+    if code:
+        raise RuntimeError("it didn't come back")
+    said = script("quick", "state")[1]
+    report("  `quick state` finds nothing wrong, and the first account's name is gone for good", not [line for line in said.splitlines() if re.search(r"ISN'T|HAS ENDED|HASN'T|NOBODY WATCHES|SOMETHING ELSE|ANOTHER", line)] and f"{identity} is gone for good" in said and not (STATE / "identity").exists(), said[-900:])
+    report("  it writes nothing to the directory, and says what comes next", "2 DIDs of" in text and len(posted()) == 2 and [home_of(did)[0] for did in dids] == [f"https://{first}"] * 2, f"{posted()}")
+    same = [signs_in(f"{who}.{first}") for who in ("one", "two")]
+    kept = ask("GET", f"/xrpc/com.atproto.repo.getRecord?repo={dids[0]}&collection={POST}&rkey={earlier.rsplit('/', 1)[1]}")[0]
+    stays = ask("GET", "/xrpc/com.atproto.server.getSession", token=one["accessJwt"])[0]
+    report("  everybody has their account, their records and their session, by the handle from before", same == dids and (kept, stays) == (200, 200), f"{same} {kept} {stays}")
+
+    with open(STATE / "settings", "a") as settings:
+        settings.write("\nPLC_WRITES_AN_HOUR=1000\n")
+    mended, let_out = script("quick", "mend")[0], settings_of("egress")
+    report("  with another number in the settings the proxy lets out more, and the server knows it", mended == 0 and "-writes" in let_out and let_out[let_out.index("-writes") + 1] == "1000" and "DIAMONDBACK_PLC_OPERATIONS_AN_HOUR=1000" in settings_of("server") and script("check-walls", env=quick.instance())[0] == 0, f"{mended} {let_out}")
+
+    looked = a_round()
+    report("the operator looks first, which sends nothing: both would change", looked["counts"].get("would change") == 2 and len(posted()) == 2, f"{looked}"[:700])
+    # The directory here is the package that the reference has, from before the directory's own server looked at If-Match.
+    refused = a_round(send=True)
+    report("  a directory that may not look at If-Match gets nothing without the operator's word", refused["state"] == "stands" and "If-Match" in refused.get("why", "") and len(posted()) == 2, f"{refused}"[:500])
+    done = a_round(send=True, anyway=True)
+    now = [home_of(did) for did in dids]
+    report("  and has it sent: each DID has one operation more, with the new address and the new handle", done["counts"].get("changed") == 2 and posted()[2:] in (dids, dids[::-1]) and now == [(f"https://{third}", [f"at://{who}.{third}"]) for who in ("one", "two")], f"{done} {now}"[:900])
+    again = a_round(send=True, anyway=True)
+    report("  once more has nothing left to do", again["counts"].get("right") == 2 and "changed" not in again["counts"] and len(posted()) == 4, f"{again}"[:500])
+    reads = until(lambda: under_way() == 1, 60)
+    token = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": f"one.{third}", "password": PASSWORD}, more={"Test-Visitor": next(visits)})[1])
+    later = posts(token, "a test, at the last address")
+    heard = until(lambda: in_timeline(token, later), 60)
+    report("the relay comes to the new address, and what is written there is in the AppView, after what was written before", reads and heard and in_timeline(token, earlier) and view()["wrong"] == [], f"{reads} {heard} {view()['wrong'][:2]}")
+    host = json.loads(world(RELAY, "GET", f"/xrpc/com.atproto.sync.getRepoStatus?did={dids[0]}")[1] or "{}")
+    report("  the relay has the account as active", host.get("active") is True, f"{host}")
+
+    # Another rotation key for all of them.
+    other, keys_of = KEYS / "secrets-2", lambda did: entries(did)[-1]["rotationKeys"]
+    old = keys_of(dids[0])[-1]
+    too_soon = script("new-rotation-key", "--done", env=quick.instance())
+    inside = script("new-rotation-key", str(quick.BUILD / "secrets"), env=quick.instance())
+    code, text = script("new-rotation-key", str(other), env=quick.instance() | refuses(f"^run .*--name {NAME}-server "))
+    halfway = script("quick", "state")[1]
+    again, text = script("new-rotation-key", str(other), env=quick.instance())
+    new = re.search(r"the new key is (did:key:\S+)", text)
+    report("another rotation key: it is cut off when the server should start with it, `quick state` says so, and the same command goes on", too_soon[0] != 0 and inside[0] != 0 and code != 0 and f"{NAME}-server ISN'T THERE" in halfway and again == 0 and new and new[1] != old, f"{code} {again} {text[-400:]}")
+    if again:
+        raise RuntimeError("there is no other key")
+    lines = [dict(line.split(" ") for line in file.read_text().splitlines()) for file in (copy, other)]
+    compared = script("backup-secrets", "--compare", str(other), env=quick.instance())[0], script("backup-secrets", "--compare", str(copy), env=quick.instance())[0]
+    report("  the file has all secrets, the new key and the old one, and the copy from before isn't one any more", lines[1]["rotation-keys-before"] == lines[0]["rotation-key"] != lines[1]["rotation-key"] and all(lines[0][one] == lines[1][one] for one in ("session-secret", "admin-password")) and compared[0] == 0 and compared[1] != 0 and (STATE / "plc").read_text().strip() == str(other), f"{compared}")
+    status, three = signs_up("three", invite())
+    renamed = takes_handle(token, "one-more")[0]
+    report("  whoever signs up gets the new one, and somebody whose DID still names the old one can change their handle", status == 200 and new[1] in keys_of(three["did"]) and old not in keys_of(three["did"]) and renamed == 200 and home_of(dids[0])[1] == [f"at://one-more.{third}"], f"{status} {renamed}")
+    refused = script("new-rotation-key", "--done", env=quick.instance())
+    done = a_round(send=True, anyway=True)
+    report("  the old one can't go while a DID names it. A round puts the new one into its place", refused[0] != 0 and "2 would change" in refused[1] and done["counts"].get("changed") == 2 and all(keys_of(did) == [new[1]] for did in dids), f"{refused[1][-200:]} {done}"[:600])
+    code, text = script("new-rotation-key", "--done", env=quick.instance())
+    takes_handle(token, "one")
+    said = script("quick", "state")[1]
+    report("  then it can, and all goes on", code == 0 and not (STATE / "keys-before").exists() and not any("ROTATION_KEYS_BEFORE" in one for one in settings_of("server")) and home_of(dids[0])[1] == [f"at://one.{third}"] and "ROTATION KEY" not in said, text[-300:])
+
+    # A newer build, and one that was cut off.
+    to = f"{TAG}.other"
+    newer = another_build(to)
+    for file in ("writes", "connected"):
+        (newer / file).write_text(to + "\n")
+    script("quick", "end", "--now")
+    untried = script("quick", "again", str(newer))
+    (newer / "joins").write_text(to + "\n")
+    report("over once more. A newer build that nobody has tried with all this is refused", untried[0] != 0 and "--only joins" in untried[1] and name() == third, untried[1][-200:])
+    failing, text = comes_back(str(newer), env=refuses(f"^run .*--name {NAME}-server "), takes_place=False)
+    back = (STATE / "tag").read_text().strip(), (STATE / "data").read_text().strip()
+    report("  its server doesn't start: the instance is over as before, with the older build and the copy that no other has touched", failing != 0 and (STATE / "over").exists() and back[0] == TAG and back[1] != f"{NAME}-data" and not list(STATE.glob("kept-*")), f"{back} {text[-300:]}")
+    code, text = comes_back(str(newer))
+    fourth, volumes = name(), docker("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{NAME}-data").split()
+    report("  and with it all of them are back, and the data from before it stay", code == 0 and (STATE / "tag").read_text().strip() == to and [signs_in(f"{who}.{third}") for who in ("one", "two")] == dids and [f"kept-{one}" for one in volumes if (STATE / f"kept-{one}").exists()] != [], f"{volumes} {text[-500:]}")
+    done = a_round(send=True, anyway=True)
+    report("  their DIDs come after it", done["counts"].get("changed") == 3 and [home_of(did) for did in dids] == [(f"https://{fourth}", [f"at://{who}.{fourth}"]) for who in ("one", "two")], f"{done}"[:500])
+
+    # The end came in the middle of an update.
+    script("quick", "end", "--now")
+    whole = (STATE / "data").read_text().strip() if (STATE / "data").exists() else f"{NAME}-data"
+    other = next(one for one in volumes if (STATE / f"kept-{one}").exists())
+    (STATE / "update").write_text(f"copied {to} {TAG} {whole} {BUILD}\n")
+    (STATE / "data").write_text(other + "\n")
+    code, text = comes_back()
+    last = signs_in(f"two.{fourth}")
+    report("the end came when an update had copied the data: it comes back with the copy, and the build from before", code == 0 and not (STATE / "update").exists() and (STATE / "data").read_text().strip() == whole and (STATE / "tag").read_text().strip() == to and last == dids[1], f"{last} {text[-300:]}")
+    script("quick", "end", "--now")
+    script("quick", "forget", "--lose-keys-of", ",".join(noted()))
+    report("  and all of it can be forgotten", not STATE.exists() and not docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-"))
+
+
 def main():
     parts = {"web": by_web, "plc": by_plc, "late": ends_late}
     whole = len(parts)
     if sys.argv[1:]:
-        others = parts | {"apps": by_app, "writes": by_directory, "joins": by_joining}
+        others = parts | {"apps": by_app, "writes": by_directory, "joins": by_joining, "again": by_another_name}
         if len(sys.argv) != 3 or sys.argv[1] != "--only" or sys.argv[2] not in others:
             sys.exit(__doc__)
         parts = {sys.argv[2]: others[sys.argv[2]]}

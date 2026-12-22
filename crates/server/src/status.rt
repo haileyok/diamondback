@@ -5,8 +5,9 @@ use crate::clock;
 use crate::did::{self, Resolved};
 use crate::fault::Fault;
 use crate::frames;
+use crate::keys::{self, Use};
 use crate::obj::text_of;
-use crate::rows::{self, Account, Coming};
+use crate::rows::{self, Account, Coming, NextKeys};
 use crate::turn::{Done, Question, Stop, Turn, batch};
 use cbor::Limits;
 use http::{Body, Response};
@@ -25,7 +26,11 @@ pub fn deactivate_account(turn: &mut Turn) -> Result<Done, Stop> {
     let mut account = found.account.clone();
     let mut batch = batch();
     if account.deactivated.is_none() {
+        let has_moved = has_moved(turn, &found)?;
         deactivate(turn, &found, &mut account, delete_after, &mut batch);
+        if has_moved {
+            batch.events.clear();
+        }
     } else {
         // For everybody else that is nothing new.
         account.delete_after = delete_after;
@@ -41,8 +46,9 @@ pub fn activate_account(turn: &mut Turn) -> Result<Done, Stop> {
     let Some(found) = found else { return Err(no_user().into()) };
     let mut account = found.account.clone();
     let mut batch = batch();
-    activate(turn, &found, &mut account, &mut batch)?;
-    if found.account.status().is_none() {
+    let has_other_keys = activate(turn, &found, &mut account, &mut batch)?;
+    // If it was active, others hear of it anew only if there is something new.
+    if found.account.status().is_none() && !has_other_keys {
         return Ok(Done::read(Response::new(200, Body::Empty)));
     }
     put(&found, &account, &mut batch);
@@ -76,14 +82,16 @@ pub fn deactivate(turn: &Turn, found: &Found, account: &mut Account, delete_afte
 }
 
 /// Takes the account into use if its DID document says that it lives here. The events tell others all that they need of an account
-/// which they may know from its old home. An operator can have them sent again.
-pub fn activate(turn: &Turn, found: &Found, account: &mut Account, batch: &mut Batch) -> Result<(), Stop> {
-    check_document(turn, found)?;
+/// which they may know from its old home. An operator can have them sent again. If the document names keys that wait for the account (`keys::find_waiting`), it has them from now on.
+/// Whether that is so.
+pub fn activate(turn: &Turn, found: &Found, account: &mut Account, batch: &mut Batch) -> Result<bool, Stop> {
+    let next = check_document(turn, found, true)?;
     if account.takedown.is_some() {
         return Err(no_user().into());
     }
     // An import that writes in parts says so before the first of them. If one began since we looked, this batch isn't written.
     batch.expect.push((found.number, rows::COMING.to_vec(), found.version()));
+    keys::expect(found, batch);
     if let Some(row) = found.view.meta(rows::COMING)? {
         let head = found.view.head().map(|head: Head| head.commit);
         if Coming::read(&row).is_some_and(|coming: Coming| head.is_some_and(|head| coming.is_under_way(account.epoch, &head))) {
@@ -100,6 +108,19 @@ pub fn activate(turn: &Turn, found: &Found, account: &mut Account, batch: &mut B
     // The one that we have may still name the old home.
     did::forget(turn.server, &found.did);
 
+    let sync = match keys::switch_if(turn, found, &next, batch)? {
+        Some(event) => event,
+        None => sync(turn, found)?,
+    };
+    let time = clock::datetime(turn.now);
+    batch.events.push(event(turn, found.number, &found.did, None));
+    batch.events.push(frames::identity(found.number, &found.did, Some(&account.handle), time.as_str(), turn.now));
+    batch.events.push(sync);
+    Ok(next.signing.is_some() || next.kem.is_some())
+}
+
+/// The event that says which commit the account's repository has now.
+pub fn sync(turn: &Turn, found: &Found) -> Result<Event, Stop> {
     let (Some(did), Some(head)) = (Did::parse(&found.did), found.view.head()) else {
         return Err(Fault::internal(&format!("account {} has no repository", found.number)).into());
     };
@@ -116,11 +137,7 @@ pub fn activate(turn: &Turn, found: &Found, account: &mut Account, batch: &mut B
         changes: Vec::new(),
         new_nodes: Vec::new(),
     };
-    let time = clock::datetime(turn.now);
-    batch.events.push(event(turn, found.number, &found.did, None));
-    batch.events.push(frames::identity(found.number, &found.did, Some(&account.handle), time.as_str(), turn.now));
-    batch.events.push(repo::sync_event(&did, &commit, &time, turn.now));
-    Ok(())
+    Ok(repo::sync_event(&did, &commit, &clock::datetime(turn.now), turn.now))
 }
 
 /// What a DID says about where its account is.
@@ -130,18 +147,38 @@ struct Claims {
     home: Option<String>,
     /// As a `did:key`.
     key: Option<String>,
+    kem: Option<String>,
 }
 
-/// Whether its DID document says that it lives here. What a request to the directory lacks passes on.
+/// Whether its DID document says that it lives here, with the key that it has now. What a request to the directory lacks passes on.
 pub fn is_at_home(turn: &Turn, found: &Found) -> Result<bool, Stop> {
-    match check_document(turn, found) {
-        Ok(()) => Ok(true),
+    match check_document(turn, found, false) {
+        Ok(_) => Ok(true),
         Err(Stop::Fault(_)) => Ok(false),
         Err(stop) => Err(stop),
     }
 }
 
-fn check_document(turn: &Turn, found: &Found) -> Result<(), Stop> {
+/// Whether its DID says that it lives at another server by now. False if that can't be found out.
+///
+/// The new server has said a moment before that the account is active, and events of two servers reach others in no order. If ours came last, the account would be off for them until
+/// its state changes again. Nobody needs ours: what a server says of an account counts for nothing once the DID names another.
+fn has_moved(turn: &mut Turn, found: &Found) -> Result<bool, Stop> {
+    // To turn an account off has to work also while the server is busy, or the directory away.
+    if turn.facts.has_missed {
+        return Ok(false);
+    }
+    turn.facts.can_miss = true;
+    let document = did::resolve(turn, &found.did, true)?;
+    turn.facts.can_miss = false;
+    let Resolved::Found(document) = document else { return Ok(false) };
+    // A name that this server had before is no other server.
+    let config = &turn.server.config;
+    Ok(document.home(&found.did).is_some_and(|home: &str| home != config.url && !config.is_former_url(home)))
+}
+
+/// Fails unless the document says that the account lives here. With `takes_next` it may also name keys that wait for the account, and gives them.
+fn check_document(turn: &Turn, found: &Found, takes_next: bool) -> Result<NextKeys, Stop> {
     let claims = if found.did.starts_with("did:plc:") { of_directory(turn, &found.did)? } else { of_document(turn, &found.did)? };
     if !claims.is_ours {
         return Err(Fault::invalid("Server rotation key not included in PLC DID data").into());
@@ -150,11 +187,54 @@ fn check_document(turn: &Turn, found: &Found) -> Result<(), Stop> {
         let message = "DID document atproto_pds service endpoint does not match PDS public url";
         return Err(Fault::invalid(message).into());
     }
+    let mut next = NextKeys { signing: None, kem: None, at: turn.now };
     if claims.key != Some(found.signing_key()?.public().to_did_key()) {
-        let message = "DID document verification method does not match expected signing key";
-        return Err(Fault::invalid(message).into());
+        if takes_next && let Some(key) = &claims.key {
+            next.signing = keys::find_waiting(turn, found, Use::Signing, key)?;
+        }
+        if next.signing.is_none() {
+            let message = "DID document verification method does not match expected signing key";
+            return Err(Fault::invalid(message).into());
+        }
     }
-    Ok(())
+    if takes_next
+        && let Some(key) = &claims.kem
+        && found.kem_key()?.map(|own| own.public().to_did_key()).as_ref() != Some(key)
+    {
+        next.kem = keys::find_waiting(turn, found, Use::Kem, key)?;
+    }
+    Ok(next)
+}
+
+/// What a DID says of its account's KEM key now.
+pub struct KemKey {
+    /// The account's own, as a `did:key`
+    pub key: Option<String>,
+    pub is_published: bool,
+    /// Why this server can't have the document name it, in the reference's words
+    pub problem: Option<&'static str>,
+}
+
+pub fn kem_key(turn: &Turn, found: &Found) -> Result<KemKey, Stop> {
+    let key = found.kem_key()?.map(|key| key.public().to_did_key());
+    let is_plc = found.did.starts_with("did:plc:");
+    let claims = match if is_plc { of_directory(turn, &found.did) } else { of_document(turn, &found.did) } {
+        Err(Stop::Fault(fault)) if is_plc && fault.message == unresolved().message => return Ok(KemKey { key, is_published: false, problem: Some("tombstoned") }),
+        claims => claims?,
+    };
+    let is_published = key.is_some() && claims.kem == key;
+    let problem = if is_published {
+        None
+    } else if !is_plc {
+        Some("did-web")
+    } else if !claims.is_ours {
+        Some("rotation-key-not-held")
+    } else if claims.key != Some(found.signing_key()?.public().to_did_key()) {
+        Some("signing-key-not-held")
+    } else {
+        None
+    };
+    Ok(KemKey { key, is_published, problem })
 }
 
 fn unresolved() -> Fault {
@@ -166,9 +246,9 @@ fn data_of(turn: &Turn, did: &str) -> Result<Json, Stop> {
     let question = Question::get(format!("{}/data", did::place(&turn.server.config.plc_url, did)));
     let data = match turn.fetch(question)? {
         Ok(answer) if answer.status >= 200 && answer.status < 300 => json::parse(&answer.body, &DATA).ok(),
-        Ok(answer) if answer.status == 404 => return Err(Fault::invalid(&format!("DID not registered: {}", did)).into()),
         // The DID has ended. The reference answers 500 to that.
-        Ok(answer) if answer.status == 410 => return Err(unresolved().into()),
+        Ok(answer) if answer.status == 410 || answer.status == 404 && did::says_ended(&answer.body) => return Err(unresolved().into()),
+        Ok(answer) if answer.status == 404 => return Err(Fault::invalid(&format!("DID not registered: {}", did)).into()),
         Ok(_) | Err(_) => None,
     };
     data.ok_or_else(|| Fault::internal(&format!("the PLC directory can't say where {} is", did)).into())
@@ -186,13 +266,13 @@ pub fn published_key(turn: &Turn, did: &str, name: &str) -> Result<Option<String
 
 fn of_directory(turn: &Turn, did: &str) -> Result<Claims, Stop> {
     let data = data_of(turn, did)?;
-    let ours = turn.server.config.rotation_key.public().to_did_key();
     let is_ours = match data.get("rotationKeys") {
-        Some(Json::Array(keys)) => keys.iter().any(|key| matches!(key, Json::Text(key) if *key == ours)),
+        Some(Json::Array(keys)) => keys.iter().any(|key| matches!(key, Json::Text(key) if turn.server.config.is_rotation_key(key))),
         _ => false,
     };
     let service = data.get("services").and_then(|services: &Json| services.get("atproto_pds"));
-    Ok(Claims { is_ours, home: text_in(service, "endpoint"), key: text_in(data.get("verificationMethods"), "atproto") })
+    let key = |name: &str| text_in(data.get("verificationMethods"), name);
+    Ok(Claims { is_ours, home: text_in(service, "endpoint"), key: key("atproto"), kem: key("atproto_kem") })
 }
 
 /// From the document of any other DID, which its owner changes.
@@ -202,8 +282,8 @@ fn of_document(turn: &Turn, did: &str) -> Result<Claims, Stop> {
         Resolved::Failed(reason) if did::may_pass(reason) => {
             return Err(Fault::internal(&format!("could not resolve {}: {}", did, reason)).into());
         }
-        Resolved::Missing | Resolved::Failed(_) => return Err(unresolved().into()),
+        Resolved::Missing | Resolved::Ended | Resolved::Failed(_) => return Err(unresolved().into()),
     };
-    let key = document.key(did, "atproto").map(|key| key.to_did_key());
-    Ok(Claims { is_ours: true, home: document.home(did).map(|home: &str| home.to_string()), key })
+    let key = |name: &str| document.key(did, name).map(|key| key.to_did_key());
+    Ok(Claims { is_ours: true, home: document.home(did).map(|home: &str| home.to_string()), key: key("atproto"), kem: key("atproto_kem") })
 }

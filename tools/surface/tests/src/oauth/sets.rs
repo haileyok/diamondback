@@ -20,12 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use store::Reads;
 
-const APP: &str = "https://app.zz/sets.json";
-const COLLECTION: &str = "com.atproto.lexicon.schema";
+pub const APP: &str = "https://app.zz/sets.json";
+pub const COLLECTION: &str = "com.atproto.lexicon.schema";
 const FULL: &str = "com.example.authFull";
 const VIEW: &str = "did:web:view.zz#view";
 const MINUTE: u64 = 60 * 1000;
-const DAY: u64 = 24 * 60 * MINUTE;
+pub const DAY: u64 = 24 * 60 * MINUTE;
 
 fn vectors() -> Json {
     json::parse(include_bytes!("../../vectors/sets.json"), &cbor::Limits { depth: 32, items: 1 << 20 }).ok().unwrap()
@@ -137,7 +137,7 @@ fn key(number: u8) -> SecretKey {
 }
 
 /// The questions for a set under `com.example.`.
-fn at(url: &str) -> String {
+pub fn at(url: &str) -> String {
     match url {
         "dns" => "http://egress/dns/txt?name=_lexicon.example.com".into(),
         "did" => "https://lexicons.zz/.well-known/did.json".into(),
@@ -158,9 +158,14 @@ fn document(key: &SecretKey, home: &str) -> String {
 
 /// Whoever has `example.com` publishes this under their name.
 fn publish_set(world: &World, id: &str, permissions: &str) {
+    publish_lexicon(world, id, &lexicon(id, permissions));
+}
+
+/// Any lexicon.
+pub fn publish_lexicon(world: &World, id: &str, record: &Json) {
     set_page(world, "dns", r#"{"records":["v=spf1 -all","did=did:web:lexicons.zz"]}"#);
     set_page(world, "did", &document(&key(1), "https://home.zz"));
-    let file = proof("did:web:lexicons.zz", &key(1), id, &lexicon(id, permissions));
+    let file = proof("did:web:lexicons.zz", &key(1), id, record);
     world.net.lock().unwrap().files.insert(at(id), file);
 }
 
@@ -179,12 +184,12 @@ fn publish_of(world: &World, number: usize, permissions: &str) {
     net.files.insert(format!("https://h{number}.zz/xrpc/com.atproto.sync.getRecord?did={did}&collection={COLLECTION}&rkey={}", name(number)), file);
 }
 
-fn take_away(world: &World, id: &str) {
+pub fn take_away(world: &World, id: &str) {
     assert!(world.net.lock().unwrap().files.remove(&at(id)).is_some());
 }
 
 /// An app that may ask for all of these.
-fn publish_app(world: &World, scopes: &str) {
+pub fn publish_app(world: &World, scopes: &str) {
     let papers = super::pushes::papers(APP).replace("transition:generic", scopes);
     world.net.lock().unwrap().pages.insert(APP.into(), Ok((200, papers)));
 }
@@ -193,7 +198,7 @@ fn asks_for(scope: &str) -> String {
     body(APP).replace("scope=atproto", &form(&[("scope", scope)]))
 }
 
-fn push_for(world: &World, scope: &str) -> Reply {
+pub fn push_for(world: &World, scope: &str) -> Reply {
     push(world, &asks_for(scope))
 }
 
@@ -215,7 +220,7 @@ fn world() -> World {
     world
 }
 
-fn questions(world: &World) -> Vec<String> {
+pub fn questions(world: &World) -> Vec<String> {
     let found = asked(world).iter().map(|one| one.replace("GET ", "")).collect();
     world.net.lock().unwrap().asked.clear();
     found
@@ -236,7 +241,7 @@ fn an_app_gets_what_its_set_lists() {
         "<li>Create records of these kinds: com.example.note</li>",
         "<li>Ask the service did:web:view.zz#view as you for: com.example.getThing</li>",
         "<li>Upload files of any type</li>",
-        "<p>Some of this is what <code>com.example.authFull</code> lists today. Whoever has <strong>example.com</strong> may change that, but only for things whose names start with <code>com.example</code>.</p>",
+        "<p>Some of this is what <code>com.example.authFull</code> lists today. Whoever has <strong>example.com</strong> may change that, but only for things whose names start with <code>com.example</code>, and for all that is in spaces of a type whose name does.</p>",
     ] {
         assert!(page.contains(words), "{page}");
     }
@@ -308,7 +313,7 @@ fn a_set_that_nobody_has() {
         ("no DNS", "dns", Err(Failure::Other), 1),
         ("no record", "dns", Ok(r#"{"records":[]}"#.into()), 1),
         ("another record", "dns", Ok(r#"{"records":["dd=did:web:lexicons.zz","x"]}"#.into()), 1),
-        ("two records", "dns", Ok(r#"{"records":["did=did:web:lexicons.zz","did=did:web:lexicons.zz"]}"#.into()), 1),
+        ("two records", "dns", Ok(r#"{"records":["did=did:web:lexicons.zz","did=did:web:other.zz"]}"#.into()), 1),
         ("no DID", "dns", Ok(r#"{"records":["did=lexicons.zz"]}"#.into()), 1),
         ("a DID of another kind", "dns", Ok(r#"{"records":["did=did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme"]}"#.into()), 1),
         ("a DID with a port", "dns", Ok(r#"{"records":["did=did:web:lexicons.zz%3A8080"]}"#.into()), 1),
@@ -345,7 +350,7 @@ fn a_set_that_nobody_has() {
         let world = world();
         let file = world.net.lock().unwrap().files[&at(FULL)].clone();
         let walk = walk_job(&world, &mut job_for(&world, &format!("atproto include:{FULL}")), |_, stop| match stop {
-            Stop::Fetch(question) if question.url == at(FULL) => Act::Answer(Ok(Fetched { status, mime: String::new(), body: file.clone(), at: now_ms() })),
+            Stop::Fetch(question) if question.url == at(FULL) => Act::Answer(Ok(Fetched { status, mime: String::new(), etag: String::new(), body: file.clone(), at: now_ms() })),
             _ => Act::Go,
         });
         assert_eq!(walk.reply.status, answers, "{status}");
@@ -430,7 +435,7 @@ fn begin(world: &World) -> Reply {
 }
 
 /// All answers that come from now on came so long ago.
-fn age(world: &World, age: u64) {
+pub fn age(world: &World, age: u64) {
     world.net.lock().unwrap().age = age;
 }
 

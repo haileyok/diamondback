@@ -43,15 +43,17 @@ CLEAN = "clean"
 LONG = 120
 NOTE = "com.example.move.note"
 CAR = "application/vnd.ipld.car"
+STAR = "application/vnd.dasl.star"
 RECORDS = 3000
 KILLS = 12
-CHECKS = 86
+CHECKS = 121
 CROWD = 31
 PARTS = 30
 # How many times 130 more records there are when the server is stopped in good order, so that the import takes long enough
 LONGER = 8
 
 I = "com.atproto.identity."
+SPACE = "com.atproto.space."
 R = "com.atproto.repo."
 S = "com.atproto.server."
 Y = "com.atproto.sync."
@@ -153,7 +155,7 @@ class Place:
         folder.mkdir(parents=True)
         self.move, self.name = move, name
         # Preferences are the AppView's, so there has to be one. Nobody asks it.
-        more = {"DIAMONDBACK_HOSTNAME": f"{name}.test", "DIAMONDBACK_APPVIEW": "did:web:view.test"}
+        more = {"DIAMONDBACK_HOSTNAME": f"{name}.test", "DIAMONDBACK_APPVIEW": "did:web:view.test", "DIAMONDBACK_SPACES": "true"}
         self.server = Server(move.binary, folder, free_port(), egress, more=more)
 
     async def start(self):
@@ -174,6 +176,16 @@ class Place:
     async def kill(self):
         self.stop()
         await self.again()
+
+    async def finds_out(self, did):
+        """After a kill between the directory and our own rows the next process asks the directory by itself, and says so."""
+        line = f"the DID of {did} was changed, and this server hadn't heard of it yet. Now it has"
+        how_often = lambda: pathlib.Path(self.server.log).read_text(errors="replace").count(line)  # noqa: E731
+        for _ in range(600):
+            if how_often():
+                break
+            await asyncio.sleep(0.05)
+        self.move.check(f"{self.name}.test finds out what the directory has", how_often(), 1)
 
     async def try_to(self, method, body, token, kind="application/json"):
         """None if no answer comes."""
@@ -418,6 +430,15 @@ async def live(move):
         await old.post("a record with it", R + "createRecord", {"repo": did, "collection": NOTE, "rkey": f"picture{i}", "record": record}, token)
     preferences = {"preferences": [{"$type": "app.bsky.actor.defs#adultContentPref", "enabled": True}]}
     await old.post("preferences", "app.bsky.actor.putPreferences", preferences, token)
+    # Something that only some may read
+    policy = {"$type": "com.atproto.memberspace.policy", "publishPolicy": True}
+    space = (await old.post("a space", SPACE + "createSpace", {"spaceType": "com.example.move.space", "skey": "main", "policy": policy}, token)).get("space")
+    member = {"did": "did:web:somebody.test", "read": True, "write": False}
+    await old.post("a member of it", "com.atproto.memberspace.putMembers", {"space": space, "members": [member]}, token)
+    secret = (await old.post("a file for it", R + "uploadBlob", b"only for some", token, kind="text/plain"))["blob"]
+    for i in range(5):
+        record = note(i) | ({"file": secret} if i == 3 else {})
+        await old.post("a record in it", SPACE + "createRecord", {"space": space, "repo": did, "collection": NOTE, "rkey": f"in-space-{i}", "record": record}, token)
     await old.kill()
 
     # ---- An account at the new one, for the same DID
@@ -469,6 +490,29 @@ async def live(move):
     move.check("those that she had", given, preferences)
     await new.post("and at the new server", "app.bsky.actor.putPreferences", given, here)
 
+    # ---- The space, with its policy, its members, the records there and their file. The status says nothing of that file.
+    mine = {"space": space, "repo": did}
+    listed = await old.get("the spaces to take along", SPACE + "listSpaces", token)
+    move.check("the space", [one["space"] for one in listed["spaces"]], [space])
+    star = {what: await old.get(what, SPACE + what, token, **params) for what, params in (("exportSpaceMeta", {"space": space}), ("getRepo", mine))}
+    await new.post("a repository before its space", SPACE + "importRepo", star["getRepo"], here, (400, "SpaceNotFound: Space not found"), kind=STAR)
+    await new.post("the space", SPACE + "importSpaceMeta", star["exportSpaceMeta"], here, kind=STAR)
+    await new.kill()
+    await new.post("the records in it", SPACE + "importRepo", star["getRepo"], here, kind=STAR)
+    for cid in (await old.get("the files in it", SPACE + "listBlobs", token, **mine))["cids"]:
+        blob = await old.get("one at the old server", SPACE + "getBlob", token, **mine, cid=cid)
+        await new.post("the same at the new one, for the space", R + "uploadBlob", blob, here, kind="text/plain")
+    await new.kill()
+    move.check("the space is as it was", await new.get("the space's file", SPACE + "exportSpaceMeta", here, space=space), star["exportSpaceMeta"])
+    seen = [await place.get("the records there", SPACE + "listRecords", whose, **mine) for place, whose in ((old, token), (new, here))]
+    move.check("the same records in it", (len(seen[0]["records"]), seen[0] == seen[1]), (6, True))
+    commits = [(await place.get("the commit there", SPACE + "getLatestCommit", whose, **mine))["commit"] for place, whose in ((old, token), (new, here))]
+    move.check("the same hash, and a later rev", (commits[0]["data"] == commits[1]["data"], commits[0]["rev"] < commits[1]["rev"]), (True, True))
+    got = await new.client.get(SPACE + "getBlob", here, **mine, cid=secret["ref"]["$link"])
+    move.check("the file in it", (got.status, got.body), (200, b"only for some"))
+    status = await new.status(here)
+    move.check("still three blobs", (status["expectedBlobs"], status["importedBlobs"]), (3, 3))
+
     # ---- The DID
     await old.post("a code for a signature", I + "requestPlcOperationSignature", None, token)
     await old.kill()
@@ -486,8 +530,14 @@ async def live(move):
     move.check("no answer", await new.try_to(I + "submitPlcOperation", {"operation": operation}, here), None)
     await new.again()
     move.check("but the directory has it", (sent[2:], move.world.operations[did]), ([("plc_operation", did)], operation))
+    # The next process finds that out by itself, and is at it for a moment. Whoever comes later does the same first, so others hear of the operation once in any case.
     ordered = (400, "InvalidRequest: Operations not correctly ordered")
-    await new.post("the same again", I + "submitPlcOperation", {"operation": operation}, here, ordered)
+    for _ in range(600):
+        again = await new.client.post(I + "submitPlcOperation", {"operation": operation}, here)
+        if "Another request is changing" not in str(again.error):
+            break
+        await asyncio.sleep(0.05)
+    move.check("the same again", (again.status, again.error), ordered)
     move.check("the DID leads here", (await new.status(here))["validDid"], True)
 
     # ---- On here, and off there
@@ -501,8 +551,10 @@ async def live(move):
     gone = (400, f"RepoDeactivated: Repo has been deactivated: {did}")
     await old.get("nothing at the old server", Y + "getRepo", None, gone, did=did)
     await new.post("a new record", R + "createRecord", {"repo": did, "collection": NOTE, "rkey": "new", "record": note(-1)}, here)
+    await new.post("a new one in the space", SPACE + "createRecord", {"space": space, "repo": did, "collection": NOTE, "rkey": "new", "record": note(-1)}, here)
     news = [line for line in await new.news(f"#commit {did}") if did in line]
-    move.check("the firehose has nothing of it from before", news, [f"#account {did} active", f"#identity {did}", f"#sync {did}", f"#commit {did}"])
+    # The first is for the operation, and came when the next process had found it.
+    move.check("the firehose has nothing of its records from before", news, [f"#identity {did}", f"#account {did} active", f"#identity {did}", f"#sync {did}", f"#commit {did}"])
 
     # ---- Another handle, with a kill when the directory has it and we don't
     rename = {"handle": "carol.new.test"}
@@ -510,8 +562,10 @@ async def live(move):
     move.check("no answer to another handle", await new.try_to(I + "updateHandle", rename, here), None)
     await new.again()
     move.check("the directory has it", move.world.operations[did]["alsoKnownAs"], ["at://carol.new.test"])
-    await new.get("we don't", I + "resolveHandle", None, (400, "HandleNotFound: Unable to resolve handle"), handle="carol.new.test")
     count = len(sent)
+    await new.finds_out(did)
+    found = await new.get("and we do by then", I + "resolveHandle", None, handle="carol.new.test")
+    move.check("whose it is by then", found.get("did"), did)
     await new.post("once more", I + "updateHandle", rename, here)
     await new.kill()
     found = await new.get("now we do", I + "resolveHandle", None, handle="carol.new.test")
@@ -526,7 +580,7 @@ async def live(move):
         place.server.signal(signal.SIGTERM)
         move.check("the end in good order", await place.server.end(), 0)
         # Each start says who the AppView is.
-        said = [line for line in place.server.said() if "is passed on to" not in line]
+        said = [line for line in place.server.said() if "is passed on to" not in line and "this server hadn't heard of it yet" not in line]
         move.check(f"the log of {place.name}.test says nothing else", said, [])
     move.check("nobody else is asked", dict(move.world.others), {})
 
@@ -910,4 +964,5 @@ async def main():
     (move.folder / CLEAN).touch()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

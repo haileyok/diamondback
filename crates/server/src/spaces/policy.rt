@@ -1,0 +1,233 @@
+//! Who may read a space, and whose writes its authority takes notice of.
+//!
+//! Its owner chooses one of three policies. They are stored with all that the lexicon leaves open filled in, so what is stored is what is done.
+
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows;
+use crate::spaces::rows::Member;
+use crate::turn::Stop;
+use cbor::Value;
+use json::Json;
+use store::View;
+
+/// How many bytes the names of all allowed apps have, which is some 500 of them. Whoever asks for a credential, or writes, has the policy read.
+const MOST_APPS: usize = 32 * 1024;
+
+const PERSONAL: &str = "com.atproto.personalspace.policy";
+const MEMBERS: &str = "com.atproto.memberspace.policy";
+const MANAGED: &str = "com.atproto.managedspace.policy";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Policy {
+    /// For the authority alone.
+    Personal,
+    /// By a list of members.
+    Members { is_readable: bool, is_writable: bool, apps: Option<Vec<String>>, shows_itself: bool, shows_members: bool },
+    /// A server of somebody else's says who may what: `did#name`.
+    Managed { app: String, shows_itself: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// What a policy says of an account.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Yes,
+    No,
+    /// This server has to be asked.
+    Ask(String),
+}
+
+impl Policy {
+    /// From a client, whose policy the lexicon has looked at. What we don't know in it is left out, as lexicons ask for. Something that nobody may overlook comes as another policy.
+    pub fn of(json: &Json) -> Result<Policy, Fault> {
+        let is_set = |name: &str| flag_of(json, name) == Some(true);
+        let kind = text_of(json, "$type").unwrap_or_default();
+        match kind.as_str() {
+            PERSONAL => Ok(Policy::Personal),
+            MEMBERS => {
+                let apps: Option<Vec<String>> = match json.get("allowedApps") {
+                    Some(Json::Array(apps)) => Some(apps.iter().filter_map(|app| app.text().map(str::to_string)).collect()),
+                    _ => None,
+                };
+                if apps.iter().flatten().map(|app: &String| app.len()).sum::<usize>() > MOST_APPS {
+                    return Err(Fault::invalid(&format!("The names of allowedApps can have {} bytes here, all together", MOST_APPS)));
+                }
+                Ok(Policy::Members {
+                    is_readable: is_set("publicRead"),
+                    is_writable: is_set("publicWrite"),
+                    apps,
+                    shows_itself: is_set("publishPolicy"),
+                    shows_members: is_set("publishMembers"),
+                })
+            }
+            MANAGED => {
+                let app = text_of(json, "managingApp").unwrap_or_default();
+                if !oauth::is_service(&app) {
+                    return Err(Fault::invalid(&format!("managingApp must be a did#serviceId reference, got: {}", app)));
+                }
+                Ok(Policy::Managed { app, shows_itself: is_set("publishPolicy") })
+            }
+            _ => Err(Fault::named("UnsupportedPolicy", &format!("Unsupported policy: {}", kind))),
+        }
+    }
+
+    pub fn json(&self) -> Json {
+        match self {
+            Policy::Personal => Obj::new().text("$type", PERSONAL).done(),
+            Policy::Members { is_readable, is_writable, apps, shows_itself, shows_members } => {
+                let mut all = Obj::new().flag("publicRead", *is_readable).flag("publicWrite", *is_writable);
+                if let Some(apps) = apps {
+                    all = all.put("allowedApps", crate::obj::texts(apps));
+                }
+                all.flag("publishPolicy", *shows_itself).flag("publishMembers", *shows_members).text("$type", MEMBERS).done()
+            }
+            Policy::Managed { app, shows_itself } => Obj::new().text("managingApp", app).flag("publishPolicy", *shows_itself).text("$type", MANAGED).done(),
+        }
+    }
+
+    /// `z/p/<number>`
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        // No number and nothing twice, so there is nothing that CBOR of ours can't have.
+        if json::to_cbor(&self.json(), &mut out).is_err() {
+            unreachable!();
+        }
+        out
+    }
+
+    pub fn read(row: &[u8]) -> Option<Policy> {
+        let map = cbor::decode(row, &cbor::Limits { depth: 3, items: 2 * MOST_APPS }).ok()?;
+        let is_set = |name: &str| matches!(map.get(name), Some(Value::Bool(true)));
+        let text = |name: &str| if let Some(Value::Text(text)) = map.get(name) { Some(text.clone()) } else { None };
+        match text("$type")?.as_str() {
+            PERSONAL => Some(Policy::Personal),
+            MEMBERS => {
+                let apps = match map.get("allowedApps") {
+                    Some(Value::Array(apps)) => Some(apps.iter().filter_map(|app| if let Value::Text(app) = app { Some(app.clone()) } else { None }).collect()),
+                    _ => None,
+                };
+                Some(Policy::Members {
+                    is_readable: is_set("publicRead"),
+                    is_writable: is_set("publicWrite"),
+                    apps,
+                    shows_itself: is_set("publishPolicy"),
+                    shows_members: is_set("publishMembers"),
+                })
+            }
+            MANAGED => Some(Policy::Managed { app: text("managingApp")?, shows_itself: is_set("publishPolicy") }),
+            _ => None,
+        }
+    }
+
+    /// Whether both are of one kind. A change to another one ends what the one before has kept.
+    pub fn is_like(&self, other: &Policy) -> bool {
+        matches!((self, other), (Policy::Personal, Policy::Personal) | (Policy::Members { .. }, Policy::Members { .. }) | (Policy::Managed { .. }, Policy::Managed { .. }))
+    }
+
+    /// Whether readers get it as a record.
+    pub fn shows_itself(&self) -> bool {
+        matches!(self, Policy::Members { shows_itself: true, .. } | Policy::Managed { shows_itself: true, .. })
+    }
+
+    /// And the members too.
+    pub fn shows_members(&self) -> bool {
+        matches!(self, Policy::Members { shows_members: true, .. })
+    }
+
+    pub fn has_members(&self) -> bool {
+        matches!(self, Policy::Members { .. })
+    }
+
+    /// Refuses what is only for a space with members.
+    pub fn asks_for_members(&self) -> Result<(), Fault> {
+        if self.has_members() { Ok(()) } else { Err(Fault::named("PolicyMismatch", "Space is not governed by the memberspace policy")) }
+    }
+
+    /// Whether an app may read the space, whoever sent it. `client`: who it has shown to be.
+    pub fn takes_app(&self, client: Option<&str>) -> bool {
+        match self {
+            Policy::Members { apps: Some(apps), .. } => client.is_some_and(|client: &str| apps.iter().any(|app| app == client)),
+            _ => true,
+        }
+    }
+
+    /// Whether it lets this account read because it is this one, and not because everybody may. A managing app has been asked about it.
+    pub fn knows(&self, view: &View, number: u32, authority: &str, who: &str) -> Result<bool, Stop> {
+        Ok(who == authority
+            || match self {
+                Policy::Personal => false,
+                Policy::Managed { .. } => true,
+                Policy::Members { .. } => member(view, number, who)?.is_some_and(|one: Member| one.reads),
+            })
+    }
+
+    /// What it says of an account. `view` has the authority's rows, and `number` is that of the space there. `who`: nobody, if they haven't said.
+    pub fn judge(&self, view: &View, number: u32, authority: &str, who: Option<&str>, access: Access) -> Result<Verdict, Stop> {
+        // Whatever the policy is. Nobody else could change it again.
+        if who == Some(authority) {
+            return Ok(Verdict::Yes);
+        }
+        let may = match self {
+            Policy::Personal => false,
+            Policy::Managed { app, .. } => return Ok(Verdict::Ask(app.clone())),
+            Policy::Members { is_readable: true, .. } if access == Access::Read => true,
+            Policy::Members { is_writable, .. } => match who {
+                None => false,
+                Some(who) => match (member(view, number, who)?, access) {
+                    (Some(member), Access::Read) => member.reads,
+                    // Also where everybody may write.
+                    (Some(member), Access::Write) => member.writes,
+                    (None, Access::Read) => false,
+                    (None, Access::Write) => *is_writable,
+                },
+            },
+        };
+        Ok(if may { Verdict::Yes } else { Verdict::No })
+    }
+}
+
+pub fn member(view: &View, number: u32, did: &str) -> Result<Option<Member>, Stop> {
+    let key = rows::space_member_key(number, did);
+    let Some(row) = view.meta(&key)? else { return Ok(None) };
+    match Member::read(&key, &row) {
+        Some(member) => Ok(Some(member)),
+        None => Err(Fault::internal("a space's member can't be read").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_policy_is_read_as_it_was_written() {
+        let some = |text: &str| Some(vec![text.to_string()]);
+        let app = "did:web:app.zz#manager".to_string();
+        for policy in [
+            Policy::Personal,
+            Policy::Members { is_readable: true, is_writable: false, apps: None, shows_itself: true, shows_members: false },
+            Policy::Members { is_readable: false, is_writable: true, apps: some("https://app.zz/client.json"), shows_itself: false, shows_members: true },
+            Policy::Members { is_readable: false, is_writable: false, apps: Some(Vec::new()), shows_itself: false, shows_members: false },
+            Policy::Managed { app: app.clone(), shows_itself: true },
+        ] {
+            assert_eq!(Policy::read(&policy.write()), Some(policy.clone()));
+            assert!(policy.is_like(&policy) && policy.has_members() == matches!(policy, Policy::Members { .. }));
+        }
+        assert!(!Policy::Personal.is_like(&Policy::Managed { app, shows_itself: false }));
+    }
+
+    #[test]
+    fn an_empty_list_of_apps_lets_none_in() {
+        let with = |apps| Policy::Members { is_readable: true, is_writable: true, apps, shows_itself: false, shows_members: false };
+        assert!(with(None).takes_app(None) && Policy::Personal.takes_app(None));
+        assert!(!with(Some(Vec::new())).takes_app(Some("https://app.zz/client.json")));
+        let one = with(Some(vec!["https://app.zz/client.json".to_string()]));
+        assert!(one.takes_app(Some("https://app.zz/client.json")) && !one.takes_app(Some("https://app.zz/other.json")) && !one.takes_app(None));
+    }
+}

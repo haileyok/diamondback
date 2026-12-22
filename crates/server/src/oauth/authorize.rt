@@ -2,18 +2,20 @@
 //!
 //! Nobody is ever signed in here already. So there is no cookie, and nothing that a page elsewhere could use in somebody's name.
 
+use crate::account;
+use crate::clock;
 use crate::fault::Fault;
 use crate::oauth::grants;
 use crate::oauth::page::{self, Form, Note};
-use crate::oauth::sets;
+use crate::oauth::sets::{self, Whole};
 use crate::obj::text_of;
 use crate::rows::{self, Allowed};
 use crate::session::{self, Entry, Login};
 use crate::turn::{Done, Stop, Turn};
 use encoding::hex_encode;
 use hash::sha256;
-use http::Head;
-use oauth::{ANSWERED_WITHIN, Code, LIVES, Request};
+use http::{Head, Response};
+use oauth::{ANSWERED_WITHIN, Code, LIVES, Request, authorities_in, belong_to, types_in};
 
 /// How long an app has to come for what it was allowed.
 pub const CODE_LIVES: u64 = 5 * 60_000;
@@ -31,12 +33,13 @@ pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
         let answer = [("error", "login_required"), ("error_description", "Nobody is signed in here")];
         return Ok(Done::read(page::send_back(turn.server, &request, &answer)));
     }
-    let scope = match allows(turn, client, &request)? {
-        Ok(scope) => scope,
+    let whole = match allows(turn, client, &request)? {
+        Ok(whole) => whole,
         Err(back) => return Ok(back),
     };
+    let here = who_is_here(turn, &whole.scope)?;
     let identifier = request.hint.as_deref().unwrap_or("");
-    let form = Form { client, uri, request: &request, scope: &scope, identifier, wants_code: false, note: None };
+    let form = Form { client, uri, request: &request, whole: &whole, here: &here, identifier, wants_code: false, note: None };
     Ok(Done::read(page::ask(turn.server, 200, &form)))
 }
 
@@ -57,7 +60,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
     }
     let key = rows::allowed_key(&request.id);
     let before = match turn.root.meta(&key)? {
-        Some(row) => Some(Allowed::read(&row).filter(|row| turn.now < row.at + CODE_LIVES).ok_or_else(answered)?),
+        Some(row) => Some(Allowed::read(&row).filter(|row| clock::is_good(row.at + CODE_LIVES, turn.now, CODE_LIVES)).ok_or_else(answered)?),
         None => None,
     };
     // `Limit::SignIn` has counted by what the form says. If the password of another account were looked at, that would be a way around it.
@@ -65,13 +68,14 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
         return Err(Fault::invalid("The app has asked for another account. Go back to it and start again.").into());
     }
 
-    let scope = match allows(turn, &client, &request)? {
-        Ok(scope) => scope,
+    let whole = match allows(turn, &client, &request)? {
+        Ok(whole) => whole,
         Err(back) => return Ok(back),
     };
-    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| {
+    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| -> Result<Response, Stop> {
+        let here = who_is_here(turn, &whole.scope)?;
         let note = Some(Note { is_bad, text: text.to_string() });
-        page::ask(turn.server, status, &Form { client: &client, uri: &uri, request: &request, scope: &scope, identifier: &identifier, wants_code, note })
+        Ok(page::ask(turn.server, status, &Form { client: &client, uri: &uri, request: &request, whole: &whole, here: &here, identifier: &identifier, wants_code, note }))
     };
     let code = field.as_deref().map(|code| code.trim()).filter(|code| !code.is_empty());
     let mark = code.map(|code| hex_encode(&sha256(code.as_bytes())));
@@ -81,22 +85,22 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
     let (found, app, mut batch) = match session::sign_in(turn, &login) {
         Ok(Entry::Open { found, app, batch }) => (found, app, batch),
         Ok(Entry::Code { hint, batch }) => {
-            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint)));
+            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint))?);
             done.batch = batch;
             return Ok(done);
         }
         Err(Stop::Fault(fault)) if fault.status < 500 => {
             let (status, text) = why_not(&fault);
-            return Ok(Done::read(again(turn, status, field.is_some(), true, text)));
+            return Ok(Done::read(again(turn, status, field.is_some(), true, text)?));
         }
         Err(stop) => return Err(stop),
     };
     if app.is_some() {
         // It was made for one app, to do less than all, and can't let in another one.
-        return Ok(Done::read(again(turn, 400, false, true, NO_APP)));
+        return Ok(Done::read(again(turn, 400, false, true, NO_APP)?));
     }
     if found.account.takedown.is_some() {
-        return Ok(finish(again(turn, 400, false, true, TAKEN_DOWN), batch));
+        return Ok(finish(again(turn, 400, false, true, TAKEN_DOWN)?, batch));
     }
 
     match &before {
@@ -104,7 +108,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
         Some(before) if before.account == found.number && found.account.still_has(before.epoch) => {}
         Some(_) => return Err(answered().into()),
         None => {
-            let (server, now) = (turn.server, turn.now);
+            let (server, now) = (turn.server, turn.steady);
             let count = || {
                 let (may, is_many) = server.limits.let_in(found.number, found.account.epoch, now);
                 if is_many {
@@ -113,8 +117,11 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
                 vec![may as u8]
             };
             if turn.drawn("whether an app may be let in", count) != [1] {
-                return Ok(Done::read(again(turn, 429, field.is_some(), true, "This account has let in as many apps as it may within a day.")));
+                return Ok(Done::read(again(turn, 429, field.is_some(), true, "This account has let in as many apps as it may within a day.")?));
             }
+            let scope = belong_to(&whole.scope, &found.did);
+            // A type of spaces that lists no collection today may list one tomorrow, so that is looked up at each refresh too.
+            let is_fixed = scope == request.scope && types_in(&scope).is_empty();
             let allowed = Allowed {
                 at: turn.now,
                 did: found.did.clone(),
@@ -122,8 +129,8 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
                 epoch: found.account.epoch,
                 client: hex_encode(&request.client),
                 redirect: request.redirect.clone(),
-                scope: scope.clone(),
-                asked: if scope == request.scope { None } else { Some(request.scope.clone()) },
+                scope,
+                asked: if is_fixed { None } else { Some(request.scope.clone()) },
                 challenge: request.challenge.clone(),
                 key: request.key.clone(),
                 signer: request.signer.clone(),
@@ -140,16 +147,30 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
     Ok(finish(page::send_back(turn.server, &request, &[("code", &code)]), batch))
 }
 
-/// All that the app would get, by what its permission sets list now. If one of them can't be had any more, the app hears that.
-fn allows(turn: &mut Turn, client: &str, request: &Request) -> Result<Result<String, Done>, Stop> {
+/// All that the app would get, by what its permission sets and types of spaces list now. If one of them can't be had any more, the app hears that.
+fn allows(turn: &mut Turn, client: &str, request: &Request) -> Result<Result<Whole, Done>, Stop> {
     match sets::expand(turn, client, &request.scope) {
-        Ok(scope) => Ok(Ok(scope)),
+        Ok(whole) => Ok(Ok(whole)),
         Err(Stop::Fault(fault)) if fault.name == "invalid_scope" => {
             let answer = [("error", "invalid_scope"), ("error_description", fault.message.as_str())];
             Ok(Err(Done::read(page::send_back(turn.server, request, &answer))))
         }
         Err(stop) => Err(stop),
     }
+}
+
+/// Those who have an account here among the DIDs whose spaces the app names, and their handles. An app may write the DID of whoever it sends here in place of `self`, and the page shouldn't
+/// make that look like somebody else's. Nobody elsewhere is asked for a handle.
+fn who_is_here(turn: &Turn, scope: &str) -> Result<Vec<(String, String)>, Stop> {
+    let mut here = Vec::new();
+    for did in authorities_in(scope) {
+        if turn.server.store.account(&did).is_some()
+            && let Some(found) = account::find(turn, &did)?
+        {
+            here.push((did, found.account.handle.clone()));
+        }
+    }
+    Ok(here)
 }
 
 /// What somebody reads whose sign-in didn't go well, and the status that it has.
@@ -171,7 +192,7 @@ pub const NO_APP: &str = "App passwords don't work here. Use the password of you
 pub const TAKEN_DOWN: &str = "This account has been taken down";
 
 /// The answer, once what there is to write is written.
-pub fn finish(response: http::Response, batch: store::Batch) -> Done {
+pub fn finish(response: Response, batch: store::Batch) -> Done {
     if batch.meta.is_empty() { Done::read(response) } else { Done::write(response, batch) }
 }
 
@@ -181,7 +202,10 @@ fn open(turn: &Turn, client: &str, uri: &str, lives: u64) -> Result<Request, Sto
         return Err(Fault::invalid("The operator of this server doesn't let that app in.").into());
     }
     let request = Request::open(uri, client, &turn.server.apps.request_key, lives, turn.now);
-    request.ok_or_else(|| Fault::invalid("This link has run out, or isn't whole. Go back to the app and start again.").into())
+    let mut request = request.ok_or_else(|| Fault::invalid("This link has run out, or isn't whole. Go back to the app and start again."))?;
+    // What nobody is asked about here isn't noted as asked for either, or a refresh would bring it once the setting is on (`Allowed::asked`).
+    request.scope = sets::here(turn, request.scope);
+    Ok(request)
 }
 
 fn answered() -> Fault {

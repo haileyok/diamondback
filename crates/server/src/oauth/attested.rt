@@ -1,0 +1,69 @@
+//! Which app asks for a credential of a space here. It says so with a client attestation, a small JWT that is signed with one of the app's own keys, as those are that show at `par` who an app is
+//! (signers.rt). So the same documents say whose key it is, with the same bounds for how often we ask. The app needn't be one that anybody here has let in: its people may live anywhere.
+
+use crate::fault::Fault;
+use crate::oauth::clients;
+use crate::oauth::once::use_up;
+use crate::turn::{Stop, Turn};
+use oauth::Signs;
+use space::{TokenKind, parse_token};
+
+/// The app that made this attestation, if it is right, made for `audience` (`space::host_audience`), and came for the first time. The errors have the reference's words. Whoever is asked too much
+/// says so with others, and that isn't the attestation's fault.
+///
+/// Once for all runs of the job, as it counts once, and its minute may be over before the last of them.
+pub fn attested(turn: &mut Turn, attestation: &str, audience: &str) -> Result<String, Stop> {
+    if let Some(app) = &turn.facts.attested {
+        return Ok(app.clone());
+    }
+    let token = match parse_token(TokenKind::Attestation, attestation) {
+        Ok(token) => token,
+        Err(refused) => return Err(invalid(&format!("Malformed client attestation: {}", refused.message))),
+    };
+    let app = token.issuer().to_string();
+    let wrong = || invalid(&format!("Invalid client attestation for \"{}\"", app));
+    // What costs nothing comes before what has us ask others.
+    if clients::check_name(&app).is_err() {
+        return Err(invalid(&format!("Client attestation issuer is not a client_id: {}", app)));
+    }
+    if token.check(turn.now, Some(audience), None).is_err() {
+        return Err(wrong());
+    }
+    if clients::may_come(&turn.server.config, &app).is_err() {
+        return Err(invalid(&format!("The operator of this server doesn't let \"{}\" in", app)));
+    }
+
+    let holder = clients::load_holder(turn, &app).map_err(|stop| told(stop, || format!("Could not resolve client metadata for \"{}\"", app)))?;
+    let place = match &holder.attests {
+        Signs::Never => return Err(invalid(&format!("Client \"{}\" publishes no keys to verify an attestation against", app))),
+        Signs::With(_) => app.as_str(),
+        Signs::At(url) => url.as_str(),
+    };
+    let keys = clients::keys(turn, &holder).map_err(|stop| told(stop, || format!("Could not resolve client JWKS from \"{}\"", place)))?;
+    let Some(key) = keys.key(token.key_name()) else {
+        // It may be new.
+        clients::look_again(turn, &holder)?;
+        return Err(wrong());
+    };
+    if token.verify(key).is_err() {
+        return Err(wrong());
+    }
+    if let Err(why) = use_up(turn, TokenKind::Attestation, &token, attestation)? {
+        return Err(invalid(&format!("Client attestation for \"{}\" {}", app, why)));
+    }
+    turn.server.apps.clients.served(&holder, turn.steady);
+    turn.facts.attested = Some(app.clone());
+    Ok(app)
+}
+
+fn invalid(why: &str) -> Stop {
+    Fault::named("InvalidClientAttestation", why).into()
+}
+
+/// The same in words for this, if it is about the app's documents.
+fn told<F: Fn() -> String>(stop: Stop, why: F) -> Stop {
+    match stop {
+        Stop::Fault(fault) if fault.name == "invalid_client_metadata" => invalid(&why()),
+        other => other,
+    }
+}

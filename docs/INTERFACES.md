@@ -87,6 +87,7 @@ impl JsonError { pub fn message(&self, source: &[u8]) -> String; }           // 
 pub fn to_value(json: &Json) -> Result<Value, JsonError>;       // atproto data model: $link, $bytes; refuses floats
 pub fn to_cbor(json: &Json, out: &mut Vec<u8>) -> Result<(), JsonError>;  // cbor::encode of to_value with no Value built, for writes. After an error `out` is as it was
 pub fn write_value(value: &Value, out: &mut Vec<u8>);           // CBOR value straight to JSON text
+pub fn decode_base64(text: &[u8]) -> Option<Vec<u8>>;           // as the reference reads base64: padding or not, spare bits ignored, and `-` and `_` too
 pub fn cbor_to_json(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), CborError>;  // no Value built: the hot path of reads
 
 // ---- lexicon. One engine for records, parameters and input bodies, with lex-schema's exact words, which clients see and the harness compares
@@ -151,6 +152,8 @@ impl PublicKey { pub fn from_compressed(curve: Curve, bytes: &[u8; 33]) -> Optio
         // reference does (xrpc-server/src/auth.ts:186 sets allowMalleableSig, which in crypto/src/*/operations.ts:28-32 also lifts the format)
     pub fn to_did_key(&self) -> String; pub fn from_did_key(text: &str) -> Option<PublicKey>;
     pub fn from_sec1(curve: Curve, bytes: &[u8]) -> Option<PublicKey>; }     // 33 or 65 bytes, as older DID documents have them
+impl SecretKey { pub fn shared_x(&self, other: &PublicKey) -> Option<[u8; 32]>; }                // ECDH (SEC 1, 3.3.1): the x of the point that both sides reach. None: the keys are on two curves
+impl PublicKey { pub fn to_uncompressed(&self) -> [u8; 65]; }                                    // 4, x and y
 
 // ---- password. scrypt, N 16384, r 8, p 1, 64 bytes
 pub fn hash_password(password: &[u8], salt: &[u8; 16]) -> String;            // "salthex:hashhex". scrypt's salt is the 32 hex *characters*,
@@ -170,6 +173,88 @@ pub fn sign_service(key: &SecretKey, claims: &Json) -> String;
 pub struct Signed { .. }                                        // any other JWT that a key signs, such as an OAuth client's proof. Parsed but not verified: header(), claims()
 pub fn parse_signed(token: &str) -> Result<Signed, TokenError>;
 impl Signed { pub fn verify(&self, key: &PublicKey) -> Result<(), TokenError>; }         // alg and 64 bytes, either s. typ (has_type), the claims and the clock are the caller's
+
+// ---- space. Permissioned spaces, without I/O: no clock, no random numbers and no network, so the caller brings those. The reference has this in packages/space and packages/star
+pub struct Refused { pub code: &'static str, pub message: String }           // one type for whatever is wrong with what a stranger sent. `code` is the reference's for that kind of
+    // error, and `message` its words where it has some, for the client: BadJwt, BadJwtType, BadJwtIss, BadJwtSub, BadJwtAudience, BadJwtCnf, BadJwtSignature and JwtExpired (tokens),
+    // BadSpaceSignature (requests), InvalidSpaceMac (MACs), InvalidKemKey (key shares), InvalidSpaceRepo and InvalidSpaceMeta (what an archive says), InvalidStar (its frame)
+
+pub struct SpaceRef;                                            // at:space/{did}/{type}/{key}, with nothing behind it, not even a #fragment. Clone, PartialEq
+impl SpaceRef { pub fn parse(text: &str) -> Option<SpaceRef>; pub fn as_str(&self) -> &str;
+    pub fn did(&self) -> &str; pub fn kind(&self) -> &str; pub fn key(&self) -> &str;                         // the authority, the space's type, its key
+    pub fn record(&self, author: &Did, path: &str) -> String; } // the URI of a record in it. path: "collection/rkey"
+pub fn host_audience(did: &str) -> String;                      // "{did}#atproto_pds": whom delegation tokens and attestations are for, given the authority's DID
+
+// The set hash of a repo's records, and the commit to it. Records are known by their path, "collection/rkey", as the store's keys are
+pub const STATE: usize;                                         // 2048
+pub struct SetHash;                                             // Clone, PartialEq: as `state()`. The same for the same records, in whatever order they came
+impl SetHash { pub fn empty() -> SetHash; pub fn from_state(state: &[u8]) -> Option<SetHash>; pub fn state(&self) -> [u8; STATE];      // the state is what gets stored. None if it isn't STATE bytes
+    pub fn add(&mut self, element: &[u8]); pub fn remove(&mut self, element: &[u8]); pub fn combine(&mut self, other: &SetHash);       // combine: the hash of both sets together
+    pub fn change(&mut self, path: &[u8], old: Option<&Cid>, new: Option<&Cid>);     // for one record. A create has no `old`, a delete no `new`
+    pub fn digest(&self) -> [u8; 32]; pub fn is_empty(&self) -> bool; }               // is_empty: as SetHash::empty()
+pub fn element(path: &[u8], cid: &Cid) -> Vec<u8>;              // what a record is in the set: "collection/rkey/bafyrei.."
+pub struct Commit { pub repo: Did, pub space: SpaceRef, pub rev: Tid, pub data: [u8; 32] }     // com.atproto.space.defs#commit, version 1. data: SetHash::digest. Nobody signs it: see the MAC
+impl Commit { pub fn to_json(&self) -> Json; }                  // {"ver":1,"repo":..,"space":..,"rev":..,"data":{"$bytes":..}}
+
+// The secret that a syncer and the repo's host share for one request (RFC 9180: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, export only), and the MAC of an answer with it
+pub struct Shared;                                              // 32 bytes, as secret as a key: no Debug, no Clone
+pub fn decapsulate(key: &SecretKey, share: &str) -> Result<Shared, Refused>;                    // the host: the account's #atproto_kem key, on P-256, and MacRequest::share
+pub fn encapsulate(account: &str, once: &SecretKey) -> Result<(String, Shared), Refused>;       // the syncer: the account's key as a did:key, and a new random P-256 key for each request. The String is the share
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile { Commit, Record }                             // name(self) -> &'static str: "atproto-space-commit" or "atproto-space-record", which is the tag and the covered header
+pub struct MacRequest;                                          // share(&self) -> &str
+pub fn parse_mac_request(accept_signature: Option<&str>, profile: Profile) -> Result<Option<MacRequest>, Refused>;    // Ok(None): none asks for this profile. A header that came several times: joined with ", "
+pub fn commit_headers(commit: &Commit, request: &MacRequest, secret: &Shared) -> [(&'static str, String); 3];         // the covered header, signature-input and signature, in lower case
+pub fn record_headers(uri: &str, cid: &Cid, request: &MacRequest, secret: &Shared) -> [(&'static str, String); 3];
+pub struct MacAnswer<'a> { pub covered: Option<&'a str>, pub input: Option<&'a str>, pub signature: Option<&'a str> } // those three headers, as a syncer has them
+pub fn write_mac_request(profile: Profile, share: &str) -> String;                              // the syncer's Accept-Signature
+pub fn check_commit_mac(commit: &Commit, answer: &MacAnswer, share: &str, secret: &Shared) -> Result<(), Refused>;
+pub fn check_record_mac(uri: &str, cid: &Cid, answer: &MacAnswer, share: &str, secret: &Shared) -> Result<(), Refused>;
+
+// Tokens. `now` is in milliseconds since 1970, and `id` 16 random bytes, for `jti`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind { Delegation, Credential, Attestation }      // name(self) -> &'static str, as the reference's errors have it: "delegation", "credential", "clientAttestation"
+pub fn write_delegation(key: &SecretKey, user: &Did, space: &SpaceRef, now: u64, id: &[u8; 16]) -> String;            // good for 60 s, for the space's host
+pub fn write_credential(key: &SecretKey, space: &SpaceRef, holder: &str, now: u64, id: &[u8; 16]) -> String;          // good for 600 s. key: the authority's. holder: a did:key on P-256 (is_p256_key)
+pub fn write_attestation(key: &SecretKey, client: &str, audience: &str, name: Option<&str>, now: u64, id: &[u8; 16]) -> String;   // what an app does, for tests. name: the key's `kid`
+pub struct SpaceToken;                                          // parsed and not verified. Clone
+pub fn parse_token(kind: TokenKind, text: &str) -> Result<SpaceToken, Refused>;                 // its shape, and that it has all claims that its kind needs
+impl SpaceToken { pub fn issuer(&self) -> &str; pub fn subject(&self) -> &str;                  // iss (any text yet) and sub: the space, or for an attestation the client's id again
+    pub fn id(&self) -> &str;                                   // jti, never empty. Delegations and attestations are good once: remember issuer and id until `expires`, after `verify` has said Ok
+    pub fn expires(&self) -> u64;                               // in milliseconds, with the tolerance for clocks: from then on `check` refuses it
+    pub fn holder(&self) -> &str;                               // cnf.kid of a credential, a DID. "" for the others
+    pub fn key_name(&self) -> Option<&str>;                     // the header's `kid`. For an attestation it names one of the client's keys, and is None if it names none
+    pub fn check(&self, now: u64, audience: Option<&str>, subject: Option<&str>) -> Result<(), Refused>;      // the clock, and `aud` and `sub` if given. An attestation's `aud` may be a list
+    pub fn verify(&self, key: &PublicKey) -> Result<(), Refused>; }                             // strict: 64 bytes, low s, and `alg` is the key's own. An attestation may have either s. After an Err fetch the key again, once
+    // Not in here, since it takes a DID document or a table: that a credential's issuer is the space's DID (SpaceRef::did), a delegation's audience host_audience(space.did()) and its issuer
+    // a DID; whether a credential was revoked, by space and id; whether an id came before; whose key it is
+
+// The signature of a request that comes with a space credential (RFC 9421): it covers `authorization` and `atproto-space-audience`
+pub struct UseHeaders<'a> { pub authorization: Option<&'a str>, pub audience: Option<&'a str>, pub input: Option<&'a str>, pub signature: Option<&'a str> }
+    // Authorization, Atproto-Space-Audience, Signature-Input and Signature, as they came, the last two joined with ", " if there are several
+pub fn check_use(headers: &UseHeaders, holder: &str) -> Result<(), Refused>;                    // holder: SpaceToken::holder. Says nothing of whether the audience is the right DID
+pub fn sign_use(key: &SecretKey, authorization: &str, audience: &str) -> Option<[(&'static str, String); 4]>;         // what a syncer does. None if the key isn't on P-256
+pub fn is_p256_key(text: &str) -> bool;                         // a did:key on P-256, which a credential's holder has to be
+
+// STAR archives (dasl.ing/star.html). A writer appends to `out`, so that an answer can be sent in pieces. A reader takes a stranger's bytes in pieces of any size: `push` some, call `next`
+// until it says More, and `end` after the last. It keeps no more than one key and one value, within the limits, and what was pushed and not read yet. After an Err it always gives that Err
+pub struct StarLimits { pub meta: usize, pub key: usize, pub value: usize }
+pub const REPO_LIMITS: StarLimits;                              // 64 KiB, 4 KiB and 1 MiB (the most that a record may have in a space). META_LIMITS: the same
+pub fn write_star(meta: &[u8], out: &mut Vec<u8>); pub fn write_pair(key: &[u8], value: &[u8], out: &mut Vec<u8>); pub fn write_star_end(out: &mut Vec<u8>);        // meta: a map in canonical CBOR, with a $type
+pub struct StarReader;                                          // new(limits), push(&mut self, &[u8]), end(&mut self), next(&mut self) -> Result<StarStep, Refused>
+pub enum StarStep { More, Meta(Value), Pair { key: Vec<u8>, value: Vec<u8> }, End }
+pub struct RepoWriter;                                          // new(commit: &Commit, out: &mut Vec<u8>) -> RepoWriter; finish(self, out)
+impl RepoWriter { pub fn record(&mut self, path: &[u8], record: &[u8], out: &mut Vec<u8>) -> bool; }                  // in the order of the paths' bytes. false, and nothing written: this one isn't
+pub struct RepoReader;                                          // new(), push, end and next as above
+pub enum RepoStep { More, Commit(Commit), Record { path: Vec<u8>, cid: Cid, record: Vec<u8> }, End(SetHash) }
+    // Each path is a collection and a key, each record a map in canonical CBOR, as deep as Limits::RECORD allows, and they come in order. **Nobody vouches for them before End**: only that says that they are
+    // all of the commit's. The commit itself has no signature, so whose it is and for which space is for the caller to look at. End brings the set hash, to be stored
+pub struct SpaceWriter { pub did: Did, pub rev: Tid, pub data: Vec<u8>, pub space_rev: Tid }
+pub struct MetaWriter;                                          // new(space: &SpaceRef, policy: &Value, out) -> MetaWriter; finish(self, out)
+impl MetaWriter { pub fn state(&mut self, key: &str, value: &Value, out: &mut Vec<u8>) -> bool;  // first all of the policy's state, then all writers, each in the order of its keys' bytes
+    pub fn writer(&mut self, writer: &SpaceWriter, out: &mut Vec<u8>) -> bool; }                // false, and nothing written: out of order, or `value` isn't a map
+pub struct MetaReader;                                          // new(), push, end and next as above
+pub enum MetaStep { More, Space(SpaceRef), Policy(Value), State { key: String, value: Value }, Writer(SpaceWriter), End }     // in this order. What a policy and its state have to be is the caller's
 
 // ---- gzip
 pub struct Compressor;                                          // tables and buffers, about 200 KB, kept between answers. One for each thread
@@ -258,6 +343,8 @@ impl View {                                                     // one owner, in
         // unchanged (the reference leaves that out; the receiver has it already). `reads` for each call, not the View's: after Cold, a worker calls it again with Wait, and it goes on where it was
     pub fn meta(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ReadError>;
     pub fn scan_meta(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ReadError>;
+    pub fn scan_rows(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize, bytes: usize, reverse: bool) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), ReadError>;
+        // the same with the bounds and the direction of `list`, for rows that may be long. The flag is `Listed::is_full`
 }
 // How a handler uses this: it runs on the event loop with Reads::Cached. If anything says Cold, it has submitted nothing yet, so it is run again
 // from the start on a worker thread with Reads::Wait. The event loop therefore never waits for a disk, and a warm request never changes threads.
@@ -304,9 +391,13 @@ pub struct Exchange { pub client: String, pub given: Given }    // Exchange::rea
 pub fn is_answer(challenge: &str, verifier: &str) -> bool;      // PKCE, S256
 pub fn read_form(text: &[u8]) -> Result<Json, &'static str>;          // as the JSON object that could have been sent instead. No field twice
 pub struct Html(String);                                        // text(&str) escapes; raw(&'static str) doesn't, so nothing that came from outside gets around it
-pub fn powers(scope: &str) -> Vec<Power>;                       // what an app may do, in words, the grave ones first
-pub enum Need<'a> { Write { action: Action, collection: &'a str }, Blob { mime: &'a str }, Rpc { method: &'a str, service: &'a str }, Account { part: Part, manages: bool }, Identity { is_all: bool } }
+pub fn powers(scope: &str, names: &Names) -> Vec<Power>;        // what an app may do, in words, the grave ones first. names: who reads it, and which of the DIDs in it have an account here
+pub enum Need<'a> { Write { action: Action, collection: &'a str }, Blob { mime: &'a str }, Rpc { method: &'a str, service: &'a str }, Account { part: Part, manages: bool }, Identity { is_all: bool },
+    Space { space: SpaceTarget<'a>, action: SpaceAction<'a> } }
     // what a request needs of an app. scope(): the scope that allows it and no more, as the reference spells it
+pub struct SpaceTarget<'a> { pub kind: &'a str, pub authority: &'a str, pub key: &'a str }                                            // `*` where a request is about all: listSpaces without a filter
+pub enum SpaceAction<'a> { ReadSelf, Read, Create(&'a str), Update(&'a str), Delete(&'a str), Manage(Manage) }                       // the text: a collection, or `*` for all
+pub enum Manage { Create, Update, Delete }                      // the space itself
 pub struct Permissions(..);                                     // Permissions::read(scope), allow(&Need) -> bool
 
 // ---- http (Rust dialect)

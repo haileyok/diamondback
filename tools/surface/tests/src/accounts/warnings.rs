@@ -801,3 +801,19 @@ fn many_warnings() {
     assert_eq!(sweep_with(&world, 2 * MINUTE, |question| answer(&world, question)), [ALICE, "a0@example.com"]);
     assert_eq!(rows(&world, 0, "y/").len(), 2);
 }
+
+/// The clock was a year ahead at the last try, and is right again. The owner hears of it today.
+#[test]
+fn a_try_by_a_clock_that_was_ahead() {
+    let world = World::new();
+    let (_, did, stolen) = someone(&world, "alice");
+    go(&world, &update(&stolen, MALLORY, "")).ok();
+    assert_eq!(sweep_with(&world, 0, |_| Err(Failure::Refused)), [ALICE]);
+    assert!(sweep_with(&world, 0, |_| panic!("it isn't due")).is_empty());
+    let number = world.server.store.account(&did).unwrap();
+    let mut late = warning(&world, &did).unwrap();
+    late.next += 365 * DAY;
+    put(&world, 0, vec![(rows(&world, 0, "y/").remove(0).0.into_bytes(), Some(late.write()))]);
+    assert_eq!(sweep_with(&world, 3 * MINUTE, |question| answer(&world, question)), [ALICE]);
+    assert!(warning(&world, &did).is_none());
+}

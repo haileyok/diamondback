@@ -1,0 +1,143 @@
+//! `internal.pds.*`: what an operator can ask about accounts from before there were spaces. An account needs a KEM key in its DID's document before others can check what they read of it in
+//! a space.
+//!
+//! In the reference a program of its own goes through all accounts, makes the key, and has the PLC directory know it, and these four methods watch over that. Here every account has had the key
+//! since its sign-up, and `/operator/identity` and `/operator/identities` with `"do": "publish"` tell the directory (identities.rt). So `prepare` seldom finds something to do, `complete` and
+//! `check` look at the document as it is now and note what they saw, and `recount` counts these notes. Nothing here is sent to the directory.
+
+use crate::account::{self, Found};
+use crate::clock;
+use crate::fault::Fault;
+use crate::frames;
+use crate::keys::{self, Use};
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows::{self, Seen};
+use crate::spaces::authority::nothing;
+use crate::status::{self, KemKey};
+use crate::turn::{Done, Stop, Turn, batch};
+use json::Json;
+use store::{Batch, Reads};
+
+/// How many accounts are looked at in a go.
+const PAGE: usize = 1000;
+const PUBLISHED: &str = "published";
+const PENDING: &str = "pending";
+
+fn asked(turn: &Turn) -> Result<Found, Stop> {
+    account::find(turn, &text_of(turn.input, "did").unwrap_or_default())?.ok_or_else(|| Fault::named("NotFound", "Repo not found").into())
+}
+
+/// Notes what the document says, unless that is known.
+fn note(turn: &Turn, found: &Found, state: &KemKey, batch: &mut Batch) -> Result<(), Stop> {
+    let known = seen(found)?;
+    let now = Seen { kem: state.key.clone().unwrap_or_default(), state: name_of(state).to_string(), at: turn.now };
+    if known.is_some_and(|known: Seen| known.kem == now.kem && known.state == now.state) {
+        return Ok(());
+    }
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::KEM_SEEN.to_vec(), Some(now.write())));
+    Ok(())
+}
+
+fn seen(found: &Found) -> Result<Option<Seen>, Stop> {
+    Ok(found.view.meta(rows::KEM_SEEN)?.and_then(|row: Vec<u8>| Seen::read(&row)))
+}
+
+fn name_of(state: &KemKey) -> &'static str {
+    if state.is_published { PUBLISHED } else { state.problem.unwrap_or(PENDING) }
+}
+
+/// internal.pds.prepareSpacesMigration: the account's keys, for whoever has the document name them. Makes the KEM key if there is none.
+pub fn prepare(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = asked(turn)?;
+    let mut batch = batch();
+    let kem = match found.kem_key()? {
+        Some(key) => key,
+        None => {
+            let key = keys::draw(turn, Use::Kem)?;
+            batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+            batch.expect.push((found.number, rows::KEM_KEY.to_vec(), found.version()));
+            batch.meta.push((found.number, rows::KEM_KEY.to_vec(), Some(rows::write_key(&key))));
+            key
+        }
+    };
+    let answer = Obj::new().text("kemKey", &kem.public().to_did_key()).text("signingKey", &found.signing_key()?.public().to_did_key()).response();
+    if batch.meta.is_empty() { Ok(Done::read(answer)) } else { Ok(Done::write(answer, batch)) }
+}
+
+/// internal.pds.completeSpacesMigration: once the document has the key, all who follow the account hear that they have to look at it again.
+pub fn complete(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = asked(turn)?;
+    let state = status::kem_key(turn, &found)?;
+    if !state.is_published {
+        return Err(Fault::named("KemKeyNotPublished", "KEM key not published").into());
+    }
+    let mut batch = batch();
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    batch.events.push(frames::identity(found.number, &found.did, None, &clock::iso(turn.now), turn.now));
+    note(turn, &found, &state, &mut batch)?;
+    Ok(Done::write(nothing(), batch))
+}
+
+/// internal.pds.checkSpacesMigration
+pub fn check(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = asked(turn)?;
+    let state = status::kem_key(turn, &found)?;
+    let mut batch = batch();
+    note(turn, &found, &state, &mut batch)?;
+    let answer = Obj::new()
+        .text("did", &found.did)
+        // All that there is of an account here is in one form.
+        .flag("storeMigrated", true)
+        .maybe("kemKey", state.key.as_deref())
+        .flag("kemPublished", state.is_published)
+        .maybe("unpublishableReason", state.problem)
+        .text("recordedKemKeyState", name_of(&state))
+        .response();
+    if batch.meta.is_empty() { Ok(Done::read(answer)) } else { Ok(Done::write(answer, batch)) }
+}
+
+/// internal.pds.recountSpacesMigration: how many accounts there are, and what the two methods before this one have last seen of each. It is counted each time, so nothing has to be put right:
+/// both numbers are the same, and `fix` changes nothing.
+pub fn recount(turn: &mut Turn) -> Result<Done, Stop> {
+    if turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let (mut total, mut keys, mut published, mut unpublishable, mut deactivated) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut after = None;
+    loop {
+        let page = turn.server.store.accounts_after(after, PAGE);
+        for (number, _) in &page {
+            let Some(found) = account::by_number(turn, *number)? else { continue };
+            total += 1;
+            let own = found.kem_key()?.map(|key| key.public().to_did_key());
+            keys += u64::from(own.is_some());
+            // What was seen of another key says nothing of this one.
+            let seen = seen(&found)?.filter(|seen: &Seen| Some(&seen.kem) == own.as_ref());
+            match seen.as_ref().map(|seen: &Seen| seen.state.as_str()) {
+                Some(PUBLISHED) => published += 1,
+                Some(state) if state != PENDING => unpublishable += 1,
+                _ if found.account.status().is_some() => deactivated += 1,
+                _ => {}
+            }
+        }
+        match page.last() {
+            Some((number, _)) if page.len() == PAGE => after = Some(*number),
+            _ => break,
+        }
+    }
+    let stats = || -> Json {
+        Obj::new()
+            .number("total", total)
+            .number("storesMigrated", keys)
+            .number("keysPublished", published)
+            .number("unpublishable", unpublishable)
+            .number("deactivated", deactivated)
+            // Nothing is tried again and again here that could fail.
+            .number("failing", 0)
+            .number("sweepFailing", 0)
+            .done()
+    };
+    let _ = flag_of(turn.input, "fix");
+    Ok(Done::read(Obj::new().put("stored", stats()).put("recounted", stats()).flag("fixed", false).response()))
+}

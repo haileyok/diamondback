@@ -2,15 +2,20 @@
 
 use crate::account;
 use crate::auth;
+use crate::clock;
 use crate::config::Service;
-use crate::did;
+use crate::did::{self, Document, Resolved};
 use crate::fault::Fault;
+use crate::frames;
 use crate::obj::{Obj, text_of, text_param, texts};
 use crate::proxy;
+use crate::rows;
 use crate::status;
-use crate::turn::{Done, Question, Stop, Turn};
+use crate::turn::{Done, Question, Stop, Turn, batch};
 use cbor::Limits;
-use syntax::is_did;
+use http::Response;
+use std::sync::Arc;
+use syntax::{is_did, is_handle};
 
 /// How long the AppView may take to say whose a handle is, and how deep and how large its answer may be.
 const PATIENCE: u64 = 10_000;
@@ -62,11 +67,14 @@ pub fn resolve_handle(turn: &mut Turn) -> Result<Done, Stop> {
     if let Some(found) = account::find_active(turn, &handle)? {
         return Ok(Done::read(Obj::new().text("did", &found.did).response()));
     }
-    let is_ours = |domain: &String| handle.ends_with(domain.as_str()) || domain.strip_prefix('.') == Some(handle.as_str());
-    if turn.server.config.handle_domains.iter().any(is_ours) {
+    if is_ours(turn, &handle) {
         return Err(Fault::named("HandleNotFound", "Unable to resolve handle").into());
     }
     let unknown = || Fault::invalid("Unable to resolve handle");
+    // Nobody can have it, `handle.invalid` least of all, so nobody is asked.
+    if did::is_no_ones(&handle) {
+        return Err(unknown().into());
+    }
     if !auth::may_look_elsewhere(turn, "com.atproto.identity.resolveHandle")? {
         return Err(unknown().into());
     }
@@ -93,4 +101,114 @@ fn owner_there(turn: &Turn, appview: &Service, handle: &str) -> Result<Option<St
     };
     let did = json::parse(&answer.body, &ANSWER).ok().and_then(|json| text_of(&json, "did"));
     Ok(did.filter(|did| is_did(did.as_bytes())))
+}
+
+/// Whether nobody but us knows whose a handle is: it is below one of our domains, or one of them.
+fn is_ours(turn: &Turn, handle: &str) -> bool {
+    turn.server.config.handle_domains.iter().any(|domain| handle.ends_with(domain.as_str()) || domain.strip_prefix('.') == Some(handle))
+}
+
+/// What others have to be shown of a handle that leads back to no DID.
+const INVALID: &str = "handle.invalid";
+
+/// What a DID and its handle are, each checked by the other.
+struct Known {
+    did: String,
+    document: Arc<Document>,
+    /// `INVALID` if the one that the document names doesn't lead back.
+    handle: String,
+}
+
+/// The document of a DID, or the lexicon's word for why there is none. With `is_fresh` somebody is asked for it now.
+fn document_of(turn: &Turn, did: &str, is_fresh: bool) -> Result<Arc<Document>, Stop> {
+    match did::resolve(turn, did, is_fresh)? {
+        Resolved::Found(document) => Ok(document),
+        Resolved::Missing => Err(Fault::named("DidNotFound", &format!("Could not resolve DID: {}", did)).into()),
+        Resolved::Ended => Err(Fault::named("DidDeactivated", &format!("The DID has ended: {}", did)).into()),
+        Resolved::Failed(reason) if did::may_pass(reason) => Err(Fault::new(502, "UpstreamFailure", reason).into()),
+        Resolved::Failed(reason) => Err(Fault::invalid(&format!("{}: {}", reason, did)).into()),
+    }
+}
+
+/// Whose a handle is by DNS or its website, or here if it is below our domains.
+fn leads_to(turn: &Turn, handle: &str) -> Result<Option<String>, Stop> {
+    if is_ours(turn, handle) {
+        return Ok(account::find_active(turn, handle)?.map(|found| found.did));
+    }
+    did::owner_of(turn, handle)
+}
+
+/// The DID and what belongs to it. `handle`: one that is known to lead to it.
+fn known(turn: &Turn, did: &str, handle: Option<&str>, is_fresh: bool) -> Result<Known, Stop> {
+    let document = document_of(turn, did, is_fresh)?;
+    let claimed = document.handle().map(|handle| handle.to_ascii_lowercase()).filter(|handle| is_handle(handle.as_bytes()));
+    let is_right = match &claimed {
+        Some(claimed) if handle == Some(claimed.as_str()) => true,
+        Some(claimed) => leads_to(turn, claimed)?.as_deref() == Some(did),
+        None => false,
+    };
+    let handle = claimed.filter(|_| is_right).unwrap_or(INVALID.to_string());
+    Ok(Known { did: did.to_string(), document, handle })
+}
+
+fn told(known: &Known) -> Response {
+    Obj::new().text("did", &known.did).text("handle", &known.handle).put("didDoc", known.document.json().clone()).response()
+}
+
+/// Refuses whoever may not have us ask others, unless it is about an account that is here.
+fn may_ask(turn: &mut Turn, name: &str, method: &str) -> Result<(), Stop> {
+    if account::find(turn, name)?.is_some() || auth::may_look_elsewhere(turn, method)? {
+        return Ok(());
+    }
+    let (kind, what) = if name.starts_with("did:") { ("DidNotFound", "DID") } else { ("HandleNotFound", "handle") };
+    Err(Fault::named(kind, &format!("Unable to resolve {}", what)).into())
+}
+
+/// com.atproto.identity.resolveDid. The reference has the lexicon and not the method.
+pub fn resolve_did(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = text_param(turn.params, "did").unwrap_or("").to_string();
+    may_ask(turn, &did, "com.atproto.identity.resolveDid")?;
+    let document = document_of(turn, &did, false)?;
+    Ok(Done::read(Obj::new().put("didDoc", document.json().clone()).response()))
+}
+
+/// com.atproto.identity.resolveIdentity. The same.
+pub fn resolve_identity(turn: &mut Turn) -> Result<Done, Stop> {
+    let identifier = text_param(turn.params, "identifier").unwrap_or("").to_string();
+    may_ask(turn, &identifier, "com.atproto.identity.resolveIdentity")?;
+    let known = find(turn, &identifier, false)?;
+    Ok(Done::read(told(&known)))
+}
+
+/// By DID or handle.
+fn find(turn: &Turn, identifier: &str, is_fresh: bool) -> Result<Known, Stop> {
+    if identifier.starts_with("did:") {
+        return known(turn, identifier, None, is_fresh);
+    }
+    let handle = identifier.to_ascii_lowercase();
+    match leads_to(turn, &handle)? {
+        Some(did) => known(turn, &did, Some(&handle), is_fresh),
+        None => Err(Fault::named("HandleNotFound", "Unable to resolve handle").into()),
+    }
+}
+
+/// com.atproto.identity.refreshIdentity. For whoever has an account here, as everybody else could have us ask as often as they like. If it is about that very account the network is told to look again too:
+/// for whoever has put their handle's record back, or has changed the document of a did:web.
+pub fn refresh_identity(turn: &mut Turn) -> Result<Done, Stop> {
+    let identifier = text_of(turn.input, "identifier").unwrap_or_default();
+    let asker = turn.who.did().unwrap_or("").to_string();
+    let own = account::find(turn, &identifier)?.filter(|found| found.did == asker);
+    let Some(own) = own else {
+        // Somebody else's: what is known does if it was asked for a moment ago.
+        let did = if identifier.starts_with("did:") { identifier.clone() } else { leads_to(turn, &identifier.to_ascii_lowercase())?.unwrap_or_default() };
+        let is_fresh = !did.is_empty() && did::may_ask_again(turn, &did);
+        return Ok(Done::read(told(&find(turn, &identifier, is_fresh)?)));
+    };
+    did::forget_name(turn.server, &own.account.handle);
+    let known = known(turn, &own.did, None, true)?;
+    let mut batch = batch();
+    // An account that is deleted meanwhile has no more events.
+    batch.expect.push((own.number, rows::ACCOUNT.to_vec(), own.version()));
+    batch.events.push(frames::identity(own.number, &own.did, Some(&known.handle), &clock::iso(turn.now), turn.now));
+    Ok(Done::write(told(&known), batch))
 }

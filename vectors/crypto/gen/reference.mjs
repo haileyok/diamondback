@@ -1,10 +1,10 @@
 // Makes vectors with the reference's own code: a built checkout of bluesky-social/atproto, which this only reads.
 //
-//   node reference.mjs ATPROTO KIND > ../reference-KIND.txt     KIND: signatures, retry, digests, verdicts, points, sec1 or scrypt
+//   node reference.mjs ATPROTO KIND > ../reference-KIND.txt     KIND: signatures, retry, digests, verdicts, points, sec1, shared or scrypt
 //   node reference.mjs ATPROTO interop > ../interop.txt               atproto's own fixtures, as lines
 //
 // Made with 941254a16eff3521541b00235d0fce711bdf7b22 (@noble/curves 1.8.0).
-import { createHash } from 'node:crypto'
+import { createECDH, createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -42,6 +42,48 @@ const kinds = {
         const key = await Keypair.import(secret, { exportable: true })
         const message = some(i % 70)
         console.log(name, hex(secret), hex(message), hex(await key.sign(message)), hex(noble.getPublicKey(secret, true)), key.did())
+      }
+    }
+  },
+
+  // curve secret public(compressed) public(65 bytes) x label: the x of the shared point. noble and OpenSSL say the same of each
+  async shared() {
+    for (const [name, { noble }] of Object.entries(curves)) {
+      const { ProjectivePoint: Point, CURVE } = noble
+      const { n, p } = CURVE
+      const number = (it) => Buffer.from(it.toString(16).padStart(64, '0'), 'hex')
+      const secrets = { one: 1n, two: 2n, 'the order less one': n - 1n, 'the order less two': n - 2n, half: n >> 1n, 'half and one': (n >> 1n) + 1n, 'half and two': (n >> 1n) + 2n, 'two to the 255': 1n << 255n, 'less than half by a digit': (n >> 1n) - 8n }
+      for (const it of [3, 7, 8, 9, 15, 16, 17, 127, 128, 136]) secrets[`small, ${it}`] = BigInt(it)
+      // The digits are taken from the number with 8 in each place added
+      for (const it of ['8', '7', '9', 'f', '1', '0f', 'f0', '80', '08']) secrets[`only ${it}`] = BigInt(`0x0${it.repeat(63 / it.length)}`)
+      for (const bits of [248, 192, 128, 64]) secrets[`${256 - bits} zero bits in front`] = BigInt(`0x${hex(some(bits / 8))}`)
+      for (const bits of [8, 64, 128, 192]) secrets[`${bits} zero bits behind`] = (BigInt(`0x${hex(some(24))}`) << BigInt(bits)) % n || 1n
+      for (let i = 0; i < 6; i++) secrets[`some ${i}`] = BigInt(`0x${hex(some(32))}`) % n
+      const own = BigInt(`0x${hex(some(32))}`) % n
+      const xs = []
+      for (const start of [1n, 1n << 32n, 1n << 200n, p - 3n]) {
+        // The next x from here on that has a point
+        for (let x = start, found = 0; found < 2; x += start === p - 3n ? -1n : 1n) {
+          try {
+            xs.push([`x near ${start.toString(16)}`, Point.fromHex(Buffer.concat([Buffer.from([2 + found]), number(x)]))])
+            found++
+          } catch {}
+        }
+      }
+      const shares = [
+        ['the base point', () => Point.BASE], ['its opposite', () => Point.BASE.negate()], ['twice the base point', () => Point.BASE.double()], ['eight times', () => Point.BASE.multiply(8n)],
+        ["the key's own", (secret) => Point.BASE.multiply(secret)], ["the key's own, opposite", (secret) => Point.BASE.multiply(secret).negate()], ['another', () => Point.BASE.multiply(own)], ["another's opposite", () => Point.BASE.multiply(own).negate()],
+        ...xs.map(([label, point]) => [label, () => point]),
+      ]
+      const openssl = createECDH(name === 'k256' ? 'secp256k1' : 'prime256v1')
+      for (const [what, secret] of Object.entries(secrets)) {
+        for (const [whose, point_of] of shares) {
+          const point = point_of(secret)
+          const x = noble.getSharedSecret(number(secret), point.toRawBytes(true), true).slice(1)
+          openssl.setPrivateKey(number(secret))
+          if (openssl.computeSecret(point.toRawBytes(false)).compare(x) !== 0) throw new Error(`noble and OpenSSL differ: ${what}, ${whose}`)
+          console.log(name, hex(number(secret)), hex(point.toRawBytes(true)), hex(point.toRawBytes(false)), hex(x), name_of(`${what}, ${whose}`))
+        }
       }
     }
   },

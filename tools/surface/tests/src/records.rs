@@ -1,6 +1,6 @@
 //! Records: writing and reading them. What is expected is what the reference does.
 
-use crate::world::{Ask, Reply, World, dig};
+use crate::world::{Ask, Reply, World, dig, now_ms};
 use cbor::{Cid, Codec, Value};
 use curve::{Curve, PublicKey, SecretKey};
 use json::Json;
@@ -183,6 +183,26 @@ pub fn delete(collection: &str, rkey: &str) -> String {
 
 /// How many events a new account has.
 const SIGNUP: usize = 4;
+
+/// 256 levels of arrays and objects below a record are the most that the reference takes (MAX_CBOR_NESTED_LEVELS), wherever in the body the record is.
+#[test]
+fn a_record_may_be_256_levels_deep() {
+    let home = Home::new();
+    // The record is a level of its own, and so is each array in it.
+    let record = |levels: usize| format!(r#"{{"$type":"{NOTE}","deep":{}{}}}"#, "[".repeat(levels), "]".repeat(levels));
+    let write = |rkey: &str, levels| format!(r#""writes":[{{"$type":"com.atproto.repo.applyWrites#create","collection":"{NOTE}","rkey":"{rkey}","value":{}}}]"#, record(levels));
+    home.create(NOTE, "a", &record(256)).ok();
+    home.put(NOTE, "b", &record(256), "").ok();
+    home.write("applyWrites", &write("c", 256)).ok();
+    for rkey in ["a", "b", "c"] {
+        assert!(home.get(NOTE, rkey).ok().text().contains(&format!(r#""deep":{}{}"#, "[".repeat(256), "]".repeat(256))));
+    }
+    for levels in [257, 258, 4000] {
+        for answer in [home.create(NOTE, "d", &record(levels)), home.put(NOTE, "d", &record(levels), ""), home.write("applyWrites", &write("d", levels))] {
+            answer.is(400, "InvalidRequest", "Input is too deeply nested");
+        }
+    }
+}
 
 #[test]
 fn a_record_is_created_read_changed_and_deleted() {
@@ -865,8 +885,8 @@ fn new_keys_are_in_the_order_of_the_writes() {
     let home = Home::new();
     let create = |i: usize| format!(r#"{{"$type":"com.atproto.repo.applyWrites#create","collection":"{NOTE}","value":{{"n":{i}}}}}"#);
     let writes: Vec<String> = (0..200).map(create).collect();
-    // As if the system's time had gone back by an hour: then the TIDs go on from the last one.
-    let ahead = home.world.server.next_tid().as_u64() + (3_600_000_000 << 10);
+    // As if the clock had been set back by some seconds: then the TIDs go on from the last one.
+    let ahead = home.world.server.next_tid().as_u64() + (50_000_000 << 10);
     assert!(home.world.server.tids.lock().unwrap().pass(Tid::from_u64(ahead)));
     let mut keys: Vec<String> = vec![Tid::from_u64(ahead).to_text()];
     for _ in 0..3 {
@@ -877,6 +897,18 @@ fn new_keys_are_in_the_order_of_the_writes() {
     }
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
     assert_eq!(keys.len(), 604);
+}
+
+/// The clock was a day ahead for a moment. Those who wrote then have such revs, but nobody else gets revs and keys from tomorrow: relays take no such commits.
+#[test]
+fn a_clock_that_was_far_ahead_is_forgotten() {
+    let home = Home::new();
+    let ahead = home.world.server.next_tid().as_u64() + (86_400_000_000 << 10);
+    assert!(home.world.server.tids.lock().unwrap().pass(Tid::from_u64(ahead)));
+    let before = now_ms();
+    let made: Vec<Tid> = (0..100).map(|_| home.world.server.next_tid()).collect();
+    assert!(made.is_sorted_by(|one, other| one < other));
+    assert!(made.iter().all(|tid| (before..now_ms() + 1000).contains(&(tid.micros() / 1000))));
 }
 
 /// A takedown at the same time has to see that the record went, or it would be there for the next one at this key.

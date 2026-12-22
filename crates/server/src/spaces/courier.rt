@@ -1,0 +1,676 @@
+//! What other servers have to hear of spaces here, whoever caused it. DESIGN.md, "The courier".
+//!
+//! What must arrive has a row, and a note says when it is due, so a restart loses nothing. Each such message is a `Job` with a route that no request reaches: it asks for what it needs, runs
+//! again with the answer, and writes down what came of it. What syncers hear of single writes has no row. If that is lost they find out by the next one.
+
+use crate::account::{self, Found};
+use crate::auth::Auth;
+use crate::clock::{self, DAY, HOUR, MINUTE};
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::job::{Asked, Job, Sent};
+use crate::obj::{Obj, text_param};
+use crate::route::{Body as Takes, Kind, Limit, Route, Verb};
+use crate::rows as keys;
+use crate::spaces::authority::{Host, TELLS, bytes, hash_of, nothing};
+use crate::spaces::ended::{self, Swept};
+use crate::spaces::hosts::{self, PATIENCE, as_account, check_access, endpoint_of};
+use crate::spaces::policy::{Access, Verdict};
+use crate::spaces::repo::GONE;
+use crate::spaces::rows::{Owed, Receiver, Tries, Unheard};
+pub use crate::spaces::{After, News};
+use crate::spaces::{self, unreadable};
+use crate::turn::{Done, Question, Server, Stop, Turn, batch};
+use http::{Head, Headers, Method};
+use say::say;
+use space::{SpaceRef, host_audience};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use store::{Batch, Reads};
+
+/// How often somebody looks what is due, if nobody says that something is.
+pub const PAUSE: Duration = Duration::from_secs(5);
+/// How long a message rests of which nothing came, because of us.
+const REST: Duration = Duration::from_secs(60);
+/// How many notes `due` looks at before the courier does something else. It goes on behind them the next time, so those that can't go now keep no other from its turn.
+const MOST_NOTES: usize = 2000;
+/// How many updates for syncers wait at the most, and how many of one authority. Of each space a syncer has only the newest waiting: it names the rev before it, so the syncer notices that it has
+/// missed some, and asks for the list of writers. Of more the oldest are lost, and one busy authority takes nothing from the others.
+const MOST_NEWS: usize = 10_000;
+const MOST_NEWS_OF_ONE: usize = 1000;
+/// How many messages are under way, how many of them to one server, and how many of one account, be they updates or have a row.
+const MOST: usize = 64;
+const MOST_TO_ONE: usize = 4;
+const MOST_OF_ONE: usize = 16;
+/// Of those, how many places only an account gets that has none, so that a few busy ones don't make all others wait for slow servers.
+const KEPT: usize = 16;
+/// How many notes are read at a time.
+const PAGE: usize = 100;
+
+/// What a message with a row waits for before it is tried again.
+struct Rest {
+    until: Instant,
+    /// A place among those to this server, as there was none
+    server: Option<String>,
+}
+
+/// The updates of one authority, by the server that is to hear them, each in the order in which they came.
+struct Line {
+    count: usize,
+    servers: BTreeMap<String, VecDeque<News>>,
+}
+
+impl Line {
+    /// Forgets the oldest update for the server for which most of them wait.
+    fn drop_one(&mut self) {
+        let longest = self.servers.iter().max_by_key(|(_, news)| news.len()).map(|(server, _)| server.clone());
+        let Some(server) = longest else { return };
+        self.take(&server);
+    }
+
+    /// The oldest for this server
+    fn take(&mut self, server: &str) -> Option<News> {
+        let news = self.servers.get_mut(server)?;
+        let one = news.pop_front();
+        if news.is_empty() {
+            self.servers.remove(server);
+        }
+        self.count -= one.is_some() as usize;
+        one
+    }
+}
+
+pub struct Courier {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+    /// The accounts and numbers of the repositories that are being imported now. Whatever else an import has left is nobody's.
+    imports: Arc<Mutex<BTreeSet<(u32, u32)>>>,
+}
+
+/// As long as this is there, an import is at work on this repository.
+pub struct Place {
+    number: (u32, u32),
+    all: Arc<Mutex<BTreeSet<(u32, u32)>>>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.all.lock().unwrap().remove(&self.number);
+    }
+}
+
+struct Waiting {
+    news: BTreeMap<u32, Line>,
+    /// How many updates that is, and whose turn it was last.
+    waits: usize,
+    last: u32,
+    /// Something is due that wasn't when somebody last looked.
+    is_awake: bool,
+    is_closing: bool,
+    /// The rows whose messages are under way.
+    flying: BTreeSet<(u32, Vec<u8>)>,
+    /// Those that didn't go, or of which nothing came that could be written down.
+    resting: BTreeMap<(u32, Vec<u8>), Rest>,
+    /// The note behind which `due` goes on.
+    place: Option<Vec<u8>>,
+    count: usize,
+    by_server: HashMap<String, usize, RandomState>,
+    by_authority: HashMap<u32, usize, RandomState>,
+}
+
+/// A row about which somebody has to hear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub account: u32,
+    pub row: Vec<u8>,
+}
+
+/// Counts as a message that is under way until it is given back.
+#[derive(Debug)]
+pub struct Flight {
+    row: Option<(u32, Vec<u8>)>,
+    server: Option<String>,
+    authority: Option<u32>,
+}
+
+impl Courier {
+    pub fn new() -> Courier {
+        let waiting = Waiting {
+            news: BTreeMap::new(),
+            waits: 0,
+            last: 0,
+            // What the last process left
+            is_awake: true,
+            is_closing: false,
+            flying: BTreeSet::new(),
+            resting: BTreeMap::new(),
+            place: None,
+            count: 0,
+            by_server: HashMap::with_hasher(RandomState::new()),
+            by_authority: HashMap::with_hasher(RandomState::new()),
+        };
+        Courier { waiting: Mutex::new(waiting), changed: Condvar::new(), imports: Arc::new(Mutex::new(BTreeSet::new())) }
+    }
+
+    /// Before the first rows of an import are written. When it's gone the courier removes them, within `PAUSE`.
+    pub fn place_of_import(&self, account: u32, data: u32) -> Place {
+        self.imports.lock().unwrap().insert((account, data));
+        Place { number: (account, data), all: self.imports.clone() }
+    }
+
+    fn is_imported(&self, account: u32, row: &[u8]) -> bool {
+        keys::number_at_end(row).is_some_and(|data: u32| self.imports.lock().unwrap().contains(&(account, data)))
+    }
+
+    /// For what is on disk.
+    pub fn tell(&self, after: After) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let mut lost = 0;
+        for news in after.news {
+            let line = waiting.news.entry(news.authority).or_insert_with(|| Line { count: 0, servers: BTreeMap::new() });
+            let of_server = line.servers.entry(news.endpoint.clone()).or_insert_with(VecDeque::new);
+            if let Some(older) = of_server.iter_mut().find(|older: &&mut News| older.token == news.token && older.space == news.space) {
+                // The syncer sees by the rev that it names that there was one before.
+                *older = news;
+                continue;
+            }
+            of_server.push_back(news);
+            line.count += 1;
+            if line.count > MOST_NEWS_OF_ONE {
+                line.drop_one();
+                lost += 1;
+            } else {
+                waiting.waits += 1;
+            }
+        }
+        while waiting.waits > MOST_NEWS {
+            // Of whoever has most
+            if let Some(line) = waiting.news.values_mut().max_by_key(|line| line.count) {
+                line.drop_one();
+            }
+            waiting.waits -= 1;
+            lost += 1;
+        }
+        waiting.is_awake = true;
+        drop(waiting);
+        self.changed.notify_all();
+        if lost > 0 {
+            say!("{} updates of spaces were too many to wait, so syncers don't hear of them. They find out by the next one", lost);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.waiting.lock().unwrap().is_closing = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until there is something to do, or for as long as `PAUSE`. `is_more`: there is. `false`: it is the end.
+    pub fn wait(&self, is_more: bool) -> bool {
+        let mut waiting = self.waiting.lock().unwrap();
+        if !is_more && !waiting.is_awake && !waiting.is_closing {
+            waiting = self.changed.wait_timeout(waiting, PAUSE).unwrap().0;
+        }
+        waiting.is_awake = false;
+        !waiting.is_closing
+    }
+
+    pub fn wake(&self) {
+        self.waiting.lock().unwrap().is_awake = true;
+        self.changed.notify_all();
+    }
+
+    /// A message is at its end, and somebody may have been waiting for its place. `is_done`: something came of it. If not it's due again, but not at once.
+    pub fn land(&self, flight: Flight, is_done: bool) {
+        let rest = if is_done { None } else { Some(Rest { until: Instant::now() + REST, server: None }) };
+        self.leave(flight, rest);
+    }
+
+    /// The message has turned out to be for a server that has enough of them now. It goes once there is a place.
+    pub fn stand_by(&self, flight: Flight, server: String) {
+        self.leave(flight, Some(Rest { until: Instant::now(), server: Some(server) }));
+    }
+
+    fn leave(&self, flight: Flight, rest: Option<Rest>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.count -= 1;
+        if let Some(row) = &flight.row {
+            waiting.flying.remove(row);
+            if let Some(rest) = rest {
+                waiting.resting.insert(row.clone(), rest);
+            }
+        }
+        if let Some(server) = &flight.server {
+            take_one(&mut waiting.by_server, server);
+        }
+        if let Some(authority) = &flight.authority {
+            take_one(&mut waiting.by_authority, authority);
+        }
+        waiting.is_awake = true;
+        drop(waiting);
+        self.changed.notify_all();
+    }
+
+    /// A place for this message, unless it is under way or there are too many.
+    pub fn take_off(&self, message: &Message) -> Option<Flight> {
+        let mut waiting = self.waiting.lock().unwrap();
+        if !waiting.may_go(message) {
+            return None;
+        }
+        let row = (message.account, message.row.clone());
+        waiting.resting.remove(&row);
+        waiting.flying.insert(row.clone());
+        waiting.count += 1;
+        *waiting.by_authority.entry(message.account).or_insert(0) += 1;
+        Some(Flight { row: Some(row), server: None, authority: Some(message.account) })
+    }
+
+    /// A place among the messages to this server, in that of the one that it had to ask before. `false`: there is none now.
+    pub fn turn_to(&self, flight: &mut Flight, server: &str) -> bool {
+        if flight.server.as_deref() == Some(server) {
+            return true;
+        }
+        let mut waiting = self.waiting.lock().unwrap();
+        if let Some(before) = flight.server.take() {
+            take_one(&mut waiting.by_server, &before);
+        }
+        let count = waiting.by_server.get(server).copied().unwrap_or(0);
+        if count >= MOST_TO_ONE {
+            return false;
+        }
+        waiting.by_server.insert(server.to_string(), count + 1);
+        flight.server = Some(server.to_string());
+        true
+    }
+
+    /// The next updates that may go now, each with its place. Whoever has too many under way lets others go first.
+    pub fn next_news(&self) -> Vec<(News, Flight)> {
+        let mut waiting = self.waiting.lock().unwrap();
+        let waiting = &mut *waiting;
+        let mut going = Vec::new();
+        // One for each authority in turn, until nobody has one that may go.
+        let mut left: VecDeque<u32> = waiting.news.range(waiting.last.saturating_add(1)..).map(|(authority, _)| *authority).collect();
+        left.extend(waiting.news.range(..=waiting.last).map(|(authority, _)| *authority));
+        while waiting.count < MOST
+            && let Some(authority) = left.pop_front()
+        {
+            let of_one = waiting.by_authority.get(&authority).copied().unwrap_or(0);
+            if !waiting.has_place_for(authority) {
+                continue;
+            }
+            let Some(line) = waiting.news.get_mut(&authority) else { continue };
+            let by_server = &waiting.by_server;
+            let to_one = |server: &str| by_server.get(server).copied().unwrap_or(0);
+            // The one that has the fewest under way, so that a slow one keeps no other waiting.
+            let Some(server) = line.servers.keys().filter(|server| to_one(server) < MOST_TO_ONE).min_by_key(|server| to_one(server)).cloned() else { continue };
+            let count = to_one(&server);
+            let Some(news) = line.take(&server) else { continue };
+            if line.count == 0 {
+                waiting.news.remove(&authority);
+            }
+            waiting.waits -= 1;
+            waiting.count += 1;
+            waiting.last = authority;
+            waiting.by_server.insert(server.clone(), count + 1);
+            waiting.by_authority.insert(authority, of_one + 1);
+            going.push((news, Flight { row: None, server: Some(server), authority: Some(authority) }));
+            left.push_back(authority);
+        }
+        going
+    }
+}
+
+impl Waiting {
+    /// Whether one more message of this account may go, wherever it goes.
+    fn has_place_for(&self, account: u32) -> bool {
+        match self.by_authority.get(&account).copied().unwrap_or(0) {
+            0 => self.count < MOST,
+            count => count < MOST_OF_ONE && self.count < MOST - KEPT,
+        }
+    }
+
+    /// Whether this message may go now.
+    fn may_go(&self, message: &Message) -> bool {
+        let row = (message.account, message.row.clone());
+        let has_place = |server: &String| self.by_server.get(server).copied().unwrap_or(0) < MOST_TO_ONE;
+        let is_rested = self.resting.get(&row).is_none_or(|rest: &Rest| rest.until <= Instant::now() && rest.server.as_ref().is_none_or(has_place));
+        is_rested && self.has_place_for(message.account) && !self.flying.contains(&row)
+    }
+}
+
+fn take_one<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize, RandomState>, key: &K) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
+/// An update for a syncer, as a request. None if its endpoint is none that we would ask.
+pub fn question_of(news: &News) -> Option<Question> {
+    let body = Obj::new().text("space", &news.space).text("token", &news.token).put("update", (*news.update).clone()).done();
+    hosts::post(&news.endpoint, "com.atproto.space.notifySpaceUpdate", &body)
+}
+
+/// Nothing has a note for a later time than this from when it is written.
+const LONGEST: u64 = GONE;
+
+/// Does what is due and needs nobody else, and gives the messages that are due. `true`: there is more to do at once.
+pub fn due(server: &Server, now: u64) -> (Vec<Message>, bool) {
+    let (mut messages, mut is_more): (Vec<Message>, bool) = (Vec::new(), false);
+    let (mut last, mut looked_at) = (server.courier.waiting.lock().unwrap().place.take(), 0);
+    let mut of_one: HashMap<u32, usize, RandomState> = HashMap::with_hasher(RandomState::new());
+    'pages: loop {
+        let Some(root) = server.store.view(0, Reads::Wait) else { return (messages, false) };
+        let Ok(notes) = root.scan_meta(keys::DUE, last.as_deref(), PAGE) else {
+            say!("can't read what is due for spaces");
+            return (messages, false);
+        };
+        for (note, _) in &notes {
+            let Some((due, account, row)) = keys::due_of(note) else { continue };
+            if !clock::has_come(due, now, LONGEST) {
+                // The notes are in the order of their times. Behind all that are for later are those from a clock that was far ahead, and they may be due.
+                last = Some(keys::due_key(now + LONGEST + MINUTE, u32::MAX, b"\xff"));
+                continue 'pages;
+            }
+            let swept = match row.get(2) {
+                Some(b'g') if server.courier.is_imported(account, row) => continue,
+                Some(b'g') => ended::sweep(server, account, row, note),
+                Some(b'w') => ended::forget_writer(server, account, row, note, due, now),
+                Some(b'x') => ended::forget_revoked(server, row, note, due, now),
+                Some(b's') => ended::forget_space(server, account, row, note, due, now),
+                _ => {
+                    // While the setting is off it waits.
+                    let message = Message { account, row: row.to_vec() };
+                    let count = of_one.entry(account).or_insert(0);
+                    if server.config.has_spaces && *count < MOST_OF_ONE && server.courier.waiting.lock().unwrap().may_go(&message) {
+                        *count += 1;
+                        messages.push(message);
+                    }
+                    continue;
+                }
+            };
+            is_more = is_more || matches!(swept, Swept::Some);
+        }
+        looked_at += notes.len();
+        match notes.last() {
+            Some((note, _)) if notes.len() == PAGE => {
+                last = Some(note.clone());
+                if messages.len() >= MOST || looked_at >= MOST_NOTES {
+                    server.courier.waiting.lock().unwrap().place = last;
+                    return (messages, is_more);
+                }
+            }
+            _ => return (messages, is_more),
+        }
+    }
+}
+
+// ---- Messages that have a row
+
+static UNHEARD: Route = route("a write that a space's host hasn't heard of", unheard);
+static OWED: Route = route("what a syncer has to hear", owed);
+
+const fn route(nsid: &'static str, handler: crate::route::Handler) -> Route {
+    Route { nsid, kind: Kind::Method, verb: Verb::Get, auth: Auth::Courier, body: Takes::None, limit: Limit::None, floor_ms: 0, is_secret: false, is_loose: false, handler }
+}
+
+/// The message as a job, which runs as a request does.
+pub fn job_of(message: &Message) -> Job {
+    let query = vec![("account".to_string(), message.account.to_string()), ("row".to_string(), String::from_utf8_lossy(&message.row).into_owned())];
+    let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let head = Head {
+        method: Method::Get,
+        target: String::new(),
+        path: String::new(),
+        query,
+        headers: Headers::new(),
+        peer: (here, 0).into(),
+        client: Some(here),
+        upgrades: false,
+        note: OnceLock::new(),
+    };
+    let route = if message.row.get(2) == Some(&b'y') { &OWED } else { &UNHEARD };
+    Job::new(Asked { route, head, body: Sent::Whole(Vec::new()), client: here })
+}
+
+/// The row that a message is about, and the account that it's of. None if either is gone.
+fn row_of(turn: &Turn) -> Result<Option<(Found, Vec<u8>, Vec<u8>)>, Stop> {
+    let key = text_param(turn.params, "row").unwrap_or("").as_bytes().to_vec();
+    let number = text_param(turn.params, "account").and_then(|number: &str| number.parse::<u32>().ok()).unwrap_or(0);
+    let Some(found) = account::by_number(turn, number)? else { return Ok(None) };
+    Ok(found.view.meta(&key)?.map(|row: Vec<u8>| (found, key, row)))
+}
+
+fn note_of(tries: &Tries, account: u32, key: &[u8]) -> Vec<u8> {
+    keys::due_key(tries.due, account, key)
+}
+
+/// All is said that there was to say, or nobody will hear it any more.
+fn over(found: &Found, key: &[u8], tries: &Tries) -> Batch {
+    let mut batch = batch();
+    batch.expect.push((found.number, key.to_vec(), found.version()));
+    batch.meta.push((0, note_of(tries, found.number, key), None));
+    batch.meta.push((found.number, key.to_vec(), None));
+    batch
+}
+
+fn write(batch: Batch) -> Result<Done, Stop> {
+    Ok(Done::write(nothing(), batch))
+}
+
+/// The same row with another time to try.
+fn again(found: &Found, key: &[u8], before: &Tries, now: &Tries, row: Vec<u8>) -> Result<Done, Stop> {
+    let mut batch = over(found, key, before);
+    batch.meta.push((0, note_of(now, found.number, key), Some(Vec::new())));
+    batch.meta.push((found.number, key.to_vec(), Some(row)));
+    write(batch)
+}
+
+/// Half of it to all of it, so that servers that fell silent together don't come back together.
+fn about(turn: &mut Turn, delay: u64) -> u64 {
+    let chance = turn.draw("how long until the next try", 2);
+    delay / 2 + delay * u64::from(u16::from_be_bytes([chance[0], chance[1]])) / (2 << 16)
+}
+
+/// Whether another server's answer says that it is worth another try.
+fn is_passing(status: u16) -> bool {
+    [408, 425, 429, 500, 502, 503, 504, 522, 524].contains(&status)
+}
+
+enum Heard {
+    Yes,
+    /// It won't hear it, however often it is said.
+    No,
+    /// Perhaps later.
+    Later,
+}
+
+/// What a question came to. A rule that somebody has broken is no answer.
+fn heard(result: Result<Heard, Stop>) -> Result<Heard, Stop> {
+    match result {
+        Err(Stop::Fault(Fault { status, .. })) => Ok(if is_passing(status) { Heard::Later } else { Heard::No }),
+        result => result,
+    }
+}
+
+/// `z/t/`: an account here has written in a space whose authority is elsewhere, or whose managing app has to say whether that counts.
+fn unheard(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some((found, key, row)) = row_of(turn)? else { return forget_note(turn) };
+    let Some(unheard) = Unheard::read(&row) else { return Err(unreadable("what a space's host hasn't heard").into()) };
+    let tries = unheard.tries;
+    if tries.are_over(turn.now, DAY) {
+        // Who writes where is nobody's business, not even in a log.
+        say!("the host of a space hasn't heard of a write by account {} within a day, so it has to find out by itself", found.number);
+        return write(over(&found, &key, &tries));
+    }
+    // Nobody hears of an account that isn't in use. Its time runs on.
+    let mut done = None;
+    let result = if found.account.status().is_some() { Ok(Heard::Later) } else { heard(say_unheard(turn, &found, &unheard, &mut done)) };
+    match result? {
+        Heard::Yes | Heard::No => {
+            let mut batch = over(&found, &key, &tries);
+            let Some((more, after)) = done else { return write(batch) };
+            let more: Batch = more;
+            batch.expect.extend(more.expect);
+            batch.meta.extend(more.meta);
+            Ok(Done { spaces: after, ..Done::write(nothing(), batch) })
+        }
+        Heard::Later => {
+            let count = tries.count + 1;
+            // 1 minute, 2, 4, and so on up to an hour
+            let delay = about(turn, HOUR.min(MINUTE << (count - 1).min(6)));
+            let due = turn.now + delay;
+            let next = Tries { count, due: if tries.ends > turn.now { due.min(tries.ends) } else { due }, ..tries };
+            again(&found, &key, &tries, &next, Unheard { tries: next, ..unheard }.write())
+        }
+    }
+}
+
+/// `done`: what is to be written, if the space's authority is here.
+fn say_unheard(turn: &mut Turn, found: &Found, unheard: &Unheard, done: &mut Option<(Batch, After)>) -> Result<Heard, Stop> {
+    const METHOD: &str = "com.atproto.space.notifyRepoUpdate";
+    let Some(space) = SpaceRef::parse(&unheard.space) else { return Ok(Heard::No) };
+    let service = host_audience(space.did());
+    let authority = account::find(turn, space.did())?;
+    let endpoint = match &authority {
+        Some(authority) if authority.account.status().is_none() => None,
+        // Off here, and in use at another server perhaps. The document that we have may be from before that.
+        _ => {
+            let is_old = authority.is_some() && did::may_ask_again(turn, space.did());
+            if is_old && matches!(did::resolve(turn, space.did(), true)?, Resolved::Failed(_)) {
+                return Ok(Heard::Later);
+            }
+            match endpoint_of(turn, &service)? {
+                Some(endpoint) => Some(endpoint).filter(|endpoint: &String| !turn.server.config.is_our_url(endpoint)),
+                None => return Ok(Heard::Later),
+            }
+        }
+    };
+    let Some(endpoint) = endpoint else {
+        let Some(authority) = authority else { return Ok(Heard::No) };
+        let Some(mut host) = Host::open(&authority, &space)? else { return Ok(Heard::No) };
+        let may = match host.policy.judge(&authority.view, host.number, space.did(), Some(&found.did), Access::Write)? {
+            Verdict::Yes => true,
+            Verdict::No => false,
+            Verdict::Ask(app) => check_access(turn, &authority, &space, &app, Some(&found.did), None, PATIENCE)?.writes,
+        };
+        if !may {
+            return Ok(Heard::No);
+        }
+        let (mut batch, mut after) = (batch(), After::nothing());
+        host.note(turn.server, &authority.view, &found.did, unheard.rev, unheard.data)?;
+        host.finish(&authority.view, turn.now, &mut batch, &mut after)?;
+        *done = Some((batch, after));
+        return Ok(Heard::Yes);
+    };
+    let body = Obj::new().text("space", &unheard.space).text("repo", &found.did).text("repoRev", &unheard.rev.to_text()).put("data", bytes(&unheard.data)).done();
+    let Some(question) = hosts::post(&endpoint, METHOD, &body) else { return Ok(Heard::Later) };
+    Ok(answered(as_account(turn, found, &service, METHOD, question)?.map(|answer| answer.status)))
+}
+
+fn answered<E>(status: Result<u16, E>) -> Heard {
+    match status {
+        Ok(200..=299) => Heard::Yes,
+        Ok(status) if is_passing(status) => Heard::Later,
+        Ok(_) => Heard::No,
+        Err(_) => Heard::Later,
+    }
+}
+
+/// The message's row is gone, and only the note is left. Which one that is `due` finds again.
+fn forget_note(turn: &Turn) -> Result<Done, Stop> {
+    let key = text_param(turn.params, "row").unwrap_or("").as_bytes().to_vec();
+    let number = text_param(turn.params, "account").and_then(|number: &str| number.parse::<u32>().ok()).unwrap_or(0);
+    let mut batch = batch();
+    for (note, _) in turn.root.scan_meta(keys::DUE, None, PAGE)? {
+        if keys::due_of(&note).is_some_and(|(_, account, row)| account == number && row == key) {
+            batch.meta.push((0, note, None));
+        }
+    }
+    if batch.meta.is_empty() { Ok(Done::read(nothing())) } else { write(batch) }
+}
+
+/// After how long a syncer hears it again. The last one is for all that follow.
+const DELAYS: [u64; 5] = [MINUTE, 10 * MINUTE, HOUR, 6 * HOUR, 12 * HOUR];
+
+/// `z/y/`: a space was deleted, or a syncer's time is over.
+fn owed(turn: &mut Turn) -> Result<Done, Stop> {
+    let Some((found, key, row)) = row_of(turn)? else { return forget_note(turn) };
+    let Some(owed) = Owed::read(&row) else { return Err(unreadable("what a syncer has to hear").into()) };
+    let tries = owed.tries;
+    // While the answer was on its way the space may have come back and gone once more. That is another message, though it has the same words, and the answer isn't about it.
+    if turn.drawn("which message it is", || row.clone()) != row {
+        let next = Tries { due: tries.due.max(turn.now) + 1, ..tries };
+        return again(&found, &key, &tries, &next, Owed { tries: next, ..owed }.write());
+    }
+    let Some(space) = SpaceRef::parse(&owed.space) else { return write(over(&found, &key, &tries)) };
+    let result = if found.account.status().is_some() {
+        Heard::Later
+    } else {
+        if !is_so(&found, &space, &owed, turn.now)? {
+            let mut batch = over(&found, &key, &tries);
+            batch.expect.push((found.number, keys::space_key(space.as_str()), found.version()));
+            return write(batch);
+        }
+        let update = match &owed.expired {
+            Some(rev) => Obj::new().text("spaceRev", &rev.to_text()).text("$type", "com.atproto.space.notifySpaceUpdate#registrationExpired"),
+            None => Obj::new().text("$type", "com.atproto.space.notifySpaceUpdate#spaceDeleted"),
+        };
+        let body = Obj::new().text("space", &owed.space).text("token", &owed.token).put("update", update.done()).done();
+        match hosts::post(&owed.endpoint, "com.atproto.space.notifySpaceUpdate", &body) {
+            Some(question) => answered(turn.fetch(question)?.map(|answer| answer.status)),
+            None => Heard::No,
+        }
+    };
+    let is_last = tries.are_over(turn.now, TELLS);
+    match result {
+        Heard::Yes => write(over(&found, &key, &tries)),
+        Heard::Later if !is_last => {
+            let count = tries.count + 1;
+            let delay = about(turn, DELAYS[(count as usize - 1).min(DELAYS.len() - 1)]);
+            let next = Tries { count, due: turn.now + delay, ..tries };
+            again(&found, &key, &tries, &next, Owed { tries: next, ..owed }.write())
+        }
+        Heard::No | Heard::Later => {
+            let mut batch = over(&found, &key, &tries);
+            // One that doesn't want to hear that its time is over, or can't, is told nothing more.
+            if owed.expired.is_some() {
+                let is_gone = without_receiver(&found, &space, &owed, turn.now, &mut batch)?;
+                if is_gone {
+                    say!("a syncer of a space of account {} is told nothing any more: its time is over, and it doesn't want to know or can't be reached", found.number);
+                }
+            }
+            write(batch)
+        }
+    }
+}
+
+/// Whether it is still so. The syncer may have come back, or the space.
+fn is_so(found: &Found, space: &SpaceRef, owed: &Owed, now: u64) -> Result<bool, Stop> {
+    let row = spaces::find(&found.view, space.as_str())?;
+    if owed.expired.is_none() {
+        return Ok(row.is_some_and(|row| row.deleted.is_some()));
+    }
+    let Some(number) = row.and_then(|row| row.number) else { return Ok(false) };
+    let receiver = found.view.meta(&keys::space_receiver_key(number, &hash_of(&owed.endpoint, &owed.token)))?.and_then(|row: Vec<u8>| Receiver::read(&row));
+    // Or it had to make room for others, and is told the same. One that has come back has another row.
+    Ok(receiver.is_none_or(|receiver: Receiver| receiver.is_told || receiver.until <= now))
+}
+
+fn without_receiver(found: &Found, space: &SpaceRef, owed: &Owed, now: u64, batch: &mut Batch) -> Result<bool, Stop> {
+    let Some(host) = Host::open(found, space)? else { return Ok(false) };
+    let key = keys::space_receiver_key(host.number, &hash_of(&owed.endpoint, &owed.token));
+    if !is_so(found, space, owed, now)? || found.view.meta(&key)?.is_none() {
+        return Ok(false);
+    }
+    let mut state = host.state.clone();
+    state.receivers = state.receivers.saturating_sub(1);
+    batch.expect.push((found.number, keys::space_authority_key(host.number), found.version()));
+    batch.meta.push((found.number, key, None));
+    batch.meta.push((found.number, keys::space_authority_key(host.number), Some(state.write())));
+    Ok(true)
+}

@@ -1,8 +1,8 @@
 //! The store on a disk that crashes. Random batches go in, the power goes at any operation of the disk, and what the next start finds has to be the
 //! state after some number of these batches: at least all that were reported durable, and nothing that wasn't submitted.
 //!
-//! Without threads a seed decides everything. `STORE_SEED=n` runs one of them, `STORE_RUNS=n` that many in each test, and
-//! `STORE_HOUSE=Quiet` or `Busy` only one kind.
+//! Without threads a seed decides everything. Which ones there are is in `crate::seeds`, some new ones in each run among them. `STORE_HOUSE=Quiet` or `Busy`
+//! has only one kind.
 //!
 //! - `a_crash_at_every_operation`: of batches, groups, new segments and marks.
 //! - `a_torn_group`: the last group is there in part, or its sectors came in another order.
@@ -48,7 +48,10 @@ struct Run {
     seed: u64,
     random: Random,
     sim: Sim,
+    /// What somebody sets now and then.
     clock: Arc<AtomicU64>,
+    /// What has passed. It's for `Options::steady`, and only `pass` moves it.
+    steady: Arc<AtomicU64>,
     /// How many lines the store has said about itself.
     reports: Arc<AtomicUsize>,
     /// The latest time that the clock ever had.
@@ -106,8 +109,8 @@ enum House {
 const HOUSES: [House; 2] = [House::Quiet, House::Busy];
 
 /// Sizes at which everything happens soon.
-fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, told: &Arc<AtomicUsize>) -> Options {
-    let clock = clock.clone();
+fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, steady: &Arc<AtomicU64>, told: &Arc<AtomicUsize>) -> Options {
+    let (clock, steady) = (clock.clone(), steady.clone());
     let into = told.clone();
     let report: store::options::Report = Arc::new(move |_| drop(into.fetch_add(1, Ordering::Relaxed)));
     let busy = |value: u64| if house == House::Busy { value } else { 1 << 50 };
@@ -131,6 +134,7 @@ fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, told: &Arc<A
         open_files: *random.pick(&[2, 5, 100]),
         by_hand: true,
         clock: Arc::new(move || clock.load(Ordering::Relaxed)),
+        steady: Arc::new(move || steady.load(Ordering::Relaxed)),
         report,
     }
 }
@@ -145,7 +149,7 @@ impl Run {
     /// Nothing is on the disk yet.
     fn closed(house: House, seed: u64) -> Run {
         let mut random = Random::new(seed);
-        let clock = Arc::new(AtomicU64::new(START_MS));
+        let (clock, steady) = (Arc::new(AtomicU64::new(START_MS)), Arc::<AtomicU64>::default());
         let sim = Sim::new(seed);
         sim.cold(*random.pick(&[0, 30, 256]));
         let taste = Taste {
@@ -156,13 +160,14 @@ impl Run {
             keys: *random.pick(&[5, 40, 300]),
         };
         let reports: Arc<AtomicUsize> = Arc::default();
-        let options = small(house, &mut random, &clock, &reports);
+        let options = small(house, &mut random, &clock, &steady, &reports);
         Run {
             house,
             seed,
             random,
             sim,
             clock,
+            steady,
             reports,
             latest: START_MS,
             options,
@@ -200,7 +205,8 @@ impl Run {
     fn copy(&self) -> Run {
         assert!(self.engine.is_none() && self.seen.is_empty());
         let clock = Arc::new(AtomicU64::new(self.clock.load(Ordering::Relaxed)));
-        let (time, reports) = (clock.clone(), Arc::<AtomicUsize>::default());
+        let steady = Arc::new(AtomicU64::new(self.steady.load(Ordering::Relaxed)));
+        let (time, passed, reports) = (clock.clone(), steady.clone(), Arc::<AtomicUsize>::default());
         let into = reports.clone();
         let report: store::options::Report = Arc::new(move |_| drop(into.fetch_add(1, Ordering::Relaxed)));
         let told = Arc::new(Told::default());
@@ -211,9 +217,15 @@ impl Run {
             random: self.random.clone(),
             sim: self.sim.snapshot(),
             clock,
+            steady,
             reports,
             latest: self.latest,
-            options: Options { clock: Arc::new(move || time.load(Ordering::Relaxed)), report, ..self.options.clone() },
+            options: Options {
+                clock: Arc::new(move || time.load(Ordering::Relaxed)),
+                steady: Arc::new(move || passed.load(Ordering::Relaxed)),
+                report,
+                ..self.options.clone()
+            },
             engine: None,
             world: self.world.clone(),
             seen: Vec::new(),
@@ -253,6 +265,12 @@ impl Run {
     }
 
     fn pass(&mut self, ms: u64) {
+        self.steady.fetch_add(ms, Ordering::Relaxed);
+        self.set_on(ms);
+    }
+
+    /// Somebody sets the clock forwards.
+    fn set_on(&mut self, ms: u64) {
         let now = self.clock.fetch_add(ms, Ordering::Relaxed) + ms;
         self.latest = self.latest.max(now);
     }
@@ -325,9 +343,6 @@ impl Run {
         if self.sim.is_dead() {
             return;
         }
-        if self.is_failing && answer.as_ref().err() == Some(&SubmitError::Closed) {
-            return;
-        }
         for _ in 0..4 {
             if answer.as_ref().err() != Some(&SubmitError::Conflict) || faults.contains(&SubmitError::Conflict) || plan.expect.is_empty() {
                 break;
@@ -343,6 +358,10 @@ impl Run {
             if self.sim.is_dead() {
                 return;
             }
+        }
+        // Whichever try it was in which the log couldn't be written.
+        if self.is_failing && answer.as_ref().err() == Some(&SubmitError::Closed) {
+            return;
         }
         if answer.as_ref().err() == Some(&SubmitError::Malformed) && size_of(&plan.batch) as u64 > self.options.segment_bytes / 2 {
             // No file of the log has room for it.
@@ -437,10 +456,12 @@ impl Run {
             30..=33 => drop(self.engine().keep()),
             34 => self.check(Depth::Some),
             35..=38 => self.look(),
-            _ if self.random.one_in(8) => {
-                // Somebody sets it right.
-                let earlier = self.random.below(150_000) as u64;
-                self.clock.fetch_sub(earlier, Ordering::Relaxed);
+            _ if self.random.one_in(2) => {
+                // Somebody sets it, mostly by a little.
+                let ms = *self.random.pick(&[3000, 10_000, 40_000, 150_000]);
+                let ms = self.random.below(ms) as u64;
+                // Less often forwards, or it would run away.
+                if self.random.one_in(3) { self.set_on(ms) } else { drop(self.clock.fetch_sub(ms, Ordering::Relaxed)) }
             }
             _ => {
                 let later = self.random.below(40_000) as u64;
@@ -661,15 +682,10 @@ fn is_state(engine: &Engine<Sim>, state: &State, world: &World, events: &mut Vec
 }
 
 /// The lives that a test looks at: this many of each kind.
-fn lives(first: u64, runs: u64) -> impl Iterator<Item = (House, u64)> {
-    let number = |name: &str| std::env::var(name).ok().map(|text| text.parse::<u64>().unwrap());
-    let seeds = match number("STORE_SEED") {
-        Some(seed) => seed..seed + 1,
-        None => first..first + number("STORE_RUNS").unwrap_or(runs),
-    };
+fn lives(first: u64, runs: u64) -> crate::Dice<(House, u64)> {
     let house = std::env::var("STORE_HOUSE").ok();
-    let houses = HOUSES.into_iter().filter(move |it| house.as_ref().is_none_or(|house| format!("{it:?}") == *house));
-    houses.flat_map(move |house| seeds.clone().map(move |seed| (house, seed)))
+    let houses = HOUSES.into_iter().filter(|it| house.as_ref().is_none_or(|house| format!("{it:?}") == *house));
+    crate::Dice::new(houses.flat_map(|house| crate::numbers(first, runs).into_iter().map(move |seed| (house, seed))).collect())
 }
 
 /// Without crashes: whatever is asked, the store answers as the model does. A clean stop loses nothing.
@@ -1185,7 +1201,7 @@ fn a_start_on_a_full_disk() {
         }
     }
     println!("{starts} starts on a full disk: {crashed} crashed, {used} took the spare file. {seconds} were the second, and {stuck} batches were refused before");
-    assert!(used > 0 && crashed > 0 && stuck > 0);
+    crate::enough!(used > 0 && crashed > 0 && stuck > 0);
 }
 
 /// Of the two checkpoints the newer one can't be read, whichever byte it is that changed. Then a start takes the older one, and the log still has
@@ -1198,7 +1214,7 @@ fn a_damaged_checkpoint() {
         for _ in 0..4 {
             let indexes: Vec<(String, usize)> = run.sim.files().into_iter().filter(|it| it.0.ends_with(".index")).collect();
             let batches = run.world.state().batches;
-            if let [.., _, (newest, length)] = &indexes[..] {
+            if let Some((newest, length)) = &run.sim.spare_checkpoint() {
                 for _ in 0..20 {
                     damaged += 1;
                     let disk = run.sim.snapshot();
@@ -1235,7 +1251,7 @@ fn a_damaged_checkpoint() {
         }
     }
     println!("{damaged} damaged checkpoints, {again} of them left in a store that went on. With both of them damaged, {both} starts still had everything");
-    assert!(damaged > 0);
+    crate::enough!(damaged > 0);
 }
 
 /// The two marks of a disk, the newest first, with the offset of each. One that can't be read is left out.
@@ -1408,7 +1424,7 @@ fn a_group_that_was_synced_is_gone() {
     println!(
         "{cut} logs without their last page: {refused} refused, {failed} opened where a read of the page fails. {checkpoints} rounds where a checkpoint knew more than the mark"
     );
-    assert!(cut > 0 && refused > 0 && checkpoints > 0);
+    crate::enough!(cut > 0 && refused > 0 && checkpoints > 0);
 }
 
 /// After a clean stop a start writes the last file again, as a crash before the next sync leaves pieces of a group behind the end. A new group
@@ -1448,7 +1464,7 @@ fn a_clean_stop_and_then_a_crash() {
         run.close();
     }
     println!("{starts} starts after a clean stop or a crash, {torn} of them with a group that was being written");
-    assert!(torn > 0);
+    crate::enough!(torn > 0);
 }
 
 /// The newest file of the log.
@@ -1495,7 +1511,7 @@ fn a_header_that_is_not_ours() {
         }
     }
     println!("{starts} starts, {with_leftovers} lives with a file that a start removes");
-    assert!(with_leftovers > 0);
+    crate::enough!(with_leftovers > 0);
 }
 
 /// A changed byte in a part of the log that was promised durable makes `open` say that the store is damaged. It never gives an older state back:
@@ -1591,7 +1607,7 @@ fn somebody_submits_while_the_housekeeper_writes() {
         counts.add(&run.counts);
     }
     println!("{counts:?}, and {between} batches came while the housekeeper worked");
-    assert!(between > 0);
+    crate::enough!(between > 0);
 }
 
 /// Two views of one state, and what they should say.

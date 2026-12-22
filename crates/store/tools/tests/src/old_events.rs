@@ -65,6 +65,7 @@ fn open(clock: &Arc<AtomicU64>) -> Engine<Sim> {
     options.event_bytes = 5000;
     options.checkpoint_bytes = 200 << 10;
     options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+    options.steady = crate::forwards(options.clock.clone());
     Engine::open_on(Sim::new(1), &options).unwrap()
 }
 
@@ -143,7 +144,7 @@ fn an_event_from_the_future_keeps_its_file() {
 #[test]
 fn what_a_start_brings_back() {
     let (mut starts, mut older, mut back, mut events, mut hidden, mut unmarked) = (0, 0, 0, 0, 0, 0);
-    for seed in 0..80 {
+    for seed in crate::seeds(0, 80) {
         let mut random = Random::new(seed);
         let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
         let time = clock.clone();
@@ -153,6 +154,7 @@ fn what_a_start_brings_back() {
         options.event_bytes = 5000;
         options.checkpoint_bytes = 200 << 10;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(|text| assert!(text.contains("checkpoints can't be read"), "{text}"));
         let mut disk = Sim::new(seed);
         let mut engine = Engine::open_on(disk.clone(), &options).unwrap();
@@ -218,10 +220,10 @@ fn what_a_start_brings_back() {
             let next = if random.one_in(2) { disk.kill() } else { disk.crash(random.next()) };
             drop(engine);
             disk = next;
-            let checkpoints: Vec<(String, usize)> = disk.files().into_iter().filter(|file| file.0.ends_with(".index")).collect();
-            if checkpoints.len() > 1 && random.one_in(2) {
-                let (name, length) = checkpoints.last().unwrap();
-                disk.flip(name, random.below(*length), 1 << random.below(8));
+            if let Some((name, length)) = disk.spare_checkpoint()
+                && random.one_in(2)
+            {
+                disk.flip(&name, random.below(length), 1 << random.below(8));
                 older += 1;
             }
             engine = Engine::open_on(disk.clone(), &options).unwrap();
@@ -250,7 +252,7 @@ fn what_a_start_brings_back() {
         "{starts} starts, {older} from the older checkpoint. {back} times events were back that the store had forgotten: {events}, \
          {hidden} of them hidden, {unmarked} of these with a forgotten deletion"
     );
-    assert!(back > 100 && unmarked > 100);
+    crate::enough!(back > 100 && unmarked > 100);
 }
 
 /// A mistake of the store's own: the feed is told of a batch at a place that it takes for one that was already there, so a subscriber could have passed over it.
@@ -259,7 +261,7 @@ fn what_a_start_brings_back() {
 #[test]
 fn a_batch_that_comes_too_late_closes_the_store() {
     let (mut good, mut bad) = (0, 0);
-    for seed in 0..40 {
+    for seed in crate::seeds(0, 40) {
         let mut random = Random::new(seed);
         let by_hand = seed % 2 == 0;
         let lines = Arc::new(Mutex::new(vec![]));
@@ -270,6 +272,7 @@ fn a_batch_that_comes_too_late_closes_the_store() {
         options.event_bytes = 100;
         let into = lines.clone();
         options.clock = Arc::new(|| 1);
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(move |line| into.lock().unwrap().push(line.to_string()));
         let disk = Sim::new(seed);
         let engine = Engine::open_on(disk.clone(), &options).unwrap();
@@ -331,5 +334,5 @@ fn a_batch_that_comes_too_late_closes_the_store() {
         let all = engine.events_after(Position(0), usize::MAX, Reads::Wait).unwrap();
         assert!(all.gap == Gap::None && all.events == has, "a subscriber has {} events, and there are {}", has.len(), all.events.len());
     }
-    assert!(good > 5 && bad > 5, "{good} were durable, and {bad} heard of an error");
+    crate::enough!(good > 5 && bad > 5, "{good} were durable, and {bad} heard of an error");
 }

@@ -2,7 +2,7 @@
 //! says what a secret was.
 
 use curve::{Curve, PublicKey, SecretKey};
-use encoding::hex_decode;
+use encoding::{base58_decode, hex_decode};
 use http::ServerOptions;
 use say::say;
 use server::{Config, Service, check_app_name, origin_of};
@@ -69,17 +69,20 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
     let moderation = rest.service("MODERATION")?;
     let reports = rest.service("REPORTS")?.or(moderation.clone());
     let (has_oauth, oauth_apps) = rest.apps("OAUTH")?;
-    let config = Config {
+    let mut config = Config {
         did,
         url: format!("https://{}", hostname),
         handle_domains: rest.domains("HANDLE_DOMAINS", &hostname)?,
         admin_password: rest.secret("ADMIN_PASSWORD")?,
         session_secret: rest.secret("SESSION_SECRET")?.into_bytes(),
-        rotation_key: read_key(&rest.secret("ROTATION_KEY")?)?,
+        hostnames_before: rest.names_before("HOSTNAMES_BEFORE", &hostname)?,
+        rotation_key: read_key("ROTATION_KEY", &rest.secret("ROTATION_KEY")?)?,
+        rotation_keys_before: rest.keys_before("ROTATION_KEYS_BEFORE")?,
         recovery_key: read_public_key(&mut rest)?,
         plc_url: read_url(rest.need("PLC_URL")?)?,
         // What is written there can't be taken back, so nobody writes there who didn't say so.
         plc_writes: rest.flag("PLC_WRITES", false)?,
+        plc_operations_an_hour: rest.most("PLC_OPERATIONS_AN_HOUR")?,
         end_dids: rest.dids("END_DIDS")?,
         invite_required: rest.flag("INVITE_REQUIRED", true)?,
         blob_limit: rest.number("BLOB_LIMIT", 5 << 20)?,
@@ -105,12 +108,16 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
             Some(text) => names_of_apps("OAUTH_REFUSED", &text, "the client_id of each app that may not sign in, with spaces between them")?,
             None => Vec::new(),
         },
+        has_spaces: rest.flag("SPACES", false)?,
         documents_in_sessions: rest.flag("DID_DOC_IN_SESSIONS", false)?,
         backfill_ms: DAY_MS,
         tail_bytes: 192 << 20,
         egress: rest.loopback("EGRESS", None)?,
         hostname,
     };
+    // After a change of the key somebody may have both settings say the new one.
+    let present = config.rotation_key.public();
+    config.rotation_keys_before.retain(|key: &SecretKey| key.public() != present);
     if config.session_secret.len() < LEAST_SECRET {
         return Err(wrong("SESSION_SECRET", &format!("at least {} bytes long", LEAST_SECRET)));
     }
@@ -286,18 +293,48 @@ impl Rest {
         }
     }
 
-    /// Domains with a dot before each and commas between them. `.<host name>` if there are none.
+    /// Domains with a dot before each and commas between them. `.<host name>` if there are none. Of the top ones only `.test`, which nobody can own: it is for
+    /// networks of stand-ins, whose handles are `alice.test`.
     fn domains(&mut self, name: &str, hostname: &str) -> Result<Vec<String>, String> {
         let mut domains = Vec::new();
         for domain in self.take(name).unwrap_or(format!(".{}", hostname)).split(',') {
             let domain = domain.trim();
-            let is_right = domain.strip_prefix('.').is_some_and(|name| is_handle(name.as_bytes()));
+            let is_right = domain.strip_prefix('.').is_some_and(|name| is_handle(name.as_bytes()) || name == "test");
             if !is_right || domain != domain.to_ascii_lowercase() {
                 return Err(wrong(name, "domains such as .example.com, in lower case, with a dot before each and commas between them"));
             }
             domains.push(domain.to_string());
         }
         Ok(domains)
+    }
+
+    /// Names that the server had before, with commas between them.
+    fn names_before(&mut self, name: &str, hostname: &str) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = Vec::new();
+        for text in self.take(name).unwrap_or_default().split(',') {
+            let text = text.trim();
+            if text.is_empty() || names.iter().any(|known| known == text) {
+                continue;
+            }
+            if !is_handle(text.as_bytes()) || text != text.to_ascii_lowercase() || text == hostname {
+                return Err(wrong(name, "names that this server had before and hasn't now, such as old.example.com, in lower case, with commas between them"));
+            }
+            names.push(text.to_string());
+        }
+        Ok(names)
+    }
+
+    /// Rotation keys from before, with whitespace or commas between them. There may be none.
+    fn keys_before(&mut self, name: &str) -> Result<Vec<SecretKey>, String> {
+        if !self.0.contains_key(name) && !self.0.contains_key(&format!("{}_FILE", name)) {
+            return Ok(Vec::new());
+        }
+        let text = self.secret(name)?;
+        let mut keys = Vec::new();
+        for one in text.split([',', ' ', '\t', '\n', '\r']).filter(|one: &&str| !one.is_empty()) {
+            keys.push(read_key(name, one)?);
+        }
+        Ok(keys)
     }
 
     /// DIDs of the PLC directory, with commas between them.
@@ -410,13 +447,27 @@ fn read_secret(name: &str, path: &Path) -> Result<String, String> {
     if text.is_empty() { Err(format!("{}{}: {} is empty", PREFIX, name, path.display())) } else { Ok(text.to_string()) }
 }
 
-/// The key that signs what we send to the PLC directory, as 64 hex digits.
-fn read_key(text: &str) -> Result<SecretKey, String> {
-    let bytes = hex_decode(text.trim()).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    match bytes.and_then(|bytes| SecretKey::from_bytes(Curve::K256, &bytes)) {
-        Some(key) => Ok(key),
-        None => Err(wrong("ROTATION_KEY", "a secp256k1 key, as 64 hex digits")),
-    }
+/// A key that signs what we send to the PLC directory: a secp256k1 key as 64 hex digits, or one of either curve as a multikey, which is how `goat key generate` writes it.
+fn read_key(name: &str, text: &str) -> Result<SecretKey, String> {
+    let text = text.trim();
+    let key = match text.strip_prefix('z') {
+        Some(digits) => multikey(&base58_decode(digits).unwrap_or_default()),
+        None => hex_decode(text).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()).and_then(|bytes| SecretKey::from_bytes(Curve::K256, &bytes)),
+    };
+    key.ok_or_else(|| wrong(name, "a secp256k1 key as 64 hex digits, or a secret key as `goat key generate` writes it, z and letters"))
+}
+
+/// The multicodec table's `secp256k1-priv` (0x1301) or `p256-priv` (0x1306), and the 32 bytes of the key.
+fn multikey(bytes: &[u8]) -> Option<SecretKey> {
+    let bytes = <&[u8; 34]>::try_from(bytes).ok()?;
+    let curve = match bytes {
+        [0x81, 0x26, ..] => Curve::K256,
+        [0x86, 0x26, ..] => Curve::P256,
+        _ => return None,
+    };
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&bytes[2..]);
+    SecretKey::from_bytes(curve, &secret)
 }
 
 /// A key that somebody keeps elsewhere, and that can undo what ours does to a DID.
@@ -596,6 +647,45 @@ mod tests {
             &[("APPVIEW", plc), ("APPVIEW_URL", "https://10.0.0.1")],
         ] {
             assert!(places(wrong).is_err(), "{:?}", wrong);
+        }
+    }
+
+    #[test]
+    fn names_and_keys_from_before() {
+        let cases: [(Option<&str>, &[&str]); 5] = [
+            (None, &[]),
+            (Some(""), &[]),
+            (Some("old.test"), &["old.test"]),
+            (Some(" old.test , older.test,old.test,"), &["old.test", "older.test"]),
+            (Some("test.pds.test"), &["test.pds.test"]),
+        ];
+        for (value, expected) in cases {
+            let Ok(settings) = read_with("HOSTNAMES_BEFORE", value) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.hostnames_before, expected, "{:?}", value);
+        }
+        // The present one is none from before.
+        for value in ["pds.test", "Old.test", "https://old.test", "old", ".old.test", "old.test older.test", "old.test:443"] {
+            assert!(read_with("HOSTNAMES_BEFORE", Some(value)).is_err(), "{:?}", value);
+        }
+
+        // From `goat key generate`, one of each curve, with the public keys that it says of them.
+        let (k256, k256_public) = ("z3vLb4DPHE6fnsZGUBL7VBhFRWyzxU9pfr2rHQuEG1aHzvJ9", "did:key:zQ3shdcQXfGJDQNSYRHhLHY5TJMoApGZ6v4qXJ7LCNJJC4K8n");
+        let (p256, p256_public) = ("z42twffdePT51hk9VpV7u6dhgVqLRM2jtAUtgmFf2UJ7o7UJ", "did:key:zDnaeqMbA6cM6cG9qdQx7hQvXyivF52frSijLYrmECsjiDEQw");
+        for (value, public) in [(k256, k256_public), (p256, p256_public)] {
+            let Ok(settings) = read_with("ROTATION_KEY", Some(value)) else { panic!("{:?} isn't taken", value) };
+            assert_eq!(settings.config.rotation_key.public().to_did_key(), public);
+        }
+        let usual = "0000000000000000000000000000000000000000000000000000000000000007";
+        let other = "0000000000000000000000000000000000000000000000000000000000000008";
+        let count = |value: &str| match read_with("ROTATION_KEYS_BEFORE", Some(value)) {
+            Ok(settings) => settings.config.rotation_keys_before.len(),
+            Err(_) => 99,
+        };
+        // The present one doesn't count.
+        assert_eq!([count(other), count(usual), count(&format!("{}\n{}, {}\n", other, k256, usual)), count(""), count(p256)], [1, 0, 2, 0, 1]);
+        for value in ["x", &other[1..], &k256[1..], &k256[..40], k256_public, &format!("{};{}", other, k256)] {
+            assert_eq!(count(value), 99, "{:?}", value);
+            assert!(read_with("ROTATION_KEY", Some(value)).is_err(), "{:?}", value);
         }
     }
 

@@ -1,0 +1,184 @@
+-- STAR archives (dasl.ing/star.html): what they are, and what a reader says of one that comes in pieces.
+--
+-- What this leaves free: the keys' order, what the values are, and the words of a refusal.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cbor.specs use Allowed, Text, Value, encode, get
+from Rattle.encoding.specs use All, varint
+from native.List use get_or, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What an archive is
+
+abbrev pub magic : List ℕ
+magic = [ 42, 108, 1, 0 ]
+
+-- A part comes after its size.
+abbrev pub sized : (part : List ℕ) → List ℕ
+sized part = varint (length part) ++ part
+
+abbrev pub opening : (meta : List ℕ) → List ℕ
+opening meta = magic ++ sized meta
+
+abbrev pub pair : (key value : List ℕ) → List ℕ
+pair key value = 1 ∷ sized key ++ sized value
+
+pub data Step : Type 0 where
+  waits : Step
+  opened : (meta : Value) → Step
+  paired : (key value : List ℕ) → Step
+  ended : Step
+
+abbrev pub written : Step → List ℕ
+written waits = []
+written (opened meta) = opening (encode meta)
+written (paired key value) = pair key value
+written ended = [ 0 ]
+
+abbrev pub all_written : List Step → List ℕ
+all_written [] = []
+all_written (step ∷ rest) = written step ++ all_written rest
+
+abbrev pub pairs : List (List ℕ × List ℕ) → List Step
+pairs = map λ it. paired it.0 it.1
+
+abbrev pub steps : (meta : Value) (them : List (List ℕ × List ℕ)) → List Step
+steps meta them = opened meta ∷ pairs them ++ [ ended ]
+
+abbrev pub archive : (meta : Value) (them : List (List ℕ × List ℕ)) → List ℕ
+archive meta them = all_written (steps meta them)
+
+-- ---- What a reader takes
+
+pub record Limits : Type 0 where
+  pub meta : ℕ
+  pub key : ℕ
+  pub value : ℕ
+
+-- A size of 2^63 or more is no varint.
+abbrev pub Short : (limit : ℕ) → List ℕ → Type 0
+Short limit part = length part ≤ limit × length part < 2 ^ 63
+
+-- A map with a text `$type`, in canonical CBOR, with at most 1,024 values, and 32 containers in each other.
+abbrev pub IsMeta : (limit : ℕ) → Value → Type 0
+IsMeta limit meta =
+    Allowed 32 1024 meta × Short limit (encode meta) × ((name : List ℕ) × (get meta (bytes "$type") ≡ some (Text name)))
+
+pub data Place : Type 0 where
+  at_start : Place
+  in_pairs : Place
+  -- The mark for the end is read, and it isn't known yet that nothing follows.
+  at_end : Place
+
+-- What may stand at a place.
+abbrev pub IsPiece : Limits → Place → Step → Type 0
+IsPiece limits at_start (opened meta) = IsMeta limits.meta meta
+IsPiece limits in_pairs (paired key value) = Short limits.key key × Short limits.value value
+IsPiece _ in_pairs ended = Unit {0}
+IsPiece _ _ _ = ⊥
+
+pub record Reader : Type 0 where
+  pub limits : Limits
+  pub place : Place
+  pub unread : List ℕ
+  pub is_whole : Bool
+  pub has_failed : Bool
+
+abbrev pub is_there : {A : Type 0} → Option A → Bool
+is_there (some _) = true
+is_there none = false
+
+abbrev pub fresh : Limits → Reader
+fresh limits = record { limits = limits; place = at_start; unread = []; is_whole = false; has_failed = false }
+
+abbrev pub push : Reader → (piece : List ℕ) → Reader
+push reader piece = elim reader.has_failed [
+  | true ↦ reader
+  | false ↦ record {
+      limits = reader.limits; place = reader.place; unread = reader.unread ++ piece; is_whole = reader.is_whole; has_failed = false } ]
+
+abbrev pub end : Reader → Reader
+end reader = record {
+  limits = reader.limits; place = reader.place; unread = reader.unread; is_whole = true; has_failed = reader.has_failed }
+
+-- ---- What is still to come
+
+-- All that an archive has from a place on.
+abbrev pub Left : Limits → Place → List Step → Type 0
+Left limits at_start (opened meta ∷ rest) = IsMeta limits.meta meta × Left limits in_pairs rest
+Left limits in_pairs (paired key value ∷ rest) = (Short limits.key key × Short limits.value value) × Left limits in_pairs rest
+Left _ in_pairs (ended ∷ []) = Unit {0}
+Left _ at_end (ended ∷ []) = Unit {0}
+Left _ _ _ = ⊥
+
+abbrev pub bytes_left : Place → List Step → List ℕ
+bytes_left at_end _ = []
+bytes_left _ left = all_written left
+
+-- With `to_come`, which wasn't pushed yet, `left` is what the reader has before it.
+abbrev pub Stands : Reader → (left : List Step) (to_come : List ℕ) → Type 0
+Stands reader left to_come =
+    (reader.has_failed ≡ false)
+    × Left reader.limits reader.place left
+    × (reader.unread ++ to_come ≡ bytes_left reader.place left)
+    × (reader.is_whole ≡ true → to_come ≡ [])
+
+-- ---- What `next` says
+
+abbrev pub Stays : (old new : Reader) → Type 0
+Stays old new = (new.limits ≡ old.limits) × (new.is_whole ≡ old.is_whole) × (new.has_failed ≡ old.has_failed)
+
+-- Nothing but the mark for the end is whole at the front.
+abbrev pub Lacks : Reader → Type 0
+Lacks reader =
+    (step : Step) (rest : List ℕ) → IsPiece reader.limits reader.place step → step ≢ ended → reader.unread ≢ written step ++ rest
+
+-- What stands before the end: its mark, if that isn't read yet, and nothing behind it.
+abbrev pub IsOver : Reader → Type 0
+IsOver reader = ((reader.place ≡ in_pairs) × (reader.unread ≡ [ 0 ])) ⊎ ((reader.place ≡ at_end) × (reader.unread ≡ []))
+
+abbrev pub Ended : Reader → Type 0
+Ended reader = (reader.place ≡ at_end) × (reader.unread ≡ [])
+
+-- `none` is a refusal: whatever comes, this is no archive within the limits.
+abbrev pub Steps : (old : Reader) → Option Step → (new : Reader) → Type 0
+Steps old (some waits) new =
+    (old.is_whole ≡ false) × Stays old new × Lacks old × (((new.place ≡ old.place) × (new.unread ≡ old.unread)) ⊎ (IsOver old × Ended new))
+Steps old (some ended) new = (old.is_whole ≡ true) × Stays old new × IsOver old × Ended new
+Steps old (some step) new =
+    Stays old new × IsPiece old.limits old.place step × (new.place ≡ in_pairs) × (old.unread ≡ written step ++ new.unread)
+Steps old none _ = (left : List Step) (to_come : List ℕ) → ¬ Stands old left to_come
+
+abbrev pub Reads : (old : Reader) → Option Step → (new : Reader) → Type 0
+Reads old (some step) new = (old.has_failed ≡ false) × Steps old (some step) new
+Reads old none new = (new.has_failed ≡ true) × Steps old none new
+
+-- ---- For the private functions
+
+pub data Cut (A : Type 0) : Type 0 where
+  whole : (it : A) (size : ℕ) → Cut A
+  short : Cut A
+  wrong : Cut A
+
+-- What is at the front of an input that may go on: something with its size, too little to say, or nothing whatever comes.
+abbrev pub Cuts : {A : Type 0} (Valid : A → Type 0) (write : A → List ℕ) (input : List ℕ) → Cut A → Type 0
+Cuts Valid write input (whole it size) = Valid it × (size ≤ length input) × (take size input ≡ write it)
+Cuts Valid write input short = (it : _) (rest : List ℕ) → Valid it → input ≢ write it ++ rest
+Cuts Valid write input wrong = (it : _) (rest more : List ℕ) → Valid it → input ++ more ≢ write it ++ rest
+
+abbrev pub Behind : Reader → Option Step → Type 0
+Behind reader (some waits) = (reader.is_whole ≡ false) × (reader.unread ≡ [])
+Behind reader (some ended) = (reader.is_whole ≡ true) × (reader.unread ≡ [])
+Behind reader (some _) = ⊥
+Behind reader none = reader.unread ≢ []
+
+-- `on` bytes, nine at most, say that another follows, and the next one, if there is one, doesn't.
+abbrev pub GoesOn : (input : List ℕ) (on : ℕ) → Type 0
+GoesOn input on =
+    (on ≤ 9) × (on ≤ length input) × All (λ byte. 128 ≤ byte) (take on input)
+    × (on < 9 → on < length input → get_or input on 0 < 128)

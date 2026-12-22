@@ -458,3 +458,41 @@ fn a_row_that_can_not_be_read_is_left() {
     assert_eq!(operations(&world), [(did, "plc_operation plc_tombstone".to_string())]);
     assert_eq!(rows(&world, 0, "g/").len(), 2);
 }
+
+/// The clock was a year ahead when a row was written, and is right again. That row doesn't wait for a year.
+#[test]
+fn a_row_from_a_clock_that_was_ahead() {
+    const YEAR: u64 = 365 * DAY;
+    // It was sent then, and nobody knows whether that is a moment ago. Whoever sent it may still be at it, but not for longer than ten minutes from now.
+    let world = World::new();
+    let did = lost(&world);
+    let key = format!("g/{did}").into_bytes();
+    let mut left = orphans(&world).remove(0).1;
+    left.sent += YEAR;
+    put(&world, 0, vec![(key.clone(), Some(left.write()))]);
+    assert_eq!(sweep_with(&world, 0, false, nothing), [""; 0]);
+    assert_eq!(sweep_with(&world, 500_000, false, nothing), [""; 0]);
+    assert_eq!(sweep_with(&world, LATER, false, |question| directory(&world, question)), ["sync", "POST 200"]);
+    // The directory was away then, and the next try has a time.
+    let world = World::new();
+    let did = lost(&world);
+    let key = format!("g/{did}").into_bytes();
+    assert_eq!(sweep_with(&world, LATER, false, |_| Err(Failure::Unreachable)), ["sync", "POST none"]);
+    let mut left = orphans(&world).remove(0).1;
+    assert_eq!(sweep_with(&world, LATER, false, nothing), [""; 0]);
+    left.next += YEAR;
+    put(&world, 0, vec![(key, Some(left.write()))]);
+    assert_eq!(sweep_with(&world, LATER, false, |question| directory(&world, question)), ["POST 200"]);
+    assert!(orphans(&world).is_empty());
+}
+
+/// The clock is behind for a moment while somebody signs up, so the row looks as if it were from far ahead. An end can't be taken back.
+#[test]
+fn a_sign_up_while_the_clock_is_behind() {
+    for back in [2 * 3_600_000, DAY, 365 * DAY] {
+        let world = World::new();
+        lost(&world);
+        sweep_orphans(&world.server, now_ms() - back, false, &|_| panic!("it asks the directory"), &|_| panic!("it writes"));
+        assert!(!orphans(&world).remove(0).1.is_claimed);
+    }
+}

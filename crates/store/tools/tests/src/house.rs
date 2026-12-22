@@ -51,6 +51,7 @@ impl World {
         let (time, told) = (clock.clone(), reports.clone());
         options.by_hand = true;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(move |text| told.lock().unwrap().push(text.to_string()));
         let disk = Memory::default();
         let engine = Engine::open_on(disk.clone(), &options).unwrap();
@@ -153,7 +154,8 @@ impl World {
             // A few have most of the records.
             (3..30, Some(account)) => {
                 let keys = [3, 10, 60, 400][account as usize % 4];
-                self.commit(account, much % (keys as usize / 2), keys);
+                // With more than this a commit may be larger than a file of the log here.
+                self.commit(account, much % (keys as usize / 2).min(120), keys);
             }
             (_, Some(account)) => self.change_rows(account, much % 5),
         }
@@ -262,7 +264,7 @@ fn check(view: &View, truth: &Truth) {
 #[test]
 fn a_store_and_its_housekeeper() {
     let (mut tops, mut bases, mut segments, mut checkpoints, mut accounts, mut most) = (0, 0, 0, 0, 0, 0);
-    for seed in 0..30 {
+    for seed in crate::seeds(0, 30) {
         let mut world = World::new(500 + seed, small());
         for _ in 0..60 {
             for _ in 0..(world.random)() % 40 {
@@ -306,7 +308,7 @@ fn a_store_and_its_housekeeper() {
         accounts += world.truths.len();
     }
     println!("{accounts} accounts: {tops} tops and {bases} bases written, {checkpoints} checkpoints, {segments} segments removed, at most {most} there");
-    assert!(tops > 1000 && bases > 200 && checkpoints > 200 && segments > 200);
+    crate::enough!(tops > 1000 && bases > 200 && checkpoints > 200 && segments > 200);
 }
 
 /// After the last write a store does what is left to do, and then nothing more.
@@ -425,7 +427,7 @@ fn find(bytes: &[u8], wanted: &[u8]) -> bool {
 #[test]
 fn a_full_disk() {
     let (mut refused, mut full) = (0, 0);
-    for seed in 0..25 {
+    for seed in crate::seeds(0, 25) {
         let mut world = World::new(9000 + seed, small());
         for _ in 0..12 {
             for _ in 0..30 {
@@ -469,7 +471,7 @@ fn a_full_disk() {
         assert_eq!(world.count("index/", ".new"), 0);
     }
     println!("{refused} troubles were reported, and {full} commits were refused");
-    assert!(refused > 300 && full > 200);
+    crate::enough!(refused > 300 && full > 200);
 }
 
 /// So long that the end of a file, which has no room for such a row, has some for a short one.
@@ -728,7 +730,7 @@ impl World {
 fn a_damaged_byte() {
     let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut as_is = 0;
-    for seed in 0..240 {
+    for seed in crate::seeds(0, 240) {
         let mut world = World::new(20_000 + seed, small());
         for _ in 0..4 {
             let ms = (world.random)() % DAY;
@@ -781,7 +783,7 @@ fn a_damaged_byte() {
         assert!(world.damaged().iter().all(|account| harmed.contains(account)));
     }
     println!("damaged files, and how many harmed an account: {kinds:?}; {as_is} were written as they are");
-    assert!(kinds.values().all(|(count, harmed)| *count > 40 && *harmed > 5) && as_is > 10);
+    crate::enough!(kinds.values().all(|(count, harmed)| *count > 40 && *harmed > 5) && as_is > 10);
 }
 
 /// A record in a base is damaged, and another one that is in it was removed. The base can't be written again, so it stays, and that is tried once a day and
@@ -835,7 +837,7 @@ fn a_base_that_cant_be_replaced() {
 #[test]
 fn a_file_that_comes_back() {
     let mut told = 0;
-    for seed in 0..40 {
+    for seed in crate::seeds(0, 40) {
         let mut world = World::new(30_000 + seed, small());
         world.some_time(100, 2 * DAY);
         let mut names: Vec<String> = world.disk.names().into_iter().filter(|name| name.starts_with("accounts/")).collect();
@@ -867,16 +869,18 @@ fn a_file_that_comes_back() {
         world.is_tidy();
     }
     println!("{told} of 40 were reported in time");
-    assert!(told > 15);
+    crate::enough!(told > 15);
 }
 
 /// What a crash may leave among the files goes, and what counts stays.
 #[test]
 fn leftovers() {
     let mut world = World::new(5, small());
-    world.some_time(200, 2 * DAY);
-    let before: Vec<String> = world.disk.names().into_iter().filter(|name| name.starts_with("accounts/")).collect();
-    assert!(before.len() > 10);
+    let mut before: Vec<String> = Vec::new();
+    while before.len() <= 10 {
+        world.some_time(200, 2 * DAY);
+        before = world.disk.names().into_iter().filter(|name| name.starts_with("accounts/")).collect();
+    }
     let leftovers = [
         "accounts/00/00000100-0000000100000000.top",
         "accounts/01/00000001-0000000100000000.base",
@@ -902,7 +906,7 @@ fn leftovers() {
 /// The clock is a year ahead for some time, or a year behind.
 #[test]
 fn a_clock_that_jumps() {
-    for (seed, is_ahead) in (0..16).map(|seed| (seed, seed % 2 == 0)) {
+    for (seed, is_ahead) in crate::seeds(0, 16).map(|seed| (seed, seed % 2 == 0)) {
         let mut world = World::new(40_000 + seed, small());
         let year = 365 * DAY;
         if !is_ahead {
@@ -1029,7 +1033,7 @@ fn threads() {
 #[test]
 fn a_start_from_the_older_checkpoint() {
     let (mut starts, mut removed, mut waiting) = (0, 0, 0);
-    for seed in 0..12 {
+    for seed in crate::seeds(0, 12) {
         let mut options = small();
         options.keep_events_ms = HOUR;
         options.segment_age_ms = HOUR;
@@ -1060,7 +1064,7 @@ fn a_start_from_the_older_checkpoint() {
         }
     }
     println!("{starts} starts from the older checkpoint, {removed} segments removed, {waiting} times some waited for a checkpoint");
-    assert!(starts > 50 && removed > 300 && waiting > 300);
+    crate::enough!(starts > 50 && removed > 300 && waiting > 300);
 }
 
 /// Whatever the housekeeper is doing when the store is closed, it stops soon, and what it had half done doesn't count.

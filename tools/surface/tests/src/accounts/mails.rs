@@ -1477,3 +1477,26 @@ fn how_often_somebody_may_ask() {
         assert_eq!(reply.headers.get("ratelimit-policy"), Some("50;w=300"));
     }
 }
+
+/// A code went out while the clock was a year ahead. It isn't good for a year, and the owner doesn't have to wait so long for the next one.
+#[test]
+fn a_code_from_a_clock_that_was_ahead() {
+    let world = World::new();
+    let (made, _, session) = someone(&world, "alice");
+    let number = number_of(&world, &made);
+    let ask = || go(&world, &Ask::poke(REQUEST_CONFIRMATION).bearer(&session)).ok();
+    ask();
+    let first = mailed(&world, "email confirmation");
+    let mut late = Mailed::read(&row(&world, number, b"m/confirm").unwrap()).unwrap();
+    late.created += 365 * 24 * 60 * MINUTE;
+    if let Some(seed) = &mut late.seed {
+        seed.first += 365 * 24 * 60 * MINUTE;
+    }
+    put(&world, number, vec![(b"m/confirm".to_vec(), Some(late.write()))]);
+    go(&world, &confirm(&session, "alice@example.com", &first)).is(400, "ExpiredToken", "Token is expired");
+    rest(&world);
+    ask();
+    let second = mailed(&world, "email confirmation");
+    assert!(second != first);
+    go(&world, &confirm(&session, "alice@example.com", &second)).ok();
+}

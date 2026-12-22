@@ -37,10 +37,11 @@ use syntax::Tid;
 pub struct Options {
     pub keep_events_ms: u64,
     pub tail_bytes: usize,
+    pub steady: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Options {
     pub fn new() -> Options {
-        Options { keep_events_ms: 0, tail_bytes: 0 }
+        Options { keep_events_ms: 0, tail_bytes: 0, steady: Arc::new(|| 0) }
     }
 }
 

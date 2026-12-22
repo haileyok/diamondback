@@ -362,9 +362,8 @@ fn right_sums_of_wrong_groups() {
 /// Some groups are synced, one is being written, and the power goes. Or something that was synced is changed.
 #[test]
 fn torn_groups_and_damage() {
-    let runs = std::env::var("GROUP_RUNS").map_or(3000, |runs| runs.parse().unwrap());
     let (mut whole, mut torn) = (0, 0);
-    for seed in 0..runs {
+    for seed in crate::seeds(0, 3000) {
         let mut random = Random::new(seed);
         let secret = Secret::new(random.next());
         let count = random.below(4);
@@ -411,14 +410,15 @@ fn torn_groups_and_damage() {
         }
     }
     println!("{whole} times the group was whole, and {torn} times not");
-    assert!(whole > runs && torn > runs, "{whole} {torn}");
+    crate::enough!(whole > 3000 && torn > 3000, "{whole} {torn}");
 }
 
 /// A log in several files: each but the last has to end where the next one begins.
 #[test]
 fn several_files() {
-    let (mut fine, mut damaged) = (0, 0);
-    for seed in 0..4000 {
+    let (mut tried, mut fine, mut damaged) = (0, 0, 0);
+    for seed in crate::seeds(0, 4000) {
+        tried += 1;
         let mut random = Random::new(seed);
         let secret = Secret::new(random.next());
         let mut files: Vec<(u64, Vec<Group>, Vec<u8>)> = Vec::new();
@@ -477,7 +477,8 @@ fn several_files() {
         }
         damaged += 1;
     }
-    assert!(fine == 4000 && damaged > 1000, "{damaged}");
+    assert_eq!(fine, tried);
+    crate::enough!(damaged > 1000, "{damaged}");
 }
 
 /// Positions in the middle of the numbers that there are, and files longer than a small one.

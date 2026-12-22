@@ -363,6 +363,29 @@ pub fn compare_views(cached: &View<Sim>, patient: &View<Sim>, owner: &Owner, dea
         let expected: Vec<(Vec<u8>, Vec<u8>)> = expected.take(*limit).map(|(key, value)| (key.clone(), value.to_vec())).collect();
         same!(found == expected, "{what} gives {} rows and not {}, or others", found.len(), expected.len());
     }
+    // The same with the bounds that a list has, down as well as up. With dice of its own, so that the lives of the seeds that others name stay as they are.
+    let mut own = random.clone();
+    for _ in 0..count(4) {
+        let prefix = any_prefix(&mut own, &keys);
+        let after = any_after(&mut own, &keys, &prefix);
+        let (limit, bytes, reverse) = (*own.pick(&[0, 1, 3, usize::MAX]), *own.pick(&[0, 1, 30, 700, usize::MAX]), own.one_in(2));
+        let what = format!("scan_rows({}, {:?}, {limit}, {bytes}, {reverse})", show(&prefix), after.as_deref().map(show));
+        let (found, is_full) = asked.get(&what, |view| view.scan_rows(&prefix, after.as_deref(), limit, bytes, reverse))?;
+        let mut expected: Vec<(Vec<u8>, Vec<u8>)> = owner.rows.iter().filter(|(key, _)| key.starts_with(&prefix)).map(|(key, value)| (key.clone(), value.to_vec())).collect();
+        if reverse {
+            expected.reverse();
+        }
+        expected.retain(|(key, _)| after.as_ref().is_none_or(|after| if reverse { key < after } else { key > after }));
+        let mut left = bytes;
+        let within = expected.iter().position(|(_, value)| {
+            left = left.saturating_sub(value.len());
+            left == 0
+        });
+        let most = within.map_or(usize::MAX, |last| last + 1).min(limit);
+        same!(is_full == (expected.len() >= most), "{what} says that it is full: {is_full}");
+        expected.truncate(most);
+        same!(found == expected, "{what} gives {} rows and not {}, or others", found.len(), expected.len());
+    }
     for _ in 0..count(6) {
         let mut key = if keys.is_empty() { b"row".to_vec() } else { random.pick(&keys).to_vec() };
         if random.one_in(3) {
@@ -384,7 +407,9 @@ pub fn compare_views(cached: &View<Sim>, patient: &View<Sim>, owner: &Owner, dea
             Err(BlockError::Cold) => patient.blocks().get(&cid),
             other => other,
         };
-        same!(found.ok().as_ref() == Some(&*block.bytes), "blocks().get({})", cid.to_text());
+        let name = || format!("blocks().get({})", cid.to_text());
+        let found = found.map_err(|error| format!("{} {}", name(), if error == BlockError::Failed { "failed" } else { "finds nothing, or is cold" }))?;
+        same!(found == *block.bytes, "{} is another block", name());
     }
     let mut dead: Vec<&Cid> = dead.iter().filter(|cid| !owner.blocks.contains_key(&cid.to_bytes())).collect();
     while dead.len() > count(40) {
@@ -448,30 +473,33 @@ fn compare_exports(asked: &Asked<'_>, owner: &Owner, random: &mut Random, partly
         let rev = if revs.is_empty() { 5 } else { *random.pick(&revs) };
         asks.push(Some(*random.pick(&[rev, rev - 1, rev + 1])));
     }
-    for since in asks {
-        let car = whole(asked.cached.export(since.map(Tid::from_u64)), random)?;
-        let Some(head) = owner.head else {
-            same!(car.is_empty(), "an export without a commit");
-            continue;
-        };
-        let Some((roots, blocks)) = sections(&car) else { return Err(format!("export({since:?}) isn't a CAR")) };
-        same!(roots == [head.commit], "export({since:?}) has other roots");
-        let is_new = since.is_none_or(|since| head.rev.as_u64() > since);
-        same!(!is_new || blocks.first().is_some_and(|it| it.0 == head.commit.to_bytes()), "export({since:?}) doesn't begin with the commit");
-        let mut found = BTreeSet::new();
-        for (cid, bytes) in &blocks {
-            let name = || Cid::from_bytes(cid).unwrap().to_text();
-            // A record may look like a node, and then it is there as both.
-            let is_new = found.insert(*cid);
-            same!(is_new || node_of(bytes).is_some() && owner.records.values().any(|it| it.cid.to_bytes() == *cid), "export({since:?}) has {} twice", name());
-            let Some(block) = owner.blocks.get(cid) else { return Err(format!("export({since:?}) has {}, which isn't in the repo", name())) };
-            same!(**block.bytes == **bytes, "export({since:?}) has other bytes for {}", name());
-            same!(since.is_none_or(|since| block.last > since), "export({since:?}) has {}, last brought at {}", name(), block.last);
-        }
-        for (cid, block) in &owner.blocks {
-            let is_missing = since.is_none_or(|since| block.came > since) && !found.contains(cid);
-            same!(!is_missing, "export({since:?}) lacks {}, which came at {}", Cid::from_bytes(cid).unwrap().to_text(), block.came);
-        }
+    asks.into_iter().try_for_each(|since| compare_export(asked.cached, owner, since, random))
+}
+
+/// What came after `since`, or all of it.
+pub fn compare_export(cached: &View<Sim>, owner: &Owner, since: Option<u64>, random: &mut Random) -> Same {
+    let car = whole(cached.export(since.map(Tid::from_u64)), random)?;
+    let Some(head) = owner.head else {
+        same!(car.is_empty(), "an export without a commit");
+        return Ok(());
+    };
+    let Some((roots, blocks)) = sections(&car) else { return Err(format!("export({since:?}) isn't a CAR")) };
+    same!(roots == [head.commit], "export({since:?}) has other roots");
+    let is_new = since.is_none_or(|since| head.rev.as_u64() > since);
+    same!(!is_new || blocks.first().is_some_and(|it| it.0 == head.commit.to_bytes()), "export({since:?}) doesn't begin with the commit");
+    let mut found = BTreeSet::new();
+    for (cid, bytes) in &blocks {
+        let name = || Cid::from_bytes(cid).unwrap().to_text();
+        // A record may look like a node, and then it is there as both.
+        let is_new = found.insert(*cid);
+        same!(is_new || node_of(bytes).is_some() && owner.records.values().any(|it| it.cid.to_bytes() == *cid), "export({since:?}) has {} twice", name());
+        let Some(block) = owner.blocks.get(cid) else { return Err(format!("export({since:?}) has {}, which isn't in the repo", name())) };
+        same!(**block.bytes == **bytes, "export({since:?}) has other bytes for {}", name());
+        same!(since.is_none_or(|since| block.last > since), "export({since:?}) has {}, last brought at {}", name(), block.last);
+    }
+    for (cid, block) in &owner.blocks {
+        let is_missing = since.is_none_or(|since| block.came > since) && !found.contains(cid);
+        same!(!is_missing, "export({since:?}) lacks {}, which came at {}", Cid::from_bytes(cid).unwrap().to_text(), block.came);
     }
     Ok(())
 }
@@ -528,7 +556,7 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
     let mut found: Vec<(u64, Bytes)> = Vec::new();
     let most = *random.pick(&[1, 1000, 100_000]);
     let (mut at, mut has_gap) = (0, false);
-    loop {
+    let ended = loop {
         let more = events_from(store, at, most)?;
         // While the store moves, the oldest events may go between two calls.
         same!(more.gap == Gap::None || at == 0 || events.moving, "a gap behind {at}, and nothing was forgotten since the call before");
@@ -536,10 +564,10 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
         same!(more.events.is_empty() || more.next.0 > at, "the events behind {at} end at {}", more.next.0);
         at = more.next.0;
         if more.events.is_empty() {
-            break;
+            break more.gap;
         }
         found.extend(more.events.into_iter().map(|(position, bytes)| (position.0, bytes)));
-    }
+    };
     // After those, as with threads there may be more by now.
     let last = store.last_event();
     same!(found.windows(2).all(|pair| pair[0].0 < pair[1].0), "the positions of events don't grow");
@@ -548,9 +576,9 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
     // Which ones those are: the last durable ones that aren't hidden, without the oldest if those may go.
     let visible: Vec<usize> = (0..events.durable.1.min(state.events)).filter(|n| events.deletions.get(&events.all[*n].account).is_none_or(|before| n >= before)).collect();
     // Which ones these are: a walk along the visible ones. The oldest may be gone, and while the store moves they can go between two calls.
-    let (mut at, mut matched, mut gone, mut holes) = (0, Vec::new(), 0, 0);
+    let (mut at, mut matched, mut gone, mut holes) = (0, Vec::new(), 0, Vec::new());
     for (position, bytes) in &found {
-        let mut skipped = 0;
+        let mut skipped = Vec::new();
         let mut it = None;
         while let Some(&n) = visible.get(at) {
             at += 1;
@@ -558,14 +586,14 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
                 it = Some(n);
                 break;
             }
-            skipped += 1;
+            skipped.push(n);
         }
         let Some(n) = it else {
             let sizes: Vec<usize> = visible.iter().map(|n| events.all[*n].bytes.len()).collect();
             let theirs: Vec<(u64, usize)> = found.iter().map(|it| (it.0, it.1.len())).collect();
             return Err(format!("other events: {theirs:?}, and not those with the sizes {sizes:?}"));
         };
-        if matched.is_empty() { gone = skipped } else { holes += skipped };
+        if matched.is_empty() { gone = skipped.len() } else { holes.extend(skipped) };
         matched.push(n);
     }
     if matched.is_empty() {
@@ -573,16 +601,21 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
         gone = visible.len();
         at = visible.len();
     }
-    same!(holes == 0 || is_moving, "{holes} events are missing between others that are there");
+    // Whatever is older than an old one goes with it.
+    let may_go = |n: usize| (n..events.all.len()).any(|n| events.all[n].time_ms < events.kept_since);
+    if !holes.is_empty() {
+        same!(is_moving, "{} events are missing between others that are there", holes.len());
+        same!(has_gap, "the events {holes:?} went while somebody read, and he hears nothing of it");
+        same!(holes.iter().all(|n| may_go(*n)), "of the events {holes:?}, which are missing between others, not all are old");
+    }
     if gone > 0 {
         same!(has_gap, "{gone} events are gone, and nobody hears of it");
-        let oldest = visible[gone - 1];
-        let may_go = (oldest..events.all.len()).any(|n| events.all[n].time_ms < events.kept_since);
-        same!(may_go, "{gone} events are gone, and the last of them isn't old");
+        same!(may_go(visible[gone - 1]), "{gone} events are gone, and the last of them isn't old");
     }
-    // Only those that may still be to come are missing at the end.
-    let left: Vec<usize> = visible[at..].iter().copied().filter(|n| *n < events.durable.0).collect();
-    same!(left.is_empty(), "the events {left:?} are durable and not there");
+    // Only those that may still be to come are missing at the end. While the store moves, all that are left may have gone before the last question, and the answer says so.
+    let mut left = visible[at..].iter().copied().filter(|n| *n < events.durable.0);
+    let is_told = events.moving && ended != Gap::None;
+    same!(left.clone().all(|n| is_told && may_go(n)), "the events {:?} are durable and not there, and the last answer said {ended:?}", left.next());
     let expected = matched;
     for (number, (position, _)) in expected.iter().zip(&found) {
         events.all[*number].position = Some(*position);

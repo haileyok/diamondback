@@ -22,6 +22,9 @@ use say::say;
 
 /// An operation from the directory. It takes none that is longer than a few KB.
 const OPERATION: Limits = Limits { depth: 16, items: 10_000 };
+/// How many rotation keys the directory takes. The specification allows five.
+const MOST_ROTATION: usize = 10;
+pub const MOST_ROTATION_BY_SPECIFICATION: usize = 5;
 
 /// Without one no operation can be made or sent. What the directory gets can't be taken back, so there is one only if the
 /// operator said `DIAMONDBACK_PLC_WRITES=true`.
@@ -117,7 +120,9 @@ impl Genesis {
         if let Some(key) = recovery {
             rotation.push(text(key));
         }
-        if let Some(key) = &config.recovery_key {
+        if let Some(key) = &config.recovery_key
+            && recovery != Some(key.as_str())
+        {
             rotation.push(text(key));
         }
         rotation.push(text(&config.rotation_key.public().to_did_key()));
@@ -225,6 +230,24 @@ pub struct Edits {
     pub names: Option<Vec<String>>,
     pub methods: Option<Vec<(String, String)>>,
     pub services: Option<Vec<(String, (String, String))>>,
+}
+
+/// What the server itself puts into the place of what the last operation says, for the operator (identities.rt). What isn't in here stays.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Change {
+    /// The URL of the account's server.
+    pub home: Option<String>,
+    /// This handle, and the one that takes its place.
+    pub handle: Option<(String, String)>,
+    /// Names, and keys as `did:key`
+    pub keys: Vec<(String, String)>,
+    pub rotation: Option<Vec<String>>,
+}
+
+impl Change {
+    pub fn is_none(&self) -> bool {
+        self.home.is_none() && self.handle.is_none() && self.keys.is_empty() && self.rotation.is_none()
+    }
 }
 
 /// The next operation of a DID that is there, signed by us.
@@ -360,6 +383,13 @@ impl Last {
         question
     }
 
+    /// A third one, for whoever wants nothing but another run.
+    pub fn question_anew(plc_url: &str, did: &str) -> Question {
+        let mut question = Last::question(plc_url, did, false);
+        question.headers.push(("Cache-Control".to_string(), "max-age=0".to_string()));
+        question
+    }
+
     /// `None`: this is no operation that we know. Its CID is over all of it, so nothing in it is passed over.
     pub fn read(did: &str, body: &[u8]) -> Option<Last> {
         let json = json::parse(body, &OPERATION).ok()?;
@@ -391,6 +421,34 @@ impl Last {
         self.operation.as_ref()?.names.iter().find_map(|name| name.strip_prefix("at://"))
     }
 
+    /// Its CID, which the next operation has to name.
+    pub fn cid(&self) -> String {
+        self.cid.to_text()
+    }
+
+    /// Whether the header `ETag` of the directory's answer has this operation's CID. The directory's own server has that since it looks at `If-Match`: both came with one change, in November 2026.
+    /// One that doesn't look at it may take an operation that undoes others: ours, if we have heard of an older one than the last. Something in between may have made it a weak one.
+    pub fn is_named_by(&self, etag: &str) -> bool {
+        let tag = etag.strip_prefix("W/").unwrap_or(etag);
+        tag.strip_prefix('"').and_then(|tag: &str| tag.strip_suffix('"')) == Some(self.cid().as_str())
+    }
+
+    /// The keys that may change the DID, those with more say first. None if it has ended.
+    pub fn rotation(&self) -> &[String] {
+        self.operation.as_ref().map_or(&[], |operation| operation.rotation.as_slice())
+    }
+
+    /// The key that has this name, as a `did:key`.
+    pub fn method(&self, name: &str) -> Option<&str> {
+        self.operation.as_ref()?.method(name)
+    }
+
+    /// Where the account's server is, by its URL. None as well if the service of that name is of another kind.
+    pub fn home(&self) -> Option<&str> {
+        let service = self.operation.as_ref()?.services.iter().find(|service| service.0 == "atproto_pds")?;
+        if service.1.0 == "AtprotoPersonalDataServer" { Some(service.1.1.as_str()) } else { None }
+    }
+
     /// Whether it is this update.
     pub fn is_update(&self, update: &Update) -> bool {
         self.cid == Cid::of(Codec::DagCbor, &encoded(&update.operation))
@@ -405,6 +463,13 @@ impl Last {
     pub fn rename(&self, writer: Writer, handle: &str) -> Option<Update> {
         let mut operation = self.operation.clone()?;
         let name = format!("at://{}", handle);
+        // If it is there already behind another one: the directory takes no name twice.
+        let first = operation.names.iter().position(|name| name.starts_with("at://"));
+        let mut at = 0;
+        operation.names.retain(|known| {
+            at += 1;
+            Some(at - 1) == first || *known != name
+        });
         match operation.names.iter().position(|name| name.starts_with("at://")) {
             Some(at) => operation.names[at] = name,
             None => operation.names.insert(0, name),
@@ -430,14 +495,48 @@ impl Last {
         Some(self.next(writer, &operation))
     }
 
+    /// The next operation, which says this and nothing else that is new. `None`: the DID has ended.
+    pub fn change(&self, writer: Writer, change: &Change) -> Option<Update> {
+        let mut operation = self.operation.clone()?;
+        if let Some(home) = &change.home
+            && let Some(service) = operation.services.iter_mut().find(|service| service.0 == "atproto_pds")
+        {
+            service.1.1 = home.clone();
+        }
+        if let Some((from, to)) = &change.handle {
+            let (from, to) = (format!("at://{}", from), format!("at://{}", to));
+            // The directory takes no name twice.
+            operation.names.retain(|name| *name != to);
+            if let Some(name) = operation.names.iter_mut().find(|name| **name == from) {
+                *name = to;
+            }
+        }
+        for (name, key) in &change.keys {
+            match operation.methods.iter_mut().find(|method| method.0 == *name) {
+                Some(method) => method.1 = key.clone(),
+                None => operation.methods.push((name.clone(), key.clone())),
+            }
+        }
+        if let Some(rotation) = &change.rotation {
+            operation.rotation = rotation.clone();
+        }
+        Some(self.next(writer, &operation))
+    }
+
+    /// Signed with a key of ours that this one names. The directory looks for the signer among the keys of the operation before.
     fn next(&self, writer: Writer, operation: &Operation) -> Update {
         let prev = self.cid.to_text();
-        let operation = signed(operation.members(Some(&prev)), &writer.0.rotation_key);
+        let operation = signed(operation.members(Some(&prev)), writer.0.signer_for(self.rotation()));
         Update { did: self.did.clone(), prev, operation }
     }
 }
 
 impl Edits {
+    /// Whether anybody can change the DID afterwards, as far as this says who may.
+    pub fn leaves_somebody(&self) -> bool {
+        self.rotation.as_ref().is_none_or(|keys: &Vec<String>| is_rotation(keys))
+    }
+
     /// From the body of signPlcOperation. The error is the name of the member that no operation can have so.
     pub fn read(input: &Json) -> Result<Edits, &'static str> {
         let given = |name: &str| input.get(name).filter(|value| **value != Json::Null);
@@ -458,6 +557,13 @@ impl Edits {
     }
 }
 
+/// Whether a DID can have these rotation keys: the specification wants one to five, each once, and of two curves. With none at all nobody could ever change the DID
+/// again, and no code from a mail should be enough for that. The directory takes up to ten, and so do we: there are DIDs that have more than five.
+fn is_rotation(keys: &[String]) -> bool {
+    let is_once = |at: usize| !keys[..at].contains(&keys[at]);
+    !keys.is_empty() && keys.len() <= MOST_ROTATION && (0..keys.len()).all(|at| is_once(at) && PublicKey::from_did_key(&keys[at]).is_some())
+}
+
 /// The directory takes it only if it still follows on the last operation. The header says the same to whatever is in front of it.
 fn follow(mut question: Question, prev: &str) -> Question {
     if Cid::from_text(prev).is_some() {
@@ -467,6 +573,10 @@ fn follow(mut question: Question, prev: &str) -> Question {
 }
 
 impl Update {
+    pub fn cid(&self) -> String {
+        Cid::of(Codec::DagCbor, &encoded(&self.operation)).to_text()
+    }
+
     /// The request that sends it.
     pub fn question(&self, writer: Writer) -> Question {
         follow(send(writer, &self.did, &self.operation), &self.prev)
@@ -491,8 +601,12 @@ impl Submission {
         object(members)
     }
 
-    pub fn has_rotation_key(&self, key: &str) -> bool {
-        self.operation.rotation.iter().any(|known| known == key)
+    pub fn cid(&self) -> String {
+        Cid::of(Codec::DagCbor, &encoded(&self.value())).to_text()
+    }
+
+    pub fn rotation(&self) -> &[String] {
+        &self.operation.rotation
     }
 
     /// The type and the endpoint of a service.
@@ -545,5 +659,41 @@ pub fn is_unclear(answer: &Result<Fetched, Failure>) -> bool {
         Ok(answer) => !(answer.status >= 200 && answer.status < 300 || answer.status >= 400 && answer.status < 500),
         Err(Failure::NoSuchName | Failure::Unreachable | Failure::Unsent | Failure::NoRoom) => false,
         Err(Failure::Refused | Failure::Other) => true,
+    }
+}
+
+/// What the directory's answer to an operation of ours means for whoever goes through many accounts.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Said {
+    Taken,
+    /// Another operation came in between, so this one follows on nothing any more.
+    Overtaken,
+    /// This DID had too many operations lately. Others may go on.
+    Often,
+    /// It refuses this one, with these words.
+    Refused(String),
+    /// Nobody was there, or it has enough of us, or something is wrong with it: no other DID would fare better now.
+    Away(String),
+}
+
+/// Goes by the words of did-method-plc's server where the status alone doesn't say it: it answers 400 to nearly everything that it refuses.
+pub fn said(answer: &Result<Fetched, Failure>) -> Said {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(Failure::Other) => return Said::Away("The PLC directory didn't answer".to_string()),
+        // The egress proxy may also have said that no more goes out for now.
+        Err(_) => return Said::Away("The PLC directory can't be reached, or the egress proxy lets nothing more out to it for now".to_string()),
+    };
+    if answer.status >= 200 && answer.status < 300 {
+        return Said::Taken;
+    }
+    let message = json::parse(&answer.body, &OPERATION).ok().and_then(|json| text_in(&json, "message"));
+    let words = message.clone().unwrap_or_default();
+    match answer.status {
+        409 | 412 => Said::Overtaken,
+        400 if words == "Operations not correctly ordered" => Said::Overtaken,
+        400 if words.contains("many operations within") => Said::Often,
+        400 | 404 if !words.is_empty() => Said::Refused(words.chars().take(300).collect()),
+        status => Said::Away(format!("The PLC directory answered {}", status)),
     }
 }

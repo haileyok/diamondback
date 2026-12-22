@@ -10,7 +10,7 @@ use json::Json;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::sync::Arc;
-use syntax::{Did, is_did};
+use syntax::{Did, is_did, is_handle};
 
 /// A document from a stranger.
 const DOCUMENT: Limits = Limits { depth: 32, items: 10_000 };
@@ -56,6 +56,8 @@ struct Half {
 enum Lack {
     /// Whoever knows said so.
     Missing,
+    /// There was one, and it has ended.
+    Ended,
     /// Nobody could say, for this reason.
     Failed(&'static str),
 }
@@ -158,8 +160,12 @@ impl Documents {
 
     /// There is none, and for a while nobody is asked.
     fn miss(&mut self, did: &str, now: u64) {
+        self.lack(did, Lack::Missing, now);
+    }
+
+    fn lack(&mut self, did: &str, lack: Lack, now: u64) {
         self.remove(did);
-        self.nothing.add(did, Lack::Missing, now + NOTHING);
+        self.nothing.add(did, lack, now + NOTHING);
     }
 
     /// Nobody could say, and for a while nobody is asked. An older document stays: that it is too old now doesn't make it wrong.
@@ -206,6 +212,8 @@ pub enum Resolved {
     Found(Arc<Document>),
     /// Whoever would know says that there is no such DID.
     Missing,
+    /// There was one, and its owner has ended it. Nobody can use it any more, so but for whoever asks about the DID itself that is as if there were none.
+    Ended,
     /// Nobody could be asked, or the answer made no sense. The text is for messages.
     Failed(&'static str),
 }
@@ -277,13 +285,14 @@ pub fn resolve(turn: &Turn, did: &str, is_fresh: bool) -> Result<Resolved, Stop>
         None => {
             if let Some((document, rests)) = &cached
                 && !is_fresh
-                && turn.now < *rests
+                && turn.steady < *rests
             {
                 return Ok(Resolved::Found(document.clone()));
             }
-            let lack = if is_fresh { None } else { documents.lock().unwrap().nothing.find(did, turn.now) };
+            let lack = if is_fresh { None } else { documents.lock().unwrap().nothing.find(did, turn.steady) };
             match lack {
                 Some(Lack::Missing) => return Ok(Resolved::Missing),
+                Some(Lack::Ended) => return Ok(Resolved::Ended),
                 Some(Lack::Failed(why)) => return Ok(Resolved::Failed(why)),
                 None => turn.fetch(question)?,
             }
@@ -299,44 +308,56 @@ pub fn resolve(turn: &Turn, did: &str, is_fresh: bool) -> Result<Resolved, Stop>
             }
             None => NONSENSE,
         },
-        // The directory says 410 of one that ended. The reference takes any answer of a did:web's host for "there is none", but
-        // it follows no redirects.
+        // The directory says 410 of one that ended, or 404 with other words than of one that never was: that depends on how old its program is.
+        Ok(answer) if !is_web && (answer.status == 410 || answer.status == 404 && says_ended(&answer.body)) => {
+            documents.lock().unwrap().lack(did, Lack::Ended, turn.steady);
+            return Ok(Resolved::Ended);
+        }
+        // The reference takes any answer of a did:web's host for "there is none", but it follows no redirects.
         Ok(answer) if answer.status == 404 || answer.status == 410 || is_web && (answer.status < 300 || answer.status > 399) => {
-            documents.lock().unwrap().miss(did, turn.now);
+            documents.lock().unwrap().miss(did, turn.steady);
             return Ok(Resolved::Missing);
         }
         Err(Failure::NoSuchName) if is_web => {
-            documents.lock().unwrap().miss(did, turn.now);
+            documents.lock().unwrap().miss(did, turn.steady);
             return Ok(Resolved::Missing);
         }
         Ok(_) => NO_HELP,
         // Whoever names a did:web chooses whom we ask. So they hear the same whether its name doesn't exist, leads into a network that isn't
         // public, or to a server that is down: what our network looks like from inside is nobody's business. The reference says 500 to all.
         Err(Failure::Unreachable | Failure::Other) if is_web && cached.is_none() => {
-            documents.lock().unwrap().miss(did, turn.now);
+            documents.lock().unwrap().miss(did, turn.steady);
             return Ok(Resolved::Missing);
         }
         Err(_) => NO_ANSWER,
     };
     // While the directory is away, only one request a minute waits for it.
     match cached {
-        Some((document, _)) if turn.now < document.at + USELESS => {
+        Some((document, _)) if turn.steady < document.at + USELESS => {
             if is_fresh {
                 return Ok(Resolved::Failed(failed));
             }
-            documents.lock().unwrap().rest(did, turn.now + PAUSE);
+            documents.lock().unwrap().rest(did, turn.steady + PAUSE);
             Ok(Resolved::Found(document))
         }
         _ => {
-            documents.lock().unwrap().fail(did, failed, turn.now);
+            documents.lock().unwrap().fail(did, failed, turn.steady);
             Ok(Resolved::Failed(failed))
         }
     }
 }
 
+/// Whether the directory says this of a DID that has ended.
+pub fn says_ended(body: &[u8]) -> bool {
+    match json::parse(body, &DOCUMENT) {
+        Ok(json) => json.get("message").and_then(|message: &Json| message.text()).is_some_and(|message: &str| message.starts_with("DID not available")),
+        Err(_) => false,
+    }
+}
+
 /// Whether nobody is asked for this document now, as there was none a moment ago.
 pub fn is_lacking(turn: &Turn, did: &str) -> bool {
-    turn.server.documents.lock().unwrap().nothing.find(did, turn.now).is_some()
+    turn.server.documents.lock().unwrap().nothing.find(did, turn.steady).is_some()
 }
 
 /// For a document that is known to have changed.
@@ -344,11 +365,16 @@ pub fn forget(server: &Server, did: &str) {
     server.documents.lock().unwrap().remove(did);
 }
 
+/// For a handle that may lead somewhere again.
+pub fn forget_name(server: &Server, handle: &str) {
+    server.documents.lock().unwrap().nothing.remove(handle);
+}
+
 /// Whether to ask for a document again because a token doesn't fit the one that we have, or because we had none.
 pub fn may_ask_again(turn: &Turn, did: &str) -> bool {
     match question(&turn.server.config.plc_url, did) {
         // What this job has asked already is known, and counts once however often it runs.
-        Some(question) => turn.known(&question).is_some() || turn.server.limits.may_ask_again(did, turn.now),
+        Some(question) => turn.known(&question).is_some() || turn.server.limits.may_ask_again(did, turn.steady),
         None => false,
     }
 }
@@ -486,43 +512,81 @@ fn bare_key(curve: Curve, multibase: &str) -> Option<PublicKey> {
 
 // ---- Handles
 
+/// Names that can never be anybody's on the network, neither a handle nor a did:web.
+const NO_ONES: [&str; 8] = [".local", ".arpa", ".invalid", ".localhost", ".internal", ".example", ".alt", ".onion"];
+
+/// Whether a handle or a host, in lower case, is such a name.
+pub fn is_no_ones(name: &str) -> bool {
+    NO_ONES.iter().any(|end| name.ends_with(*end))
+}
+
+/// Whether an account can have this DID: a did:plc, or a did:web that is a host's name and nothing else, in the letters that everybody writes it in. Only a computer's own name may have a port in atproto,
+/// and that is nobody else's.
+pub fn is_an_accounts(did: &str) -> bool {
+    if !did.starts_with("did:web:") {
+        return is_atproto(did);
+    }
+    let host = &did["did:web:".len()..];
+    is_handle(host.as_bytes()) && host == host.to_ascii_lowercase() && !is_no_ones(host)
+}
+
 /// The DID that a handle's domain names, if it does and can be asked.
 pub fn owner_of(turn: &Turn, handle: &str) -> Result<Option<String>, Stop> {
+    if is_no_ones(handle) {
+        return Ok(None);
+    }
     let documents = &turn.server.documents;
     let names = Question::get(format!("http://egress/dns/txt?name=_atproto.{}", handle));
     // What this job has asked already counts for it.
-    if turn.known(&names).is_none() && documents.lock().unwrap().nothing.find(handle, turn.now).is_some() {
+    if turn.known(&names).is_none() && documents.lock().unwrap().nothing.find(handle, turn.steady).is_some() {
         return Ok(None);
     }
     let owner = look_up(turn, names, handle)?;
     if owner.is_none() {
-        documents.lock().unwrap().nothing.add(handle, Lack::Missing, turn.now + NOTHING);
+        documents.lock().unwrap().nothing.add(handle, Lack::Missing, turn.steady + NOTHING);
     }
     Ok(owner)
 }
 
-/// What the one record says that names a DID, whether that is one or not. Two are none.
-pub fn named_in(answer: Result<Fetched, Failure>) -> Result<Option<String>, Stop> {
-    let Some(answer) = answer.ok().filter(|answer| answer.status == 200) else { return Ok(None) };
+/// What the TXT records of a name say.
+pub enum Named {
+    /// None of them names a DID.
+    Nobody,
+    /// This, whether it is a DID or not. Several records may say it.
+    One(String),
+    /// Different ones. Nobody can say which of them is right, and the specification has whoever asks fail then.
+    Several,
+}
+
+pub fn named_in(answer: Result<Fetched, Failure>) -> Result<Named, Stop> {
+    let Some(answer) = answer.ok().filter(|answer| answer.status == 200) else { return Ok(Named::Nobody) };
     let records = json::parse(&answer.body, &DOCUMENT).ok();
     let Some(Json::Array(records)) = records.as_ref().and_then(|json| json.get("records")) else {
         return Err(Fault::internal("the egress proxy's DNS answer isn't one").into());
     };
-    let mut named = records.iter().filter_map(|record| match record {
-        Json::Text(record) => record.strip_prefix("did="),
-        _ => None,
-    });
-    Ok(match (named.next(), named.next()) {
-        (Some(named), None) if !named.is_empty() => Some(named.to_string()),
-        _ => None,
+    let mut one: Option<&str> = None;
+    for record in records {
+        let Json::Text(record) = record else { continue };
+        let Some(named) = record.strip_prefix("did=").filter(|named: &&str| !named.is_empty()) else { continue };
+        if one.is_some_and(|one: &str| one != named) {
+            return Ok(Named::Several);
+        }
+        one = Some(named);
+    }
+    Ok(match one {
+        Some(named) => Named::One(named.to_string()),
+        None => Named::Nobody,
     })
 }
 
 /// By DNS, and then by `/.well-known/atproto-did`.
 fn look_up(turn: &Turn, names: Question, handle: &str) -> Result<Option<String>, Stop> {
-    // One is the last word, also if it isn't a DID.
-    if let Some(named) = named_in(turn.fetch(names)?)? {
-        return Ok(Did::parse(&named).map(|did| did.into_string()));
+    match named_in(turn.fetch(names)?)? {
+        // That is the last word, also if it isn't a DID.
+        Named::One(named) => return Ok(Did::parse(&named).map(|did| did.into_string())),
+        // The website isn't asked either. Whoever can write one of the records may not be able to write the others, and what the site says would hide that.
+        Named::Several => return Ok(None),
+        Named::Nobody => {}
     }
     let mut question = Question::get(format!("https://{}/.well-known/atproto-did", handle));
     question.redirects = 5;

@@ -179,7 +179,7 @@ through the notes for uploads every 5 minutes also removes old `o/q/` rows, whos
 
 A grant is found by the account's number and its own id, in the account's rows. The refresh token has both; from an access token's DID we take the number that it has now. So an account that was deleted and made again with the same DID has none of the old grants.
 
-**In memory**, all lost with the process, and under 64 MB together when all of it is full. **Measured** by `tools/oauth/memory.py`, which fills the real tables, each in a process of its own, for the build of rustc and for Rattle's:
+**In memory**, all lost with the process, and some 70 MB together when all of it is full. **Measured** by `tools/oauth/memory.py`, which fills the real tables, each in a process of its own, for the build of rustc and for Rattle's:
 
 | | Bound | MB when full: rustc | Rattle, -O3 | |
 |---|---|---|---|---|
@@ -187,9 +187,10 @@ A grant is found by the account's number and its own id, in the account's rows. 
 | apps: what we go by of their metadata | 1,000 apps, and 8 MB by our reckoning, which counts 48 bytes beside each text; 1 MB for those that one address made us fetch. The one goes that nobody has wanted for the longest time: first of those that never had a right request, and last of those of apps that somebody here may be using, which count for no address | 7 to 9, by what is in them | 7 to 10 | 10 minutes. A failure 1 minute, with 500 bytes of the reason at most. The lists of keys and the permission sets are in the same table and the same bounds |
 | apps that we know: 16 bytes of SHA-256 over the name, for each that had a right request | 28,672; the one goes whose last request is the oldest | 2 | 2 | see "Fetching" |
 | requests that wait for somebody else's question (`crowds.rt`), for as long as that takes, 7 seconds at most | 1,536, and 150 from one address | about 4 KB each by our reckoning, so 6. Not measured. What came over the network http counts | | |
+| tokens of spaces that are good once, delegations and attestations: 16 bytes of SHA-256 over kind, issuer and `jti` | 100,352 for each minute in which they end, and 14,336 of those that last longer than two minutes, all together. Beyond that 503 | about 9 by its size, not measured | | until they end, an hour at most. Anybody can make many that last an hour, so those can't take the room of the usual ones. See "Spaces" for what is left of them after a start |
 | assertions that were used: 16 bytes of SHA-256 over app and `jti` | 114,688 for each minute in which they end, three of those at once. Beyond that 503 | 7, and 8 while the third grows | 7 | up to 3 minutes. The same table as for proofs |
 
-So 62 MB at most. All of these tables have random keys (`RandomState`): strangers choose what is in them, and Rattle's std gives a table the same keys in every process otherwise. A table of the standard library has 2^n places of 17 bytes for this and fills 7 of 8, so the bounds are the most that fit before it doubles; Rattle's is as large.
+So some 70 MB at most. All of these tables have random keys (`RandomState`): strangers choose what is in them, and Rattle's std gives a table the same keys in every process otherwise. A table of the standard library has 2^n places of 17 bytes for this and fills 7 of 8, so the bounds are the most that fit before it doubles; Rattle's is as large.
 458,752 proofs in a minute are 7,600 requests a second that apps make with right proofs. An address may make 10 a second, so it takes hundreds of them to fill the table; then apps get a 503 for up to three minutes, and sessions of createSession notice nothing.
 
 ## Fetching what a stranger names
@@ -243,8 +244,8 @@ A request may only ask for what the client's metadata declare. `atproto` has to 
 | `rpc:<method>?aud=<service>` | what goes on to another server, and getServiceAuth. `*` for one of the two, not for both |
 | `account:email\|repo\|status?action=read\|manage` | the mail address, and with `manage` to confirm it; importRepo; deactivateAccount |
 | `identity:handle\|*` | updateHandle; signing PLC operations |
-| `include:<permission set>?aud=<service>` | the `repo` and `rpc` that a lexicon lists, see below. The app sees them in the token's `scope` in place of the set, first of all, as at the reference |
-| `space:..` | unknown to us, so dropped, until there are spaces |
+| `include:<permission set>?aud=<service>` | the `repo`, `rpc` and `space` that a lexicon lists, see below. The app sees them in the token's `scope` in place of the set, first of all, as at the reference |
+| `space:<type>?authority=..&skey=..&collection=..&action=..&manage=..` | what is in spaces, and the spaces themselves. See "Spaces" below. No other scope reaches one, `transition:generic` neither: whoever allowed that was told nothing of spaces |
 
 **How many.** An app may name 100 collections, types and methods at once, in however many scopes; one that names none of these counts as one. With more it hears `invalid_scope`, before there is a page. The specification speaks of "dozens or even hundreds" for a full client, and of
 permission sets for that. What public apps ask for: Leaflet 9 scopes, four of them sets; Blento 5, one of which lists 13 collections; Tangled 88, a method or a collection each, which is the most that we found in their sources. The list has 8,192 bytes at most.
@@ -270,6 +271,34 @@ The syntax is that of `oauth-scopes`, also for what isn't valid (`repo:*?collect
 - **How much:** 10 sets for an app, 1,000 names in a set (the largest of Bluesky's has 78), 128 KB for the file with the proof, 5 seconds, and 32 KB for all that an app may do in the end, for we read that at each of its requests. Whom we ask counts as for metadata: 20 in 5 minutes for the address, 100 for a set's host.
 - **On the page** the list is there line by line, with everything else that the app gets, and a sentence for each set: that whoever has this domain may change it, for things whose names start so. The set's own title isn't there. The specification would have it shown, but it's a stranger's text beside a password field, and could say anything.
 
+**Spaces.** `space:com.example.forum` is about the spaces of one type, or of all with `*`. The other words, each with what it is without them:
+
+| | | Without |
+|---|---|---|
+| `authority` | whose spaces: a DID, `*`, or `self`, who is the one that lets the app in | `self` |
+| `skey` | the space with this key, or `*` | `*` |
+| `action` | `read_self` (the account's own records there), `read` (everybody's), `create`, `update`, `delete` | all but `read_self`, which `read` includes |
+| `collection` | what it may create, update and delete, or `*`. Reading doesn't go by this | those that the type's lexicon lists |
+| `manage` | `create`, `update`, `delete`: the space itself, with its settings and members | none |
+
+The grammar, the spelling and what covers what are the reference's (`crates/oauth/src/space.rt`), tried with 90 texts and with 78 scopes against 168 needs (`tools/surface/tests/vectors/spaces.mjs`).
+
+- **While `DIAMONDBACK_SPACES` is off** there are none, so these are dropped like what we don't know, also out of a set: the page says nothing of them, no lexicon is looked up for one, and the app sees from its token's `scope` that it didn't get them.
+- **`self` lets nobody in.** Once somebody has said yes, their DID stands in its place, in the grant's row and in the token. A grant that still said `self` would be good for nothing, at no method.
+- **A type is a lexicon**, like a set, and lists collections. An app that names none gets those, and its token's `scope` has them. So all that is said of permission sets holds for types too: where the lexicon is, its proof, when we look, how long we go by it, and that a refresh which can't have it changes nothing. A type
+  that lists none gives nothing to write, and is looked at again with each refresh. Whoever names collections, or all types, has nobody asked. What an app keeps goes by the whole permission: what it could write in somebody else's spaces, or with other actions, is no reason to have it here.
+- **A set may have `space` permissions**, if the type is under the set's own group. Only the type: whose spaces they are and which collections are in there may be anything, as at the reference. So the page says of a set that it may change this too.
+- **How many:** sets and types together are 10 at most that we have to look up for an app, with those types that a set names.
+- **On the page** each kind of thing is a line of its own: to read, to write, to make spaces, to change their settings and members, to delete them. What is for all spaces of everybody is marked in each of its lines, as at the reference, where one has to tick that. To delete spaces is marked too, with what others have written there, and so is it to change or delete everything
+  in all of one's own. What is for all spaces of a type, or for one's own, comes before all that is for one other account. A type is there by its name and not by its title, which is a stranger's text, and each that we looked up has a sentence that its owner may change what it lists.
+- **Which app asks for a credential** of a space here, its client attestation says: `iss` and `sub` are the app, `aud` the space's host, and one of the app's own keys signed it, which are found as those of an app that signs at `par` (`oauth/attested.rt`). An app that signs nothing there may have keys for this alone,
+  and one whose metadata aren't good for a sign-in may too, as at the reference: they only have to have `redirect_uris` and say where the keys are. Such an app is a `Said::Keyed` in `oauth/clients.rt` and no `Client`, so nothing but an attestation can come of it, and `par` says what is wrong. The app needn't
+  be known here, as its people may live anywhere, but what the settings say of apps counts ("Which apps"), also in that nobody is asked for one that may not come. With OAuth off any app may. What can be seen in the text itself comes before the first question to anybody. Tried with 61 against the reference's verifier
+  (`tools/surface/tests/vectors/attestations.mjs`). We are stricter in two of them: the document has to name the app's own URL, and that has to be https.
+- **Attestations and delegation tokens are good once** (`oauth/once.rt`), for the job that brings them, however often that runs. Which ones came is forgotten with the process, so one that was made before the start (`iat`, or a minute before its end if it has none) is refused, with 5 seconds for clocks that differ. An honest client makes a new one for its next try, as the
+  reference's does. One whose clock is behind by more than 5 seconds is refused for as long as it's behind, after a start. What is left: one that was made in the 5 seconds before the start, or by a clock that is ahead, can be used again within its minute. Whoever has both tokens of a request and is that quick gets a credential for one space, for ten minutes, by a key of their own.
+- **An app can write somebody's DID where others write `self`**, and the page doesn't know yet who reads it. So a DID that has an account here stands there with its handle, and counts as if it were the reader's. Any other DID stands there alone. The reference looks up the handle of each. We would have to ask hosts that the app has chosen, for a name that says no more than that somebody has it.
+
 **At each method.** `rule_of` in `oauth/access.rt` says what a method wants of an app: nothing (`Any`), a permission that is always the same (`Needs`), one that the head names (`Uploads`, `Asks`), one that depends on the rest of the request, for which the handler asks (`Handler`), or that no app gets in (`No`, with the
 reference's words, 403 `Forbidden`). A method that isn't in that list takes none: whoever adds one that takes a session has to say so if it is to be otherwise, and `a_method_that_nobody_thought_of_takes_no_app` goes through all routes. If a handler that is to ask never does, job.rt answers 500 in
 place of what it did.
@@ -289,7 +318,8 @@ missing (`METHODS_TABLE=FILE`), and it fails if the file says something else. Wh
 | importRepo; deactivateAccount; confirmEmail, requestEmailConfirmation | `account:repo`, `account:status`, `account:email`, each with `?action=manage` |
 | updateHandle; the three for PLC operations | `identity:handle`; `identity:*` |
 | what goes on to another server, preferences, push | `rpc` for the method and the service, `did:web:..#name`, that `Atproto-Proxy` names or the settings do. getFeed needs getFeedSkeleton too. Nobody is asked anything before that, not even for a DID's document |
-| getServiceAuth | the same for `lxm` and `aud`. Without `lxm`, for `com.atproto.admin.*` and for createAccount no app gets a token, whatever it may: the page doesn't say what that would mean. Nor for whatever takes the moderation service's word at this server, which is getPreferences today |
+| com.atproto.space.*, com.atproto.memberspace.* | `space`, for the space that the request is about. Its handler asks, once it knows which one that is. Those that other servers call take no app at all, and none of them takes an app password |
+| getServiceAuth | the same for `lxm` and `aud`. Without `lxm`, for `com.atproto.admin.*`, for createAccount and for what servers tell each other about spaces no app gets a token, whatever it may: the page doesn't say what that would mean. Nor for whatever takes the moderation service's word at this server, which is getPreferences today |
 | app passwords, requestAccountDelete, deleteAccount, activateAccount, requestEmailUpdate, updateEmail | no app does that |
 
 A refusal is 403 `ScopeMissingError` and names the scope in the reference's spelling: `Missing required scope "repo:app.bsky.feed.post?action=create"`. An app that asks for exactly that gets in: `what_each_method_needs` does so for every method.
@@ -304,6 +334,7 @@ time can't keep anybody from it, since apps wait for the right of way as session
   end it. A service that has several such tokens can see which are of the same app.
 - For another server it is good until its time is over, up to an hour after the app's end. Nobody can take it back, and it says nothing of the app.
 - What an app sends on with `atproto-proxy` carries a token of one minute.
+- An app that may read a space can get a delegation token for it, which is good for a minute and once, and for that a credential from the space's host, for ten minutes. Neither says which grant it came from, so the app may go on reading for up to eleven minutes after its end.
 - **What it has put up and no record names** goes with it. An app has room for uploads of its own, as each password has (DESIGN.md, "An upload that no record names"), and what a service uploads by its token counts there too. Whatever ends the grant frees that at once, as `Held::end` is
   the only way to end one by a request, and says so. If its time is over (two weeks, and more for an app that signs) the uploads count for nobody from then on, and the sweeper removes them within 5 minutes. What a record names stays, whoever put it up.
 
@@ -320,8 +351,8 @@ One function checks a proof, for all endpoints: `typ` is `dpop+jwt`, `alg` is ES
 
 **Nonces** are `HMAC(key, minute)`, with a key that each process draws. Those of the last, this and the next minute are good, and the next one is given out: so between 1 and 3 minutes, and at most 5 is what the profile allows. Since the key goes with the process, no
 proof from before a restart is good after it, though the memory of used ones is gone. The nonce, not `iat`, is what says that a proof is new, so a client's wrong clock does no harm within 3 minutes. That is the reference's reckoning too.
-What was used is forgotten with the minute of its nonce. Which minute that is goes by the latest look that anybody here has had at the clock, since another request may look at it, forget a minute and be done while this one still checks a signature. Whose minute is forgotten hears `use_dpop_nonce`. If our
-clock is set back by up to 2 minutes that holds too, and apps get in with the next nonce. If it's more, no nonce would be good until the clock is there again, so what was used in between can then be used once more.
+The minutes go by the time that passes, and not by the clock (DESIGN.md, "Which clock"). So no nonce is good again because somebody has set the clock back, and no app needs another one for that.
+What was used is forgotten with the minute of its nonce. Which minute that is goes by the latest look that anybody here has had, since another request may look, forget a minute and be done while this one still checks a signature. Whose minute is forgotten hears `use_dpop_nonce`.
 
 **Order**, so that a stranger costs little: a request with a token has the token's MAC checked first, then the grant's row, then whether the proof's key is the token's, then the nonce, and only then the signature (one P-256 verification, on the loop, as for service tokens). At
 `par` and `token` the limit for the address comes first. Then the job runs, maybe several times, but the proof is checked and remembered once: it goes into `Facts`.
@@ -375,6 +406,13 @@ For each the answer, and the test that is to fail if it is taken out. The tests 
 | **A stolen access token without its key** | the thumbprint in the row. As `Bearer` it is refused too | `another_keys_proof`, `as_a_bearer_token` |
 | **An access token after its end** | its own time, and its row: the grant is there, not too old, of this epoch, and this is its last token. If it ends while a request is under way, nothing more is written, also not what was still to come | `how_long_a_token_lasts`, `what_ends_while_the_body_comes`, `the_token_before_the_last_refresh`, `a_grant_that_is_over_ends_its_token`, `what_ends_all_apps`, `nothing_is_written_once_an_app_is_out`, `a_request_that_outlives_its_token` |
 | **An app does more than it was allowed** | the table under "At each method"; what isn't in it is refused, and a handler that forgets to ask gives nothing | `needs_as_the_reference_sees_them` (the reference's word on 35 scopes and 57 needs), `what_each_method_needs`, `a_method_that_nobody_thought_of_takes_no_app`, `a_handler_that_forgets_to_ask_gives_nothing`, `an_app_writes_what_it_may`, `an_app_uploads_what_it_may`, `an_app_asks_whom_it_may`, `an_app_acts_for_one_account` |
+| **An app from before there were spaces gets into one**, by `transition:generic` or by anything else that isn't `space:` | no other scope allows anything there, and an app that may do everything in spaces may do nothing with what is public | `nothing_from_before_spaces_reaches_one`, `needs_in_spaces_as_the_reference_sees_them` (the reference's word on 78 scopes and 168 needs), `who_gets_into_no_space`. Nor does it get a token with which it could tell another server something of a space in the account's name: `nobody_speaks_of_spaces_in_the_accounts_name` |
+| **A grant whose `self` nobody has replaced** is taken for the account's, or for everybody's | it is for nobody. The DID stands there when the token is made, and at each refresh | `self_lets_nobody_in`, `who_gets_into_no_space`, `an_app_gets_into_spaces`, `a_type_that_changes` |
+| **An app in other spaces than it was allowed** | type, authority, key, action and collection all have to fit, and a grant is one account's | `an_app_acts_in_the_spaces_that_it_was_allowed`, `what_each_method_needs` |
+| **A type of spaces, or a set, that changes after consent** | the page says of each that it may. A set stays with types of its own group. What can't be had gives what it gave, and never what another permission had | `an_app_gets_what_the_reference_gives`, `a_type_that_changes`, `what_a_refresh_keeps_of_a_type`, `what_a_refresh_keeps_of_a_set_with_spaces`, `a_set_with_spaces` |
+| **The page makes little of an app that wants much in spaces**, or names the reader's DID as if it were somebody else's | what is for all spaces is marked, as at the reference, and a DID that lives here stands there with its handle | `the_page_warns_as_much_as_the_references`, `powers_in_spaces_in_words`, `whose_spaces_the_page_says_they_are` |
+| **An app that says it is another one**, to a space that lets in some apps only | the attestation is signed with a key of that very app, for this host, and good once | `attestations_as_the_reference_sees_them` (its word on 55), `an_attestation_counts_once`, `an_attestation_from_before_the_start`, `an_app_with_a_new_key` |
+| **Attestations as a way to have us ask others**, or to fill our memory | the bounds of metadata, and nobody is asked for one that is wrong by its text. Those that last long have little room of their own | `what_is_wrong_at_once_has_us_ask_nobody`, `an_app_that_may_not_come`, `what_goes_wrong_here_uses_nothing_up`, `long_ones_leave_room_for_the_usual` |
 | **An app makes itself something that outlives it**: a password, a token for all methods, an account elsewhere | no app gets any of these. What it does get is under "What a token leaves behind" | `what_each_method_needs`, `tokens_for_other_servers`, `a_service_token_ends_with_its_app` |
 | **An app of the moderation service's account makes itself a moderator** of this server, if that account is here | no token for a method that takes that service's word, neither from getServiceAuth nor by `atproto-proxy`. App passwords neither | `an_app_is_no_moderator`, `an_app_password_is_no_moderator` |
 | **An app that keeps the owner out** by changing the account without a pause | apps wait for the right of way, as sessions do | `an_app_that_changes_the_account_all_the_time` |
@@ -411,7 +449,7 @@ For each the answer, and the test that is to fail if it is taken out. The tests 
 | **Sets as a way to have us ask others** | the bounds of metadata, together with it, 10 sets for an app, and no port of the document's choice | `how_often_we_ask_for_sets`, `sets_count_with_all_that_strangers_ask`, `how_many_sets_an_app_may_name`, `how_much_a_set_lists`, `how_much_the_sets_may_come_to` |
 | **A set that is gone** | whoever is signed in stays, with what they had | `a_set_that_is_gone_ends_nothing`, `a_set_that_goes_while_somebody_reads`, `how_long_a_set_lasts` |
 | **A key of somebody else's as `jwk`** | the proof has to be signed with it; private parts (`d`) and `alg: none` or HS256 are refused; the point has to be on the curve | vectors in `crates/oauth` |
-| **Clocks** | the server's own decides all ends. An app's `iat` may be 3 minutes off; its nonce carries the time. Ours may be set back | `proofs_as_the_reference_sees_them`, `nonces_have_three_minutes`, `a_clock_that_is_set_back` |
+| **Clocks** | the server's own decides all ends. An app's `iat` may be 3 minutes off; its nonce carries the time. Ours may be set back or forwards | `proofs_as_the_reference_sees_them`, `nonces_have_three_minutes`, `a_nonce_goes_by_the_time_that_passes`, `a_clock_that_is_set_back`, `a_clock_that_is_wrong_for_a_moment` |
 | **An app that somebody here has let in, whose owner has us ask a host of their choice** | a bound of its own for its sets, and one for its document and keys, that no other app feels. The log names it, so that the operator can refuse it | `an_app_that_is_used_has_a_bound_of_its_own`, `how_often_we_ask_for_an_app_that_is_used`, `strangers_push_out_nothing_that_is_used`, `what_nobody_could_be_asked_counts_for_no_app`, `what_one_app_has_us_ask`, `how_many_apps_one_line_names` |
 | **Strangers who ask much** | nothing stored, limits by address (/64) before proof and fetch, for each host and for all together, bounded memory | `par_stores_nothing`, `no_fetch_without_a_proof`, `fetch_limits`, `a_ceiling_for_all_strangers`, `a_flood_locks_nobody_out`, `one_address_has_a_share`, `how_often_an_app_may_ask`, `strangers_cannot_fill_it`, `it_never_takes_more_than_there_is_room_for` |
 | **The answer to a refresh gets lost** | the app has only its old token, and using it ends the grant. As the reference. The person signs in again. What goes wrong here (503) or is too often (429) ends nothing, nor does it that the app's keys can't be fetched. Each has another name than `invalid_grant`, by which apps know the end | `our_own_failures_end_nothing`, `how_often_an_app_may_refresh`, `metadata_that_are_gone_end_nothing` |
@@ -451,7 +489,11 @@ For `conformance/allow.yaml`, each with its reason:
   began, so one that began without goes on without.
 - An app may name 100 collections, types and methods, and its list of scopes has 8,192 bytes at most.
 - An app may name 10 permission sets, one may list 1,000 names, and what comes of all has 32 KB at most, or the app hears `invalid_scope`. Each grant has its list, and after a start sets are looked up again. The titles of sets aren't on our page, and a server on a port of its own isn't asked.
-- No app gets a token of getServiceAuth without `lxm`, for `com.atproto.admin.*` or for createAccount: 400 `InvalidRequest` "insufficient access to request a service auth token for ..", whatever its scope. So a tool that moves an account
+- The 10 sets are together with the types of spaces that have to be looked up, and an app hears at PAR if a type can't be had. At the reference that shows when the person comes.
+- The page has the DID of whoever has a space, and the handle only of those who live here. A type of spaces is there by its name, and not by its title.
+- A permission for the spaces of `self` is for nobody's until the DID stands there, also for a request that would say `self` itself. No method does.
+- A client attestation needs a document that names its own URL, at https. One that was made before the start of our process is refused, and so is a delegation token.
+- No app gets a token of getServiceAuth without `lxm`, for `com.atproto.admin.*`, for createAccount or for `com.atproto.space.*`, `memberspace.*` and `managedspace.*`: 400 `InvalidRequest` "insufficient access to request a service auth token for ..", whatever its scope. So a tool that moves an account
   to another server can't do so with OAuth here. It needs the account's password.
 - Nor does an app get one for getPreferences at this server, which takes the moderation service's word. That holds for app passwords too.
 - What an app has put up and no record names goes when the app ends ("What a token leaves behind"), so `importedBlobs` of checkAccountStatus gets smaller then.
@@ -492,11 +534,13 @@ With OAuth on and no list of apps, any app may come, as with the reference PDS. 
 A `client_id` is a URL, and whoever finds our server may name one, without an account. We ask that host from the home's address, so its owner sees that address. For one app that can be:
 
 - its `client_id`, always: `GET https://HOST/PATH`;
-- its `jwks_uri`, if it signs and its document names one;
-- for a permission set `com.example.authFull`: `TXT _lexicon.example.com`; for the DID that is there, the directory, or `GET https://HOST/.well-known/did.json` for a did:web; and `GET https://PDS/xrpc/com.atproto.sync.getRecord` at the server that the DID's document names.
+- its `jwks_uri`, if its document names one and it signs a request, or attests to a space here who it is;
+- for a permission set `com.example.authFull`, or a type of spaces `com.example.forum`: `TXT _lexicon.example.com`; for the DID that is there, the directory, or `GET https://HOST/.well-known/did.json` for a did:web; and `GET https://PDS/xrpc/com.atproto.sync.getRecord` at the server that the DID's document names.
 
 So **the egress proxy has to let out `GET` to any public host at port 443 and the TXT records below `_lexicon.`**, and no other method for this. That is the price: whoever takes over the process can send out all that it has, in the URLs of such requests. With a list of apps the rules can be one for each address, and then they hold that in too. The rules alone would be no list, though: `http://localhost?..` has no document, so the
 proxy never sees it, a rule stands for its address with any query, and an app that doesn't sign isn't asked for its document when it refreshes.
+
+With `DIAMONDBACK_SPACES` on, an app's document and its keys are asked for because of a client attestation too, also with OAuth off. If the proxy doesn't let that out, the app hears that they can't be resolved, and a space that lets in some apps only lets in none.
 
 ### The bounds of such a request
 

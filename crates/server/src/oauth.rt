@@ -1,11 +1,13 @@
 //! Sign-in for apps: this server is the authorization server of its accounts (OAUTH.md), and access.rt takes the tokens that it gives them.
 
 mod access;
+mod attested;
 pub mod authorize;
 mod clients;
 pub mod exchange;
 pub mod grants;
 pub mod list;
+mod once;
 mod page;
 pub mod par;
 mod sets;
@@ -25,11 +27,14 @@ use clients::Clients;
 use hash::{HmacKey, hmac_sha256};
 use http::{Head, Method, Response};
 use json::Json;
+use once::Once;
 use oauth::{Bad, Nonces, Wanted, members_sent};
 use used::{Mark, Used};
 
 pub use access::{App, greet, is_ours, over, seen, verify};
+pub use attested::attested;
 pub use clients::check_name;
+pub use once::use_up;
 
 pub const RESOURCE: &str = "/.well-known/oauth-protected-resource";
 pub const METADATA: &str = "/.well-known/oauth-authorization-server";
@@ -40,6 +45,7 @@ pub struct Apps {
     nonces: Nonces,
     used: Used,
     used_assertions: Used,
+    once: Once,
     clients: Clients,
     /// For the MACs of what we give out: a `request_uri`, a code, the two kinds of tokens, and what comes with the list of apps. Each has a key of its own, so no text of one kind
     /// can pass for one of another, nor for a session's token.
@@ -60,6 +66,7 @@ impl Apps {
             nonces: Nonces::new(&clock::random(32)),
             used: Used::new(used::PROOFS),
             used_assertions: Used::new(used::ASSERTIONS),
+            once: Once::new(),
             clients: Clients::new(),
             request_key: HmacKey::new(&secret("oauth request")),
             code_key: HmacKey::new(&secret("oauth code")),
@@ -257,9 +264,9 @@ fn answer(server: &Server, status: u16, body: Obj) -> Response {
     response
 }
 
-/// The nonce for a proof that is made now.
+/// The nonce for a proof that is made now. They go by a time that nobody sets: so none is good again because the clock was set back, and no app needs another one for that.
 pub fn next_nonce(server: &Server) -> String {
-    server.apps.nonces.next(clock::now_ms())
+    server.apps.nonces.next(clock::steady_ms())
 }
 
 /// Says it to the app, and to its scripts if it is a page.
@@ -319,8 +326,7 @@ fn check_proof(turn: &mut Turn, bound: Option<Bound>) -> Result<String, Stop> {
         Some(key) => key.clone(),
         None => {
             let (token, key) = (bound.as_ref().map(|bound| bound.token), bound.as_ref().map(|bound| bound.key));
-            // Not by `turn.now`, which may be from before a wait: what was used is forgotten by the clock.
-            let key = prove(turn.server, turn.head, clock::now_ms(), token, key)?;
+            let key = prove(turn.server, turn.head, token, key)?;
             turn.facts.proof = Some(key.clone());
             key
         }
@@ -333,7 +339,7 @@ fn check_proof(turn: &mut Turn, bound: Option<Bound>) -> Result<String, Stop> {
 }
 
 /// Checks the DPoP proof in a head, and uses it up: it counts for one request. `key`: whose it has to be, if anybody knows.
-fn prove(server: &Server, head: &Head, now: u64, token: Option<&str>, key: Option<&str>) -> Result<String, Stop> {
+fn prove(server: &Server, head: &Head, token: Option<&str>, key: Option<&str>) -> Result<String, Stop> {
     let invalid = |why: &str| -> Stop { Fault::denied("invalid_dpop_proof", why).into() };
     let headers = &head.headers;
     let proof = match (headers.count("dpop"), headers.get("dpop")) {
@@ -344,7 +350,9 @@ fn prove(server: &Server, head: &Head, now: u64, token: Option<&str>, key: Optio
         _ => return Err(invalid("DPoP header must contain a single proof")),
     };
     let url = format!("{}{}", server.config.url, path_of(head));
-    let wanted = Wanted { method: verb_of(head), url: &url, token, key, now };
+    // Not by `turn.now`, which may be from before a wait: what was used is forgotten by the time as it is.
+    let (now, passed) = (clock::now_ms(), clock::steady_ms());
+    let wanted = Wanted { method: verb_of(head), url: &url, token, key, now, passed };
     let apps = &server.apps;
     let proof = match oauth::check_proof(proof, &wanted, &apps.nonces) {
         Ok(proof) => proof,
@@ -352,7 +360,7 @@ fn prove(server: &Server, head: &Head, now: u64, token: Option<&str>, key: Optio
         Err(Bad::Invalid(why)) => return Err(invalid(why)),
         Err(Bad::OtherKey) => return Err(other_key()),
     };
-    counts(apps.used.add(proof.minute, proof.mark, now), token)?;
+    counts(apps.used.add(proof.minute, proof.mark, passed, passed), token)?;
     Ok(proof.thumbprint)
 }
 

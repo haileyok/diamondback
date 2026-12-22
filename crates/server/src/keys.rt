@@ -8,15 +8,21 @@
 //! reserved for no DID goes to nobody, even if a document names it: anybody can put somebody else's public key into theirs, and would have its secret
 //! work for them.
 //!
+//! **An account that is here** gets another key when its DID's document names one that waits for it (`find_waiting`): the owner reserves it with the DID, has the operation signed and sends it, or writes
+//! it into the document of a did:web. Or the operator has it changed (identities.rt). The document comes first, then our rows (`switch`), and the secret is on disk before either.
+//!
 //! In owner 0: `d/s/<digest>` and `d/k/<digest>` are the signing and the KEM keys, by the DID that they are for, or else by the key itself. `d/t/<when>/s/<digest>`
 //! is a note, in the order in which they came, and `d/` counts the notes. A key that has been used leaves its note, until its turn comes.
 
+use crate::account::Found;
+use crate::clock;
 use crate::fault::Fault;
 use crate::obj::{Obj, text_of};
-use crate::rows::{self, Reserved};
+use crate::rows::{self, Coming, NextKeys, Reserved};
 use crate::turn::{Done, Stop, Turn, batch};
 use curve::{Curve, PublicKey, SecretKey};
-use store::Batch;
+use store::{Batch, Event};
+use syntax::Did;
 
 /// How many are kept. Each takes some 200 bytes with its note.
 const MOST: u64 = 10_000;
@@ -141,4 +147,91 @@ pub fn take(turn: &Turn, purpose: Use, did: &str, batch: &mut Batch) -> Result<O
         batch.meta.push((0, row, None));
     }
     Ok(key)
+}
+
+// ---- Another key for an account that is there
+
+/// The secret behind this key, a `did:key`, if it waits for this account: in its own rows (`k/next`), or as the key that was reserved for its DID. So whoever has the DID's document name
+/// such a key gives the account that key. Nobody else can have the secret, and one that was reserved for another DID or for none isn't found here.
+pub fn find_waiting(turn: &Turn, found: &Found, purpose: Use, key: &str) -> Result<Option<SecretKey>, Stop> {
+    let next = next_of(found)?;
+    let next = next.and_then(|next: NextKeys| if purpose == Use::Signing { next.signing } else { next.kem });
+    if let Some(secret) = next
+        && secret.public().to_did_key() == key
+    {
+        return Ok(Some(secret));
+    }
+    let reserved = read(turn, &row_of_did(purpose, &found.did))?;
+    Ok(reserved.filter(|secret: &SecretKey| secret.public().to_did_key() == key))
+}
+
+/// `k/next` of an account.
+pub fn next_of(found: &Found) -> Result<Option<NextKeys>, Stop> {
+    match found.view.meta(rows::NEXT_KEYS)? {
+        Some(row) => match NextKeys::read(&row) {
+            Some(next) => Ok(Some(next)),
+            None => Err(Fault::internal(&format!("the next keys of {} can't be read", found.did)).into()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// What a batch rests on that was made by a look at the account's keys.
+pub fn expect(found: &Found, batch: &mut Batch) {
+    for key in [rows::SIGNING_KEY, rows::KEM_KEY, rows::NEXT_KEYS] {
+        batch.expect.push((found.number, key.to_vec(), found.version()));
+    }
+}
+
+/// Puts these keys into the account's rows as those that come next, for the batch that is on disk before anybody hears of them.
+pub fn note_next(turn: &Turn, found: &Found, signing: Option<&SecretKey>, kem: Option<&SecretKey>, batch: &mut Batch) {
+    if signing.is_none() && kem.is_none() {
+        return;
+    }
+    expect(found, batch);
+    let next = NextKeys { signing: signing.cloned(), kem: kem.cloned(), at: turn.now };
+    batch.meta.push((found.number, rows::NEXT_KEYS.to_vec(), Some(next.write())));
+}
+
+/// Gives the account these keys, which its DID's document has by now. What the old signing key has signed counts for nothing any more, so there is a commit by the new one, of the same records.
+/// Gives the event that tells others of that commit. Only an active account has it.
+pub fn switch(turn: &Turn, found: &Found, signing: Option<&SecretKey>, kem: Option<&SecretKey>, batch: &mut Batch) -> Result<Option<Event>, Stop> {
+    expect(found, batch);
+    for (purpose, row, key) in [(Use::Signing, rows::SIGNING_KEY, signing), (Use::Kem, rows::KEM_KEY, kem)] {
+        let Some(key) = key else { continue };
+        batch.meta.push((found.number, row.to_vec(), Some(rows::write_key(key))));
+        // It was reserved for this, and goes to nobody else.
+        let reserved = row_of_did(purpose, &found.did);
+        if read(turn, &reserved)?.is_some_and(|known: SecretKey| known.public() == key.public()) {
+            batch.expect.push((0, reserved.clone(), turn.root.version()));
+            batch.meta.push((0, reserved, None));
+        }
+    }
+    if next_of(found)?.is_some() {
+        batch.meta.push((found.number, rows::NEXT_KEYS.to_vec(), None));
+    }
+    let Some(signing) = signing else { return Ok(None) };
+    let (Some(did), Some(head)) = (Did::parse(&found.did), found.view.head()) else {
+        return Err(Fault::internal(&format!("account {} has no repository", found.number)).into());
+    };
+    let rev = turn.server.next_rev(head.rev)?;
+    let applied = repo::apply(found.number, &did, Some(&head), &found.view.blocks(), Vec::new(), signing, rev)?;
+    // Whether the account is active, for the event, is in its row.
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+    // An import that is written in parts goes on after this, and until it is at its end nobody may activate the account. Its row says which commit it knows.
+    batch.expect.push((found.number, rows::COMING.to_vec(), found.version()));
+    if let Some(mut coming) = found.view.meta(rows::COMING)?.and_then(|row: Vec<u8>| Coming::read(&row))
+        && coming.is_under_way(found.account.epoch, &head.commit)
+    {
+        coming.at = applied.commit.cid.to_text();
+        batch.meta.push((found.number, rows::COMING.to_vec(), Some(coming.write())));
+    }
+    let event = repo::sync_event(&did, &applied.commit, &clock::datetime(turn.now), turn.now);
+    batch.commits.push(applied.commit);
+    Ok(Some(event))
+}
+
+/// The same with what `status::check_document` found, if there is anything.
+pub fn switch_if(turn: &Turn, found: &Found, next: &NextKeys, batch: &mut Batch) -> Result<Option<Event>, Stop> {
+    if next.signing.is_none() && next.kem.is_none() { Ok(None) } else { switch(turn, found, next.signing.as_ref(), next.kem.as_ref(), batch) }
 }

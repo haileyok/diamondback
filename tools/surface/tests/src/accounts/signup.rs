@@ -587,7 +587,8 @@ fn a_name_from_elsewhere_must_lead_to_the_did() {
         (r#"{"records":["did=THEIRS"]}"#, Err(Failure::NoSuchName), true),
         (r#"{"records":["did=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"]}"#, Ok((200, "THEIRS")), false),
         (r#"{"records":[]}"#, Ok((200, "THEIRS")), true),
-        (r#"{"records":["did=THEIRS","did=THEIRS"]}"#, Err(Failure::NoSuchName), false),
+        (r#"{"records":["did=THEIRS","did=THEIRS"]}"#, Err(Failure::NoSuchName), true),
+        (r#"{"records":["did=THEIRS","did=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"]}"#, Ok((200, "THEIRS")), false),
         (r#"{"records":[]}"#, Ok((200, "<html>")), false),
         (r#"{"records":[]}"#, Err(Failure::Other), false),
     ] {
@@ -663,4 +664,60 @@ fn a_wider_domain_leaves_the_servers_own_name() {
         sign_up(handle).is(400, "HandleNotAvailable", "Reserved handle");
     }
     sign_up("carol.hearth.zone.test").is(400, "InvalidHandle", "Invalid characters in handle");
+}
+
+/// Whoever brings a DID that atproto doesn't have, or that others would take for somebody else's, hears it before anybody is asked.
+#[test]
+fn dids_that_no_account_can_have() {
+    let world = World::new();
+    let key = SecretKey::from_bytes(Curve::K256, &[4; 32]).unwrap();
+    for did in [
+        "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme", "did:plc:short", "did:plc:AAAAAAAAAAAAAAAAAAAAAAAA", "did:plc:aaaaaaaaaaaaaaaaaaaaaaa1", "did:web:alice.zz%3A443",
+        "did:web:alice.zz%3A8443", "did:web:localhost%3A8443", "did:web:localhost", "did:web:alice.zz:path", "did:web:Alice.zz", "did:web:alice.local", "did:web:alice.onion", "did:web:alice.example",
+        "did:web:10.0.0.1", "did:web:alice", "did:web:alice_.zz", "did:web:pds.test",
+    ] {
+        let walked = walk(&world, &moving(&Stranger { did: did.to_string(), key: key.clone() }, ""), |_, _| Act::Go);
+        assert!(walked.stops.is_empty(), "{did}");
+        let message = format!("An account can't have this DID: {did}. It has to be a did:plc, or a did:web that is a host's name in small letters, without a port or a path");
+        walked.reply.is(400, "InvalidRequest", &message);
+    }
+    for did in ["did:web:alice.zz", "did:web:a-1.b.zz", "did:web:xn--bcher-kva.zz"] {
+        let walked = walk(&world, &moving(&Stranger { did: did.to_string(), key: key.clone() }, ""), |_, _| Act::Go);
+        // There is no document, and that is the next thing.
+        walked.reply.is(401, "AuthenticationRequired", "could not resolve iss did");
+        assert_eq!(walked.names(), [format!("GET {}", &did["did:web:".len()..])]);
+    }
+}
+
+/// The key that the server signs with is in the DID already, and no key may be there twice.
+#[test]
+fn a_recovery_key_that_is_there_already() {
+    let ours = SecretKey::from_bytes(Curve::K256, &[7; 32]).unwrap().public().to_did_key();
+    let kept = SecretKey::from_bytes(Curve::P256, &[8; 32]).unwrap().public().to_did_key();
+    let world = World::with(|config| config.recovery_key = Some(kept.clone()));
+    let walked = walk(&world, &alice(&format!(r#""recoveryKey":"{ours}""#)), |_, _| Act::Go);
+    walked.reply.is(400, "InvalidRequest", "The recovery key is one that this server has. It has to be one of your own");
+    assert!(walked.stops.is_empty());
+    // The one that the operator keeps elsewhere is there once, whoever names it.
+    let walked = walk(&world, &alice(&format!(r#""recoveryKey":"{kept}""#)), |_, _| Act::Go);
+    let did = walked.reply.ok().at("did");
+    let operation = super::directory::operations(&world, &did).pop().unwrap();
+    assert_eq!([text(&operation, "rotationKeys/0"), text(&operation, "rotationKeys/1")], [kept, ours]);
+    assert!(dig(&operation, "rotationKeys/2").is_none());
+}
+
+/// With domains below one another each handle belongs to the longest that it is below.
+#[test]
+fn a_domain_below_another() {
+    for domains in [[".zz", ".pds.zz"], [".pds.zz", ".zz"]] {
+        let world = World::with(|config| config.handle_domains = domains.map(String::from).to_vec());
+        let up = |handle: &str, email: &str| walk(&world, &alice(&format!(r#""handle":"{handle}","email":"{email}@example.com""#)), |_, _| Act::Go).reply;
+        assert_eq!(up("alice.pds.zz", "a").ok().at("handle"), "alice.pds.zz");
+        assert_eq!(up("alice.zz", "b").ok().at("handle"), "alice.zz");
+        up("a.b.pds.zz", "c").is(400, "InvalidHandle", "Invalid characters in handle");
+        up("a.b.zz", "d").is(400, "InvalidHandle", "Invalid characters in handle");
+        up("al.pds.zz", "e").is(400, "InvalidHandle", "Handle too short");
+        // A name in letters that aren't ASCII is one like any other here, in the form that DNS has for it.
+        assert_eq!(up("XN--bcher-KVA.pds.zz", "f").ok().at("handle"), "xn--bcher-kva.pds.zz");
+    }
 }

@@ -1,0 +1,396 @@
+//! A space's owner makes it, changes its policy and its members, and deletes it.
+
+use crate::account::{self, Found};
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_of, number_param, text_of, text_param};
+use crate::rows as keys;
+use crate::spaces::authority::{self, Host, MOST_MEMBERS, MOST_RECEIVERS, bytes, nothing, view_of};
+use crate::spaces::policy::Policy;
+use crate::spaces::repo::{self, Edit};
+use crate::spaces::rows::{Member, Receiver, Space};
+use crate::spaces::{self, ask, named, not_found, owner, unreadable};
+use crate::turn::{Done, Stop, Turn};
+use crate::write::Ready;
+use ::repo::Action;
+use json::Json;
+use oauth::{Manage, Need, SpaceAction, SpaceTarget};
+use space::SpaceRef;
+use std::collections::BTreeSet;
+use store::{Reads, View};
+use syntax::is_did;
+
+/// The records by which readers see a space's policy and its members. Only the server writes them, in the authority's own repository, from what its rows say.
+pub const POLICY: &str = "com.atproto.space.policy";
+pub const MEMBER: &str = "com.atproto.memberspace.member";
+pub const PUBLISHED: [&str; 2] = [POLICY, MEMBER];
+
+/// How many rows are read at a time, and how many an event loop looks at.
+const PAGE: usize = 1000;
+const MANY: u64 = 300;
+
+/// A DID as a record key, which can't have the escape that the port of a server under development has.
+pub fn key_of_did(did: &str) -> String {
+    did.replace("%3A", ":")
+}
+
+fn cbor_of(record: Obj) -> Vec<u8> {
+    let mut out = Vec::new();
+    // They have only flags, texts and names that a lexicon has seen.
+    if json::to_cbor(&record.done(), &mut out).is_err() {
+        unreachable!();
+    }
+    out
+}
+
+/// Puts a record of the server's own, or takes it away.
+fn publish(view: &View, data: Option<u32>, path: String, record: Option<Obj>, writes: &mut Vec<Ready>) -> Result<(), Stop> {
+    let is_there = match data {
+        Some(data) => view.meta(&keys::space_record_key(data, path.as_bytes()))?.is_some(),
+        None => false,
+    };
+    match record {
+        Some(record) => writes.push(Ready::plain(if is_there { Action::Update } else { Action::Create }, path, cbor_of(record))),
+        None if is_there => writes.push(Ready::delete(path)),
+        None => {}
+    }
+    Ok(())
+}
+
+pub fn publish_policy(view: &View, data: Option<u32>, policy: &Policy, writes: &mut Vec<Ready>) -> Result<(), Stop> {
+    let record = policy.shows_itself().then(|| Obj::new().put("policy", policy.json()).text("$type", POLICY));
+    publish(view, data, format!("{}/self", POLICY), record, writes)
+}
+
+/// `rights`: none for somebody who is no member any more.
+pub fn publish_member(view: &View, data: Option<u32>, policy: &Policy, did: &str, rights: Option<(bool, bool)>, writes: &mut Vec<Ready>) -> Result<(), Stop> {
+    let shown = rights.filter(|_| policy.shows_members());
+    let record = shown.map(|(reads, writes)| Obj::new().flag("read", reads).flag("write", writes).text("$type", MEMBER));
+    publish(view, data, format!("{}/{}", MEMBER, key_of_did(did)), record, writes)
+}
+
+/// Members in the order of their DIDs, behind `after`.
+pub fn members(view: &View, number: u32, after: Option<&str>, most: usize) -> Result<Vec<Member>, Stop> {
+    let after = after.map(|did: &str| keys::space_member_key(number, did));
+    let mut all = Vec::new();
+    for (key, row) in view.scan_meta(&keys::space_rows('m', number), after.as_deref(), most)? {
+        all.push(Member::read(&key, &row).ok_or_else(|| unreadable("a space's member"))?);
+    }
+    Ok(all)
+}
+
+pub fn all_members(turn: &Turn, view: &View, number: u32, count: u64) -> Result<Vec<Member>, Stop> {
+    if count > MANY && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    members(view, number, None, usize::MAX)
+}
+
+fn data_of(edit: &Edit) -> Option<u32> {
+    edit.row.as_ref().and_then(|row: &Space| row.data)
+}
+
+/// com.atproto.space.createSpace
+pub fn create_space(turn: &mut Turn) -> Result<Done, Stop> {
+    let did = turn.who.did().unwrap_or("").to_string();
+    let key = match text_of(turn.input, "skey") {
+        Some(key) => key,
+        None => turn.draw_tid("the space's key").to_text(),
+    };
+    let space = spaces::parse(&format!("at:space/{}/{}/{}", did, text_of(turn.input, "spaceType").unwrap_or_default(), key))?;
+    ask(turn, &space, SpaceAction::Manage(Manage::Create))?;
+    let found = spaces::mine(turn)?;
+    let policy = Policy::of(turn.input.get("policy").unwrap_or(&Json::Null))?;
+    let answer = Obj::new().text("space", space.as_str());
+    let mut edit = Edit::begin(&found, space.clone())?;
+    if edit.row.as_ref().is_some_and(|row: &Space| row.deleted.is_none()) {
+        return Err(Fault::named("SpaceAlreadyExists", "Space already exists").into());
+    }
+    let host = make(turn, &mut edit, &space, policy)?;
+    let mut writes = Vec::new();
+    publish_policy(&found.view, None, &host.policy, &mut writes)?;
+    let made = edit.write(turn, &mut writes)?;
+    edit.tell(turn, made, Some(host))?;
+    Ok(edit.done(answer.response()))
+}
+
+/// A space of the account's own that isn't there, or no longer.
+pub fn make(turn: &Turn, edit: &mut Edit, space: &SpaceRef, policy: Policy) -> Result<Host, Stop> {
+    edit.make(turn)?;
+    match &edit.row {
+        Some(Space { number: Some(number), .. }) => Ok(Host::make(edit.found, space, *number, policy)),
+        _ => Err(Fault::internal("a space was made without a number").into()),
+    }
+}
+
+/// com.atproto.space.updateSpace
+pub fn update_space(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::Manage(Manage::Update))?;
+    let next = Policy::of(turn.input.get("policy").unwrap_or(&Json::Null))?;
+    let mut host = Host::of(&found, &space)?;
+    let mut edit = Edit::begin(&found, space)?;
+    let data = data_of(&edit);
+    let mut writes = Vec::new();
+    publish_policy(&found.view, data, &next, &mut writes)?;
+    let is_other = !host.policy.is_like(&next);
+    if host.policy.shows_members() != next.shows_members() || is_other {
+        for member in all_members(turn, &found.view, host.number, host.state.members)? {
+            if host.policy.shows_members() != next.shows_members() {
+                publish_member(&found.view, data, &next, &member.did, Some((member.reads, member.writes)), &mut writes)?;
+            }
+            if is_other {
+                // Only that kind of policy has members, and it doesn't get them back.
+                host.remove_member(&found.view, &member.did)?;
+            }
+        }
+    }
+    host.set_policy(next);
+    let made = edit.write(turn, &mut writes)?;
+    edit.tell(turn, made, Some(host))?;
+    Ok(edit.done(nothing()))
+}
+
+/// com.atproto.space.deleteSpace. The authority's own repository goes with it. Those of others stay where they are, and nobody gets a credential for them any more.
+pub fn delete_space(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::Manage(Manage::Delete))?;
+    let Some(row) = spaces::find(&found.view, space.as_str())? else { return Err(not_found().into()) };
+    let (None, Some(number)) = (row.deleted, row.number) else { return Ok(Done::read(nothing())) };
+    let mut edit = Edit::begin(&found, space.clone())?;
+    // Somebody may ask to hear of writes at this moment.
+    edit.batch.expect.push((found.number, keys::space_authority_key(number), found.version()));
+    for (_, row) in found.view.scan_meta(&keys::space_rows('n', number), None, MOST_RECEIVERS as usize)? {
+        let receiver = Receiver::read(&row).ok_or_else(|| unreadable("a syncer"))?;
+        authority::owe(&found.view, found.number, space.as_str(), &receiver, None, turn.now, &mut edit.batch)?;
+        edit.after.wakes = true;
+    }
+    edit.delete(turn.now)?;
+    Ok(edit.done(nothing()))
+}
+
+/// com.atproto.space.getSpace
+pub fn get_space(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::ReadSelf)?;
+    let host = Host::of(&found, &space)?;
+    Ok(Done::read(Obj::new().text("space", space.as_str()).put("policy", host.policy.json()).response()))
+}
+
+/// com.atproto.space.listSpaces
+pub fn list_spaces(turn: &mut Turn) -> Result<Done, Stop> {
+    let (authority, kind) = (text_param(turn.params, "spaceDid"), text_param(turn.params, "spaceType"));
+    // It is about no one space. So the filters say what the app has to be allowed.
+    let asked = SpaceTarget { kind: kind.unwrap_or("*"), authority: authority.unwrap_or("*"), key: "*" };
+    turn.who.ask(&Need::Space { space: asked, action: SpaceAction::ReadSelf })?;
+    let found = spaces::mine(turn)?;
+    let most = number_param(turn.params, "limit").unwrap_or(50) as usize;
+    let mut after = match text_param(turn.params, "cursor") {
+        Some(cursor) if !cursor.is_empty() => match SpaceRef::parse(cursor) {
+            Some(space) => Some(keys::space_key(space.as_str())),
+            None => return Err(malformed_cursor().into()),
+        },
+        _ => None,
+    };
+    let prefix = match authority {
+        Some(did) => format!("z/s/{}/", did).into_bytes(),
+        None => keys::SPACES.to_vec(),
+    };
+    let (mut all, mut last, mut looked_at) = (Vec::new(), None, 0u64);
+    'pages: while all.len() < most {
+        if looked_at > MANY && turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+        let page = found.view.scan_meta(&prefix, after.as_deref(), PAGE.min(most + 10))?;
+        looked_at += page.len() as u64;
+        let is_last = page.len() < PAGE.min(most + 10);
+        for (key, row) in page {
+            let known = Space::read(&key, &row).ok_or_else(|| unreadable("a space"))?;
+            after = Some(key);
+            let Some(space) = SpaceRef::parse(&known.name) else { return Err(unreadable("a space").into()) };
+            if known.deleted.is_some() || kind.is_some_and(|kind: &str| space.kind() != kind) {
+                continue;
+            }
+            all.push(shown(&found, &known, &space)?);
+            last = Some(known.name);
+            if all.len() == most {
+                break 'pages;
+            }
+        }
+        if is_last {
+            break;
+        }
+    }
+    let cursor = if all.len() < most { None } else { last };
+    Ok(Done::read(Obj::new().maybe("cursor", cursor.as_deref()).put("spaces", Json::Array(all)).response()))
+}
+
+/// `#spaceView`
+fn shown(found: &Found, known: &Space, space: &SpaceRef) -> Result<Json, Stop> {
+    let mut view = Obj::new().text("space", &known.name);
+    if let Some(data) = known.data
+        && let Some(repo) = repo::read(&found.view, data)?
+    {
+        view = view.text("repoRev", &repo.rev.to_text()).put("data", bytes(&repo.hash.digest()));
+    }
+    if let Some(number) = known.number
+        && space.did() == found.did
+        && let Some(rev) = authority::state(&found.view, number)?.rev
+    {
+        view = view.text("spaceRev", &rev.to_text());
+    }
+    Ok(view.done())
+}
+
+pub fn malformed_cursor() -> Fault {
+    Fault::named("InvalidCursor", "Malformed cursor")
+}
+
+/// com.atproto.memberspace.putMembers
+pub fn put_members(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::Manage(Manage::Update))?;
+    let mut host = Host::of(&found, &space)?;
+    host.policy.asks_for_members()?;
+    let policy = host.policy.clone();
+    let mut edit = Edit::begin(&found, space)?;
+    let data = data_of(&edit);
+    // One that is there twice counts as it is the last time.
+    let mut given: Vec<Member> = Vec::new();
+    if let Some(Json::Array(items)) = turn.input.get("members") {
+        for item in items {
+            let one = Member { did: text_of(item, "did").unwrap_or_default(), reads: flag_of(item, "read") == Some(true), writes: flag_of(item, "write") == Some(true) };
+            match given.iter_mut().find(|known| known.did == one.did) {
+                Some(known) => *known = one,
+                None => given.push(one),
+            }
+        }
+    }
+    let mut writes = Vec::new();
+    for one in given {
+        authority::fits(&one.did)?;
+        if !one.writes {
+            host.remove_writer(turn.server, &found.view, &one.did, turn.now)?;
+        }
+        publish_member(&found.view, data, &policy, &one.did, Some((one.reads, one.writes)), &mut writes)?;
+        if !host.put_member(&found.view, one)? {
+            return Err(Fault::invalid(&format!("A space can have {} members here", MOST_MEMBERS)).into());
+        }
+    }
+    let made = edit.write(turn, &mut writes)?;
+    edit.tell(turn, made, Some(host))?;
+    Ok(edit.done(nothing()))
+}
+
+/// com.atproto.memberspace.removeMembers
+pub fn remove_members(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::Manage(Manage::Update))?;
+    let mut host = Host::of(&found, &space)?;
+    host.policy.asks_for_members()?;
+    let policy = host.policy.clone();
+    let mut edit = Edit::begin(&found, space)?;
+    let data = data_of(&edit);
+    let mut writes = Vec::new();
+    if let Some(Json::Array(dids)) = turn.input.get("dids") {
+        for did in dids.iter().filter_map(|did: &Json| did.text()) {
+            // Whoever isn't one stays a writer, if they are that.
+            if host.remove_member(&found.view, did)? {
+                host.remove_writer(turn.server, &found.view, did, turn.now)?;
+                publish_member(&found.view, data, &policy, did, None, &mut writes)?;
+            }
+        }
+    }
+    let made = edit.write(turn, &mut writes)?;
+    edit.tell(turn, made, Some(host))?;
+    Ok(edit.done(nothing()))
+}
+
+/// com.atproto.memberspace.listMembers
+pub fn list_members(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::ReadSelf)?;
+    let host = Host::of(&found, &space)?;
+    host.policy.asks_for_members()?;
+    let after = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty());
+    if after.is_some_and(|cursor: &str| !is_did(cursor.as_bytes())) {
+        return Err(malformed_cursor().into());
+    }
+    let most = number_param(turn.params, "limit").unwrap_or(100) as usize;
+    let members = members(&found.view, host.number, after, most)?;
+    let cursor = members.last().map(|last: &Member| last.did.clone());
+    let shown = members.iter().map(|one: &Member| Obj::new().text("did", &one.did).flag("read", one.reads).flag("write", one.writes).done()).collect();
+    Ok(Done::read(Obj::new().maybe("cursor", cursor.as_deref()).put("members", Json::Array(shown)).response()))
+}
+
+/// com.atproto.space.removeWriter
+pub fn remove_writer(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::Manage(Manage::Update))?;
+    let mut host = Host::of(&found, &space)?;
+    let mut edit = Edit::begin(&found, space)?;
+    host.remove_writer(turn.server, &found.view, &text_of(turn.input, "repo").unwrap_or_default(), turn.now)?;
+    edit.tell(turn, None, Some(host))?;
+    Ok(edit.done(nothing()))
+}
+
+/// com.atproto.space.listWriters
+pub fn list_writers(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = hosted(turn, &space)?;
+    let host = Host::of(&found, &space)?;
+    let most = number_param(turn.params, "limit").unwrap_or(100) as usize;
+    let after = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty()).map(|cursor: &str| keys::space_change_key(host.number, cursor));
+    let (mut all, mut cursor) = (Vec::new(), None);
+    for (_, did) in found.view.scan_meta(&keys::space_rows('c', host.number), after.as_deref(), most)? {
+        let Some(writer) = authority::writer(&found.view, host.number, &String::from_utf8_lossy(&did))? else { return Err(unreadable("a space's writer").into()) };
+        cursor = Some(writer.at.to_text());
+        all.push(view_of(&writer));
+    }
+    Ok(Done::read(Obj::new().maybe("cursor", cursor.as_deref()).put("repos", Json::Array(all)).response()))
+}
+
+/// The authority of a space, for whoever has a credential for it. It has to be here, and active.
+fn hosted(turn: &Turn, space: &SpaceRef) -> Result<Found, Stop> {
+    spaces::is_for(turn, space, space.did())?;
+    active_authority(turn, space)
+}
+
+/// The account whose space it is, if it is here and in use.
+pub fn active_authority(turn: &Turn, space: &SpaceRef) -> Result<Found, Stop> {
+    let did = space.did();
+    let Some(found) = account::find(turn, did)? else { return Err(not_found().into()) };
+    if found.account.takedown.is_some() {
+        return Err(Fault::named("RepoTakendown", &format!("Repo has been takendown: {}", did)).into());
+    }
+    if found.account.deactivated.is_some() {
+        return Err(Fault::named("RepoDeactivated", &format!("Repo has been deactivated: {}", did)).into());
+    }
+    Ok(found)
+}
+
+/// Refuses a write to what only the server writes.
+pub fn not_ours(collection: &str) -> Result<(), Fault> {
+    if PUBLISHED.contains(&collection) {
+        let why = "records are published by the PDS from a space's configuration and cannot be written directly";
+        return Err(Fault::invalid(&format!("{} {}", collection, why)));
+    }
+    Ok(())
+}
+
+/// All collections that a repository in a space has.
+pub fn collections(turn: &Turn, view: &View, data: u32) -> Result<Vec<String>, Stop> {
+    let start = keys::space_rows('r', data);
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    let mut after: Option<Vec<u8>> = None;
+    while let Some((key, _)) = view.scan_rows(&start, after.as_deref(), 1, 1, false)?.0.pop() {
+        let path = String::from_utf8_lossy(&key[start.len()..]).into_owned();
+        let collection = path.split('/').next().unwrap_or("").to_string();
+        // No record key has a character as large as this.
+        after = Some(keys::space_record_key(data, format!("{}/\x7f", collection).as_bytes()));
+        all.insert(collection);
+        if all.len() as u64 > MANY && turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+    }
+    Ok(all.into_iter().collect())
+}

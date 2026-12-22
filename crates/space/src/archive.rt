@@ -1,0 +1,323 @@
+//! A repo of a space as a STAR archive: its commit, and then each record by its path, in the order of the paths' bytes.
+
+use crate::commit::Commit;
+use crate::names::{SpaceRef, fault_of_path};
+use crate::refused::Refused;
+use crate::set::SetHash;
+use crate::star::{REPO_LIMITS, StarReader, StarStep, write_pair, write_star, write_star_end};
+use cbor::{Cid, Codec, Cursor, Item, Value, key_follows, write_bytes, write_int, write_map, write_text};
+use std::marker::Model;
+use syntax::{Did, Tid};
+
+ghost { from Rattle.cbor.specs use encode };
+ghost { from Rattle.syntax.specs.Tid use text as tid_text };
+
+const CODE: &str = "InvalidSpaceRepo";
+const TYPE: &str = "atproto-space-repo";
+
+// ---- Writing
+
+/// Writes an archive piece by piece, for `getRepo`.
+#[derive(Drop)]
+pub struct RepoWriter {
+    /// The last path, or nothing before the first one.
+    last: Option<Vec<u8>>,
+}
+
+impl RepoWriter {
+    /// Starts an archive with this commit.
+    pub fn new(commit: &Commit, out: &mut Vec<u8>) -> RepoWriter
+        ensures {
+            out.new
+            ≡ out.old
+              ++ specs.star.opening (encode (specs.archive.commit_value (tid_text commit.now.rev.field-0) commit.now.data commit.now.repo commit.now.space.text))
+        }
+        ensures starts { result.last ≡ None }
+    {
+        let mut meta = Vec::with_capacity(256);
+        // In CBOR's order: the shorter names first.
+        write_map(6, &mut meta);
+        write_text("rev", &mut meta);
+        write_text(commit.rev.to_text().as_str(), &mut meta);
+        write_text("ver", &mut meta);
+        write_int(1, &mut meta);
+        write_text("data", &mut meta);
+        write_bytes(&commit.data, &mut meta);
+        write_text("repo", &mut meta);
+        write_text(commit.repo.as_str(), &mut meta);
+        write_text("$type", &mut meta);
+        write_text(TYPE, &mut meta);
+        write_text("space", &mut meta);
+        write_text(commit.space.as_str(), &mut meta);
+        write_star(meta.as_slice(), out);
+        RepoWriter { last: None }
+    }
+
+    /// The next record. The paths have to come in the order of their bytes, and each once: `false` if this one doesn't, and then nothing is
+    /// written.
+    pub fn record(&mut self, path: &[u8], record: &[u8], out: &mut Vec<u8>) -> bool
+        ensures yes {
+            result ≡ true
+            → specs.archive.Follows self.old.last path.now
+              × (self.new.last ≡ Some path.now)
+              × (out.new ≡ out.old ++ specs.star.pair path.now record.now)
+        }
+        ensures no {
+            result ≡ false → (specs.archive.Follows self.old.last path.now → ⊥) × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+    {
+        if !comes_after(&self.last, path) {
+            return false;
+        }
+        write_pair(path, record, out);
+        self.last = Some(path.to_vec());
+        true
+    }
+
+    pub fn finish(self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ [ 0 ] }
+    {
+        write_star_end(out);
+    }
+}
+
+/// Whether a key may stand behind the last one.
+pub(crate) fn comes_after(last: &Option<Vec<u8>>, key: &[u8]) -> bool
+    ensures yes { result ≡ true → specs.archive.Follows last.now key.now }
+    ensures no { result ≡ false → specs.archive.Follows last.now key.now → ⊥ }
+{
+    match last {
+        Some(last) => last.as_slice() < key,
+        None => true,
+    }
+}
+
+// ---- Reading
+
+/// What comes next in a repo's archive.
+#[derive(Drop)]
+pub enum RepoStep {
+    /// Nothing can be said without more bytes. After `end` this never comes.
+    More,
+    /// It comes first and once.
+    Commit(Commit),
+    /// A collection and a key, a CID that was computed here, and a map in canonical CBOR.
+    Record { path: Vec<u8>, cid: Cid, record: Vec<u8> },
+    /// All records have come that the commit has, and no other. This is their set hash.
+    End(SetHash),
+}
+
+/// A repo whose archive comes in pieces. It is used like a `StarReader`, and keeps as little.
+///
+/// **What it gives before `End` is only claimed.** An archive that lacks a record, or has a changed one, fails at its end. And the commit has no
+/// signature, so whoever takes it from others than the account itself has to look at the answer's MAC (`check_commit_mac`), and everybody at
+/// its `repo` and its `space`.
+#[derive(Drop)]
+pub struct RepoReader {
+    archive: StarReader,
+    /// The digest that the commit has.
+    sum: [u8; 32],
+    records: SetHash,
+    last: Option<Vec<u8>>,
+    failure: Option<Refused>,
+}
+
+impl Model for RepoReader {
+    ghost Value = { specs.archive.Reader };
+    ghost RepoReader = {
+        λ archive sum records last failure.
+            record { archive = archive; sum = sum; records = records; last = last; has_failed = specs.star.is_there failure }
+    };
+}
+
+impl RepoReader {
+    pub fn new() -> RepoReader
+        ensures { specs.archive.IsFresh result }
+    {
+        RepoReader { archive: StarReader::new(REPO_LIMITS), sum: [0; 32], records: SetHash::empty(), last: None, failure: None }
+    }
+
+    /// The next piece of the archive.
+    pub fn push(&mut self, piece: &[u8])
+        ensures { self.new ≡ specs.archive.push self.old piece.now }
+    {
+        if self.failure.is_none() {
+            self.archive.push(piece);
+        }
+    }
+
+    /// No more pieces come.
+    pub fn end(&mut self)
+        ensures { self.new ≡ specs.archive.end self.old }
+    {
+        self.archive.end();
+    }
+
+    pub fn next(&mut self) -> Result<RepoStep, Refused>
+        ensures { specs.archive.Reads self.old (specs.found result) self.new }
+    {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        match self.step() {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                self.failure = Some(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<RepoStep, Refused>
+        ensures { specs.archive.Steps self.old (specs.found result) self.new }
+        ensures has_failed { self.new.has_failed ≡ self.old.has_failed }
+    {
+        match self.archive.next()? {
+            StarStep::More => Ok(RepoStep::More),
+            StarStep::Meta(meta) => {
+                let commit = read_commit(&meta)?;
+                self.sum = commit.data;
+                Ok(RepoStep::Commit(commit))
+            }
+            StarStep::Pair { key, value } => {
+                if let Some(fault) = fault_of_path(key.as_slice()) {
+                    return Err(at(fault, key.as_slice()));
+                }
+                if !comes_after(&self.last, key.as_slice()) {
+                    return Err(at("records out of order at ", key.as_slice()));
+                }
+                match kind_of(value.as_slice()) {
+                    Kind::Map => {}
+                    Kind::Other => return Err(at("invalid record at ", key.as_slice())),
+                    Kind::Nothing => return Err(at("invalid record cbor at ", key.as_slice())),
+                }
+                let cid = Cid::of(Codec::DagCbor, value.as_slice());
+                self.records.change(key.as_slice(), None, Some(&cid));
+                self.last = Some(key.clone());
+                Ok(RepoStep::Record { path: key, cid, record: value })
+            }
+            StarStep::End => {
+                if self.records.digest() != self.sum {
+                    return Err(Refused::new(CODE, "records do not match the commit data"));
+                }
+                Ok(RepoStep::End(self.records.clone()))
+            }
+        }
+    }
+}
+
+fn at(what: &str, key: &[u8]) -> Refused {
+    Refused::of(CODE, &[what, String::from_utf8_lossy(key).into_owned().as_str()])
+}
+
+fn read_commit(meta: &Value) -> Result<Commit, Refused> {
+    let invalid = |what: &str| Refused::of(CODE, &["invalid repo metadata: ", what]);
+    if !matches!(meta.get("$type"), Some(Value::Text(name)) if name.as_str() == TYPE) {
+        return Err(invalid("$type is not atproto-space-repo"));
+    }
+    let Some(Value::Int(version)) = meta.get("ver") else { return Err(invalid("ver is not an integer")) };
+    let repo = match meta.get("repo") {
+        Some(Value::Text(did)) => Did::parse(did.as_str()),
+        _ => None,
+    };
+    let space = match meta.get("space") {
+        Some(Value::Text(space)) => SpaceRef::parse(space.as_str()),
+        _ => None,
+    };
+    let rev = match meta.get("rev") {
+        Some(Value::Text(rev)) => Tid::parse(rev.as_str()),
+        _ => None,
+    };
+    let Some(repo) = repo else { return Err(invalid("repo is not a DID")) };
+    let Some(space) = space else { return Err(invalid("space is not a space")) };
+    let Some(rev) = rev else { return Err(invalid("rev is not a TID")) };
+    let Some(Value::Bytes(data)) = meta.get("data") else { return Err(invalid("data is not bytes")) };
+    if *version != 1 {
+        return Err(Refused::of(CODE, &["unsupported commit version: ", json::integer_text(*version).as_str()]));
+    }
+    // No records have a digest of another length, and it can be said now as well as at the end.
+    let Ok(data) = <[u8; 32]>::try_from(data.as_slice()) else {
+        return Err(Refused::new(CODE, "records do not match the commit data"));
+    };
+    Ok(Commit { repo, space, rev, data })
+}
+
+/// How deep containers are in containers in a record, as for all records, and how many values they hold together. A record of 1 MiB can't
+/// have more.
+const DEPTH: usize = 260;
+const VALUES: usize = 1 << 20;
+
+/// A container whose values are being read.
+#[derive(Drop)]
+struct Inside<'a> {
+    /// How many are left.
+    left: usize,
+    is_map: bool,
+    /// Its last key.
+    last: Option<&'a str>,
+}
+
+/// What some bytes are, as `cbor::decode` would take them.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Map,
+    /// Canonical CBOR, but something else than a map.
+    Other,
+    Nothing,
+}
+
+/// This makes nothing of what it reads: a value in memory takes 32 bytes, and a record may have a million of them.
+pub(crate) fn kind_of(bytes: &[u8]) -> Kind {
+    let mut cursor = Cursor::new(bytes);
+    let mut values = VALUES;
+    // From the outside to the inside.
+    let mut around: Vec<Inside> = Vec::new();
+    let Ok(first) = cursor.next() else { return Kind::Nothing };
+    if !enter(&mut around, &mut values, &first) {
+        return Kind::Nothing;
+    }
+    'values: while let Some(mut inside) = around.pop() {
+        if inside.left == 0 {
+            continue;
+        }
+        inside.left -= 1;
+        if inside.is_map {
+            let Ok(Item::Text(key)) = cursor.next() else { return Kind::Nothing };
+            if let Some(last) = inside.last {
+                if !key_follows(last, key) {
+                    return Kind::Nothing;
+                }
+            }
+            inside.last = Some(key);
+        }
+        around.push(inside);
+        let Ok(item) = cursor.next() else { return Kind::Nothing };
+        if !enter(&mut around, &mut values, &item) {
+            return Kind::Nothing;
+        }
+    }
+    if !cursor.rest().is_empty() {
+        return Kind::Nothing;
+    }
+    match first {
+        Item::Map(_) => Kind::Map,
+        _ => Kind::Other,
+    }
+}
+
+/// Goes into the item, if it is a container. `false`: it holds too many values, or is too deep.
+fn enter(around: &mut Vec<Inside>, values: &mut usize, item: &Item) -> bool
+    ensures { length around.new ≤ length around.old + 1 }
+{
+    let (count, is_map) = match item {
+        Item::Array(count) => (*count, false),
+        Item::Map(count) => (*count, true),
+        _ => return true,
+    };
+    if around.len() >= DEPTH || count > *values {
+        return false;
+    }
+    *values -= count;
+    around.push(Inside { left: count, is_map, last: None });
+    true
+}

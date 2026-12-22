@@ -6,7 +6,7 @@ use super::pushes::{self, APP, LOCAL, form, nonce, papers};
 use super::tokens::{did_of, exchange, grants, login_with, new_verifier, number_of, refresh, refresh_as, request_uri, revoke};
 use crate::accounts::proxy::{asked, entry, publish, refused, sent, services, token};
 use crate::accounts::service::claims;
-use crate::accounts::steps::{Act, change, put, row, rows, walk};
+use crate::accounts::steps::{Act, alone, change, put, row, rows, walk};
 use crate::moving::large;
 use crate::requests::{Sent, Site};
 use crate::world::{Ask, Reply, World, dig, now_ms, reply};
@@ -21,10 +21,13 @@ use std::time::Duration;
 use store::{Batch, Reads};
 
 /// All that an app can be allowed.
-pub const ALL: &str = "atproto transition:generic transition:email transition:chat.bsky account:email?action=manage account:repo?action=manage account:status?action=manage identity:*";
+pub const ALL: &str = "atproto transition:generic transition:email transition:chat.bsky account:email?action=manage account:repo?action=manage account:status?action=manage identity:* space:*?authority=*&collection=*&manage=create&manage=update&manage=delete";
 const SESSION: &str = "com.atproto.server.getSession";
 const SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
 const NOTE: &str = "com.example.note";
+/// The type of Alice's space, and its key.
+const FORUM: &str = "com.example.forum";
+const KEY: &str = "main";
 const NO_NONCE: &str = "Authorization server requires nonce in DPoP proof";
 
 /// With other servers to ask, an app, and Alice.
@@ -88,6 +91,46 @@ fn get_session() -> Ask {
     Ask::get(SESSION, "")
 }
 
+/// Alice makes a space and writes in it, so that the methods of spaces have one to be about. Its type lists no collection, so what an app is allowed there stays as it asked for it.
+fn make_a_space(world: &World) {
+    super::spaces::publish_type(world, FORUM, &[]);
+    let (did, own) = (did_of(world, "alice"), own(world));
+    let policy = r#"{"$type":"com.atproto.memberspace.policy"}"#;
+    world.ask(&Ask::post("com.atproto.space.createSpace", &format!(r#"{{"spaceType":"{FORUM}","skey":"{KEY}","policy":{policy}}}"#)).bearer(&own)).ok();
+    world.ask(&Ask::post("com.atproto.space.createRecord", &format!(r#"{{"space":"at:space/{did}/{FORUM}/{KEY}","repo":"{did}","collection":"{NOTE}","rkey":"a","record":{{}}}}"#)).bearer(&own)).ok();
+    asked(world);
+}
+
+pub const ARCHIVE: &str = "application/vnd.dasl.star";
+
+fn named(did: &str) -> (syntax::Did, space::SpaceRef) {
+    let did = if did.is_empty() { "did:web:a.zz" } else { did };
+    (syntax::Did::parse(did).unwrap(), space::SpaceRef::parse(&format!("at:space/{did}/{FORUM}/{KEY}")).unwrap())
+}
+
+/// An archive of this account's repository in the space, with one record.
+pub fn repo_file(did: &str) -> Vec<u8> {
+    let (repo, space) = named(did);
+    let mut record = Vec::new();
+    cbor::encode(&cbor::map(vec![("$type".to_string(), cbor::Value::Text(NOTE.into()))]).unwrap(), &mut record);
+    let path = format!("{NOTE}/b");
+    let mut all = space::SetHash::empty();
+    all.change(path.as_bytes(), None, Some(&cbor::Cid::of(cbor::Codec::DagCbor, &record)));
+    let mut file = Vec::new();
+    let mut writer = space::RepoWriter::new(&space::Commit { repo, space, rev: syntax::Tid::parse("3kaaaaaaaaa2a").unwrap(), data: all.digest() }, &mut file);
+    assert!(writer.record(path.as_bytes(), &record, &mut file));
+    writer.finish(&mut file);
+    file
+}
+
+/// An archive of what the space's authority keeps.
+pub fn meta_file(did: &str) -> Vec<u8> {
+    let mut file = Vec::new();
+    let policy = cbor::map(vec![("$type".to_string(), cbor::Value::Text("com.atproto.memberspace.policy".into()))]).unwrap();
+    space::MetaWriter::new(&named(did).1, &policy, &mut file).finish(&mut file);
+    file
+}
+
 /// The session of Alice herself.
 pub fn own(world: &World) -> String {
     session(world, &sign_in("alice.pds.test", "alice-pass", "")).ok().at("accessJwt")
@@ -119,13 +162,24 @@ const NOT_THE_ADDRESS: Needs = Needs::No("Use the account manager interface to u
 const EMAIL: Needs = Needs::These(&["account:email?action=manage"]);
 const IDENTITY: Needs = Needs::These(&["identity:*"]);
 
-/// A right request for each method that takes a session, and what an app is to need for it. The words are the reference's.
+/// A right request for each method that takes a session, and what an app is to need for it, with `DID` for that of the account. The words are the reference's.
 pub fn all(did: &str) -> Vec<(Ask, Needs)> {
     let feed = "at://did:web:feeds.zz/app.bsky.feed.generator/x";
     let body = |text: &str| text.replace("{did}", did);
     let named = format!("did={did}");
     let cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     let push = r#"{"serviceDid":"did:web:view.zz","token":"t","platform":"ios","appId":"a"}"#;
+    // Alice's space, and the repository of the same account there
+    let space = format!("space=at:space/{did}/{FORUM}/{KEY}");
+    let repo = format!("{space}&repo={did}");
+    let there = |members: &str| format!(r#"{{"space":"at:space/{did}/{FORUM}/{KEY}"{}}}"#, members.replace("{did}", did));
+    const POLICY: &str = r#""policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}"#;
+    const READS: Needs = Needs::These(&["space:com.example.forum?authority=DID&skey=main&action=read_self"]);
+    const MANAGES: Needs = Needs::These(&["space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update"]);
+    const CREATES: Needs = Needs::These(&["space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=create"]);
+    /// It is told nothing of what there is. One that may delete all that there is gets in too.
+    const CLEARS: Needs = Needs::These(&["space:com.example.forum?authority=DID&skey=main&collection=*&action=delete"]);
+    const DELETES: Needs = Needs::These(&["space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=delete"]);
     vec![
         (Ask::get("app.bsky.actor.getPreferences", ""), Needs::These(&["rpc:app.bsky.actor.getPreferences?aud=did:web:view.zz%23bsky_appview"])),
         (Ask::get("app.bsky.actor.getProfile", "actor=a.zz"), Needs::These(&["rpc:app.bsky.actor.getProfile?aud=did:web:view.zz%23bsky_appview"])),
@@ -145,7 +199,11 @@ pub fn all(did: &str) -> Vec<(Ask, Needs)> {
         (Ask::poke("com.atproto.identity.requestPlcOperationSignature"), IDENTITY),
         (Ask::post("com.atproto.identity.signPlcOperation", "{}"), IDENTITY),
         (Ask::post("com.atproto.identity.submitPlcOperation", r#"{"operation":{}}"#), IDENTITY),
+        (Ask::post("com.atproto.identity.refreshIdentity", &body(r#"{"identifier":"{did}"}"#)), Needs::These(&["identity:handle"])),
         (Ask::post("com.atproto.identity.updateHandle", r#"{"handle":"alice-new.pds.test"}"#), Needs::These(&["identity:handle"])),
+        (Ask::get("com.atproto.memberspace.listMembers", &space), READS),
+        (Ask::post("com.atproto.memberspace.putMembers", &there(r#","members":[{"did":"did:web:a.zz","read":true,"write":true}]"#)), MANAGES),
+        (Ask::post("com.atproto.memberspace.removeMembers", &there(r#","dids":["did:web:a.zz"]"#)), MANAGES),
         (
             Ask::post("com.atproto.moderation.createReport", r#"{"reasonType":"com.atproto.moderation.defs#reasonSpam","subject":{"$type":"com.atproto.admin.defs#repoRef","did":"did:web:a.zz"}}"#),
             Needs::These(&["rpc:com.atproto.moderation.createReport?aud=did:web:reports.zz%23atproto_labeler"]),
@@ -174,6 +232,48 @@ pub fn all(did: &str) -> Vec<(Ask, Needs)> {
         (Ask::poke("com.atproto.server.requestEmailUpdate"), NOT_THE_ADDRESS),
         (Ask::post("com.atproto.server.revokeAppPassword", r#"{"name":"x"}"#), UNSUPPORTED),
         (Ask::post("com.atproto.server.updateEmail", r#"{"email":"other@example.com"}"#), NOT_THE_ADDRESS),
+        (Ask::post("com.atproto.space.applyWrites", &there(r#","repo":"{did}","writes":[{"$type":"com.atproto.space.applyWrites#create","collection":"com.example.note","value":{}}]"#)), CREATES),
+        (Ask::post("com.atproto.space.clearRecords", &there(r#","repo":"{did}""#)), CLEARS),
+        (Ask::post("com.atproto.space.createRecord", &there(r#","repo":"{did}","collection":"com.example.note","record":{}"#)), CREATES),
+        (
+            Ask::post("com.atproto.space.createSpace", &format!(r#"{{"spaceType":"{FORUM}","skey":"other",{POLICY}}}"#)),
+            Needs::These(&["space:com.example.forum?authority=DID&skey=other&action=read_self&manage=create"]),
+        ),
+        (Ask::post("com.atproto.space.deleteRecord", &there(r#","repo":"{did}","collection":"com.example.note","rkey":"a""#)), DELETES),
+        (Ask::post("com.atproto.space.deleteSpace", &there("")), Needs::These(&["space:com.example.forum?authority=DID&skey=main&action=read_self&manage=delete"])),
+        (Ask::get("com.atproto.space.exportSpaceMeta", &space), READS),
+        (Ask::get("com.atproto.space.getBlob", &format!("{repo}&cid={cid}")), READS),
+        (Ask::get("com.atproto.space.getDelegationToken", &space), Needs::These(&["space:com.example.forum?authority=DID&skey=main&action=read"])),
+        (Ask::get("com.atproto.space.getLatestCommit", &repo), READS),
+        (Ask::get("com.atproto.space.getRecord", &format!("{repo}&collection=com.example.note&rkey=a")), READS),
+        (Ask::get("com.atproto.space.getRepo", &repo), READS),
+        (Ask::get("com.atproto.space.getSpace", &space), READS),
+        // All that is there goes, so it takes all that there is.
+        (
+            Ask::upload("com.atproto.space.importRepo", ARCHIVE, &repo_file(did)),
+            Needs::These(&[
+                "space:com.example.forum?authority=DID&skey=main&action=read",
+                "space:com.example.forum?authority=DID&skey=main&collection=*&action=create",
+                "space:com.example.forum?authority=DID&skey=main&collection=*&action=update",
+                "space:com.example.forum?authority=DID&skey=main&collection=*&action=delete",
+            ]),
+        ),
+        (
+            Ask::upload("com.atproto.space.importSpaceMeta", ARCHIVE, &meta_file(did)),
+            Needs::These(&["space:com.example.forum?authority=DID&skey=main&action=read_self&manage=create", "space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update"]),
+        ),
+        (Ask::get("com.atproto.space.listBlobs", &repo), READS),
+        (Ask::get("com.atproto.space.listRecords", &repo), READS),
+        (Ask::get("com.atproto.space.listRepoOps", &repo), READS),
+        // All of them, so nothing less will do.
+        (Ask::get("com.atproto.space.listSpaces", ""), Needs::These(&["space:*?authority=*&action=read_self"])),
+        // It is there already, so this isn't about creating one.
+        (
+            Ask::post("com.atproto.space.putRecord", &there(r#","repo":"{did}","collection":"com.example.note","rkey":"a","record":{"x":1}"#)),
+            Needs::These(&["space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=create&action=update"]),
+        ),
+        (Ask::post("com.atproto.space.removeWriter", &there(r#","repo":"{did}""#)), MANAGES),
+        (Ask::post("com.atproto.space.updateSpace", &there(&format!(",{POLICY}"))), MANAGES),
         (Ask::get("com.atproto.sync.getBlob", &format!("{named}&cid={cid}")), Needs::None),
         (Ask::get("com.atproto.sync.getBlocks", &format!("{named}&cids={cid}")), Needs::None),
         (Ask::get("com.atproto.sync.getCheckout", &named), Needs::None),
@@ -218,10 +318,11 @@ fn feed(world: &World) {
     world.net.lock().unwrap().pages.insert(place.into(), Ok((200, page.into())));
 }
 
-fn chat_world() -> World {
+pub fn chat_world() -> World {
     let world = world();
     feed(&world);
     publish(&world, "did:web:chat.zz", &entry("#bsky_chat", "https://chat.zz"));
+    make_a_space(&world);
     world
 }
 
@@ -229,7 +330,8 @@ fn chat_world() -> World {
 fn needs_of(number: usize) -> (Ask, Result<Vec<String>, String>) {
     // What one of them does to the account isn't for the next to see.
     let world = chat_world();
-    let ask = all(&did_of(&world, "alice")).remove(number).0;
+    let did = did_of(&world, "alice");
+    let ask = all(&did).remove(number).0;
     let mut scope = "atproto".to_string();
     let mut found = Vec::new();
     loop {
@@ -240,9 +342,13 @@ fn needs_of(number: usize) -> (Ask, Result<Vec<String>, String>) {
             Err((403, name, why)) if name == "ScopeMissingError" => {
                 assert_eq!(elsewhere, [] as [String; 0], "{} asks others before it refuses", ask.nsid);
                 let missing = why.strip_prefix("Missing required scope \"").and_then(|rest| rest.strip_suffix('"')).expect("no scope").to_string();
-                assert!(!found.contains(&missing), "{}: {missing} doesn't help", ask.nsid);
+                // Nobody reads a file of an app that may do this in no space at all, so it hears of any space. This one is enough.
+                let is_file = ask.nsid.starts_with("com.atproto.space.import");
+                let missing = if is_file { missing.replace("space:*?authority=*", &format!("space:{FORUM}?authority={did}&skey={KEY}")) } else { missing };
+                assert!(!found.contains(&missing.replace(&did, "DID")), "{}: {missing} doesn't help", ask.nsid);
                 scope = format!("{scope} {missing}");
-                found.push(missing);
+                // Each world has a DID of its own.
+                found.push(missing.replace(&did, "DID"));
             }
             Err((status, name, why)) => {
                 assert_eq!((status, name.as_str(), outcome(&world, &ask, &allowed(&world, ALL))), (403, "Forbidden", Err((status, name.clone(), why.clone()))), "{}", ask.nsid);
@@ -268,7 +374,7 @@ fn what_each_method_needs() {
             Needs::No(why) => assert_eq!(heard, Err(*why), "{}", ask.nsid),
         }
         let query: Vec<String> = known[number].0.query.iter().map(|(name, value)| format!("{name}={value}")).collect();
-        let body = String::from_utf8(ask.body.clone().unwrap_or_default()).unwrap();
+        let body = String::from_utf8(ask.body.clone().unwrap_or_default()).unwrap_or_else(|_| "an archive".to_string());
         let service = ask.headers.iter().find(|pair| pair.0 == "Atproto-Proxy").map_or(String::new(), |pair| format!("Atproto-Proxy: {}", pair.1));
         let with = [query.join("&"), body.replace(&did_in(&body), "DID"), service].concat().replace(&did, "DID");
         let needs = match &found {
@@ -305,11 +411,12 @@ fn without_a_session(world: &World, route: &Route, token: &str) -> String {
     let query = match route.nsid {
         "com.atproto.admin.getAccountInfo" => "did=did:web:a.zz",
         "com.atproto.admin.getAccountInfos" => "dids=did:web:a.zz",
+        "com.atproto.space.listWriters" => "space=at:space/did:web:a.zz/com.example.forum/main",
         _ => "",
     };
     let ask = if route.verb == server::Verb::Get { Ask::get(route.nsid, query) } else { Ask::poke(route.nsid) };
     let (with, without) = (go(world, &ask, token), world.ask(&ask));
-    if matches!(route.auth, server::Auth::Admin | server::Auth::Moderator) {
+    if matches!(route.auth, server::Auth::Admin | server::Auth::Moderator | server::Auth::Credential | server::Auth::Server) {
         assert_eq!(with.status, 401, "{}: {}", route.nsid, with.text());
     }
     if (with.status, with.text()) == (without.status, without.text()) {
@@ -685,7 +792,9 @@ fn nothing_is_written_once_an_app_is_out() {
             }
             let everything = move |server: &server::Server| {
                 let of = |owner: u32| server.store.view(owner, Reads::Wait).unwrap().scan_meta(b"", None, 100_000).unwrap();
-                (of(0), of(number), server.store.view(number, Reads::Wait).unwrap().head().unwrap().commit)
+                // One of them only tells others to look again.
+                let events = server.store.events_after(store::Position(0), usize::MAX, Reads::Wait).unwrap().events.len();
+                (of(0), of(number), server.store.view(number, Reads::Wait).unwrap().head().unwrap().commit, events)
             };
             let after = Arc::new(Mutex::new(None));
             let (server, seen) = (world.server.clone(), after.clone());
@@ -713,7 +822,11 @@ fn nothing_is_written_once_an_app_is_out() {
         }
     }
     // The others have nothing to write here, such as a record to delete. What they write goes the same way.
-    let names = ["identity.requestPlcOperationSignature", "identity.updateHandle", "repo.applyWrites", "repo.createRecord", "repo.putRecord", "repo.uploadBlob", "server.deactivateAccount", "server.requestEmailConfirmation"];
+    let names = [
+        "identity.requestPlcOperationSignature", "identity.refreshIdentity", "identity.updateHandle", "memberspace.putMembers", "repo.applyWrites", "repo.createRecord", "repo.putRecord", "repo.uploadBlob", "server.deactivateAccount", "server.requestEmailConfirmation",
+        "space.applyWrites", "space.clearRecords", "space.createRecord", "space.createSpace", "space.deleteRecord", "space.deleteSpace", "space.importRepo", "space.importSpaceMeta",
+        "space.putRecord", "space.removeWriter", "space.updateSpace",
+    ];
     assert_eq!((writes.remove(0).as_str(), writes), ("app.bsky.actor.putPreferences", names.map(|name| format!("com.atproto.{name}")).to_vec()));
 }
 
@@ -902,7 +1015,7 @@ fn storm(world: &World, token: String, seen: Arc<Mutex<Vec<u16>>>) {
             assert!(count < 100, "without an end");
             // The same once more would change nothing.
             let ask = Ask::post("com.atproto.server.deactivateAccount", &format!(r#"{{"deleteAfter":"2030-01-01T00:00:{:02}.000Z"}}"#, count % 60));
-            let (Step::Commit(_, response) | Step::Answer(response)) = by_with(&nonce, &ask, &token).job().run(&server, Reads::Wait) else { panic!("it needs something") };
+            let (Step::Commit(_, response) | Step::Answer(response)) = alone(&server, &mut by_with(&nonce, &ask, &token).job()) else { panic!("it needs something") };
             seen.lock().unwrap().push(response.status);
             next(server, nonce, token, seen);
         }));
@@ -1211,7 +1324,7 @@ fn with_limits() -> World {
     });
     pushes::publish(&world, APP);
     account(&world, "alice");
-    asked(&world);
+    make_a_space(&world);
     world
 }
 
@@ -1245,6 +1358,28 @@ fn what_an_app_may_not_costs_its_person_nothing() {
     assert_eq!((usual.0, after.0), (0, 3 * all("").iter().filter(|one| !matches!(one.1, Needs::None)).count()));
     assert_eq!(usual.1, after.1);
     assert!(usual.1.len() > 10, "{:?}", usual.1);
+}
+
+/// The same in spaces. To write anything in public is no permission to write there, so whoever has only that pays by itself.
+#[test]
+fn an_app_that_may_write_in_no_space_pays_by_itself() {
+    let world = with_limits();
+    let did = did_of(&world, "alice");
+    let note = Ask::post("com.atproto.space.createRecord", &format!(r#"{{"space":"at:space/{did}/{FORUM}/{KEY}","repo":"{did}","collection":"{NOTE}","record":{{}}}}"#));
+    let missing = format!("Missing required scope \"space:{FORUM}?authority={did}&skey={KEY}&collection={NOTE}&action=create\"");
+    let public = allowed(&world, "atproto repo:* transition:generic");
+    let nonce = nonce(&world);
+    let ask = |number: u32| {
+        let mut ask = by_with(&nonce, &note, &public);
+        ask.ip = format!("192.0.2.{}", number / 1000);
+        world.ask(&ask)
+    };
+    for number in 0..1666 {
+        ask(number).is(403, "ScopeMissingError", &missing);
+    }
+    ask(1666).is(429, "RateLimitExceeded", "Rate Limit Exceeded");
+    // The owner has all of theirs.
+    world.ask(&note.clone().bearer(&own(&world))).ok();
 }
 
 /// Only the body says which records an app wants to write, so somebody has to pay for reading that: the app, if it may write to none.

@@ -78,7 +78,7 @@ fit_relay() {
 # What is written to the real PLC directory can never be taken back, so only whoever runs the server decides that. Until
 # the settings say so, the server gets no directory that exists: names below .invalid and .test can't. It is told not to
 # write either (DIAMONDBACK_PLC_WRITES), and the egress proxy refuses it (egress/main.go). deploy/check-plc tests all three.
-# If they do (`deploy/quick plc --write`), the egress proxy lets out reading there, and as writing the one request that is about one DID, 20 of them in an hour.
+# If they do (`deploy/quick plc --write`), the egress proxy lets out reading there, and as writing the one request that is about one DID, PLC_WRITES_AN_HOUR of them in an hour.
 # Sets the switches of the egress proxy, and what the server gets to hear about others.
 check_plc() {
 	local host=${PLC_URL#https://} real=1
@@ -99,7 +99,11 @@ check_plc() {
 		server_writes=true
 		if [[ -n $real ]]; then
 			[[ $PLC_URL =~ ^https://[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] || die "PLC_URL has to be https:// and the name of a host, and it is $PLC_URL"
-			egress_switches=(-plc-writes -only "GET,HEAD $PLC_URL/" -only "POST $PLC_URL/did:plc:*")
+			[[ $PLC_WRITES_AN_HOUR =~ ^[1-9][0-9]{0,4}$ ]] || die "PLC_WRITES_AN_HOUR has to be a number from 1 to 99999, and it is $PLC_WRITES_AN_HOUR"
+			egress_switches=(-plc-writes)
+			# One from before this switch takes only what it knows.
+			[[ $PLC_WRITES_AN_HOUR == 20 ]] || egress_switches+=(-writes "$PLC_WRITES_AN_HOUR")
+			egress_switches+=(-only "GET,HEAD $PLC_URL/" -only "POST $PLC_URL/did:plc:*")
 		fi
 		;;
 	no)
@@ -338,7 +342,11 @@ server_settings() {
 		-e DIAMONDBACK_ADMIN_PASSWORD_FILE=/secrets/admin-password
 		-e "DIAMONDBACK_HOSTNAME=$HOSTNAME_PUBLIC" -e "DIAMONDBACK_PLC_URL=$PLC_URL" -e "DIAMONDBACK_PLC_WRITES=$server_writes"
 	)
+	# For whoever asks it how long a round through all accounts takes. It goes without if it doesn't know this (only_known_settings).
+	[[ $server_writes != true ]] || server_environment+=(-e "DIAMONDBACK_PLC_OPERATIONS_AN_HOUR=$PLC_WRITES_AN_HOUR")
 	server_environment+=("${server_others[@]}")
+	# deploy/new-rotation-key has put it there.
+	[[ -z ${KEYS_BEFORE:-} && ! -e $STATE/keys-before ]] || server_environment+=(-e DIAMONDBACK_ROTATION_KEYS_BEFORE_FILE=/secrets/rotation-keys-before)
 	# confine ends the server when only DISK_FLOOR is left. Before that, uploads are refused: with 10 GB to go.
 	server_environment+=(-e "DIAMONDBACK_KEEP_FREE=$((DISK_FLOOR + 10000000000))")
 	# glibc keeps what is freed, and nobody can name a limit. Under many large sign-ins the server held 3.7 GB at most without these two, and 2.3 GB with them; about 1 GB
@@ -349,6 +357,7 @@ server_settings() {
 	fi
 	# The same names that the tunnel leads here, *.example.com there and .example.com for the server. Without them it takes .HOSTNAME.
 	[[ -z $HANDLES ]] || server_environment+=(-e "DIAMONDBACK_HANDLE_DOMAINS=${HANDLES#\*}")
+	[[ -z $HOSTNAMES_BEFORE ]] || server_environment+=(-e "DIAMONDBACK_HOSTNAMES_BEFORE=$HOSTNAMES_BEFORE")
 	[[ -z $CONTACT_EMAIL ]] || server_environment+=(-e "DIAMONDBACK_CONTACT_EMAIL=$CONTACT_EMAIL")
 	# How many connections the server holds in all, with the relay a clear step above it (relay_most), so the server, not the relay,
 	# decides whose request gives way when it's full. The server refuses to start if 2*CONNECTIONS + 256 > DESCRIPTORS (a connection can
@@ -402,6 +411,13 @@ only_known_settings() {
 	[[ -n $unknown ]] || return 0
 	[[ -z ${1:-} ]] || newer=$(unknown_settings "$1") || exit 1
 	for name in $unknown; do
+		# This isn't from the settings, and changes nothing that the server does.
+		if [[ $name == DIAMONDBACK_PLC_OPERATIONS_AN_HOUR ]]; then
+			kept=()
+			for one in "${server_environment[@]}"; do [[ $one == -e || $one == "$name="* ]] || kept+=(-e "$one"); done
+			server_environment=("${kept[@]}")
+			continue
+		fi
 		[[ -n ${1:-} ]] || die "the server of $TAG knows no setting $name. Is there a mistake in the name?"
 		! grep -qxF "$name" <<<"$newer" || die "neither the server of $TAG nor that of $1 knows a setting $name. Is there a mistake in the name?"
 		kept=() value=

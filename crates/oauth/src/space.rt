@@ -1,0 +1,182 @@
+//! Spaces: what an app may do in which of them (`space:..`), by the grammar of the reference's `space-permission.ts`.
+
+use crate::need::{first, value};
+use crate::scope::{Parts, is_name_or_all, only};
+use syntax::{is_did, is_record_key};
+
+/// Which space a request is about. `*` stands for all, as in listSpaces without a filter: only a permission that says `*` there too covers that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceTarget<'a> {
+    pub kind: &'a str,
+    pub authority: &'a str,
+    pub key: &'a str,
+}
+
+/// What it does there. The text is a collection, or `*` for whatever touches all of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpaceAction<'a> {
+    /// The account's own records there.
+    ReadSelf,
+    /// Everybody's.
+    Read,
+    Create(&'a str),
+    Update(&'a str),
+    Delete(&'a str),
+    Manage(Manage),
+}
+
+/// Of the space itself, for its authority.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Manage {
+    Create,
+    Update,
+    Delete,
+}
+
+impl Manage {
+    fn name(self) -> &'static str {
+        match self {
+            Manage::Create => "create",
+            Manage::Update => "update",
+            Manage::Delete => "delete",
+        }
+    }
+}
+
+/// In the reference's order.
+const ACTIONS: [&str; 5] = ["read_self", "read", "create", "update", "delete"];
+/// For whoever names none. `read` is enough to read one's own.
+const USUAL: [&str; 4] = ["read", "create", "update", "delete"];
+const MANAGES: [&str; 3] = ["create", "update", "delete"];
+
+/// One `space:` permission. The lists have each name once, in the order in which the reference writes them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spaces {
+    /// The type, or `*`.
+    pub kind: String,
+    /// A DID, `*`, or `self`: whoever lets the app in. That is nobody until their DID stands in its place (`belong_to`).
+    pub authority: String,
+    /// Or `*`.
+    pub key: String,
+    /// `*` alone is all of them. If there are none the app can write nothing, or, before it gets a token, what the type's lexicon names (`names_none`).
+    pub collections: Vec<String>,
+    pub actions: Vec<&'static str>,
+    pub manages: Vec<&'static str>,
+}
+
+impl Spaces {
+    pub fn read(parts: &Parts) -> Option<Spaces> {
+        let one_of = |key: &str, default: &str| {
+            let mut values = parts.all(key);
+            if values.is_empty() {
+                values.push(default.to_string());
+            }
+            only(values)
+        };
+        if !parts.has_only(&["spaceType", "authority", "skey", "collection", "action", "manage"]) {
+            return None;
+        }
+        let (kind, authority, key) = (only(parts.first("spaceType")?)?, one_of("authority", "self")?, one_of("skey", "*")?);
+        Spaces::of(kind, authority, key, parts.all("collection"), &parts.all("action"), &parts.all("manage"))
+    }
+
+    /// `None` if one of these isn't what it has to be.
+    pub fn of(kind: String, authority: String, key: String, mut collections: Vec<String>, actions: &[String], manages: &[String]) -> Option<Spaces> {
+        let is_authority = authority == "*" || authority == "self" || is_did(authority.as_bytes());
+        let is_key = key == "*" || is_record_key(key.as_bytes());
+        if !is_name_or_all(&kind) || !is_authority || !is_key || !collections.iter().all(|name| is_name_or_all(name)) {
+            return None;
+        }
+        tidy(&mut collections);
+        let actions = if actions.is_empty() { USUAL.to_vec() } else { in_order(actions, &ACTIONS)? };
+        Some(Spaces { kind, authority, key, collections, actions, manages: in_order(manages, &MANAGES)? })
+    }
+
+    /// Whether the type's lexicon has to say which collections this is for.
+    pub fn names_none(&self) -> bool {
+        self.collections.is_empty() && self.kind != "*"
+    }
+
+    /// As the reference writes it, without what is the default.
+    pub fn text(&self) -> String {
+        let mut rest = Vec::new();
+        if self.authority != "self" {
+            rest.push(format!("authority={}", value(&self.authority)));
+        }
+        if self.key != "*" {
+            rest.push(format!("skey={}", value(&self.key)));
+        }
+        rest.extend(self.collections.iter().map(|name| format!("collection={}", name)));
+        if self.actions != USUAL {
+            rest.extend(self.actions.iter().map(|action| format!("action={}", action)));
+        }
+        rest.extend(self.manages.iter().map(|action| format!("manage={}", action)));
+        let start = format!("space:{}", first(&self.kind));
+        if rest.is_empty() { start } else { format!("{}?{}", start, rest.join("&")) }
+    }
+
+    pub fn allow(&self, target: &SpaceTarget, action: &SpaceAction) -> bool {
+        let covers = |own: &str, asked: &str| own == "*" || own == asked;
+        // `self` is no DID, so nobody asks for it. But what it would mean here isn't known.
+        if self.authority == "self" || !covers(&self.kind, target.kind) || !covers(&self.authority, target.authority) || !covers(&self.key, target.key) {
+            return false;
+        }
+        let writes = |action: &str, collection: &str| self.does(action) && self.collections.iter().any(|name| covers(name, collection));
+        match action {
+            SpaceAction::ReadSelf => self.does("read") || self.does("read_self"),
+            SpaceAction::Read => self.does("read"),
+            SpaceAction::Create(collection) => writes("create", collection),
+            SpaceAction::Update(collection) => writes("update", collection),
+            SpaceAction::Delete(collection) => writes("delete", collection),
+            SpaceAction::Manage(action) => self.manages.contains(&action.name()),
+        }
+    }
+
+    pub fn does(&self, action: &str) -> bool {
+        self.actions.iter().any(|one| *one == action)
+    }
+
+    /// Whether it may write or delete any record.
+    pub fn may_write(&self) -> bool {
+        !self.collections.is_empty() && USUAL[1..].iter().any(|action| self.does(action))
+    }
+}
+
+/// The permission that allows this and no more. One to manage a space gets the narrowest action beside it, as none at all would be the four usual ones.
+pub fn missing(target: &SpaceTarget, action: &SpaceAction) -> String {
+    let (action, collection, manage) = match action {
+        SpaceAction::ReadSelf => ("read_self", None, None),
+        SpaceAction::Read => ("read", None, None),
+        SpaceAction::Create(collection) => ("create", Some(collection), None),
+        SpaceAction::Update(collection) => ("update", Some(collection), None),
+        SpaceAction::Delete(collection) => ("delete", Some(collection), None),
+        SpaceAction::Manage(action) => ("read_self", None, Some(action.name())),
+    };
+    let needed = Spaces {
+        kind: target.kind.to_string(),
+        authority: target.authority.to_string(),
+        key: target.key.to_string(),
+        collections: collection.into_iter().map(|name| name.to_string()).collect(),
+        actions: vec![action],
+        manages: manage.into_iter().collect(),
+    };
+    needed.text()
+}
+
+/// Sorted, and each once. `*` stands for all others.
+pub fn tidy(names: &mut Vec<String>) {
+    if names.iter().any(|name| name == "*") {
+        *names = vec!["*".to_string()];
+    } else {
+        names.sort();
+        names.dedup();
+    }
+}
+
+/// Those of `all` that are named, in its order. `None` if another one is.
+fn in_order(named: &[String], all: &[&'static str]) -> Option<Vec<&'static str>> {
+    if !named.iter().all(|name| all.contains(&name.as_str())) {
+        return None;
+    }
+    Some(all.iter().copied().filter(|one| named.iter().any(|name| name == one)).collect())
+}

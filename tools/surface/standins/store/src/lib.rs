@@ -21,10 +21,11 @@ pub fn standin_free(bytes: u64) {
 pub struct Options {
     pub keep_events_ms: u64,
     pub tail_bytes: usize,
+    pub steady: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Options {
     pub fn new() -> Options {
-        Options { keep_events_ms: 0, tail_bytes: 0 }
+        Options { keep_events_ms: 0, tail_bytes: 0, steady: Arc::new(|| 0) }
     }
 }
 
@@ -870,6 +871,29 @@ Export { data: self.data.clone(), since: since.map(Tid::as_u64), left: None, has
         let under = self.data.meta.iter().filter(|(key, _)| key.starts_with(prefix));
         let after = under.filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after));
         Ok(after.take(limit).map(|(key, value)| (key.clone(), value.clone())).collect())
+    }
+
+    pub fn scan_rows(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize, bytes: usize, reverse: bool) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), ReadError> {
+        self.warm()?;
+        look(self.owner, prefix, true);
+        let mut under: Vec<(Vec<u8>, Vec<u8>)> = self.data.meta.iter().filter(|(key, _)| key.starts_with(prefix)).map(|(key, value)| (key.clone(), value.clone())).collect();
+        if reverse {
+            under.reverse();
+        }
+        under.retain(|(key, _)| after.is_none_or(|after| if reverse { key.as_slice() < after } else { key.as_slice() > after }));
+        let (mut rows, mut left) = (Vec::new(), bytes);
+        for row in under {
+            if rows.len() >= limit {
+                break;
+            }
+            left = left.saturating_sub(row.1.len());
+            rows.push(row);
+            if left == 0 {
+                return Ok((rows, true));
+            }
+        }
+        let is_full = rows.len() >= limit;
+        Ok((rows, is_full))
     }
 }
 

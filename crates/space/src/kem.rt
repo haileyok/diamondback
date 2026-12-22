@@ -1,0 +1,124 @@
+//! How a syncer and the host of a repo come to a secret that only they know, for one request: the secret export of HPKE (RFC 9180, section 6.2)
+//! in base mode, with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and no encryption. The steps are here one by one, for these algorithms only.
+
+use crate::refused::Refused;
+use curve::{Curve, PublicKey, SecretKey};
+use hash::{HmacKey, hmac_sha256};
+use std::hint::black_box;
+
+const CODE: &str = "InvalidKemKey";
+
+/// "KEM" and the KEM's number, and "HPKE" and the numbers of all three algorithms: 0x0010, 0x0001 and 0xffff.
+const KEM: &[u8] = &[b'K', b'E', b'M', 0, 0x10];
+const SUITE: &[u8] = &[b'H', b'P', b'K', b'E', 0, 0x10, 0, 1, 0xff, 0xff];
+
+/// What both sides say that the secret is for.
+const INFO: &[u8] = b"atproto-mac";
+
+/// The secret of one request. It is as secret as a key, so it has no `Debug` and no `Clone`.
+#[derive(Drop)]
+pub struct Shared {
+    key: HmacKey,
+}
+
+impl Shared {
+    fn new(secret: &[u8; 32]) -> Shared {
+        Shared { key: HmacKey::new(secret) }
+    }
+
+    pub(crate) fn mac(&self, message: &[u8]) -> [u8; 32] {
+        self.key.mac(message)
+    }
+
+    /// Whether this is the MAC of the message.
+    pub(crate) fn is_mac(&self, message: &[u8], mac: &[u8]) -> bool {
+        match <&[u8; 32]>::try_from(mac) {
+            Ok(mac) => is_same(&self.mac(message), mac),
+            Err(_) => false,
+        }
+    }
+}
+
+/// The host's side. `key` is the account's `#atproto_kem`, and `share` the syncer's public key for this request, as a did:key.
+pub fn decapsulate(key: &SecretKey, share: &str) -> Result<Shared, Refused> {
+    let share = read_key(share)?;
+    let own = key.public();
+    match key.shared_x(&share) {
+        Some(x) => Ok(derived(&x, &share, &own)),
+        None => Err(Refused::new(CODE, "KEM key must be a P-256 did:key")),
+    }
+}
+
+/// The syncer's side, for a new key each time: the share to send, and the secret. `account` is the account's `#atproto_kem` as a did:key.
+pub fn encapsulate(account: &str, once: &SecretKey) -> Result<(String, Shared), Refused> {
+    let account = read_key(account)?;
+    let share = once.public();
+    match once.shared_x(&account) {
+        Some(x) => Ok((share.to_did_key(), derived(&x, &share, &account))),
+        None => Err(Refused::new(CODE, "KEM key must be a P-256 did:key")),
+    }
+}
+
+fn read_key(text: &str) -> Result<PublicKey, Refused> {
+    match PublicKey::from_did_key(text) {
+        Some(key) => match key.curve() {
+            Curve::P256 => Ok(key),
+            Curve::K256 => Err(Refused::new(CODE, "KEM key must be a P-256 did:key")),
+        },
+        None => Err(Refused::new(CODE, "invalid KEM key")),
+    }
+}
+
+/// Encap or Decap (section 4.1), the key schedule (5.1) and an export with an empty context (5.3), from the point that both sides know.
+fn derived(x: &[u8; 32], share: &PublicKey, account: &PublicKey) -> Shared {
+    let prk = extract(&[], KEM, b"eae_prk", x);
+    let mut keys = Vec::with_capacity(130);
+    keys.extend_from_slice(&share.to_uncompressed());
+    keys.extend_from_slice(&account.to_uncompressed());
+    let secret = expand(&prk, KEM, b"shared_secret", keys.as_slice());
+
+    let mut context = Vec::with_capacity(65);
+    // Base mode: there is no other key, and no name of one.
+    context.push(0);
+    context.extend_from_slice(&extract(&[], SUITE, b"psk_id_hash", &[]));
+    context.extend_from_slice(&extract(&[], SUITE, b"info_hash", INFO));
+    let secret = extract(&secret, SUITE, b"secret", &[]);
+    let exporter = expand(&secret, SUITE, b"exp", context.as_slice());
+    Shared::new(&expand(&exporter, SUITE, b"sec", &[]))
+}
+
+/// LabeledExtract (section 4).
+fn extract(salt: &[u8], suite: &[u8], label: &[u8], input: &[u8]) -> [u8; 32] {
+    let mut message = Vec::with_capacity(64 + input.len());
+    message.extend_from_slice(b"HPKE-v1");
+    message.extend_from_slice(suite);
+    message.extend_from_slice(label);
+    message.extend_from_slice(input);
+    // HMAC fills a short key up with zeros, so an empty salt is the 32 zeros that HKDF asks for.
+    hmac_sha256(salt, message.as_slice())
+}
+
+/// LabeledExpand (section 4) to 32 bytes, for which HKDF takes a single step.
+fn expand(key: &[u8; 32], suite: &[u8], label: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut message = Vec::with_capacity(64 + info.len());
+    message.extend_from_slice(&[0, 32]);
+    message.extend_from_slice(b"HPKE-v1");
+    message.extend_from_slice(suite);
+    message.extend_from_slice(label);
+    message.extend_from_slice(info);
+    message.push(1);
+    hmac_sha256(key, message.as_slice())
+}
+
+/// This compares all 32 bytes, wherever the first difference is, so that the time says nothing about the right MAC. That is about this text:
+/// Rattle promises nothing about time, and `black_box` is only a hint.
+#[inline(never)]
+fn is_same(expected: &[u8; 32], given: &[u8; 32]) -> bool {
+    let mut difference = 0u8;
+    let mut i = 0;
+    while i < 32 {
+        difference |= black_box(expected[i] ^ given[i]);
+        i += 1;
+    }
+    difference == 0
+}

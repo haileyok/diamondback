@@ -5,7 +5,7 @@
     tools/surface/life.py [--binary PATH]
 
 The admin makes an invite code, somebody signs up with it, writes, signs in again, is turned off and on, is taken down, loses a session to a thief who
-changes the address, gets the account back, and deletes it. Then somebody else has the name, and a thief of their own. The operator gives that account other
+changes the address, gets the account back, writes in spaces, and deletes it. Then somebody else has the name, and a thief of their own. The operator gives that account other
 names, while the PLC directory is slow, fails, or never says that it has the operation. At last the operator deletes some accounts, and each time the process
 is killed while that goes on.
 Between the scenes the process is killed or stopped, and the next one has to know all that this one said. The PLC directory, the mail server and all
@@ -36,11 +36,13 @@ RIG = pathlib.Path(os.environ.get("RIG", paths.WORK / "rig/build"))
 SCRATCH = pathlib.Path(os.environ.get("TMPDIR", RIG.parent / "tmp")) / "life"
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(200))
 NOTE = "com.example.life.note"
-CHECKS = 217
+CHECKS = 260
 KILLS = 8
 
 A = "com.atproto.admin."
 I = "com.atproto.identity."
+M = "com.atproto.memberspace."
+P = "com.atproto.space."
 R = "com.atproto.repo."
 S = "com.atproto.server."
 Y = "com.atproto.sync."
@@ -52,10 +54,19 @@ class Directory(World):
     def __init__(self):
         super().__init__(random.Random(1))
         self.sent = []
+        # What syncers and hosts of spaces were told, and whether they answer. If they don't, the server waits until it is killed.
+        self.told, self.are_there = [], asyncio.Event()
+        self.are_there.set()
         # By `GET` and `POST`: an answer instead of its own, before it has looked at the question, and what it waits for with its own answer.
         self.instead, self.until = {}, {}
 
     def answer(self, method, target, body):
+        if "/xrpc/com.atproto.space." in target:
+            said = json.loads(body)
+            if target.endswith(".confirmRegistration"):
+                return 200, {"challenge": said["challenge"]}, ""
+            self.told.append((target.removeprefix("https://").replace("/xrpc/com.atproto.space.", " "), said))
+            return 200, {}, ""
         if not target.startswith("https://plc.test/"):
             return super().answer(method, target, body)
         if method in self.instead:
@@ -63,6 +74,14 @@ class Directory(World):
         if method == "POST":
             self.sent.append((json.loads(body)["type"], target.removeprefix("https://plc.test/").replace("%3A", ":")))
         return super().answer(method, target, body)
+
+    async def arrive(self, method, target, body):
+        await super().arrive(method, target, body)
+        if "/xrpc/com.atproto.space.notify" in target:
+            if not self.are_there.is_set():
+                # Whoever asked has gone by the time that this one is back.
+                await self.are_there.wait()
+                raise EOFError
 
     async def leave(self, method, target, body):
         if target.startswith("https://plc.test/") and method in self.until:
@@ -78,7 +97,7 @@ class Life:
     async def begin(self):
         self.world = Directory()
         self.server = Server(self.binary, SCRATCH, free_port(), await self.world.start())
-        self.server.environment["DIAMONDBACK_INVITE_REQUIRED"] = "true"
+        self.server.environment |= {"DIAMONDBACK_INVITE_REQUIRED": "true", "DIAMONDBACK_SPACES": "true"}
         await self.start()
 
     async def start(self):
@@ -145,6 +164,95 @@ def token_id(pair):
 
 def files_of(content):
     return [str(path) for path in (SCRATCH / "data").rglob("*") if path.is_file() and path.read_bytes() == content]
+
+
+async def spaces(life, did, token):
+    """A space of the account's own with a syncer, and one that somebody hosts at another server. What was said to be done is there after each kill, and those who have to hear of it hear it."""
+    world = life.world
+    # A key of P-256. Nobody uses it here.
+    key = "did:key:zDnaekfHE95zH9zNZVQESc5UqrAWXn3ZzLie47tGTWosqZGo7"
+    host = "did:web:host.test"
+    world.documents["https://host.test/.well-known/did.json"] = {"id": host, "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": "https://host.test"}]}
+
+    async def heard(count):
+        """What the others have been told by now, once it is so much."""
+        for _ in range(1500):
+            if len(world.told) >= count:
+                break
+            await asyncio.sleep(0.01)
+        told, world.told = world.told, []
+        return [(target, said.get("update", said).get("$type", "").rpartition("#")[2] or said.get("repo")) for target, said in told]
+
+    policy = {"$type": "com.atproto.memberspace.policy", "publicRead": True}
+    space = (await life.post("a space", P + "createSpace", {"spaceType": "com.example.life.space", "skey": "main", "policy": policy}, token)).get("space")
+    life.check("its name", space, f"at:space/{did}/com.example.life.space/main")
+    blob = life.look("a file for it", await life.client.post(R + "uploadBlob", b"only for some", token, kind="text/plain"), 200)["blob"]
+    record = {"space": space, "repo": did, "collection": NOTE, "rkey": "in-space", "record": {"$type": NOTE, "text": "one", "file": blob}}
+    made = await life.post("a record in it", P + "createRecord", record, token)
+    await life.post("a member", M + "putMembers", {"space": space, "members": [{"did": host, "read": True, "write": True}]}, token)
+    sync = {"space": space, "credentialKey": key, "notify": {"endpoint": "https://syncer.test", "token": "t"}}
+    life.check("a syncer gets a credential", "credential" in await life.post("a syncer", P + "authorizeSpaceSync", sync, None), True)
+    await life.next_life(signal.SIGKILL)
+
+    # ---- What was said to be there is there, for whom it is
+    mine = {"space": space, "repo": did}
+    found = await life.get("the record", P + "getRecord", token, **mine, collection=NOTE, rkey="in-space")
+    life.check("the record's CID", (found.get("cid"), found.get("value")), (made["cid"], record["record"]))
+    cid = blob["ref"]["$link"]
+    got = await life.client.get(P + "getBlob", token, **mine, cid=cid)
+    life.check("the file", (got.status, got.body), (200, b"only for some"))
+    await life.get("the file, in public", Y + "getBlob", None, (400, "BlobNotFound: Blob not found"), did=did, cid=cid)
+    await life.get("the record, in public", R + "getRecord", None, (400, f"RecordNotFound: Could not locate record: at://{did}/{NOTE}/in-space"), repo=did, collection=NOTE, rkey="in-space")
+    await life.get("the record, by nobody", P + "getRecord", None, (401, "AuthMissing: Authentication Required"), **mine, collection=NOTE, rkey="in-space")
+    members = await life.get("the members", M + "listMembers", token, space=space)
+    life.check("the member", members.get("members"), [{"did": host, "read": True, "write": True}])
+
+    # ---- Nobody answers, and the process is killed while it waits. The next one tells them.
+    world.are_there.clear()
+    there = {"space": f"at:space/{host}/com.example.life.space/main", "repo": did, "collection": NOTE, "rkey": "two", "record": {"$type": NOTE, "text": "two"}}
+    await life.post("a record in somebody else's", P + "createRecord", there, token)
+    await asyncio.sleep(0.3)
+    life.check("nobody has heard anything", world.told, [])
+    await life.next_life(signal.SIGKILL)
+    world.are_there.set()
+    life.check("the host hears of it", await heard(1), [("host.test notifyRepoUpdate", did)])
+    await life.post("another record", P + "createRecord", record | {"rkey": "three", "record": {"$type": NOTE, "text": "three"}}, token)
+    life.check("the syncer hears of it", await heard(1), [("syncer.test notifySpaceUpdate", "repoWrite")])
+
+    # ---- Out as files, and in again
+    files = [(await life.client.get(P + name, token, **params)) for name, params in (("exportSpaceMeta", {"space": space}), ("getRepo", mine))]
+    life.check("the files", [(file.status, file.body[:2]) for file in files], [(200, b"*l")] * 2)
+    before = await life.get("the commit", P + "getLatestCommit", token, **mine)
+    await life.post("clears its repository", P + "clearRecords", mine, token)
+    life.check("the syncer hears of that", await heard(1), [("syncer.test notifySpaceUpdate", "repoWrite")])
+    await life.next_life(signal.SIGKILL)
+    listed = await life.get("the records", P + "listRecords", token, **mine)
+    life.check("there are none", listed.get("records"), [])
+    for name, file in zip(("importSpaceMeta", "importRepo"), files):
+        life.look(name, await life.client.post(P + name, file.body, token, kind="application/vnd.dasl.star"), 200)
+    await life.next_life(signal.SIGKILL)
+    after = await life.get("the commit after that", P + "getLatestCommit", token, **mine)
+    life.check("the same records", after.get("commit", {}).get("data"), before.get("commit", {}).get("data"))
+    # The file went with the last record that named it.
+    life.look("the file once more", await life.client.post(R + "uploadBlob", b"only for some", token, kind="text/plain"), 200)
+    got = await life.client.get(P + "getBlob", token, **mine, cid=cid)
+    life.check("the file is there again", (got.status, got.body), (200, b"only for some"))
+
+    # ---- The space goes, and whoever is told of its writes has to hear that
+    world.are_there.clear()
+    await life.post("deletes the space", P + "deleteSpace", {"space": space}, token)
+    await asyncio.sleep(0.3)
+    await life.next_life(signal.SIGKILL)
+    world.are_there.set()
+    life.check("the syncer hears that too", await heard(1), [("syncer.test notifySpaceUpdate", "spaceDeleted")])
+    await life.post("the syncer asks once more", P + "authorizeSpaceSync", sync, None, (400, "SpaceDeleted: Space has been deleted"))
+    left = await life.get("the spaces that are left", P + "listSpaces", token)
+    life.check("that of the other one", [one["space"] for one in left.get("spaces", [])], [there["space"]])
+    for _ in range(1000):
+        if not files_of(b"only for some"):
+            break
+        await asyncio.sleep(0.01)
+    life.check("its file goes", files_of(b"only for some"), [])
 
 
 async def live(life):
@@ -281,6 +389,8 @@ async def live(life):
     await life.post("and changes no address", S + "updateEmail", {"email": "thief@mail.test"}, thief, revoked)
     session = await life.post("signs in after that", S + "createSession", sign_in, None)
 
+    await spaces(life, did, session["accessJwt"])
+
     # ---- The end
     await life.post("asks for a code to delete the account", S + "requestAccountDelete", None, session["accessJwt"])
     await life.next_life(signal.SIGKILL)
@@ -394,7 +504,12 @@ async def live(life):
     await life.next_life(signal.SIGKILL)
     await asyncio.gather(asked, return_exceptions=True)
     world.until.pop("POST").set()
-    await is_called("after a kill", "lost", 4)
+    # The next process finds out by itself what the directory has, and says so.
+    for _ in range(600):
+        if (await life.client.get(I + "resolveHandle", handle="killed.pds.test")).status == 200:
+            break
+        await asyncio.sleep(0.05)
+    await is_called("after a kill", "killed", 4)
     life.look("the same once more", await name("killed"), 200)
     await is_called("the same once more", "killed", 4)
 
@@ -450,6 +565,7 @@ async def live(life):
         "requests refused since the last such line: N (an answer from another server, or from the egress proxy, took too long)",
         "internal error: the PLC directory can't be reached, or didn't answer",
         'the PLC directory answered 500: "not now"',
+        f"the DID of {his} was changed, and this server hadn't heard of it yet. Now it has",
     }
     life.check("the log says nothing else", said, directory)
 

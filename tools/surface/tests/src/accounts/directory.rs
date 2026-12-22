@@ -50,7 +50,7 @@ fn last(world: &World, did: &str) -> Json {
 }
 
 /// Puts another operation into the directory behind our back.
-fn put_last(world: &World, did: &str, operation: Json) {
+pub fn put_last(world: &World, did: &str, operation: Json) {
     world.net.lock().unwrap().plc.get_mut(did).unwrap().push(operation);
 }
 
@@ -241,7 +241,8 @@ fn sessions_that_end_while_the_directory_has_the_operation() {
 
         let session = go(&world, &sign_in(&did, "alice-pass")).ok().at("accessJwt");
         done(&go(&world, &rename(&session, "alice.pds.test")));
-        assert_eq!((names(&last(&world, &did)), news(&world, &did, from)), (vec!["at://alice.pds.test".to_string()], vec!["#identity alice.pds.test".into()]));
+        // The first is for the thief's operation, which this request has cleared up before its own.
+        assert_eq!((names(&last(&world, &did)), news(&world, &did, from)), (vec!["at://alice.pds.test".to_string()], vec!["#identity alice.pds.test".to_string(); 2]));
         assert_eq!(is_correct(), "true");
     }
 }
@@ -309,9 +310,13 @@ fn a_directory_that_never_says_whether_it_has_it() {
         });
         assert_eq!((walked.reply.status, walked.stops.len()), (500, 3), "{}", walked.reply.text());
         assert_eq!((handle_of(&world, &did).as_str(), owner(&world, "carol.pds.test")), ("alice.pds.test", None));
+        // If it still can't say, whoever asks hears that as always.
+        let away = |_: usize, stop: &Stop| if stop.is_post() { Act::Go } else { Act::Answer(fetched(500, r#"{"message":"not now"}"#)) };
+        walk(&world, &wants("carol.pds.test"), away).reply.is(502, "UpstreamFailure", "not now");
         let walked = walk(&world, &wants("carol.pds.test"), |_, _| Act::Go);
         done(&walked.reply);
-        assert_eq!((walked.names(), owner(&world, "carol.pds.test")), (vec!["GET plc.test".to_string()], Some(did)));
+        // The first look clears up what the last request has left, and the second goes with that.
+        assert_eq!((walked.names(), owner(&world, "carol.pds.test")), (vec!["GET plc.test".to_string(); 2], Some(did)));
     }
 }
 
@@ -470,6 +475,54 @@ fn we_sign_what_follows_on_the_last_operation() {
     refused(r#","verificationMethods":{"atproto":7}"#, "verificationMethods");
     refused(r#","services":{"atproto_pds":{"type":"a"}}"#, "services");
     refused(r#","services":{"atproto_pds":{"type":"a","endpoint":"b","more":"c"}}"#, "services");
+}
+
+/// The directory takes an operation that leaves nobody who can change the DID, and one that names a key twice. With what we sign somebody could go there without us, and nobody could mend it. The code stays good.
+#[test]
+fn nothing_is_signed_that_leaves_nobody() {
+    let world = World::new();
+    let (_, did, token) = someone(&world, "alice");
+    let words = code(&world, &token);
+    let own = ours().public().to_did_key();
+    let p256 = SecretKey::from_bytes(Curve::P256, &[9; 32]).unwrap().public().to_did_key();
+    let many: Vec<String> = (1..12).map(|number| key(number).public().to_did_key()).collect();
+    let list = |keys: &[&str]| written(&texts(keys));
+    let of = |keys: &[String]| list(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+    let message = "rotationKeys has to have one to ten different keys, each a did:key of secp256k1 or P-256. With none nobody could ever change this DID again";
+    for keys in [list(&[]), list(&[&own, &own]), list(&["did:key:zThief"]), list(&[&own, "did:web:a.zz"]), list(&[&own["did:key:".len()..]]), of(&many)] {
+        let walked = walk(&world, &sign(&token, &words, &format!(r#","rotationKeys":{keys}"#)), |_, _| Act::Go);
+        walked.reply.is(400, "InvalidRequest", message);
+        assert!(walked.stops.is_empty(), "{keys}");
+    }
+    // A key of the owner's own, of the other curve, before ours. That is how a recovery key gets there later.
+    let signed = go(&world, &sign(&token, &words, &format!(r#","rotationKeys":{}"#, list(&[&p256, &own])))).ok();
+    let operation = dig(&signed.json(), "operation").unwrap();
+    done(&go(&world, &submit(&token, &operation)));
+    assert_eq!([text(&last(&world, &did), "rotationKeys/0"), text(&last(&world, &did), "rotationKeys/1")], [p256.clone(), own.clone()]);
+    // It counts for more than ours, and its next operation is as good. After that ours follows on it, and takes the key away again.
+    let theirs = next(&world, &did, &[("alsoKnownAs", texts(&["at://alice.pds.test", "https://alice.zz"]))]);
+    let theirs = signed_anew(&theirs, &[], &SecretKey::from_bytes(Curve::P256, &[9; 32]).unwrap());
+    done(&go(&world, &submit(&token, &theirs)));
+    let words = code(&world, &token);
+    let signed = go(&world, &sign(&token, &words, &format!(r#","rotationKeys":{}"#, list(&[&own])))).ok();
+    done(&go(&world, &submit(&token, &dig(&signed.json(), "operation").unwrap())));
+    assert_eq!(names(&last(&world, &did)), ["at://alice.pds.test", "https://alice.zz"]);
+    let Some(Json::Array(keys)) = last(&world, &did).get("rotationKeys").cloned() else { panic!("no keys") };
+    assert_eq!(keys.len(), 1);
+    // As many as the directory takes
+    let words = code(&world, &token);
+    go(&world, &sign(&token, &words, &format!(r#","rotationKeys":{}"#, of(&many[..10])))).ok();
+}
+
+/// No name is there twice, as the directory takes none twice.
+#[test]
+fn a_name_that_the_did_has_already_behind_another() {
+    let world = World::new();
+    let (_, did, token) = someone(&world, "alice");
+    let given = ["https://alice.zz", "at://alice.pds.test", "at://carol.pds.test", "at://second.zz"];
+    put_last(&world, &did, next(&world, &did, &[("alsoKnownAs", texts(&given))]));
+    done(&go(&world, &rename(&token, "carol.pds.test")));
+    assert_eq!(names(&last(&world, &did)), ["https://alice.zz", "at://carol.pds.test", "at://second.zz"]);
 }
 
 #[test]
@@ -651,8 +704,14 @@ fn an_account_that_is_deleted_after_the_directory_has_the_operation() {
     go(&world, &Ask::poke("com.atproto.server.requestAccountDelete").bearer(&token)).ok();
     let words = mailed(&world, "account deletion");
     let delete = Ask::post("com.atproto.server.deleteAccount", &format!(r#"{{"did":"{did}","password":"alice-pass","token":"{words}"}}"#));
-    meanwhile_job(&world, ready(&world, &delete, 1), 0);
-    go(&world, &submit(&token, &operation)).is(403, "AccountNotFound", "Account not found");
+    let mut delete = Some(ready(&world, &delete, 1));
+    let walked = walk(&world, &submit(&token, &operation), |_, stop| {
+        if stop.is_post() {
+            meanwhile_job(&world, delete.take().unwrap(), 0);
+        }
+        Act::Go
+    });
+    walked.reply.is(403, "AccountNotFound", "Account not found");
     assert!(world.server.store.account(&did).is_none());
     assert_eq!(cid_of(&last(&world, &did)), cid_of(&operation));
     // The deletion took all events from before with it.
@@ -815,7 +874,7 @@ fn an_older_document_does_for_all_but_a_new_name() {
     let token = session_of(did);
     let session = Ask::get("com.atproto.server.getSession", "").bearer(&token);
     let body = format!(r#"{{"id":"{did}"}}"#).into_bytes();
-    let two_hours_ago = Fetched { status: 200, mime: "application/json".to_string(), body, at: crate::world::now_ms() - 120 * MINUTE };
+    let two_hours_ago = Fetched { status: 200, mime: "application/json".to_string(), etag: String::new(), body, at: crate::world::now_ms() - 120 * MINUTE };
     assert!(walk(&world, &session, |_, _| Act::Answer(Ok(two_hours_ago.clone()))).reply.ok().has("didDoc"));
     // Nobody can say now what it says, so the name can't change. That is no reason to go without the one that is two hours old.
     let walked = walk(&world, &rename(&token, "dave.pds.test"), |_, _| Act::Answer(fetched(301, "")));
@@ -874,14 +933,20 @@ fn whoever_moves_here_may_have_a_handle_of_theirs_at_once() {
         r#"{{"type":"create","signingKey":"{theirs}","recoveryKey":"{}","handle":"alice.old.zz","service":"old.zz","prev":null}}"#,
         ours().public().to_did_key()
     ));
-    let first = signed_anew(&first, &[], &stranger.key);
-    world.net.lock().unwrap().plc.insert(stranger.did.clone(), vec![first.clone()]);
+    let elsewhere = signed_anew(&first, &[], &stranger.key);
+    let first = signed_anew(&first, &[("service", Json::Text("pds.test".into()))], &stranger.key);
     let token = made.at("accessJwt");
+    // As long as the DID says that the account lives elsewhere, its handle is that server's to change, also if our key could.
+    world.net.lock().unwrap().plc.insert(stranger.did.clone(), vec![elsewhere]);
+    let walked = walk(&world, &rename(&token, "carol.pds.test"), |_, _| Act::Go);
+    walked.reply.is(400, "InvalidRequest", "This account's DID names another server, https://old.zz, so its handle is changed there");
+    assert_eq!((walked.names(), handle_of(&world, &stranger.did).as_str()), (vec!["GET plc.test".to_string()], "alice.pds.test"));
+    world.net.lock().unwrap().plc.insert(stranger.did.clone(), vec![first.clone()]);
     let walked = walk(&world, &rename(&token, "carol.pds.test"), |_, stop| match stop {
         Stop::Fetch(question) if question.is_post => {
             let sent = json(std::str::from_utf8(&question.body).unwrap());
             assert_eq!((names(&sent), text(&sent, "prev")), (vec!["at://carol.pds.test".to_string()], cid_of(&first)));
-            assert_eq!(text(&sent, "services/atproto_pds/endpoint"), "https://old.zz");
+            assert_eq!(text(&sent, "services/atproto_pds/endpoint"), "https://pds.test");
             assert_eq!((text(&sent, "rotationKeys/0"), text(&sent, "rotationKeys/1")), (ours().public().to_did_key(), theirs.clone()));
             assert_eq!(text(&sent, "verificationMethods/atproto"), theirs);
             Act::Answer(fetched(200, ""))

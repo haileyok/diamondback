@@ -32,7 +32,8 @@ const SOON: u64 = 5_000;
 /// And then after twice as long each time, up to this.
 const LATER: u64 = 60_000;
 
-const HOUR: u64 = 3_600_000;
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
 
 /// After a new base couldn't be written, the next attempt is this much later.
 const DAY: u64 = 24 * HOUR;
@@ -40,6 +41,7 @@ const DAY: u64 = 24 * HOUR;
 /// How many blocks are read, or accounts written to a checkpoint, between two looks at the chores.
 const OFTEN: u32 = 256;
 
+/// When something is due is said by `Options::steady`, so it stays right if somebody sets the clock.
 pub struct Housekeeper<D: Disk> {
     chores: Chores<D>,
     rules: Rules,
@@ -48,8 +50,8 @@ pub struct Housekeeper<D: Disk> {
     folders: BTreeSet<String>,
     /// No account needs anything in the log before this.
     cleared: u64,
-    /// When it last looked for something to forget, and found nothing.
-    looked_ms: u64,
+    /// When to look again whether there is something to forget. There was nothing the last time.
+    look_ms: u64,
     /// Accounts in which something can't be read.
     faults: BTreeMap<u32, Attempts>,
     /// Accounts whose base stays for now, and until when.
@@ -61,6 +63,7 @@ pub struct Housekeeper<D: Disk> {
     files_ms: u64,
     /// The checkpoints that count, newest first, once it has looked.
     checkpoints: Option<Vec<Kept>>,
+    /// When to try the next one, after the disk didn't take one.
     checkpoint_ms: u64,
     /// The end of the last batch that said something, and where the log ended after an empty one followed on it.
     touched: (u64, u64),
@@ -68,6 +71,32 @@ pub struct Housekeeper<D: Disk> {
     dropped: Option<String>,
     /// Events that consumers couldn't read.
     losses: Losses,
+    ages: Ages,
+}
+
+/// How old things are if somebody has set the clock forwards. If it's ahead for a moment only, whatever goes by its age would go at once, and events don't come back.
+struct Ages {
+    /// How far the clock was from `Options::steady` at the last look.
+    moved: Option<i64>,
+    /// And before it was set forwards. Until then that counts, which is for as long as events are kept.
+    lower: i64,
+    until_ms: u64,
+}
+
+impl Ages {
+    /// The clock's time, or an earlier one as long as nobody knows whether that is right.
+    fn now(&mut self, now: u64, steady: u64, keep: u64) -> u64 {
+        let moved = now.wrapping_sub(steady) as i64;
+        let before = self.moved.unwrap_or(moved);
+        if moved.saturating_sub(before) >= MINUTE as i64 {
+            self.lower = if steady < self.until_ms { self.lower.min(before) } else { before };
+            self.until_ms = steady.saturating_add(keep);
+        }
+        if self.moved.is_none() || moved.abs_diff(before) >= MINUTE {
+            self.moved = Some(moved);
+        }
+        if steady < self.until_ms { now.min(steady.saturating_add_signed(self.lower)) } else { now }
+    }
 }
 
 /// What came of an account in which something can't be read.
@@ -112,7 +141,7 @@ impl<D: Disk> Housekeeper<D> {
             is_swept: false,
             folders: BTreeSet::new(),
             cleared: 0,
-            looked_ms: 0,
+            look_ms: 0,
             faults: BTreeMap::new(),
             keeps_base: BTreeMap::new(),
             last: None,
@@ -123,6 +152,7 @@ impl<D: Disk> Housekeeper<D> {
             touched: (0, 0),
             dropped: None,
             losses: Losses::new(),
+            ages: Ages { moved: None, lower: 0, until_ms: 0 },
         }
     }
 
@@ -192,16 +222,17 @@ impl<D: Disk> Housekeeper<D> {
     fn write_files(&mut self) -> Outcome {
         let shared = self.chores.shared.clone();
         self.remove_retired();
-        let now = shared.now_ms();
-        let event = shared.forget_events(now.saturating_sub(self.rules.keep_events_ms));
+        let (now, steady) = (shared.now_ms(), shared.steady_ms());
+        let sure = self.ages.now(now, steady, self.rules.keep_events_ms);
+        let event = shared.forget_events(sure.saturating_sub(self.rules.keep_events_ms));
         let segments = shared.segments();
-        let horizon = policy::horizon(&segments, event, now, &self.rules);
+        let horizon = policy::horizon(&segments, event, sure, &self.rules);
         let tail = shared.figures().tail;
-        let looks = policy::apart(now, self.looked_ms) >= HOUR.min(self.rules.forget_after_ms);
+        let looks = self.look_ms <= steady;
         if horizon <= self.cleared && tail < self.rules.tail_bytes && !looks {
             return Outcome::Rest;
         }
-        if is_ahead(self.files_ms, now, LATER) {
+        if self.files_ms > steady {
             return Outcome::Refused;
         }
         let mut needs = shared.needs();
@@ -209,7 +240,7 @@ impl<D: Disk> Housekeeper<D> {
             self.cleared = self.cleared.max(horizon);
         }
         self.faults.retain(|_, attempts| attempts.count > 0);
-        self.keeps_base.retain(|_, until_ms| is_ahead(*until_ms, now, DAY));
+        self.keeps_base.retain(|_, until_ms| *until_ms > steady);
         // What these have to forget stays for now, so it is no reason to write them.
         let mut kept = BTreeMap::new();
         needs.retain_mut(|need| {
@@ -218,11 +249,11 @@ impl<D: Disk> Housekeeper<D> {
                 need.forget = 0;
             }
             let attempts = self.faults.get(&need.account);
-            attempts.is_none_or(|attempts| !is_ahead(attempts.next_ms, now, self.rules.patience_ms.max(SOON)))
+            attempts.is_none_or(|attempts| attempts.next_ms <= steady)
         });
         let mut due = policy::due(&needs, horizon, tail, now, &self.rules);
         if due.is_empty() {
-            self.looked_ms = now;
+            self.look_ms = steady + HOUR.min(self.rules.forget_after_ms);
             return Outcome::Rest;
         }
         for need in &mut due {
@@ -260,7 +291,7 @@ impl<D: Disk> Housekeeper<D> {
         self.remove_retired();
         if is_refused {
             // Each attempt leaves its accounts one more map to look into, so there mustn't be too many.
-            self.files_ms = now + (SOON << self.refusals.min(8)).min(LATER);
+            self.files_ms = steady + (SOON << self.refusals.min(8)).min(LATER);
             self.refusals += 1;
             return Outcome::Refused;
         }
@@ -311,7 +342,7 @@ impl<D: Disk> Housekeeper<D> {
                         shared.report(&format!("account {account} can't have a new base: {}", why(&fault)));
                         DAY
                     };
-                    self.keeps_base.insert(account, now + wait);
+                    self.keeps_base.insert(account, shared.steady_ms() + wait);
                     if need.from == u64::MAX {
                         return Ok(None);
                     }
@@ -342,7 +373,7 @@ impl<D: Disk> Housekeeper<D> {
         } else if count == 1 {
             shared.report(&format!("account {account} is damaged, and the log can't let go of it: {}", why(&fault)));
         }
-        let next_ms = now + if is_tight { SOON } else { self.rules.patience_ms / 24 };
+        let next_ms = shared.steady_ms() + if is_tight { SOON } else { self.rules.patience_ms / 24 };
         self.faults.insert(account, Attempts { count, next_ms });
         Ok(None)
     }
@@ -422,11 +453,10 @@ impl<D: Disk> Housekeeper<D> {
 
     fn write_checkpoint(&mut self) {
         let shared = self.chores.shared.clone();
-        let now = shared.now_ms();
-        if is_ahead(self.checkpoint_ms, now, LATER) {
+        if self.checkpoint_ms > shared.steady_ms() {
             return;
         }
-        match self.try_checkpoint(&shared, now) {
+        match self.try_checkpoint(&shared, shared.now_ms()) {
             Ok(()) => {
                 self.checkpoint_ms = 0;
                 self.chores.is_well(CHECKPOINT);
@@ -434,7 +464,7 @@ impl<D: Disk> Housekeeper<D> {
             Err(_) if shared.is_closing() => {}
             Err(error) => {
                 self.chores.trouble(CHECKPOINT, &error);
-                self.checkpoint_ms = now + LATER;
+                self.checkpoint_ms = shared.steady_ms() + LATER;
             }
         }
     }
@@ -515,11 +545,6 @@ pub fn run<D: Disk>(shared: Arc<Shared<D>>) {
     }
 }
 
-/// Whether to wait until `then_ms`, which was at most `most` ahead when it was chosen. If it is more, the clock has jumped back since then.
-pub(crate) fn is_ahead(then_ms: u64, now_ms: u64, most: u64) -> bool {
-    then_ms > now_ms && then_ms - now_ms <= most
-}
-
 // ---- What can't wait for the end of a round
 
 const FILES: &str = "an account's files";
@@ -533,15 +558,17 @@ struct Chores<D: Disk> {
     shared: Arc<Shared<D>>,
     /// `log/spare` is there. Only a start takes it.
     has_spare: Cell<bool>,
+    /// When to try again to make the next segment, after the disk didn't take one. By `Options::steady`, as the other one.
     next_ms: Cell<u64>,
-    marked_ms: Cell<u64>,
+    /// When the mark is due.
+    mark_ms: Cell<u64>,
     /// What the disk doesn't take at the moment. Each is reported once.
     troubles: RefCell<BTreeSet<&'static str>>,
 }
 
 impl<D: Disk> Chores<D> {
     fn new(shared: Arc<Shared<D>>) -> Chores<D> {
-        Chores { shared, has_spare: Cell::new(false), next_ms: Cell::new(0), marked_ms: Cell::new(0), troubles: RefCell::new(BTreeSet::new()) }
+        Chores { shared, has_spare: Cell::new(false), next_ms: Cell::new(0), mark_ms: Cell::new(0), troubles: RefCell::new(BTreeSet::new()) }
     }
 
     /// Does what is due of them. False: the store is being closed, so leave everything as it is.
@@ -549,10 +576,13 @@ impl<D: Disk> Chores<D> {
         if self.shared.is_closing() {
             return false;
         }
-        let now = self.shared.now_ms();
-        if self.shared.wants_next() && !is_ahead(self.next_ms.get(), now, SOON) {
+        let now = self.shared.steady_ms();
+        if self.next_ms.get() <= now && self.shared.wants_next() {
             match self.make_next() {
-                Ok(()) => self.is_well(SEGMENT),
+                Ok(()) => {
+                    self.next_ms.set(0);
+                    self.is_well(SEGMENT);
+                }
                 Err(error) => {
                     self.shared.refuse_next();
                     self.next_ms.set(now + SOON);
@@ -560,8 +590,8 @@ impl<D: Disk> Chores<D> {
                 }
             }
         }
-        if policy::apart(now, self.marked_ms.get()) >= self.shared.options().mark_ms {
-            self.marked_ms.set(now);
+        if self.mark_ms.get() <= now {
+            self.mark_ms.set(now.saturating_add(self.shared.options().mark_ms));
             match self.shared.sync_mark() {
                 Ok(()) => self.is_well(MARK),
                 Err(error) => self.trouble(MARK, &error),

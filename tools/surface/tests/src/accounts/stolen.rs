@@ -6,7 +6,7 @@ use super::held::{free_all, mark, read};
 use super::mails::{age, confirm, mailed, mails, request_reset, reset, rest, said, someone, token, update};
 use super::sessions::{app_password, go, is_revoked, number_of, refresh, sign_in};
 use super::status::meanwhile;
-use super::steps::{Act, Stop, change, put, quick_hash, ready, rows, text, walk};
+use super::steps::{Act, Stop, alone, change, put, quick_hash, ready, rows, text, walk};
 use crate::world::{Ask, Reply, World, now_ms};
 use server::{Server, Step};
 use std::cell::Cell;
@@ -334,7 +334,7 @@ fn storm(server: Arc<Server>, token: String, seen: Arc<Mutex<Vec<u16>>>) {
         assert!(count < 100, "without an end");
         // The same once more would change nothing.
         let ask = Ask::post(DEACTIVATE, &format!(r#"{{"deleteAfter":"2030-01-01T00:00:{:02}.000Z"}}"#, count % 60)).bearer(&token);
-        let (Step::Commit(_, response) | Step::Answer(response)) = ask.job().run(&server, Reads::Wait) else { panic!("it needs something") };
+        let (Step::Commit(_, response) | Step::Answer(response)) = alone(&server, &mut ask.job()) else { panic!("it needs something") };
         seen.lock().unwrap().push(response.status);
         storm(server, token, seen);
     }));

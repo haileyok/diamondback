@@ -10,6 +10,7 @@ pub mod directory;
 mod driver;
 mod genesis;
 mod held;
+mod identities;
 mod identity;
 mod invites;
 mod limits;

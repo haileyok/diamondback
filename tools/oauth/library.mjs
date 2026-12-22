@@ -10,7 +10,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { connect } from 'node:net'
-import { HERE, client, forgetful, hosted, loopback, network, naming, newKey, send, SETS, signing } from './app.mjs'
+import { FORUM, HERE, client, forgetful, hosted, loopback, network, naming, newKey, send, SETS, signing, spacing } from './app.mjs'
 
 /** Asks twice for a sign-in. What it saw, and what the browser would be sent to, without what is new each time. */
 const signIns = async (metadata, address, without) => {
@@ -163,28 +163,36 @@ const otherKeys = async (address, theirs) => {
   return { told, seen: posts(net.seen.slice(before)) }
 }
 
-/** Writes the lexicon of a set into Frank's repository, where our server finds it as it finds anybody's: by name, by DID, and then by asking who has it. */
-const publish = async (token, collection) => {
-  const [id] = SETS
+/** Writes a lexicon into Frank's repository, where our server finds it as it finds anybody's: by name, by DID, and then by asking who has it. */
+const publish = async (token, id, main) => {
+  const record = { $type: 'com.atproto.lexicon.schema', lexicon: 1, id, defs: { main } }
+  await call('repo.putRecord', { repo: dids.frank, collection: record.$type, rkey: id, record }, { Authorization: `Bearer ${token}` })
+}
+
+const publishSet = async (token, collection) => {
   const permissions = [
     { type: 'permission', resource: 'repo', collection: [collection], action: ['create'] },
     { type: 'permission', resource: 'rpc', lxm: ['com.example.getThing'], aud: '*' },
     // Not under the set's own domain, so it doesn't count.
     { type: 'permission', resource: 'repo', collection: ['org.example.note'] },
   ]
-  const record = { $type: 'com.atproto.lexicon.schema', lexicon: 1, id, defs: { main: { type: 'permission-set', title: 'Notes', permissions } } }
-  await call('repo.putRecord', { repo: dids.frank, collection: record.$type, rkey: id, record }, { Authorization: `Bearer ${token}` })
+  await publish(token, SETS[0], { type: 'permission-set', title: 'Notes', permissions })
+}
+
+/** What the page has for an app, line by line. */
+const listOf = async (url, address) => {
+  const page = await (await send(address, url.pathname + url.search, { headers: { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' } })).text()
+  return [...page.matchAll(/<li[^>]*>(.*?)<\/li>/g)].map(([, text]) => plain(text.replaceAll(/<.*?>/g, '')))
 }
 
 /** An app asks for a set by its name. What the page says of it, what the app gets and may do, what a change of the set does to that, and what comes of a set that nobody has. */
 const byName = async (address) => {
   const { accessJwt } = JSON.parse(await call('server.createSession', { identifier: dids.frank, password: PASSWORD }))
-  await publish(accessJwt, 'com.example.note')
+  await publishSet(accessJwt, 'com.example.note')
   const { app, goOn } = keeper(naming, address)
   const [set, none] = SETS.map((id) => `atproto include:${id}`)
   const url = await app.authorize(HERE, { scope: set })
-  const page = await (await send(address, url.pathname + url.search, { headers: { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' } })).text()
-  const listed = [...page.matchAll(/<li[^>]*>(.*?)<\/li>/g)].map(([, text]) => plain(text))
+  const listed = await listOf(url, address)
   const { session } = await app.callback((await answerPage(url, address, { identifier: 'alice.pds.test', password: PASSWORD }, 'allow')).searchParams)
   const told = []
   const write = async (collection) => {
@@ -197,7 +205,7 @@ const byName = async (address) => {
   const ticket = await session.fetchHandler('/xrpc/com.atproto.server.getServiceAuth?aud=did:web:api.example.com%23thing&lxm=com.example.getThing')
   told.push(ticket.ok ? ticket.status : [ticket.status, (await ticket.json()).message])
   // We don't ask for it again on the same day, so the app goes on with what it had.
-  await publish(accessJwt, 'com.example.letter')
+  await publishSet(accessJwt, 'com.example.letter')
   told.push(await goOn(session.sub))
   await write('com.example.letter')
   try {
@@ -207,6 +215,34 @@ const byName = async (address) => {
     told.push([error.constructor.name, error.error, error.errorDescription])
   }
   return { listed, told }
+}
+
+/** An app gets into spaces of one type: what the page says of it, what it gets, and what it may do in the space that it makes and elsewhere. */
+const inSpaces = async (address) => {
+  const { accessJwt } = JSON.parse(await call('server.createSession', { identifier: dids.frank, password: PASSWORD }))
+  await publish(accessJwt, FORUM, { type: 'space', key: 'any', title: 'Forums', collections: ['com.example.note'] })
+  const { app, goOn } = keeper(spacing, address)
+  const url = await app.authorize(HERE, { scope: spacing.scope })
+  const listed = await listOf(url, address)
+  const { session } = await app.callback((await answerPage(url, address, { identifier: 'alice.pds.test', password: PASSWORD }, 'allow')).searchParams)
+  const told = []
+  const ask = async (path, body) => {
+    const answer = await session.fetchHandler(`/xrpc/com.atproto.${path}`, body && { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+    const got = await answer.json()
+    told.push(answer.ok ? [path.split('?')[0], answer.status] : [path.split('?')[0], answer.status, got.message.replaceAll(session.sub, 'DID')])
+    return got
+  }
+  const { space } = await ask('space.createSpace', { spaceType: FORUM, skey: 'main', policy: { $type: 'com.atproto.memberspace.policy' } })
+  const write = (method, collection, more = {}) => ask(method, { repo: session.sub, collection, record: { $type: collection, text: 'by an app' }, ...more })
+  await write('space.createRecord', 'com.example.note', { space })
+  await write('space.createRecord', 'com.example.letter', { space })
+  await write('repo.createRecord', 'com.example.note')
+  const { records } = await ask(`space.listRecords?space=${space}&repo=${session.sub}`)
+  await ask(`space.getDelegationToken?space=${space}`)
+  await ask('space.deleteSpace', { space })
+  await ask('space.listSpaces')
+  const went = await goOn(session.sub)
+  return { listed, told, records: records.length, session: [went[0].replaceAll(session.sub, 'DID'), ...went.slice(1)] }
 }
 
 /** What the library gets at methods with the token, and what went over the network for it. */
@@ -407,7 +443,7 @@ const byDeletion = async (name, did) => {
 const PASSWORD = 'a password of the test'
 const keyset = [await newKey('first'), await newKey('second')]
 const [beside, within] = [await signing('signs', keyset, true), await signing('signs-too', keyset, false)]
-await writeFile(process.env.PAPERS, JSON.stringify({ ...beside.papers, ...within.papers, [naming.client_id]: client(naming, network('')).clientMetadata }))
+await writeFile(process.env.PAPERS, JSON.stringify({ ...beside.papers, ...within.papers, [naming.client_id]: client(naming, network('')).clientMetadata, [spacing.client_id]: client(spacing, network('')).clientMetadata }))
 const dids = {}
 for (const name of ['alice', 'bob', 'carol', 'dave', 'erin', 'frank']) {
   const made = await send('10.7.0.9', '/xrpc/com.atproto.server.createAccount', {
@@ -441,6 +477,7 @@ console.log(
     pretended: await pretend('10.7.0.17', beside.app),
     otherKeys: await otherKeys('10.7.0.18', beside.app),
     byName: await byName('10.7.0.19'),
+    inSpaces: await inSpaces('10.7.0.22'),
     nameless: await through(hosted, '10.7.0.8', 'allow', (answer) => answer.delete('iss')),
     stolen: await stolen('10.7.0.10'),
     uses: await uses('10.7.0.11'),

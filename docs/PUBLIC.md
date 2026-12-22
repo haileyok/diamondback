@@ -6,7 +6,8 @@ doesn't, how to run it, and what can never be undone. **Until every line of sect
 There are two ways:
 
 - **A quick tunnel** (`deploy/quick`): Cloudflare gives away a name such as `four-random-words-here.trycloudflare.com`, without an account, for as long as the tunnel runs. **An instance is over when
-  its tunnel is**: everything stops, and nothing is carried over to another name. That is for tries, and for nobody who wants to keep an account.
+  its tunnel is**: everything stops, and nobody gets that name again. `deploy/quick again` goes on with the same data under another one, and DIDs in the directory can follow it there (section 11). That
+  is for tries, and for nobody who can't do without their account for a while.
 - **A named tunnel** (`deploy/start`, then `deploy/tunnel-up`), on a domain of your own. That can stay. It has a list of its own at the end of section 2.
 
 **What you need:** Linux 6.12 or later on x86-64 (Landlock, version 6), a rootless Docker, Go 1.27, Node, Python 3, `nft`, `jq`, `dig` and `strace`, and a compiler (section 8). The checks also want
@@ -24,7 +25,7 @@ All commands run as the usual user, in the checkout that is to be served. `DIAMO
 
 | | |
 |---|---|
-| The hostname | It is final once the first account exists: it is in each account's public record. A quick tunnel's is Cloudflare's choice, and gone with the tunnel |
+| The hostname | It is in each account's public record, so another one later means a change of each of these (section 11). A quick tunnel's is Cloudflare's choice, and gone with the tunnel |
 | Whether your address may show | The tunnel hides it from visitors. But the server also asks others: whoever sends it a handle or a did:web of their own sees the address that the question comes from. With OAuth, or without `DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY`, that needs no login (section 10). `deploy/quick` sets that one |
 | **Whether accounts get an entry in the PLC directory** | **Nobody can ever remove one.** Off by default. Section 6 has what can't be undone, and section 11 how it is turned on |
 | Whether a relay may be asked to come, and requests may go on to an AppView | Without the first nobody sees the posts elsewhere, and without the second Bluesky's app doesn't work with this server. Off by default. Section 9 is for a trial with one account, section 12 for an instance with people on it |
@@ -76,6 +77,7 @@ address and at port 80 of the router.
 | 17f | **What strangers can do with the way out**, on the egress proxy as it runs, behind its real fence, with an internet of its own at the other end of a cable. No name leads to this home's own address or a private one; 600 requests at once for a host whose addresses don't answer take 400 places and no more, and the AppView is asked meanwhile as ever. If the proxy were taken over, the fence alone keeps it from all that isn't port 443 of a public address | `deploy/check-fence` | `all passed` |
 | 17g | **Accounts with a DID in the directory**, on an instance that isn't connected and lets in any app, against the reference's own directory server (section 11): nobody without a code causes an entry, the first entry is what the reference would have written, and no script lets go of a key of these DIDs before somebody has named them, also if a command is killed or the disk is full | `deploy/check-connected --only writes` | `all passed` |
 | 17h | **An instance that is open is connected to an AppView and a relay, and taken back** (section 12), with people whose DIDs are in the directory: Bluesky's app gets what it asks for, everybody stays signed in, strangers can have nobody asked, and `--stop` brings back what was. The AppView is asked 600 times in five minutes for one account at most, and 1,200 for all who ask a lot | `deploy/check-connected --only joins` | `all passed` |
+| 17i | **An instance whose tunnel has ended comes back under another name** (section 11), on that same way, with a relay and an AppView: nothing goes to the directory before the operator says so, then each DID gets one operation with the new address, and what people write there shows in the AppView after what they wrote before. The same instance gets another rotation key, and all DIDs name it after a round. Also with a newer build, and after an end in the middle of an update | `deploy/check-connected --only again` | `all passed` |
 
 `deploy/check-server --reference` asks the reference PDS the same questions, as a control. It passes lines 4 to 8.
 
@@ -92,7 +94,7 @@ The rest can only be seen from outside, in the first minutes, from another netwo
 | | What has to hold | Command | It prints |
 |---|---|---|---|
 | 21 | It answers. The first request may take some seconds, until the name is known everywhere | `curl -i https://NAME/xrpc/_health`, and `.../xrpc/com.atproto.server.describeServer` | 200 and the version; 200 and `did:web:NAME`. A 400 for the second means that `CF-Connecting-IP` doesn't come through |
-| 22 | Administration doesn't | `curl -i https://NAME/xrpc/com.atproto.admin.getAccountInfo` | 404 without a body |
+| 22 | Administration doesn't | `curl -i https://NAME/xrpc/com.atproto.admin.getAccountInfo`, and the same for `https://NAME/operator` | 404 without a body, both |
 | 23 | The name shows Cloudflare's addresses only | `dig +short NAME A; dig +short NAME AAAA` | none of yours |
 | 24 | Limits count visitors and not the tunnel: use one up from one network. That shuts this network out for five minutes | `for i in $(seq 3100); do curl -so /dev/null -w '%{http_code}\n' https://NAME/xrpc/com.atproto.server.describeServer; done \| sort \| uniq -c`, then once from another network | 429 at the end, and 200 from the other |
 | 24b | Nobody can name himself: twice as it is, and then with a made-up address | `curl -sD- -o /dev/null https://NAME/xrpc/com.atproto.server.describeServer \| grep -i -e HTTP -e ratelimit-remaining`, and then with `-H 'CF-Connecting-IP: 203.0.113.9'` | a number, one less, and then Cloudflare's 403 (error 1000), a 400, or again one less. Not 2999 |
@@ -317,6 +319,8 @@ newer checkout's watcher goes on after the update, in the place of the one that 
   people may sign in by OAuth and the older proxy doesn't know what that needs, `deploy/quick apps --stop all` is what helps.
 - *Codes and app passwords.* A code that the server mailed before an update may not be good after it, and whoever still has one has to ask for another. crates/server/DESIGN.md ("An older program")
   says what a newer program writes in another way, app passwords among it.
+- *Files of records in spaces.* A program from before there were spaces doesn't know them. It leaves their rows, but if somebody there deletes a public post with a picture that a record in a space names too, the picture's file goes. The newer
+  program then says once a day in its log that a record in a space names a file that isn't here, and for which account. Whoever has the picture can upload it once more. crates/server/DESIGN.md ("Spaces", "Rows") has the rest.
 
 **Later nothing goes back by itself, and there are two ways by hand.** The copy from before the update is there until the next update, or `forget`. `deploy/quick back` first says since when, and which
 accounts have written since then. Then:
@@ -340,6 +344,21 @@ accounts have written since then. Then:
 It is away for some seconds, and **there is no copy**. If the new build doesn't start, `update` goes back to the one before. That doesn't undo what a new version has changed in the data. So stop and
 copy the volume first, and have `deploy/check-upgrade` say whether the new program takes over what the old one has left, and whether you could go back (tools/rig/README.md). cloudflared has a fixed
 version and digest in `deploy/Dockerfile` and doesn't update itself; look for a new one about once a month.
+
+### If the clock was wrong
+
+See to it that something keeps the machine's clock right (`timedatectl` says "System clock synchronized: yes"). The server's log says when somebody has set it: "the clock was set back by 3600 s".
+
+**If the clock was behind**, set it. Nothing is lost by that.
+
+**If it was ahead by more than 5 minutes, whoever wrote then isn't heard until the clock comes there.** Each commit has a time, its `rev`, and that has to be later than the one before. So such an account goes on from the time that was wrong. A relay refuses a commit whose time is more than 5 minutes ahead,
+and doesn't remember it (indigo's relay, `cmd/relay/relay/verify.go`; other relays may do something else). Here the posts are all there, and elsewhere nobody sees them. Accounts that wrote nothing meanwhile notice nothing.
+
+- **Set the clock as soon as you see it.** Each write until then may add an account. A restart isn't needed: from then on all others get right times again.
+- **Which accounts are concerned** `com.atproto.sync.listRepos` says. It has each account's `rev`, and these sort as their times do: let somebody write whose `rev` is right. Those that sort far after that one are from the future.
+- **For minutes or hours, wait.** Once the clock is there, the next commit of the account is heard, and whoever follows it sees that some are missing and gets the repository.
+- **For longer the account can move** to a server whose clock is right. An import there makes a new commit with a time of today, and relays take that, as they never took the ones from the future. That goes by the reference's code and by ours, and wasn't tried with a relay. It can come back here once it was deleted here.
+- Nothing here can set an account's `rev` back. A copy of the data from before that moment does it for all, and has its own price: the next section.
 
 ### Older data under the same name: don't put them back without reading this
 
@@ -410,7 +429,7 @@ From Cloudflare's documentation and cloudflared's source.
 |---|---|
 | "Each Quick Tunnel supports up to 200 in-flight requests. Additional requests return a 429 response." | Everybody who reads the firehose is one of the 200, for as long as he reads, and so is everybody whose request takes long. `deploy/quick` sets `DIAMONDBACK_CLIENT_CONNECTIONS=40`: at most 80 on both loops for one visitor, and 16 for the firehose, so it takes three visitors to keep the others out (line 17b). Fewer would hurt people: a page with many pictures asks for dozens at once. Good enough for a trial, but not for many readers |
 | "Quick Tunnels have no uptime guarantee." | The instance can be over at any moment, with its accounts. Nothing that matters may be on it |
-| "The hostname changes each time you create a Quick Tunnel." | An instance per name. DIDs and handles below it end with it |
+| "The hostname changes each time you create a Quick Tunnel." | An instance per name. Handles below it end with it. The DIDs in a directory can follow the instance to its next name (`deploy/quick again`, section 11) |
 | "Quick Tunnels do not support Server-Sent Events (SSE)." | There are none. WebSockets work |
 | No zone, so no settings | You can't switch anything off. `Cache-Control: no-transform` keeps blobs and CARs as they are |
 | The certificate is for `*.trycloudflare.com` | No handles below the name, so `HANDLES` is empty, and an account needs a name of its own as its handle |
@@ -705,7 +724,7 @@ whose watcher may know nothing of DIDs.
 | Whoever takes over the server's process | whatever the rotation key can sign | 20 entries in an hour through the proxy. With the key in hand they can do it from elsewhere |
 
 **The egress proxy doesn't trust the server.** It lets out reading at `https://plc.directory/`, and `POST https://plc.directory/did:plc:` with 24 letters behind it: no other path, no query, no other
-method, and no more than **20 in an hour**, for all accounts together. Then a sign-up fails. The proxy's log says `NO MORE THAN 20 WRITES`, and `quick state` how often that was. So somebody with an
+method, and no more than **20 in an hour** (`PLC_WRITES_AN_HOUR`), for all accounts together. Then a sign-up fails. The proxy's log says `NO MORE THAN 20 WRITES`, and `quick state` how often that was. So somebody with an
 account can keep new ones out for an hour by changing their handle again and again, and `docker logs NAME-egress` says who it was. A new proxy, as after `quick mend` or an update, begins to count
 anew.
 
@@ -730,7 +749,8 @@ choose such a name, so this can't be aimed at anybody. It ends for an account wh
 The DID itself lives on: whoever has a key that is in its `rotationKeys` can write another server into it. **What the owner can do beforehand:**
 
 - **Give a recovery key at the sign-up** (`recoveryKey` of `com.atproto.server.createAccount`, a `did:key:` whose private half stays with the owner). It comes before the server's in the list, so it
-  can also undo what the server's key has done, within 72 hours. Bluesky's app has no field for it. Later it can't be added on a server that sends no mail.
+  can also undo what the server's key has done, within 72 hours. Bluesky's app has no field for it. Later the owner can add one with a code from a mail (`goat account plc add-rotation-key --first`).
+  On a server that sends no mail you can do it for them: `deploy/ask --admin POST /operator/identity '{"did":"THE_DID","recoveryKey":"did:key:z...","send":true}'`.
 - **Keep a copy of the data** while the server answers. Nobody needs to sign in for these:
 
       curl -o repo.car "https://NAME/xrpc/com.atproto.sync.getRepo?did=THE_DID"                # posts, likes, follows, the profile
@@ -740,8 +760,48 @@ The DID itself lives on: whoever has a key that is in its `rotationKeys` can wri
 tools for moving an account do these steps. The sign-up at the other server wants a proof by the account's signing key, which only the old server has: so first an operation by the recovery key that
 names a new signing key of the owner's.
 
-**Without a recovery key only you can help.** The keys are in the volumes `NAME-data...` and `NAME-secrets`, and the rotation key also in the copy. Whoever has them can sign an operation for the DID,
-move it or end it. No command here does that, and nobody has tried it.
+**Without a recovery key only you can help,** with the next part. The keys are in the volumes `NAME-data...` and `NAME-secrets`, and the rotation key also in the copy.
+
+### The same accounts at another address
+
+This goes for any server, whether it was a quick tunnel's or has a name of its own, and also for a planned move. The server has all keys, so it can say in the directory where its accounts are now. Each did:plc gets one operation, **which stays there for good**, and nothing else in it is new but the address, and the handle if that was below the old name.
+
+1. The server runs under the new name, on the same data and with the same secrets, and is told the old one: `DIAMONDBACK_HOSTNAME=new.example.com DIAMONDBACK_HOSTNAMES_BEFORE=old.example.com` (several names with commas). **The old server has to be over before.** If these data are a copy, such as a restored backup or a folder that somebody has copied, and the server that they are from
+   still runs, step 3 takes all accounts away from it: what people write there from then on nobody accepts any more, and it isn't here. So first `deploy/stop` there, and then the last copy. The setting alone does nothing. After a planned move leave the old name leading here for some days: sessions go on, and handles below it are still found.
+   **For a quick tunnel's instance that is over, `deploy/quick again` does all of this step.** If its build is from before that command, `deploy/quick again FOLDER` takes a newer one, with the conditions of an update (section 5), and keeps a copy of the data as they were. For a named tunnel it is
+   `HOSTNAME_PUBLIC`, `HANDLES` and `HOSTNAMES_BEFORE` in the settings.
+2. Look what would be done. This sends nothing and changes nothing:
+
+       deploy/ask --admin POST /operator/identities '{}'
+       deploy/ask --admin GET /operator/identities                # until `state` is `over`. It lists each account that isn't as it should be, and why
+
+   The answer to the first has `addressesBefore`: who answers at each old address now. `this server` is one that still leads here. **`another server` still goes by the old name itself. Then something is wrong**, and step 3 is refused. `nobody` or `something else` is as it should be after a tunnel
+   has ended. With `not known` look yourself. It can't see a server that is only off for the moment, or that answers at no public address any more.
+
+   Look at `counts`: `would change` should be nearly all of them. **`elsewhere` are accounts whose DID names another server. If that is an old name of yours, it is missing from the setting, and `alsoRanAs` says so.** They are never touched. `differs`, `locked` and `its owner's` (a did:web)
+   are for their owners, whom you may want to write to: the answer has what is wrong with each.
+3. Do it. It needs `DIAMONDBACK_PLC_WRITES=true`, **and a directory that heeds `If-Match`**. That is a header in which each operation of ours names the one that it follows on. Without it a directory could let ours undo a newer one that we haven't heard of, as when somebody has just moved away.
+   `plc.directory` heeds it (looked at in December 2026), as does did-method-plc's server since version 0.3.1 of its API. A directory of another kind is refused, by a sign in its answers:
+
+       deploy/ask --admin POST /operator/identities '{"send":true}'
+
+   It goes on by itself after a restart. The server does about two accounts in a second, so 10,000 take an hour and a half, and the directory gets fewer than four requests a second for that. **But the egress proxy of `deploy/` lets out 20 operations in an hour.** With more accounts than that the round waits, and goes on when it may. `minutesLeft` in the answer has that in it. `PLC_WRITES_AN_HOUR` in the settings, and then
+   `deploy/quick mend` (or `deploy/stop` and `deploy/start --public`), gives it more for that time. Those who use the server notice nothing of it. `POST /operator/identities/stop` stops it, `go-on` has it go on.
+4. Others hear of each account at the new address, and a relay that is asked to come (`CRAWLERS`) reads there from then on. People sign in again in their apps if the old name doesn't lead here any more. Owners of a did:web change their document, and then
+   `POST /operator/identity '{"did":"THE_DID","send":true}'` tells others.
+
+### Another rotation key
+
+If somebody may have seen it, or as a matter of course.
+
+1. `deploy/new-rotation-key FILE` (for a quick tunnel's instance with `$(deploy/quick env)` before it). FILE gets a copy of the secrets with the new key, before anything else has it, and takes the place of the copy that you have. The server starts anew, and signs for DIDs that don't
+   know the new key yet with the old one. Without `deploy/`: the new key is `DIAMONDBACK_ROTATION_KEY`, and the old one `DIAMONDBACK_ROTATION_KEYS_BEFORE` (or both with `_FILE`). A key can be 64 hex digits, for secp256k1, or what `goat key generate` prints, for either curve.
+2. Steps 2 and 3 above: each DID gets one operation with the new key in the place of the old. **Whoever has the old key can still change all DIDs until then.**
+3. `deploy/new-rotation-key --done` takes the old one away, once the server finds no DID that still names it. **Keep the copy with the old key until then.** Then make a new copy.
+
+What somebody with the old key has done before is a matter for the owners: only a key that stands before it in a DID's list can undo that, within 72 hours.
+
+If somebody may have had the data, each account needs other keys of its own too: `'{"do":"rekey","send":true}'`. After a restart in the middle that one waits for `go-on`, as it would do harm in an old copy of the data.
 
 ### What the scripts do with the keys
 
@@ -856,3 +916,24 @@ can lift that. An account that asks too much again and again can be shut out, an
 
 **No other host can send the server there.** A handle's file (`/.well-known/atproto-did`) may be somewhere else, and the proxy follows up to five redirects for it. But not to a host that has a rule of
 its own, as the AppView, the relay and the directory have: that would be a question that nobody had counted.
+
+## 13. Spaces
+
+A space holds records that only some may read. `DIAMONDBACK_SPACES=true` lets accounts have them, and it's off if nobody sets it. The scripts here have no setting of their own for it, so it goes into `SERVER_ENV`. crates/server/DESIGN.md, "Spaces", has the reasons for what follows, and docs/SURFACE.md each method.
+
+**What it opens.** Whoever has an account here can make a space, and say that anybody may read it or write in it. Then strangers can
+
+- have the server ask for the DID document of whoever they say they are, for the keys of their app, and at a server of their own whether it wants to be told of writes. So the egress proxy has to let the server ask any public host. One that has a list of hosts lets nobody in from elsewhere;
+- be told of each write in a space that lets them read, up to 200 servers for each space, 64 requests at a time for the whole server;
+- write one row each in a public space's list of writers, up to 50,000 of them.
+
+How much of that is one stranger's, and what keeps one from taking what others need, is in DESIGN.md's tables.
+
+**What you can see.** The admin password reads every account's own repository in a space, as it reads all that is public, and nothing else reads it: no moderation service, no AppView, no relay, no app password. The log says neither who writes where nor who reads what, only numbers of accounts when something goes wrong. **Whoever has the data folder has all of it**, as
+with everything else here: nothing in it is encrypted.
+
+**Pictures that have to go.** A record in a space can't be taken down by itself, only the whole account. A file can: `com.atproto.admin.updateSubjectStatus` for a blob works for whoever knows its CID, also if only a record in a space names it. The moderation service hears for a CID that it names whether the account has that file. That is meant, so that known unlawful
+pictures can be found and taken down wherever they are. It doesn't hear which space it is in.
+
+**Off again.** If you turn it off later, nobody can read what is in spaces here, also not their owners, until it's on again. Nothing is lost. Other servers are told nothing meanwhile, and what they should have heard ends after one to three days; they find it out by asking. An older program that knows nothing of spaces can lose a file: section 5, "An update of a quick
+tunnel's instance".

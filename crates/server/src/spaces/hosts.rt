@@ -1,0 +1,176 @@
+//! What goes between servers about spaces: what we ask others, and what they tell us.
+
+use crate::account::{self, Found};
+use crate::auth::Who;
+use crate::clock::{MINUTE, SECOND};
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::obj::{flag_of, text_of};
+use crate::pay::{Others, Payer};
+use crate::proxy::origin_of;
+use crate::service;
+use crate::spaces::authority::{Host, nothing};
+use crate::spaces::policy::{Access, Verdict};
+use crate::spaces::{After, named, not_found};
+use crate::turn::{Done, Fetched, Question, Stop, Turn, batch};
+use cbor::Limits;
+use encoding::base64_decode;
+use json::Json;
+use space::{SpaceRef, host_audience};
+use syntax::Tid;
+
+/// For an answer that has a few words.
+pub const SMALL: Limits = Limits { depth: 8, items: 1000 };
+/// How long another server may take.
+pub const PATIENCE: u64 = 10 * SECOND;
+/// How far ahead of our clock another server's may be.
+const AHEAD: u64 = 5 * MINUTE;
+
+/// What a managing app lets somebody do.
+pub struct Rights {
+    pub reads: bool,
+    pub writes: bool,
+}
+
+/// A request to another server's method, with a JSON body. None if that isn't a server's name that we would ask.
+pub fn post(endpoint: &str, method: &str, body: &Json) -> Option<Question> {
+    let mut text = Vec::new();
+    json::write(body, &mut text);
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    Some(Question { is_post: true, headers, body: text, timeout_ms: PATIENCE, most: 64 * 1024, ..Question::get(url(endpoint, method)?) })
+}
+
+fn url(endpoint: &str, method: &str) -> Option<String> {
+    Some(format!("{}/xrpc/{}", origin_of(&origin_only(endpoint))?, method))
+}
+
+/// A name in DNS has 253 bytes.
+const LONGEST: usize = 300;
+
+/// What is kept of an endpoint that somebody wants to be told at: its server, as nothing else of it counts. None if we wouldn't ask that.
+pub fn server_of(endpoint: &str) -> Option<String> {
+    origin_of(&origin_only(endpoint)).filter(|server: &String| server.len() <= LONGEST)
+}
+
+/// As the reference's client, which takes the server from an endpoint and leaves out a path.
+fn origin_only(endpoint: &str) -> String {
+    match endpoint.strip_prefix("https://") {
+        Some(rest) => format!("https://{}", rest.split(['/', '?', '#']).next().unwrap_or("")),
+        None => endpoint.to_string(),
+    }
+}
+
+/// The endpoint of a service that is named `did#name`. `Err`: the answer came too late or made no sense, or there is none.
+pub fn endpoint_of(turn: &Turn, service: &str) -> Result<Option<String>, Stop> {
+    let Some((did, name)) = service.split_once('#') else { return Ok(None) };
+    match did::resolve(turn, did, false)? {
+        Resolved::Found(document) => Ok(document.service(did, name).map(str::to_string)),
+        Resolved::Missing | Resolved::Ended | Resolved::Failed(_) => Ok(None),
+    }
+}
+
+/// A question to a service in the name of an account, with a token that says so.
+pub fn as_account(turn: &mut Turn, found: &Found, service: &str, method: &str, mut question: Question) -> Result<Result<Fetched, crate::turn::Failure>, Stop> {
+    let at = u64::from_be_bytes(turn.drawn("when a question was asked", || crate::clock::now_ms().to_be_bytes().to_vec()).try_into().unwrap_or([0; 8]));
+    let key = found.signing_key()?;
+    let token = service::sign_question(turn, &key, &found.did, service, method, at, &question.url.clone());
+    question.headers.push(("Authorization".to_string(), format!("Bearer {}", token)));
+    turn.fetch(question)
+}
+
+/// What the app that manages a space says of an account. `who`: none for whoever hasn't said who they are. Without an answer nobody gets in, and nobody counts as refused either.
+pub fn check_access(turn: &mut Turn, found: &Found, space: &SpaceRef, app: &str, who: Option<&str>, client: Option<&str>, patience: u64) -> Result<Rights, Stop> {
+    const METHOD: &str = "com.atproto.managedspace.checkAccess";
+    let none = || Fault::new(502, "UpstreamFailure", "Managing app did not answer");
+    let Some(endpoint) = endpoint_of(turn, app)? else { return Err(none().into()) };
+    let Some(url) = url(&endpoint, METHOD) else { return Err(none().into()) };
+    let mut query = format!("{}?space={}", url, escaped(space.as_str()));
+    if let Some(who) = who {
+        query.push_str(&format!("&repo={}", escaped(who)));
+    }
+    if let Some(client) = client {
+        query.push_str(&format!("&clientId={}", escaped(client)));
+    }
+    let question = Question { timeout_ms: patience, most: 64 * 1024, ..Question::get(query) };
+    let Ok(answer) = as_account(turn, found, app, METHOD, question)? else { return Err(none().into()) };
+    let said = json::parse(&answer.body, &SMALL).ok().filter(|_| answer.status == 200);
+    match said.map(|json: Json| (flag_of(&json, "read"), flag_of(&json, "write"))) {
+        Some((Some(reads), Some(writes))) => Ok(Rights { reads, writes }),
+        _ => Err(none().into()),
+    }
+}
+
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) { out.push(byte as char) } else { out.push_str(&format!("%{:02X}", byte)) }
+    }
+    out
+}
+
+/// Who sends a message with a service token, and for whom that is.
+pub fn sender(turn: &Turn) -> Result<(String, String), Fault> {
+    match &turn.who {
+        Who::Server { did, audience } => Ok((did.clone(), audience.clone())),
+        _ => Err(Fault::internal("a message from nobody")),
+    }
+}
+
+/// How many times as much all syncers of a space may write there as one of them, of those that read for somebody whom the policy names, and of the others.
+const SYNCERS: u32 = 10;
+
+/// What syncers write at an authority's costs neither its account anything nor another of its spaces. `known`: the account that it reads for, if the policy names that. Strangers have points of
+/// their own, or they could use up those of the members.
+pub fn payer_for_syncers(turn: &Turn, found: &Found, number: u32, known: Option<&str>) -> Payer {
+    let all = format!("{} {} {}", found.number, number, if known.is_some() { "syncers" } else { "strangers" });
+    let who = known.map_or_else(|| turn.client.to_string(), str::to_string);
+    Payer { name: format!("{} {}", all, who), others: Some(Others { name: all, times: SYNCERS }), purse: None }
+}
+
+const NOT_A_WRITER: &str = "Repo is not authorized to write to the space";
+
+/// How many times as much all writers of an authority's spaces may tell it as one of them.
+const WRITERS: u32 = 20;
+
+/// com.atproto.space.notifyRepoUpdate: an account elsewhere has written in a space whose authority is here.
+pub fn notify_update(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let forbidden = |message: &str| Fault::new(403, "Forbidden", message);
+    let (did, audience) = sender(turn)?;
+    if Some(did.as_str()) != text_of(turn.input, "repo").as_deref() {
+        return Err(forbidden("Notification iss does not match the repo").into());
+    }
+    if audience != space.did() && audience != host_audience(space.did()) {
+        return Err(forbidden("Notification aud does not match the space authority").into());
+    }
+    // It is told also while its authority is taken down or deactivated, so that its list is right when that is over.
+    let Some(found) = account::find(turn, space.did())? else { return Err(not_found().into()) };
+    let Some(rev) = text_of(turn.input, "repoRev").and_then(|rev: String| Tid::parse(&rev)) else { return Err(Fault::invalid("a rev that isn't one").into()) };
+    if rev.as_u64() >> 10 > (turn.now + AHEAD) * 1000 {
+        return Err(Fault::named("FutureRev", "Repo revision is in the future").into());
+    }
+    let data = turn.input.get("data").and_then(|data: &Json| text_of(data, "$bytes")).and_then(|data: String| base64_decode(&data));
+    let Some(data) = data.and_then(|data: Vec<u8>| <[u8; 32]>::try_from(data.as_slice()).ok()) else {
+        return Err(Fault::invalid("data is not a SHA-256 digest").into());
+    };
+    // Whether there is such a space nobody hears here who may not write in it.
+    let Some(mut host) = Host::open(&found, &space)? else { return Err(forbidden(NOT_A_WRITER).into()) };
+    let may = match host.policy.judge(&found.view, host.number, space.did(), Some(&did), Access::Write)? {
+        Verdict::Yes => true,
+        Verdict::No => false,
+        Verdict::Ask(app) => check_access(turn, &found, &space, &app, Some(&did), None, PATIENCE)?.writes,
+    };
+    if !may {
+        return Err(forbidden(NOT_A_WRITER).into());
+    }
+    if !host.note(turn.server, &found.view, &did, rev, data)? {
+        return Err(Fault::invalid("Too many accounts write to this space").into());
+    }
+    let (mut batch, mut after) = (batch(), After::nothing());
+    host.finish(&found.view, turn.now, &mut batch, &mut after)?;
+    *turn.payer = Some(Payer { name: did, others: Some(Others { name: format!("{} writers", found.number), times: WRITERS }), purse: None });
+    if batch.meta.is_empty() {
+        return Ok(Done::read(nothing()));
+    }
+    Ok(Done { spaces: after, ..Done::write(nothing(), batch) })
+}

@@ -23,7 +23,7 @@ RIG = pathlib.Path(os.environ.get("RIG", paths.WORK / "rig/build"))
 
 # In the order of docs/ARCHITECTURE.md: a crate may only use those before it.
 ORDER = [
-    "say", "encoding", "hash", "cbor", "syntax", "json", "mst", "car", "curve", "password", "token", "store", "repo", "http_wire", "http", "lexicon", "gzip", "oauth",
+    "say", "encoding", "hash", "cbor", "syntax", "json", "mst", "car", "curve", "password", "token", "space", "store", "repo", "http_wire", "http", "lexicon", "gzip", "oauth",
     "server", "diamondback",
 ]  # fmt: skip
 STANDINS = {"store": HERE / "store"}

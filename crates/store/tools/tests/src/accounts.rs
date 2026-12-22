@@ -83,7 +83,7 @@ fn row(owner: u32) -> Part {
 #[test]
 fn accounts_come_and_go_by_the_rules() {
     let mut allowed = [0, 0];
-    for seed in 0..60 {
+    for seed in crate::seeds(0, 60) {
         let mut random = random(seed + 1);
         let mut pick = |below: usize| random() as usize % below;
         let dids: Vec<String> = (0..6).map(|it| format!("did:plc:{}", "a".repeat(it))).collect();
@@ -150,7 +150,7 @@ fn accounts_come_and_go_by_the_rules() {
             agree(&accounts, &rules, &dids);
         }
     }
-    assert!(allowed[0] > 500 && allowed[1] > 500, "{allowed:?}");
+    crate::enough!(allowed[0] > 500 && allowed[1] > 500, "{allowed:?}");
 }
 
 fn act(whom: Whom<'_, Done>, end: u64) {
@@ -179,7 +179,7 @@ fn a_commit(account: u32) -> Part {
 #[test]
 fn a_start_gives_the_accounts_that_the_history_gives() {
     let dids: Vec<String> = (0..4).map(|it| format!("did:plc:{it}")).collect();
-    for seed in 0..3000 {
+    for seed in crate::seeds(0, 3000) {
         let mut random = random(seed + 77);
         let mut pick = |below: usize| random() as usize % below;
         let mut whole = Accounts::new(vec![]);

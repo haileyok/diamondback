@@ -1,0 +1,314 @@
+//! What the server of a space's authority keeps: the policy, the members, who has written what last, and who wants to hear of that.
+
+use crate::account::Found;
+use crate::clock::{self, HOUR};
+use crate::fault::Fault;
+use crate::obj::{Obj, raw_response};
+use crate::rows as keys;
+use crate::spaces::policy::{Policy, member};
+use crate::spaces::rows::{Authority, Member, Owed, Receiver, Space, Tries, Writer};
+use crate::spaces::{self, After, News, unreadable};
+use crate::turn::{Server, Stop};
+use encoding::{base64_encode, hex_encode};
+use hash::sha256;
+use json::Json;
+use space::SpaceRef;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use store::{Batch, View};
+use syntax::Tid;
+
+/// How many members a space may have. A change of the policy can write a record for each of them in one batch.
+pub const MOST_MEMBERS: u64 = 20_000;
+/// Of a member's or a writer's DID. Nobody knows of a longer one that says where somebody is: a name in DNS has 253 bytes, and did:web puts a few to that.
+const LONGEST_DID: usize = 300;
+/// How many writers, with those that were removed lately.
+pub const MOST_WRITERS: u64 = 50_000;
+/// How many syncers may want to hear of a space's writes.
+pub const MOST_RECEIVERS: u64 = 200;
+/// How long a writer stays in the list who was removed, so that all syncers can hear of it.
+pub const REMOVED: u64 = 72 * HOUR;
+/// How long we try to tell a syncer what it has to know.
+pub const TELLS: u64 = 72 * HOUR;
+
+/// A space at its authority's while a request changes it. What it changes is in the batch once `finish` has put it there.
+pub struct Host {
+    pub account: u32,
+    space: SpaceRef,
+    pub number: u32,
+    pub policy: Policy,
+    pub state: Authority,
+    /// Its syncers hear nothing while the account is taken down or deactivated.
+    is_active: bool,
+    /// Nothing of it is in the rows yet.
+    is_new: bool,
+    /// The writers that this request changes, as they are then.
+    writers: BTreeMap<String, Writer>,
+    /// And the members. None: no longer one.
+    members: BTreeMap<String, Option<Member>>,
+    updates: Vec<Json>,
+    /// The space's rev after the first of these.
+    first: Option<Tid>,
+    has_new_policy: bool,
+}
+
+/// Refuses a DID that nobody could have.
+pub fn fits(did: &str) -> Result<(), Fault> {
+    if did.len() <= LONGEST_DID { Ok(()) } else { Err(Fault::invalid(&format!("A DID can have {} bytes here", LONGEST_DID))) }
+}
+
+impl Host {
+    /// None if there is no such space here, or no longer.
+    pub fn open(found: &Found, space: &SpaceRef) -> Result<Option<Host>, Stop> {
+        let Some(Space { number: Some(number), deleted: None, .. }) = spaces::find(&found.view, space.as_str())? else { return Ok(None) };
+        let Some(row) = found.view.meta(&keys::space_policy_key(number))? else { return Ok(None) };
+        let Some(policy) = Policy::read(&row) else { return Err(unreadable("a space's policy").into()) };
+        Ok(Some(Host { state: state(&found.view, number)?, ..Host::new(found, space, number, policy, false) }))
+    }
+
+    /// The same for whoever has to have one.
+    pub fn of(found: &Found, space: &SpaceRef) -> Result<Host, Stop> {
+        Host::open(found, space)?.ok_or_else(|| spaces::not_found().into())
+    }
+
+    /// One that this request makes.
+    pub fn make(found: &Found, space: &SpaceRef, number: u32, policy: Policy) -> Host {
+        Host { has_new_policy: true, ..Host::new(found, space, number, policy, true) }
+    }
+
+    fn new(found: &Found, space: &SpaceRef, number: u32, policy: Policy, is_new: bool) -> Host {
+        Host {
+            account: found.number,
+            space: space.clone(),
+            number,
+            policy,
+            state: Authority::none(),
+            is_active: found.account.status().is_none(),
+            is_new,
+            writers: BTreeMap::new(),
+            members: BTreeMap::new(),
+            updates: Vec::new(),
+            first: None,
+            has_new_policy: false,
+        }
+    }
+
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+        self.has_new_policy = true;
+    }
+
+    /// What is known of a writer, with what this request has changed.
+    fn writer(&self, view: &View, did: &str) -> Result<Option<Writer>, Stop> {
+        match self.writers.get(did) {
+            Some(writer) => Ok(Some(writer.clone())),
+            None if self.is_new => Ok(None),
+            None => writer(view, self.number, did),
+        }
+    }
+
+    /// The space's next rev, and the one before.
+    fn next(&mut self, server: &Server) -> Result<(Tid, Option<Tid>), Fault> {
+        let before = self.state.rev;
+        let next = match before {
+            Some(rev) => server.next_rev(rev)?,
+            None => server.next_tid(),
+        };
+        self.state.rev = Some(next);
+        self.first.get_or_insert(next);
+        Ok((next, before))
+    }
+
+    /// Somebody who may write has a new commit in their repository. `false`: there are too many writers. Nothing happens if we know a later one.
+    pub fn note(&mut self, server: &Server, view: &View, did: &str, rev: Tid, data: [u8; 32]) -> Result<bool, Stop> {
+        let known = self.writer(view, did)?;
+        if known.as_ref().is_some_and(|known: &Writer| known.rev >= rev) {
+            return Ok(true);
+        }
+        if known.is_none() {
+            if self.state.writers >= MOST_WRITERS {
+                return Ok(false);
+            }
+            self.state.writers += 1;
+        }
+        let (at, before) = self.next(server)?;
+        self.updates.push(update(&Writer { did: did.to_string(), rev, data, at, removed: None }, before));
+        self.writers.insert(did.to_string(), Writer { did: did.to_string(), rev, data, at, removed: None });
+        Ok(true)
+    }
+
+    /// Takes somebody off the list of writers, until they write again and may. Nothing happens if they aren't there.
+    pub fn remove_writer(&mut self, server: &Server, view: &View, did: &str, now: u64) -> Result<(), Stop> {
+        let Some(known) = self.writer(view, did)?.filter(|known: &Writer| known.removed.is_none()) else { return Ok(()) };
+        let (at, before) = self.next(server)?;
+        let gone = Writer { at, removed: Some(now), ..known };
+        self.updates.push(update(&gone, before));
+        self.writers.insert(did.to_string(), gone);
+        Ok(())
+    }
+
+    /// Gives a member these rights. `false`: there are too many.
+    pub fn put_member(&mut self, view: &View, one: Member) -> Result<bool, Stop> {
+        if !self.has_member(view, &one.did)? {
+            if self.state.members >= MOST_MEMBERS {
+                return Ok(false);
+            }
+            self.state.members += 1;
+        }
+        self.members.insert(one.did.clone(), Some(one));
+        Ok(true)
+    }
+
+    /// `false`: they weren't one.
+    pub fn remove_member(&mut self, view: &View, did: &str) -> Result<bool, Stop> {
+        if !self.has_member(view, did)? {
+            return Ok(false);
+        }
+        self.state.members = self.state.members.saturating_sub(1);
+        self.members.insert(did.to_string(), None);
+        Ok(true)
+    }
+
+    fn has_member(&self, view: &View, did: &str) -> Result<bool, Stop> {
+        Ok(match self.members.get(did) {
+            Some(known) => known.is_some(),
+            None => !self.is_new && member(view, self.number, did)?.is_some(),
+        })
+    }
+
+    /// Puts all that has changed into the batch, and what syncers have to hear into `after`. `view`: of the authority.
+    pub fn finish(self, view: &View, now: u64, batch: &mut Batch, after: &mut After) -> Result<(), Stop> {
+        let account = self.account;
+        let mut state = self.state.clone();
+        if !self.is_new {
+            // Whoever changes the policy, the members, the writers or who hears of them writes this row. So what was judged by them holds.
+            batch.expect.push((account, keys::space_authority_key(self.number), view.version()));
+        }
+        if self.has_new_policy {
+            batch.meta.push((account, keys::space_policy_key(self.number), Some(self.policy.write())));
+        }
+        for (did, one) in &self.members {
+            batch.meta.push((account, keys::space_member_key(self.number, did), one.as_ref().map(|one: &Member| one.write())));
+        }
+        for (did, one) in &self.writers {
+            let before = if self.is_new { None } else { writer(view, self.number, did)? };
+            if let Some(before) = &before {
+                batch.meta.push((account, keys::space_change_key(self.number, &before.at.to_text()), None));
+            }
+            let key = keys::space_writer_key(self.number, did);
+            if let Some(removed) = one.removed {
+                batch.meta.push((0, keys::due_key(removed + REMOVED, account, &key), Some(Vec::new())));
+            }
+            batch.meta.push((account, keys::space_change_key(self.number, &one.at.to_text()), Some(did.clone().into_bytes())));
+            batch.meta.push((account, key, Some(one.write())));
+        }
+        if let Some(first) = self.first
+            && self.is_active
+            && state.receivers > 0
+        {
+            self.space_news(view, first, now, batch, after)?;
+        }
+        if self.is_new || self.has_new_policy || !self.members.is_empty() || !self.writers.is_empty() {
+            // A policy that changes back and forth has to show here too.
+            state.changes += 1;
+            batch.meta.push((account, keys::space_authority_key(self.number), Some(state.write())));
+        }
+        Ok(())
+    }
+
+    /// For each syncer whose time isn't over, the updates. The others hear of that once, in the place of the first update.
+    fn space_news(&self, view: &View, first: Tid, now: u64, batch: &mut Batch, after: &mut After) -> Result<(), Stop> {
+        let name = Arc::new(self.space.as_str().to_string());
+        let updates: Vec<Arc<Json>> = self.updates.iter().map(|update: &Json| Arc::new(update.clone())).collect();
+        for (key, row) in view.scan_meta(&keys::space_rows('n', self.number), None, MOST_RECEIVERS as usize)? {
+            let Some(receiver) = Receiver::read(&row) else { return Err(unreadable("a syncer").into()) };
+            if clock::is_good(receiver.until, now, HOUR) {
+                for update in &updates {
+                    after.news.push(News {
+                        authority: self.account,
+                        endpoint: receiver.endpoint.clone(),
+                        token: receiver.token.clone(),
+                        space: name.clone(),
+                        update: update.clone(),
+                    });
+                }
+            } else if !receiver.is_told {
+                owe(view, self.account, self.space.as_str(), &receiver, Some(first), now, batch)?;
+                batch.meta.push((self.account, key, Some(Receiver { is_told: true, ..receiver }.write())));
+                after.wakes = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn state(view: &View, number: u32) -> Result<Authority, Stop> {
+    match view.meta(&keys::space_authority_key(number))? {
+        Some(row) => Authority::read(&row).ok_or_else(|| unreadable("what a space's authority counts").into()),
+        None => Ok(Authority::none()),
+    }
+}
+
+pub fn writer(view: &View, number: u32, did: &str) -> Result<Option<Writer>, Stop> {
+    let key = keys::space_writer_key(number, did);
+    let Some(row) = view.meta(&key)? else { return Ok(None) };
+    match Writer::read(&key, &row) {
+        Some(writer) => Ok(Some(writer)),
+        None => Err(unreadable("a space's writer").into()),
+    }
+}
+
+/// How a syncer is named in keys.
+pub fn hash_of(endpoint: &str, token: &str) -> String {
+    hex_encode(&sha256(format!("{}\0{}", endpoint, token).as_bytes()))
+}
+
+/// Notes that a syncer has to hear that its time was over at this rev, or with no rev that the space is gone. That goes before anything else that it hasn't heard yet of this space.
+pub fn owe(view: &View, account: u32, space: &str, receiver: &Receiver, expired: Option<Tid>, now: u64, batch: &mut Batch) -> Result<(), Stop> {
+    let key = keys::space_owed_key(&hash_of(&format!("{}\0{}", space, receiver.endpoint), &receiver.token));
+    batch.expect.push((account, key.clone(), view.version()));
+    if let Some(row) = view.meta(&key)? {
+        let before = Owed::read(&row);
+        // That its time is over it has to hear once. A deletion that it hasn't heard of is no longer so if somebody's time in the space is over.
+        if expired.is_some() && before.as_ref().is_some_and(|before: &Owed| before.expired.is_some()) {
+            return Ok(());
+        }
+        if let Some(before) = before {
+            batch.meta.push((0, keys::due_key(before.tries.due, account, &key), None));
+        }
+    }
+    let tries = Tries { count: 0, due: now, ends: now + TELLS };
+    let owed = Owed { space: space.to_string(), endpoint: receiver.endpoint.clone(), token: receiver.token.clone(), expired, tries };
+    batch.meta.push((0, keys::due_key(now, account, &key), Some(Vec::new())));
+    batch.meta.push((account, key, Some(owed.write())));
+    Ok(())
+}
+
+pub fn bytes(bytes: &[u8]) -> Json {
+    Obj::new().text("$bytes", &base64_encode(bytes)).done()
+}
+
+/// `com.atproto.space.defs#repoWrite` or `#repoRemoved`. `before`: the space's rev before it, which only syncers hear, so that they notice if they have missed one.
+fn update(writer: &Writer, before: Option<Tid>) -> Json {
+    let all = Obj::new().text("repo", &writer.did);
+    let (all, kind) = match writer.removed {
+        Some(_) => (all, "com.atproto.space.defs#repoRemoved"),
+        None => (all.text("repoRev", &writer.rev.to_text()).put("data", bytes(&writer.data)), "com.atproto.space.defs#repoWrite"),
+    };
+    all.text("spaceRev", &writer.at.to_text()).maybe("prevSpaceRev", before.map(|rev: Tid| rev.to_text()).as_deref()).text("$type", kind).done()
+}
+
+/// As listWriters has it.
+pub fn view_of(writer: &Writer) -> Json {
+    update(writer, None)
+}
+
+/// What the methods answer whose lexicon has no output.
+pub fn nothing() -> http::Response {
+    http::Response::new(200, http::Body::Empty)
+}
+
+/// `{}`
+pub fn empty() -> http::Response {
+    raw_response(b"{}".to_vec())
+}

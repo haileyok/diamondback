@@ -311,6 +311,21 @@ fn scans_and_lists_are_by_bytes() {
     assert_eq!(scan("", None, 9), keys);
     assert_eq!(scan("a", None, 0), [""; 0]);
 
+    // With a bound for the bytes of the values, which are as long as their keys here. The row that reaches it is the last.
+    let bounded = |after: Option<&str>, limit, bytes, reverse| {
+        let (found, is_full) = view.scan_rows(b"a/", after.map(str::as_bytes), limit, bytes, reverse).unwrap();
+        (found.into_iter().map(|it| String::from_utf8(it.0).unwrap()).collect::<Vec<_>>(), is_full)
+    };
+    let all = |keys: &[&str], is_full| (keys.iter().map(|key| key.to_string()).collect::<Vec<_>>(), is_full);
+    assert_eq!(bounded(None, 9, usize::MAX, false), all(&["a/", "a/1", "a/1\0", "a/2"], false));
+    assert_eq!(bounded(None, 9, usize::MAX, true), all(&["a/2", "a/1\0", "a/1", "a/"], false));
+    assert_eq!(bounded(Some("a/1\0"), 9, usize::MAX, true), all(&["a/1", "a/"], false));
+    assert_eq!(bounded(None, 2, usize::MAX, true), all(&["a/2", "a/1\0"], true));
+    assert_eq!(bounded(None, 9, 5, false), all(&["a/", "a/1"], true));
+    assert_eq!(bounded(None, 9, 6, false), all(&["a/", "a/1", "a/1\0"], true));
+    assert_eq!(bounded(Some("a/1\0"), 9, 0, false), all(&["a/2"], true));
+    assert_eq!(bounded(Some("a/2"), 9, 0, false), all(&[], false));
+
     let mut account = Account::new(&store, "b");
     for (n, key) in ["a.b.c/1", "a.b.c/2", "a.b.c/3", "a.b.cd/1"].iter().enumerate() {
         account.create(&store, key, n as u64);

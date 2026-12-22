@@ -1,0 +1,609 @@
+//! A space's state and the repositories in it as files, for an account that moves: `exportSpaceMeta`, `importSpaceMeta` and `importRepo`. getRepo (sync.rs) is the fourth.
+//!
+//! A repository comes in parts below a number that counts for nothing yet, so nobody sees it before all of it is there and is right. The last part takes the place of what the account had.
+
+use crate::account::{self, Found};
+use crate::clock::now_ms;
+use crate::fault::Fault;
+use crate::import::{self, MOST, MOST_FILE};
+use crate::large::{self, STRIDE};
+use crate::links;
+use crate::obj::{Obj, flag_of, text_of};
+use crate::rows as keys;
+use crate::spaces::courier::Place;
+use crate::spaces::authority::{Host, fits, MOST_MEMBERS, MOST_RECEIVERS, MOST_WRITERS, nothing, state};
+use crate::spaces::blobs::{self, USE, Use};
+use crate::spaces::manage::{MEMBER, POLICY, PUBLISHED, all_members, key_of_did, publish_member, publish_policy};
+use crate::spaces::policy::Policy;
+use crate::spaces::repo::{self, Edit, Made};
+use crate::spaces::rows::{Authority, Member, Receiver, Record, Repo, Space, Writer};
+use crate::spaces::sync::STAR;
+use crate::spaces::{self, ask, named, not_found, owner, unreadable};
+use crate::sync;
+use crate::turn::{Done, Need, Part, Stop, Turn, batch};
+use crate::write::weigh_meta;
+use cbor::{Cid, Value};
+use json::Json;
+use lexicon::Validity;
+use oauth::{Manage, SpaceAction};
+use space::{Commit, MetaReader, MetaStep, MetaWriter, Refused, RepoReader, RepoStep, SetHash, SpaceRef, SpaceWriter};
+use std::collections::BTreeSet;
+use store::{Reads, View};
+use syntax::{Did, Tid, is_did};
+
+/// How much of a file is read at a time, and how much a part writes, about. A batch may have 32 MB.
+const PIECE: usize = 1 << 20;
+const PART: usize = 8 << 20;
+/// How many records a part has at the most.
+const MOST_IN_PART: usize = 20_000;
+/// A file that is no longer goes into one part, whatever it says: a place that names a blob takes 70 bytes of it at the least.
+const SHORT: u64 = 1 << 20;
+
+// ---- Out
+
+/// com.atproto.space.exportSpaceMeta
+pub fn export_meta(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = owner(turn, &space, SpaceAction::ReadSelf)?;
+    let host = Host::of(&found, &space)?;
+    if host.state.writers > 300 && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let mut out = Vec::new();
+    let mut writer = MetaWriter::new(&space, &value_of(&host.policy.json())?, &mut out);
+    let mut members: Vec<(String, Member)> = all_members(turn, &found.view, host.number, host.state.members)?.into_iter().map(|one| (format!("{}/{}", MEMBER, key_of_did(&one.did)), one)).collect();
+    members.sort_by(|one, other| one.0.cmp(&other.0));
+    let mut is_written = true;
+    for (key, one) in &members {
+        let record = Obj::new().flag("read", one.reads).flag("write", one.writes).text("$type", MEMBER).done();
+        is_written = is_written && writer.state(key, &value_of(&record)?, &mut out);
+    }
+    let mut writers = Vec::new();
+    for (key, row) in found.view.scan_meta(&keys::space_rows('w', host.number), None, usize::MAX)? {
+        writers.push(Writer::read(&key, &row).ok_or_else(|| unreadable("a space's writer"))?);
+    }
+    // Those that were removed stay behind. A syncer that hasn't heard of it yet looks at the whole list at the new server.
+    writers.retain(|one: &Writer| one.removed.is_none());
+    writers.sort_by(|one, other| one.did.cmp(&other.did));
+    for one in writers {
+        let Some(did) = Did::parse(&one.did) else { return Err(unreadable("a space's writer").into()) };
+        is_written = is_written && writer.writer(&SpaceWriter { did, rev: one.rev, data: one.data.to_vec(), space_rev: one.at }, &mut out);
+    }
+    if !is_written {
+        return Err(Fault::internal("a space's state can't be written in order").into());
+    }
+    writer.finish(&mut out);
+    Ok(sync::file_answer(http::Body::Bytes(out), STAR))
+}
+
+fn value_of(json: &Json) -> Result<Value, Stop> {
+    json::to_value(json).map_err(|_| Fault::internal("a space's state isn't JSON that CBOR can have").into())
+}
+
+fn json_of(value: &Value) -> Json {
+    let mut text = Vec::new();
+    json::write_value(value, &mut text);
+    json::parse(&text, &cbor::Limits::RECORD).unwrap_or(Json::Null)
+}
+
+// ---- In
+
+/// What comes with a request that brings a file, once it is clear that it may come.
+struct Body<'a> {
+    bytes: &'a [u8],
+    file: Option<&'a crate::arrival::Arrived>,
+}
+
+impl<'a> Body<'a> {
+    /// Ends the run until all of it is here, and until a thread for imports has it.
+    fn of(turn: &mut Turn<'a>, found: &Found, longest: u64) -> Result<Body<'a>, Stop> {
+        let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+        // One import at a time for each account, be it of a space or of all else.
+        if !turn.hold(format!("import/{}/{}", found.did, epoch).into_bytes()) {
+            return Err(Fault::busy().into());
+        }
+        if turn.is_coming {
+            if turn.head.content_length().unwrap_or(0) > longest {
+                return Err(import::too_long(longest).into());
+            }
+            return Err(Stop::Need(Need::Receive(found.number, epoch)));
+        }
+        if turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+        large::wait_for_store(turn.server)?;
+        Ok(Body { bytes: turn.bytes, file: turn.file })
+    }
+
+    fn len(&self) -> u64 {
+        self.file.map_or(self.bytes.len() as u64, |file| file.len())
+    }
+
+    /// The bytes from here on, some of them. None at the end.
+    fn piece(&self, at: u64) -> Result<Option<Vec<u8>>, Stop> {
+        let count = self.len().saturating_sub(at).min(PIECE as u64) as usize;
+        if count == 0 {
+            return Ok(None);
+        }
+        let Some(file) = self.file else { return Ok(Some(self.bytes[at as usize..at as usize + count].to_vec())) };
+        let mut piece = vec![0; count];
+        match file.read(at, &mut piece) {
+            Ok(()) => Ok(Some(piece)),
+            Err(error) => Err(Fault::internal(&format!("a body can't be read again: {}", error)).into()),
+        }
+    }
+}
+
+/// The largest file of a space's state. With DIDs of 32 bytes, as those of did:plc have, 20,000 members and 50,000 writers take 8 MB, so this has room for DIDs of 90 bytes. A row for each
+/// member and two for each writer have to fit into one batch, of which the store takes 32 MB.
+pub const MOST_STATE: usize = 12_000_000;
+
+/// What an app needs to bring one.
+pub static MANAGES: [SpaceAction<'static>; 2] = [SpaceAction::Manage(Manage::Create), SpaceAction::Manage(Manage::Update)];
+
+struct Meta {
+    space: SpaceRef,
+    policy: Policy,
+    members: Vec<Member>,
+    writers: Vec<Writer>,
+}
+
+fn wrong_meta(message: &str) -> Fault {
+    Fault::named("InvalidSpaceMeta", message)
+}
+
+fn too_many() -> Fault {
+    Fault::invalid(&format!("A space can have {} members and {} writers here", MOST_MEMBERS, MOST_WRITERS))
+}
+
+/// com.atproto.space.importSpaceMeta. It takes the place of all that this server has of the space but the account's own repository there.
+pub fn import_meta(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let body = Body::of(turn, &found, MOST_STATE as u64)?;
+    let meta = read_meta(turn, &body)?;
+    let mut edit = Edit::begin(&found, meta.space.clone())?;
+    let before = edit.row.clone().filter(|row: &Space| row.deleted.is_none()).and_then(|row: Space| row.number);
+    if edit.row.as_ref().is_none_or(|row: &Space| row.deleted.is_some()) {
+        edit.make(turn)?;
+    } else {
+        // Everything of the authority's goes below another number, and those who hear of writes go along.
+        let number = edit.number()?;
+        if let Some(row) = &mut edit.row {
+            row.number = Some(number);
+        }
+    }
+    let Some(number) = edit.row.as_ref().and_then(|row: &Space| row.number) else { return Err(Fault::internal("a space was made without a number").into()) };
+    let account = found.number;
+    let mut counts = Authority { members: meta.members.len() as u64, writers: meta.writers.len() as u64, ..Authority::none() };
+    if let Some(before) = before {
+        edit.batch.expect.push((account, keys::space_authority_key(before), found.version()));
+        for (key, row) in found.view.scan_meta(&keys::space_rows('n', before), None, MOST_RECEIVERS as usize)? {
+            if Receiver::read(&row).is_none() {
+                return Err(unreadable("a syncer").into());
+            }
+            let hash = String::from_utf8_lossy(&key[keys::space_rows('n', before).len()..]).into_owned();
+            edit.batch.meta.push((account, keys::space_receiver_key(number, &hash), Some(row)));
+            counts.receivers += 1;
+        }
+        counts.rev = state(&found.view, before)?.rev;
+        edit.end(before);
+    }
+    edit.batch.meta.push((account, keys::space_policy_key(number), Some(meta.policy.write())));
+    for one in &meta.members {
+        edit.batch.meta.push((account, keys::space_member_key(number, &one.did), Some(one.write())));
+    }
+    for one in &meta.writers {
+        counts.rev = counts.rev.max(Some(one.at));
+        edit.batch.meta.push((account, keys::space_writer_key(number, &one.did), Some(one.write())));
+        edit.batch.meta.push((account, keys::space_change_key(number, &one.at.to_text()), Some(one.did.clone().into_bytes())));
+    }
+    edit.batch.meta.push((account, keys::space_authority_key(number), Some(counts.write())));
+    Ok(edit.done(nothing()))
+}
+
+/// All of a file. Each part of it is looked at as it comes, and becomes a row's worth of what we keep or ends the import. So whatever the file has, this takes no more memory than the largest
+/// space that there can be here.
+fn read_meta(turn: &Turn, body: &Body) -> Result<Meta, Stop> {
+    let mut reader = MetaReader::new();
+    let refused = |refused: Refused| Stop::from(wrong_meta(&refused.message));
+    let (mut at, mut space, mut policy) = (0, None, None);
+    let (mut members, mut writers): (Vec<Member>, Vec<Writer>) = (Vec::new(), Vec::new());
+    let mut revs = BTreeSet::new();
+    loop {
+        match reader.next().map_err(refused)? {
+            MetaStep::More => match body.piece(at)? {
+                Some(piece) => {
+                    at += piece.len() as u64;
+                    reader.push(&piece);
+                }
+                None => reader.end(),
+            },
+            // It comes first. What is wrong with the rest is said to whoever may do this.
+            MetaStep::Space(name) => {
+                ask(turn, &name, SpaceAction::Manage(Manage::Create))?;
+                owner(turn, &name, SpaceAction::Manage(Manage::Update))?;
+                space = Some(name);
+            }
+            MetaStep::Policy(value) => policy = Some(policy_in(turn, &value)?),
+            MetaStep::State { key, value } => {
+                let Some(policy) = &policy else { return Err(wrong_meta("missing policy").into()) };
+                members.push(member_in(turn, policy, &key, &value)?);
+            }
+            MetaStep::Writer(one) => {
+                let Ok(data) = <[u8; 32]>::try_from(one.data.as_slice()) else { return Err(wrong_meta("invalid writer: data is not a SHA-256 digest").into()) };
+                if !revs.insert(one.space_rev.as_u64()) {
+                    return Err(wrong_meta("two writers have the same space revision").into());
+                }
+                fits(one.did.as_str())?;
+                writers.push(Writer { did: one.did.as_str().to_string(), rev: one.rev, data, at: one.space_rev, removed: None });
+            }
+            MetaStep::End => break,
+        }
+        if members.len() as u64 > MOST_MEMBERS || writers.len() as u64 > MOST_WRITERS {
+            return Err(too_many().into());
+        }
+    }
+    let (Some(space), Some(policy)) = (space, policy) else { return Err(wrong_meta("missing policy").into()) };
+    let mut dids: Vec<&str> = members.iter().map(|one: &Member| one.did.as_str()).collect();
+    dids.sort_unstable();
+    if dids.windows(2).any(|two| two[0] == two[1]) {
+        return Err(wrong_meta("a member is there twice").into());
+    }
+    Ok(Meta { space, policy, members, writers })
+}
+
+/// Why a value isn't as a record's lexicon says. No lexicon has seen it yet.
+fn problem(turn: &Turn, collection: &str, record: &Json) -> Option<String> {
+    match turn.server.lexicons.validate_record(collection, "self", record, "$") {
+        Validity::Valid => None,
+        Validity::Unknown => Some("unknown lexicon".to_string()),
+        Validity::Invalid(message) => Some(message.split_once(" record: ").map_or(message.clone(), |(_, rest)| rest.to_string())),
+    }
+}
+
+fn policy_in(turn: &Turn, value: &Value) -> Result<Policy, Stop> {
+    let policy = json_of(value);
+    let record = Obj::new().text("$type", POLICY).put("policy", policy.clone()).done();
+    if let Some(problem) = problem(turn, POLICY, &record) {
+        return Err(wrong_meta(&format!("Invalid policy: {}", problem)).into());
+    }
+    Ok(Policy::of(&policy)?)
+}
+
+fn member_in(turn: &Turn, policy: &Policy, key: &str, value: &Value) -> Result<Member, Stop> {
+    let did = key.strip_prefix(MEMBER).and_then(|rest: &str| rest.strip_prefix('/')).map(did_of_key).filter(|did: &String| is_did(did.as_bytes()));
+    // Whoever left out what it doesn't know would change who gets in.
+    let Some(did) = did.filter(|_| policy.has_members()) else { return Err(wrong_meta(&format!("Unrecognized policy state: {}", key)).into()) };
+    fits(&did)?;
+    let mut json = json_of(value);
+    let kind = text_of(&json, "$type").unwrap_or_else(|| MEMBER.to_string());
+    crate::obj::set(&mut json, "$type", Some(Json::Text(kind)));
+    if let Some(problem) = problem(turn, MEMBER, &json) {
+        return Err(wrong_meta(&format!("Invalid member at {}: {}", key, problem)).into());
+    }
+    Ok(Member { did, reads: flag_of(&json, "read") == Some(true), writes: flag_of(&json, "write") == Some(true) })
+}
+
+/// The DID that a member's record is named after. `did:web:localhost:2583` was `did:web:localhost%3A2583`.
+fn did_of_key(key: &str) -> String {
+    if let Some(host) = key.strip_prefix("did:web:")
+        && let Some((name, port)) = host.split_once(':')
+        && !name.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return format!("did:web:{}%3A{}", name, port);
+    }
+    key.to_string()
+}
+
+// ---- A repository
+
+/// A record that is to be written.
+struct Pending {
+    path: String,
+    cid: Cid,
+    record: Vec<u8>,
+    /// The blobs that it names, each once
+    blobs: Vec<Cid>,
+}
+
+/// How far an import of a repository is.
+pub struct Star {
+    reader: RepoReader,
+    /// How much of the file it has.
+    at: u64,
+    commit: Commit,
+    /// What all of it will write, about. `None` as long as the file is looked at from its beginning to its end, before any of it is written.
+    whole_weight: Option<usize>,
+    /// The number below which its records are. As long as this is here nobody sweeps them.
+    data: u32,
+    place: Option<Place>,
+    due: u64,
+    /// The records of the part that is to be written next, and how many parts there were before.
+    pending: Vec<Pending>,
+    parts: u64,
+    /// The part that was given to the store last. If somebody else came in between it isn't there.
+    given: u64,
+    records: u64,
+    /// The hash of those that the server writes itself, and that aren't taken from the file.
+    left_out: SetHash,
+    /// The hash of all records, once the file is at its end and right.
+    whole: Option<SetHash>,
+    /// What the rows of what the look has seen so far take
+    seen: usize,
+}
+
+fn wrong_file(message: &str) -> Fault {
+    Fault::named("InvalidRepoFile", message)
+}
+
+/// The same for a record. The reference reads one that is CBOR but not as DRISL writes it, and refuses it later in these words. To us both are the same.
+fn wrong_record(refused: &Refused) -> Fault {
+    match refused.message.strip_prefix("invalid record cbor at ") {
+        Some(path) => wrong_file(&format!("record is not canonical DRISL at {}", path)),
+        None => wrong_file(&refused.message),
+    }
+}
+
+/// com.atproto.space.importRepo. It takes the place of the account's whole repository in the space.
+pub fn import_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let body = Body::of(turn, &found, MOST_FILE)?;
+    let mut star = match turn.facts.star.take() {
+        Some(star) => star,
+        None => begin(&found, &body)?,
+    };
+    let result = go_on(turn, &found, &body, &mut star);
+    turn.facts.star = Some(star);
+    result
+}
+
+/// One run of an import whose beginning is read.
+fn go_on(turn: &mut Turn, found: &Found, body: &Body, star: &mut Star) -> Result<Done, Stop> {
+    if star.given > star.parts && written(&found.view, star.data)? == Some(star.given) {
+        star.parts = star.given;
+        star.pending.clear();
+    }
+    // In every run, and not only in the one that reads the beginning: an app may have refreshed since, for less.
+    if let Err(stop) = may_replace(turn, found, &star.commit.space) {
+        return give_up(found, star, stop);
+    }
+    let Some(whole) = star.whole_weight else { return Err(Stop::Looked(look(found, body, star)?)) };
+    if star.pending.is_empty() && star.whole.is_none() && let Err(stop) = gather(body, star) {
+        return give_up(found, star, stop);
+    }
+    if star.whole.is_some() { finish(turn, found, star) } else { Err(part(turn, found, star)?) }
+}
+
+/// All that is there goes and comes, so an app needs all of it.
+pub static EVERYTHING: [SpaceAction<'static>; 4] = [SpaceAction::Read, SpaceAction::Create("*"), SpaceAction::Update("*"), SpaceAction::Delete("*")];
+
+fn may_replace(turn: &Turn, found: &Found, space: &SpaceRef) -> Result<(), Stop> {
+    for action in EVERYTHING {
+        ask(turn, space, action)?;
+    }
+    if space.did() == found.did && Host::open(found, space)?.is_none() {
+        return Err(not_found().into());
+    }
+    Ok(())
+}
+
+/// How many parts are written.
+fn written(view: &View, data: u32) -> Result<Option<u64>, Stop> {
+    Ok(view.meta(&keys::space_ended_key(data))?.and_then(|row: Vec<u8>| spaces::rows::read_until(&row)))
+}
+
+/// Goes through the next stride of the file and writes nothing. So what is wrong in it is said before anything is written, and what all of it takes is known, and paid for. Gives that as far as
+/// it is known.
+fn look(found: &Found, body: &Body, star: &mut Star) -> Result<usize, Stop> {
+    let end = star.at + STRIDE as u64;
+    while star.at < end {
+        match star.reader.next().map_err(|refused: Refused| wrong_file(&refused.message))? {
+            RepoStep::More => match body.piece(star.at)? {
+                Some(piece) => {
+                    star.at += piece.len() as u64;
+                    star.reader.push(&piece);
+                }
+                None => star.reader.end(),
+            },
+            RepoStep::Record { path, record, .. } => star.seen += weigh_record(&path, &record, links::distinct_blobs_in(&record).len()),
+            RepoStep::End(_) => {
+                // It is right. Now from its beginning, for the rows.
+                let seen = star.seen;
+                *star = begin(found, body)?;
+                star.whole_weight = Some(seen);
+                return Ok(seen);
+            }
+            RepoStep::Commit(_) => return Err(Fault::internal("a second commit in a file").into()),
+        }
+    }
+    Ok(star.seen)
+}
+
+/// What the rows of a record take of a batch, about.
+fn weigh_record(path: &[u8], record: &[u8], blobs: usize) -> usize {
+    path.len() + record.len() + 100 + blobs * USE
+}
+
+fn begin(found: &Found, body: &Body) -> Result<Star, Stop> {
+    let mut reader = RepoReader::new();
+    let mut at = 0;
+    let commit = loop {
+        match reader.next().map_err(|refused: Refused| wrong_file(&refused.message))? {
+            RepoStep::More => match body.piece(at)? {
+                Some(piece) => {
+                    at += piece.len() as u64;
+                    reader.push(&piece);
+                }
+                None => reader.end(),
+            },
+            RepoStep::Commit(commit) => break commit,
+            RepoStep::Record { .. } | RepoStep::End(_) => return Err(Fault::internal("a file of a repository in a space has no commit first").into()),
+        }
+    };
+    if commit.repo.as_str() != found.did {
+        return Err(Fault::named("RepoMismatch", "Repo does not match the authenticated account").into());
+    }
+    let whole_weight = if body.len() <= SHORT { Some(0) } else { None };
+    Ok(Star { reader, at, commit, whole_weight, seen: 0, data: 0, place: None, due: 0, pending: Vec::new(), parts: 0, given: 0, records: 0, left_out: SetHash::empty(), whole: None })
+}
+
+/// Reads as many records as go into one part.
+fn gather(body: &Body, star: &mut Star) -> Result<(), Stop> {
+    let mut size = 0;
+    while size < PART && star.pending.len() < MOST_IN_PART {
+        match star.reader.next().map_err(|refused: Refused| wrong_record(&refused))? {
+            RepoStep::More => match body.piece(star.at)? {
+                Some(piece) => {
+                    star.at += piece.len() as u64;
+                    star.reader.push(&piece);
+                }
+                None => star.reader.end(),
+            },
+            RepoStep::Record { path, cid, record } => {
+                let path = String::from_utf8_lossy(&path).into_owned();
+                if PUBLISHED.contains(&path.split('/').next().unwrap_or("")) {
+                    star.left_out.change(path.as_bytes(), None, Some(&cid));
+                    continue;
+                }
+                // By what it writes, which may be much more than what is read.
+                let blobs = links::distinct_blobs_in(&record);
+                size += weigh_record(path.as_bytes(), &record, blobs.len());
+                star.records += 1;
+                star.pending.push(Pending { path, cid, record, blobs });
+            }
+            RepoStep::End(whole) => {
+                star.whole = Some(whole);
+                break;
+            }
+            RepoStep::Commit(_) => return Err(Fault::internal("a second commit in a file").into()),
+        }
+    }
+    Ok(())
+}
+
+/// The rows of the records that are to be written now.
+fn put(turn: &Turn, found: &Found, star: &Star, data: u32, rev: Tid, batch: &mut store::Batch) -> Result<Vec<(u32, Cid)>, Stop> {
+    let present = blobs::present(found, star.pending.iter().flat_map(|one| &one.blobs), batch)?;
+    let mut come: Vec<Use> = Vec::new();
+    for Pending { path, cid, record, blobs: named } in &star.pending {
+        batch.meta.push((found.number, keys::space_record_key(data, path.as_bytes()), Some(Record { cid: *cid, rev, bytes: record.clone() }.write())));
+        let mark = blobs::mark_of(path);
+        come.extend(named.iter().map(|cid: &Cid| (*cid, mark)));
+    }
+    blobs::change(turn, found, data, &[], &come, &present, batch)
+}
+
+/// One part that isn't the last. What it writes counts for nothing yet.
+fn part(turn: &Turn, found: &Found, star: &mut Star) -> Result<Stop, Stop> {
+    let mut batch = batch();
+    let account = found.number;
+    batch.expect.push((account, keys::ACCOUNT.to_vec(), found.version()));
+    if star.parts == 0 {
+        star.data = repo::take_number(found, &mut batch)?;
+        // If this doesn't come to its end, for whatever reason, the courier finds the note and nobody at the place, and sweeps.
+        star.place = Some(turn.server.courier.place_of_import(account, star.data));
+        star.due = now_ms();
+        batch.meta.push((0, keys::due_key(star.due, account, &keys::space_ended_key(star.data)), Some(Vec::new())));
+    } else if written(&found.view, star.data)?.is_none() {
+        // Somebody has swept it.
+        return Err(Fault::busy().into());
+    }
+    let key = keys::space_ended_key(star.data);
+    batch.expect.push((account, key.clone(), found.version()));
+    star.given = star.parts + 1;
+    batch.meta.push((account, key, Some(spaces::rows::write_until(star.given))));
+    let unneeded = put(turn, found, star, star.data, star.commit.rev, &mut batch)?;
+    let whole = star.whole_weight.unwrap_or(0).max(weigh_meta(&batch.meta));
+    Ok(Stop::Part(Box::new(Part { batch, unneeded, whole })))
+}
+
+/// The last part, which names the number of the new repository in the space's row.
+fn finish(turn: &Turn, found: &Found, star: &Star) -> Result<Done, Stop> {
+    let mut edit = Edit::begin(found, star.commit.space.clone())?;
+    let is_own = star.commit.space.did() == found.did;
+    let host = if is_own { Some(Host::of(found, &star.commit.space)?) } else { None };
+    edit.make(turn)?;
+    let account = found.number;
+    let data = if star.parts == 0 { edit.number()? } else { star.data };
+    let old = edit.row.as_ref().and_then(|row: &Space| row.data);
+    let rev = match old {
+        Some(old) => {
+            edit.batch.expect.push((account, keys::space_repo_key(old), found.version()));
+            match repo::read(&found.view, old)? {
+                Some(known) => turn.server.next_rev(known.rev)?,
+                None => turn.server.next_tid(),
+            }
+        }
+        None => turn.server.next_tid(),
+    };
+    if star.parts > 0 {
+        let key = keys::space_ended_key(data);
+        edit.batch.expect.push((account, key.clone(), found.version()));
+        edit.batch.meta.push((0, keys::due_key(star.due, account, &key), None));
+        edit.batch.meta.push((account, key, None));
+    }
+    let unneeded = put(turn, found, star, data, rev, &mut edit.batch)?;
+    edit.unneeded(unneeded);
+    let mut hash = star.whole.clone().unwrap_or_else(SetHash::empty);
+    let mut records = star.records;
+    // What is there without the records that the server writes, and then those as the rows here say.
+    hash = without(&hash, &star.left_out);
+    if let Some(host) = &host {
+        edit.batch.expect.push((account, keys::space_authority_key(host.number), found.version()));
+        let mut writes = Vec::new();
+        publish_policy(&found.view, None, &host.policy, &mut writes)?;
+        if host.policy.shows_members() {
+            for one in all_members(turn, &found.view, host.number, host.state.members)? {
+                publish_member(&found.view, None, &host.policy, &one.did, Some((one.reads, one.writes)), &mut writes)?;
+            }
+        }
+        for one in writes {
+            let cid = Cid::of(cbor::Codec::DagCbor, &one.record);
+            hash.change(one.key(), None, Some(&cid));
+            records += 1;
+            edit.batch.meta.push((account, keys::space_record_key(data, one.key()), Some(Record { cid, rev, bytes: one.record.clone() }.write())));
+        }
+    }
+    let made = Made { rev, data: hash.digest() };
+    edit.batch.meta.push((account, keys::space_repo_key(data), Some(Repo { rev, hash, records, ops: 0 }.write())));
+    if let Some(row) = &mut edit.row {
+        row.data = Some(data);
+    }
+    if let Some(old) = old {
+        edit.end(old);
+    }
+    if !is_own {
+        // Its host knows the last rev of the server that the account comes from. While the account isn't in use here this waits.
+        edit.tell(turn, Some(made), None)?;
+    }
+    Ok(edit.done(nothing()))
+}
+
+/// The hash of the first set without the second, which is a part of it.
+fn without(all: &SetHash, some: &SetHash) -> SetHash {
+    let (all, some) = (all.state(), some.state());
+    let mut state = [0u8; space::STATE];
+    for (i, lane) in state.chunks_mut(2).enumerate() {
+        let number = |bytes: &[u8]| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+        lane.copy_from_slice(&number(&all).wrapping_sub(number(&some)).to_le_bytes());
+    }
+    SetHash::from_state(&state).unwrap_or_else(SetHash::empty)
+}
+
+/// Something is wrong with the file, and parts of it are written. They go now and not when their time is over.
+fn give_up(found: &Found, star: &mut Star, stop: Stop) -> Result<Done, Stop> {
+    let Stop::Fault(fault) = &stop else { return Err(stop) };
+    if star.parts == 0 {
+        return Err(stop);
+    }
+    star.place = None;
+    let mut batch = batch();
+    let key = keys::space_ended_key(star.data);
+    batch.meta.push((0, keys::due_key(star.due, found.number, &key), None));
+    batch.meta.push((0, keys::due_key(0, found.number, &key), Some(Vec::new())));
+    let mut done = Done::write(fault.response(), batch);
+    done.spaces.ended = Some(found.number);
+    Ok(done)
+}

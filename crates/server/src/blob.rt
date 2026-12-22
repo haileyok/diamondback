@@ -1,11 +1,12 @@
 //! Uploads and downloads of blobs.
 
-use crate::account;
+use crate::account::{self, Found};
 use crate::answer;
 use crate::fault::Fault;
 use crate::obj::{Obj, text_param};
 use crate::rows::{self, Blob};
 use crate::sniff::sniff;
+use crate::spaces::blobs;
 use crate::staged;
 use crate::turn::{self, Done, Stop, Turn};
 use cbor::{Cid, Codec};
@@ -32,7 +33,7 @@ pub fn is_used(view: &View, cid: &Cid) -> Result<bool, Stop> {
 }
 
 /// The first of the rows that say so.
-fn use_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
+pub fn use_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
     Ok(view.scan_meta(&rows::blob_uses(cid), None, 1)?.pop().map(|row| row.0))
 }
 
@@ -55,8 +56,15 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     {
         return Err(Fault::invalid("Blob has been takendown, cannot re-upload").into());
     }
-    let first_use = use_of(&found.view, &cid)?;
+    let first_use = match use_of(&found.view, &cid)? {
+        Some(key) => Some(key),
+        None => blobs::use_of(&found.view, &cid)?,
+    };
     let is_used = first_use.is_some();
+    if !is_used && known.as_ref().is_some_and(|known: &Blob| !known.is_temporary) && blobs::is_named(&found.view, &cid)? {
+        // What named it was just deleted, and it goes in a moment (spaces/ended.rs). Then it can come again.
+        return Err(Fault::busy().into());
+    }
     // An older program may have ended a takedown of one that has no file. If it has one all the same, as it was uploaded there, nobody has counted it yet.
     let known = known.filter(Blob::is_counted);
     let by = if is_used { None } else { staged::keeper(turn, &found, known.as_ref()) };
@@ -133,8 +141,12 @@ pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
         Some(cid) if is_used(&found.view, &cid)? => cid,
         _ => return Err(Fault::named("BlobNotFound", "Blob not found").into()),
     };
-    let gone = Fault::invalid("Blob not found");
-    let blob = match row_of(&found.view, &cid)? {
+    send(turn, &found, &cid, Fault::invalid("Blob not found"))
+}
+
+/// The answer with a blob's file, which is for a browser to save and not to show. `gone`: what is said if it isn't here, or taken down.
+pub fn send(turn: &Turn, found: &Found, cid: &Cid, gone: Fault) -> Result<Done, Stop> {
+    let blob = match row_of(&found.view, cid)? {
         Some(blob) if blob.takedown.is_none() => blob,
         _ => return Err(gone.into()),
     };
@@ -143,7 +155,7 @@ pub fn get(turn: &mut Turn) -> Result<Done, Stop> {
     } else if turn.reads == Reads::Cached {
         return Err(Stop::Cold);
     } else {
-        match open(turn, found.number, &cid, blob.size) {
+        match open(turn, found.number, cid, blob.size) {
             Ok(Some(file)) => Body::File { file: file.into(), offset: 0, length: blob.size },
             Ok(None) => return Err(gone.into()),
             Err(error) => return Err(Fault::internal(&format!("a blob's file can't be read: {}", error)).into()),

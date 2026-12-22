@@ -10,12 +10,13 @@ const INFO: &str = "com.atproto.admin.getAccountInfo";
 const INFOS: &str = "com.atproto.admin.getAccountInfos";
 const SUBJECT: &str = "com.atproto.admin.getSubjectStatus";
 /// The moderation service may use all but these. They give an account to somebody else, or end it.
-const OPERATORS: [&str; 4] = ["deleteAccount", "updateAccountEmail", "updateAccountHandle", "updateAccountPassword"];
+const OPERATORS: [&str; 5] = ["deleteAccount", "updateAccountEmail", "updateAccountHandle", "updateAccountPassword", "updateAccountSigningKey"];
 
 /// A good request for each of the operator's methods, about this account.
-fn requests(did: &str) -> Vec<Ask> {
+fn requests(world: &World, did: &str) -> Vec<Ask> {
     let say = |method: &str, body: String| Ask::post(&format!("com.atproto.admin.{method}"), &body).admin();
     let about = format!("did={did}");
+    let key = world.ask(&Ask::post("com.atproto.server.reserveSigningKey", &format!(r#"{{"did":"{did}"}}"#))).ok().at("signingKey");
     vec![
         Ask::get(INFO, &about),
         Ask::get(INFOS, &format!("dids={did}")),
@@ -28,6 +29,7 @@ fn requests(did: &str) -> Vec<Ask> {
         say("updateAccountEmail", format!(r#"{{"account":"{did}","email":"alice2@example.com"}}"#)),
         say("updateAccountHandle", format!(r#"{{"did":"{did}","handle":"alice2.pds.test"}}"#)),
         say("updateAccountPassword", format!(r#"{{"did":"{did}","password":"alice-pass-2"}}"#)),
+        say("updateAccountSigningKey", format!(r#"{{"did":"{did}","signingKey":"{key}"}}"#)),
         super::status::order(did, r#""takedown":{"applied":true,"ref":"case 7"}"#),
         say("deleteAccount", format!(r#"{{"did":"{did}"}}"#)),
     ]
@@ -72,7 +74,7 @@ fn nobody_but_the_operator() {
     let (plain, privileged) = (session("aaaa-bbbb-cccc-dddd"), session("eeee-ffff-gggg-hhhh"));
     let stranger = Stranger::resident(&world, "stranger");
 
-    let all = requests(&did);
+    let all = requests(&world, &did);
     let ours: Vec<&str> = server::ROUTES.iter().map(|route| route.nsid).filter(|nsid| nsid.starts_with("com.atproto.admin.")).collect();
     let mut asked: Vec<&str> = all.iter().map(|ask| ask.nsid.as_str()).collect();
     asked.sort();

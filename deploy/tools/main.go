@@ -64,7 +64,7 @@ func main() {
 		if text, err = io.ReadAll(os.Stdin); err == nil && len(text) > 0 {
 			os.Remove(rest[0] + ".new")
 			// In one step: tools identity may be reading the old one.
-			if err = os.WriteFile(rest[0]+".new", text, 0o400); err == nil {
+			if err = keep(rest[0]+".new", text); err == nil {
 				err = os.Rename(rest[0]+".new", rest[0])
 			}
 		}
@@ -149,6 +149,16 @@ func initialize(args []string) error {
 	}
 	log.Print("made ", strings.Join(missing, ", "))
 	return nil
+}
+
+// keep makes a file whose content is on the disk when it returns.
+func keep(file string, text []byte) error {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(text)
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
 type headers http.Header

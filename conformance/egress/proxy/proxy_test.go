@@ -176,19 +176,24 @@ func TestForwards(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		w.Header().Set("Egress-Error", "forged")
 		w.Header().Set("Content-Encoding", "gzip") // passed on, not undone
+		w.Header().Set("ETag", `"bafy"`)
 		w.WriteHeader(201)
 		fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, b)
 	})
 	resp, body, _ := f.do(t, "POST", "https://example.com/xrpc/a%2Fb?x=1&y=%zz;q&x=2", map[string]string{
-		"Authorization": "Bearer t", "Egress-Timeout-Ms": "5000", "X-Mine": "1", "Accept-Encoding": "gzip"}, "hello")
+		"Authorization": "Bearer t", "Egress-Timeout-Ms": "5000", "X-Mine": "1", "Accept-Encoding": "gzip", "If-Match": `"bafy"`}, "hello")
 	if resp.StatusCode != 201 || body != "POST /xrpc/a%2Fb?x=1&y=%zz;q&x=2 hello" {
 		t.Fatalf("got %d %q", resp.StatusCode, body)
 	}
 	if e := resp.Header.Get("Egress-Error"); e != "" {
 		t.Errorf("the target forged Egress-Error: %q", e)
 	}
+	// By these two no operation undoes another in the PLC directory that the server hasn't heard of.
+	if tag := resp.Header.Get("ETag"); tag != `"bafy"` {
+		t.Errorf("the ETag came as %q", tag)
+	}
 	r := <-f.seen
-	for name, want := range map[string]string{"Authorization": "Bearer t", "X-Mine": "1", "Accept-Encoding": "gzip",
+	for name, want := range map[string]string{"Authorization": "Bearer t", "X-Mine": "1", "Accept-Encoding": "gzip", "If-Match": `"bafy"`,
 		"Egress-Timeout-Ms": "", "X-Forwarded-For": "", "User-Agent": ""} {
 		if got := r.Header.Get(name); got != want {
 			t.Errorf("%s reached the target as %q, want %q", name, got, want)

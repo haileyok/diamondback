@@ -6,9 +6,10 @@ use crate::fault::Fault;
 use crate::input;
 use crate::oauth::{Bound, check_proof, grants, next_nonce, prove};
 use crate::proxy;
+use crate::spaces;
 use crate::turn::{Server, Stop, Turn};
 use http::Head;
-use oauth::{Access, Need, Part, Permissions};
+use oauth::{Access, Need, Part, Permissions, SpaceAction, SpaceTarget};
 use std::cell::Cell;
 use store::Reads;
 
@@ -37,9 +38,33 @@ impl App {
         Err(Fault::new(403, "ScopeMissingError", &format!("Missing required scope \"{}\"", need.scope())))
     }
 
+    /// Refuses it if there is no space at all in which it may do one of these. Which one it is about turns out later, and then `ask` has the last word.
+    pub fn ask_for_a_space(&self, actions: &[SpaceAction]) -> Result<(), Fault> {
+        let any = SpaceTarget { kind: "*", authority: "*", key: "*" };
+        match actions.iter().find(|action| !self.permissions.allow_in_a_space(action)) {
+            Some(action) => self.ask(&Need::Space { space: any, action: *action }),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses it if it may delete nothing in this space.
+    pub fn ask_for_deletes(&self, space: SpaceTarget) -> Result<(), Fault> {
+        if self.permissions.allow_deletes_in(&space) { Ok(()) } else { self.ask(&Need::Space { space, action: SpaceAction::Delete("*") }) }
+    }
+
     /// Whether there is any record that it may write or delete.
     pub fn may_write(&self) -> bool {
         self.permissions.allow_writes()
+    }
+
+    /// The same for spaces, or whether it may manage any.
+    pub fn may_change_spaces(&self) -> bool {
+        self.permissions.allow_changes_of_spaces()
+    }
+
+    /// There is nothing to ask for.
+    pub fn needs_nothing(&self) {
+        self.is_asked.set(true);
     }
 
     pub fn is_asked(&self) -> bool {
@@ -58,6 +83,8 @@ enum Rule {
     Uploads,
     /// One for this method at the service that the head names, or the settings.
     Asks,
+    /// All of these in some space. Then the handler asks for the one that it is about.
+    InASpace(&'static [SpaceAction<'static>]),
     /// What it needs depends on the rest of the request, so the handler asks (`Who::ask`). That is after somebody has paid for it (`pay::asker`).
     Handler,
 }
@@ -88,12 +115,41 @@ fn rule_of(method: &str) -> Rule {
         | "com.atproto.repo.deleteRecord"
         | "com.atproto.repo.putRecord"
         | "com.atproto.server.getServiceAuth" => Rule::Handler,
+        // Which space it is about is in the query, the body, or the file.
+        "com.atproto.memberspace.listMembers"
+        | "com.atproto.memberspace.putMembers"
+        | "com.atproto.memberspace.removeMembers"
+        | "com.atproto.space.applyWrites"
+        | "com.atproto.space.clearRecords"
+        | "com.atproto.space.createRecord"
+        | "com.atproto.space.createSpace"
+        | "com.atproto.space.deleteRecord"
+        | "com.atproto.space.deleteSpace"
+        | "com.atproto.space.exportSpaceMeta"
+        | "com.atproto.space.getBlob"
+        | "com.atproto.space.getDelegationToken"
+        | "com.atproto.space.getLatestCommit"
+        | "com.atproto.space.getRecord"
+        | "com.atproto.space.getRepo"
+        | "com.atproto.space.getSpace"
+        | "com.atproto.space.listBlobs"
+        | "com.atproto.space.listRecords"
+        | "com.atproto.space.listRepoOps"
+        | "com.atproto.space.listSpaces"
+        | "com.atproto.space.putRecord"
+        | "com.atproto.space.removeWriter"
+        | "com.atproto.space.updateSpace" => Rule::Handler,
+        // The file names it, and nobody takes one from an app that may do this in no space at all.
+        "com.atproto.space.importRepo" => Rule::InASpace(&spaces::moving::EVERYTHING),
+        "com.atproto.space.importSpaceMeta" => Rule::InASpace(&spaces::moving::MANAGES),
         "app.bsky.actor.putPreferences" => Rule::Asks,
         "com.atproto.repo.uploadBlob" => Rule::Uploads,
 
         "com.atproto.identity.getRecommendedDidCredentials"
-        // These two take anybody, and look at who it is only if others would have to be asked (`auth::may_look_elsewhere`).
+        // These four take anybody, and look at who it is only if others would have to be asked (`auth::may_look_elsewhere`).
+        | "com.atproto.identity.resolveDid"
         | "com.atproto.identity.resolveHandle"
+        | "com.atproto.identity.resolveIdentity"
         | "com.atproto.repo.getRecord"
         | "com.atproto.repo.listMissingBlobs"
         | "com.atproto.server.checkAccountStatus"
@@ -111,7 +167,8 @@ fn rule_of(method: &str) -> Rule {
         "com.atproto.identity.requestPlcOperationSignature"
         | "com.atproto.identity.signPlcOperation"
         | "com.atproto.identity.submitPlcOperation" => Rule::Needs(Need::Identity { is_all: true }),
-        "com.atproto.identity.updateHandle" => Rule::Needs(Need::Identity { is_all: false }),
+        // The first tells the network to look at the handle again.
+        "com.atproto.identity.refreshIdentity" | "com.atproto.identity.updateHandle" => Rule::Needs(Need::Identity { is_all: false }),
         "com.atproto.repo.importRepo" => Rule::Needs(Need::Account { part: Part::Repo, manages: true }),
         "com.atproto.server.confirmEmail" | "com.atproto.server.requestEmailConfirmation" => {
             Rule::Needs(Need::Account { part: Part::Email, manages: true })
@@ -154,6 +211,7 @@ pub fn verify(turn: &mut Turn, method: &str, token: &str) -> Result<App, Stop> {
         Rule::Needs(need) => app.ask(&need)?,
         Rule::Uploads => app.ask(&Need::Blob { mime: &input::mime_of(turn.head)? })?,
         Rule::Asks => app.ask(&Need::Rpc { method, service: &proxy::service_of(turn, method)? })?,
+        Rule::InASpace(actions) => app.ask_for_a_space(actions)?,
         Rule::Handler => {}
     }
     Ok(app)
@@ -181,7 +239,7 @@ pub fn greet(server: &Server, head: &Head, token: &str) -> Result<(), Fault> {
         Err(Stop::Fault(fault)) => return Err(fault),
         Err(_) => None,
     };
-    match prove(server, head, now, Some(token), key.as_deref()) {
+    match prove(server, head, Some(token), key.as_deref()) {
         Ok(proof) => {
             // The proof is used up, so nothing may come in between.
             head.note.set(format!("{}{}", if key.is_some() { NEWEST } else { UNKNOWN }, proof)).ok();

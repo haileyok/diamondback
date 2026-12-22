@@ -102,8 +102,8 @@ drop_spares() {
 	done
 }
 
-# to_root: sets $root_of, with which nsenter makes a command run as whoever is root in the rootless Docker's user namespace. The volumes' files belong to him.
-to_root() { root_of=(--preserve-credentials -U -t "$(docker inspect -f '{{.State.Pid}}' "$NAME-relay")"); }
+# to_root [CONTAINER]: sets $root_of, with which nsenter makes a command run as whoever is root in the rootless Docker's user namespace. The volumes' files belong to him. Any container that runs is in it.
+to_root() { root_of=(--preserve-credentials -U -t "$(docker inspect -f '{{.State.Pid}}' "${1:-$NAME-relay}")"); }
 
 # repositories: each account's DID and its newest revision, in order. Empty if the server doesn't answer.
 repositories() {
@@ -249,6 +249,21 @@ gone() { LC_ALL=C awk 'FILENAME == ARGV[1] { is[$1] = $2; next } !($1 in is) || 
 # keep_log TAG: a container's log goes with it.
 keep_log() { docker logs "$NAME-server" >"$STATE/server-$1-$(date -u +%H%M%S).log" 2>&1 || true; }
 
+# takes_over FOLDER FROM TO [--despite LINES]: whether the build in FOLDER, which is TO, may have the data of FROM and these settings. After load_settings and check_plc.
+takes_over() {
+	local one
+	passed "$1" "${@:4}"
+	# deploy/check-upgrade writes this file.
+	grep -qxF "$2 -> $3: the newer one takes over the data, with usual and with small limits" "$1/upgrade-from-$2" 2>/dev/null ||
+		die "nobody knows whether $3 takes over the data of $2: deploy/check-upgrade $STATE $1"
+	check_passing
+	[[ ! -e $STATE/is-connected ]] || tried_with_others "$1" "$OAUTH_APPS"
+	[[ -z $OAUTH_APPS ]] || tried_with_app "$1"
+	[[ $PLC_WRITES == no ]] || tried_with_directory "$1"
+	! joins || tried_with_both "$1"
+	for one in server egress tools; do docker image inspect "$IMAGES-$one:$3" "$IMAGES-$one:$2" >/dev/null 2>&1 || die "an image of $2 or $3 isn't there any more"; done
+}
+
 update() { # the folder of the new build, and: --despite LINES ; --expect FROM_HASH TO_HASH
 	local from to new copy began free size status why one headline expect_from= expect_to= despite=()
 	[[ -n ${1:-} && -f $1/tag && -d $1/context ]] || die "usage: deploy/quick update FOLDER_OF_THE_NEW_BUILD [--despite LINES] [--expect FROM_HASH TO_HASH]"
@@ -266,18 +281,9 @@ update() { # the folder of the new build, and: --despite LINES ; --expect FROM_H
 	! over || die "it is over"
 	from=$(cat "$STATE/tag") to=$(cat "$new/tag")
 	[[ $to != "$from" ]] || die "it has $to already"
-	passed "$new" "${despite[@]}"
-	# deploy/check-upgrade writes this file.
-	grep -qxF "$from -> $to: the newer one takes over the data, with usual and with small limits" "$new/upgrade-from-$from" 2>/dev/null ||
-		die "nobody knows whether $to takes over the data of $from: deploy/check-upgrade $STATE $new"
 	load_settings
 	check_plc
-	check_passing
-	[[ ! -e $STATE/is-connected ]] || tried_with_others "$new" "$OAUTH_APPS"
-	[[ -z $OAUTH_APPS ]] || tried_with_app "$new"
-	[[ $PLC_WRITES == no ]] || tried_with_directory "$new"
-	! joins || tried_with_both "$new"
-	for one in server egress tools; do docker image inspect "$IMAGES-$one:$to" "$IMAGES-$one:$from" >/dev/null 2>&1 || die "an image of $from or $to isn't there any more"; done
+	takes_over "$new" "$from" "$to" "${despite[@]}"
 	[[ $(docker inspect -f '{{.State.Status}} {{.Config.Image}}' "$NAME-server" 2>/dev/null) == "running $IMAGES-server:$from" ]] || die "its server doesn't run, so nobody can say what an update breaks: deploy/quick state"
 	# Nothing is built here: the image that was checked is the one that comes. With --expect that is certain, by the programs themselves and not by their tags,
 	# and so is what runs now.
@@ -441,6 +447,24 @@ reopen() {
 	[[ $(image_of server) == "$IMAGES-server:$to" ]] || docker start "$NAME-server" >/dev/null 2>&1 || [[ ! -s $STATE/environment-$to ]] || server_exchange "$to" --without
 	for _ in $(seq 120); do ! TAG=$to repositories >/dev/null || break; running "$NAME-server" || break; sleep 0.5; done
 	done_with "it has $to as before"
+}
+
+# close_update: for an instance that is over, and whose end came in the middle of an update. Nothing runs any more, and what $STATE/update says decides which data and which build are the good ones, as in
+# go_on and go_back.
+close_update() {
+	local stage from to copy new context
+	[[ -e $STATE/update ]] || return 0
+	read -r stage from to copy new <"$STATE/update"
+	case $stage in
+	good) serves "$to" "$new/context" ;;
+	copied | back)
+		echo "$copy" | into "$STATE/data"
+		[[ $(cat "$STATE/tag") == "$from" ]] || { read -r _ _ _ _ context <"$STATE/updated" && serves "$from" "$context"; }
+		rm -f "$STATE/updated"
+		;;
+	esac
+	log "an update was cut off ($stage) when all of it ended. It has $(cat "$STATE/tag") and $(data_volume)"
+	rm -f "$STATE/update" "$STATE"/environment-*
 }
 
 # settle: for the watcher, after an update that was killed.
@@ -613,4 +637,86 @@ back() {
 	docker stop --timeout 30 "$NAME-server" >/dev/null 2>&1 || true
 	keep_log "$to"
 	go_back "somebody wants it"
+}
+
+# again [BUILD [--despite LINES]]: an instance that is over runs once more, with its data, its secrets and its settings, under another name that Cloudflare gives away. Its server is told the name from
+# before, and then knows the DIDs that name it as its own. This writes nothing to the directory: docs/PUBLIC.md, section 11, says how the DIDs come after it. BUILD is for one whose program doesn't
+# know that setting yet, or for any newer one, with the same conditions as in an update. Its data are copied then, and the copy stays.
+# If anything goes wrong the instance is over as before. The same command begins anew, with another name.
+again() {
+	local usage="usage: deploy/quick again [FOLDER_OF_A_NEWER_BUILD [--despite LINES]]" to new name one place= size free
+	# For not_again, which comes when nothing that is local is there any more.
+	from= before= copy=
+	[[ -e $STATE/name ]] || die "there is no instance: deploy/quick open"
+	over || die "it isn't over: deploy/quick state. If a part of it has ended: deploy/quick mend"
+	[[ -e $STATE/plc ]] || die "no directory has a DID from here, and a did:web of an address that is gone is gone with it. So another name would bring nobody back: deploy/quick forget, then open"
+	only_one || die "somebody is at it already"
+	for one in "$NAME-secrets" "$(data_volume)"; do docker volume inspect "$one" >/dev/null 2>&1 || die "$one isn't there any more, and without it nobody's account comes back"; done
+	close_update
+	from=$(cat "$STATE/tag") to=$from before=$(readlink "$STATE/context") new=
+	if (($#)); then
+		[[ -f $1/tag && -d $1/context ]] || die "$usage"
+		new=$(realpath "$1") to=$(cat "$1/tag")
+	fi
+	load_settings
+	check_plc
+	check_passing
+	if [[ $to != "$from" ]]; then takes_over "$new" "$from" "$to" "${@:2}"; fi
+	TAG=$to
+	# Cloudflare is asked for a name only when the server knows what it will be told. It hasn't one yet, so here it hears of another.
+	HOSTNAMES_BEFORE=$HOSTNAME_PUBLIC${HOSTNAMES_BEFORE:+,$HOSTNAMES_BEFORE}
+	(HOSTNAME_PUBLIC=no-name-yet.trycloudflare.com && server_settings) || die "so the server of $to can't be told where it was before. With a newer build it can: $usage"
+	# What runs of it still is from a run of this that was killed.
+	"$here/stop" --quiet
+	egress_away || die "$unnoted. Nothing is changed"
+	if [[ $to != "$from" ]]; then
+		for one in "${volumes[@]}"; do [[ $one == "$(data_volume)" || -e $STATE/kept-$one ]] || place=$one; done
+		[[ -n $place ]] || die "there is no place for a copy of the data, as others have to stay: $(cd "$STATE" && ls kept-* | paste -sd' ') in $STATE say why, and whoever takes one of these files away gives up the volume of that name. Nothing is changed"
+		# Something has to run for `to_root`. This waits for a signal that never comes.
+		docker rm -f "$NAME-asked" >/dev/null 2>&1 || true
+		docker run --detach --name "$NAME-asked" "${walls[@]}" --network none --memory 64m --pids-limit 32 "$IMAGES-relay:$from" -wait -- /relay >/dev/null
+		to_root "$NAME-asked"
+		one=$(docker volume inspect -f '{{.Mountpoint}}' "$(data_volume)")
+		size=$(nsenter "${root_of[@]}" du -s --block-size=1000000 "$one" | cut -f1) free=$(nsenter "${root_of[@]}" df --output=avail --block-size=1000000 "$one" | tail -1)
+		((free - size > DISK_FLOOR / 1000000 + 10000)) || die "the copy of the data takes $size MB, and there isn't as much on the disk. Nothing is changed"
+		rm -f "$STATE/updated"
+		drop_spares
+		copy=$(spare)
+		copy_data || die "its data couldn't be copied. Nothing is changed"
+		docker rm -f "$NAME-asked" >/dev/null 2>&1 || true
+		echo "the data as $from has left them, from before $to ran on them ($(date -u +%F\ %R) UTC)" | into "$STATE/kept-$copy"
+		serves "$to" "$new/context"
+	fi
+	at copied
+	trap '[[ $? == 0 ]] || not_again' EXIT
+	name=$(quick_tunnel "$STATE/credentials.json")
+	HOSTNAME_PUBLIC=$name TUNNEL_ID=$(jq -r .TunnelID "$STATE/credentials.json") TUNNEL_CREDENTIALS=$STATE/credentials.json
+	set_for_good again HOSTNAME_PUBLIC HOSTNAMES_BEFORE TUNNEL_ID TUNNEL_CREDENTIALS
+	echo "$name" | into "$STATE/name"
+	log "$name is ours, and leads nowhere yet. Until now it was ${HOSTNAMES_BEFORE%%,*}"
+	# The first account's own name has ended too, and with it a did:web: nobody can write its document any more.
+	if [[ -s $STATE/identity ]]; then
+		log "$(cat "$STATE/identity") is gone for good, and so is a did:web of that name. Its account stays in the data"
+		mv "$STATE/identity" "$STATE/identity.over"
+		rm -f "$STATE/identity.url"
+	fi
+	! exists "$NAME-server" || keep_log "$from"
+	at named
+	on_air
+	log "open again: https://$name, with the data and the keys from before"
+	one=$(dids | wc -l)
+	[[ $one == 0 ]] || say "$one DIDs of $PLC_URL still say that they are at the old address, until this server is told to change that: docs/PUBLIC.md, section 11, \"The same accounts at another address\", from step 2 on"
+	((one <= PLC_WRITES_AN_HOUR)) || say "the egress proxy lets out $PLC_WRITES_AN_HOUR operations in an hour, so that takes at least $(((one - 1) / PLC_WRITES_AN_HOUR)) h. A larger PLC_WRITES_AN_HOUR in $STATE/settings, and then deploy/quick mend, makes it shorter: the server does about 100 in a minute"
+}
+# not_again: what `again` has started ends, and the instance is over as it was. If a newer build has had the data, the older one gets the copy that no other has touched.
+not_again() {
+	trap - EXIT
+	docker rm -f "$NAME-asked" >/dev/null 2>&1 || true
+	end "it didn't start again"
+	if [[ -n $copy && $(cat "$STATE/tag") != "$from" ]]; then
+		echo "$copy" | into "$STATE/data"
+		serves "$from" "$before"
+		rm -f "$STATE/kept-$copy"
+	fi
+	log "it didn't start under another name, and is over as before. The same command tries again"
 }

@@ -16,6 +16,8 @@ pub struct World {
     pub server: Arc<Server>,
     pub net: Mutex<Net>,
     folder: PathBuf,
+    /// The blobs of all accounts are in its folder, and not only their rows in the store.
+    pub has_files: bool,
 }
 
 /// What is out there.
@@ -39,6 +41,10 @@ pub struct Net {
     pub age: u64,
     /// What was given to the egress proxy to send: `{from, to, subject, text}`.
     pub mails: Vec<Json>,
+    /// Those who want to hear of writes in spaces, by where they are: `https://syncer.zz`. They confirm whatever they are asked.
+    pub syncers: Vec<String>,
+    /// What they heard, by URL, and who said it if there was a token.
+    pub told: Vec<(String, Json, Option<String>)>,
 }
 
 /// A request that a test sends.
@@ -210,7 +216,9 @@ impl World {
     }
 
     pub fn with(change: impl FnOnce(&mut Config)) -> World {
-        World::over(Store::standin(), change)
+        let mut world = World::over(Store::standin(), change);
+        world.has_files = true;
+        world
     }
 
     /// A server that starts with what is in this store.
@@ -220,15 +228,18 @@ impl World {
         std::fs::create_dir_all(&folder).unwrap();
         let mut config = Config {
             hostname: "pds.test".into(),
+            hostnames_before: Vec::new(),
             did: "did:web:pds.test".into(),
             url: "https://pds.test".into(),
             handle_domains: vec![".pds.test".into()],
             admin_password: "admin-pass".into(),
             session_secret: b"a secret of the tests".to_vec(),
             rotation_key: SecretKey::from_bytes(Curve::K256, &[7; 32]).unwrap(),
+            rotation_keys_before: Vec::new(),
             recovery_key: None,
             plc_url: "https://plc.test".into(),
             plc_writes: true,
+            plc_operations_an_hour: None,
             end_dids: Vec::new(),
             invite_required: false,
             blob_limit: 100_000,
@@ -249,6 +260,7 @@ impl World {
             terms_url: None,
             has_rate_limits: false,
             has_oauth: false,
+            has_spaces: true,
             oauth_apps: None,
             oauth_refused: Vec::new(),
             documents_in_sessions: true,
@@ -261,16 +273,22 @@ impl World {
             server: Arc::new(Server::new(config, store, Lexicons::builtin())),
             net: Mutex::new(Net::default()),
             folder,
+            has_files: false,
         }
     }
 
     /// The process dies, and another one starts with what the store and the disk have.
     pub fn restart(&mut self, change: impl FnOnce(&mut Config)) {
+        // A thread of the one that dies goes on here, and would remove what the next one is just writing.
+        while self.server.files.is_sweeping() {
+            std::thread::yield_now();
+        }
         let store = std::mem::replace(&mut Arc::get_mut(&mut self.server).unwrap().store, Store::standin());
         let mut next = World::over(store, |config| {
             config.blobs = self.server.config.blobs.clone();
             change(config);
         });
+        next.has_files = self.has_files;
         // The folder stays until the last of them has ended.
         std::mem::swap(&mut next.folder, &mut self.folder);
         std::mem::swap(&mut next, self);
@@ -374,6 +392,36 @@ impl World {
         panic!("a job never ended");
     }
 
+    /// What the courier does until nothing is due any more: it sweeps, tells syncers of writes, and sends what has a row. Gives how many messages that were.
+    pub fn deliver(&self) -> usize {
+        self.deliver_at(now_ms())
+    }
+
+    /// The same at another time, for what is due only then. What is written goes by the clock, so of each row there is one try.
+    pub fn deliver_at(&self, now: u64) -> usize {
+        let (mut count, mut tried) = (0, Vec::new());
+        for _ in 0..1000 {
+            for (news, flight) in self.server.courier.next_news() {
+                if let Some(question) = server::courier::question_of(&news) {
+                    let _ = self.net.lock().unwrap().answer(&question);
+                }
+                self.server.courier.land(flight, true);
+                count += 1;
+            }
+            let (mut messages, is_more) = server::courier::due(&self.server, now);
+            messages.retain(|message| !tried.contains(message));
+            if messages.is_empty() && !is_more {
+                return count;
+            }
+            for message in messages {
+                self.finish(&mut server::courier::job_of(&message), Reads::Wait);
+                tried.push(message);
+                count += 1;
+            }
+        }
+        panic!("the courier never comes to an end")
+    }
+
     /// Refuses what the job needs, and answers, which may take a tombstone first.
     pub fn refused(&self, job: &mut Job) -> Reply {
         match job.refuse(&self.server) {
@@ -427,12 +475,15 @@ fn decode(bytes: &[u8]) -> cbor::Value {
 
 impl Drop for World {
     fn drop(&mut self) {
+        if !std::thread::panicking() {
+            crate::spaces::whole::check(self);
+        }
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
 
 impl Net {
-    fn answer(&mut self, question: &Question) -> Result<Fetched, Failure> {
+    pub fn answer(&mut self, question: &Question) -> Result<Fetched, Failure> {
         let number = self.asked.len();
         self.asked.push(format!("{} {}", if question.is_post { "POST" } else { "GET" }, question.url));
         if self.fails_from.is_some_and(|from| number >= from) {
@@ -440,10 +491,10 @@ impl Net {
         }
         let at = now_ms() - self.age;
         let mime = self.mimes.get(&question.url).cloned().unwrap_or_else(|| "application/json".to_string());
-        let answer = |status: u16, body: String| Ok(Fetched { status, mime: mime.clone(), body: body.into_bytes(), at });
+        let answer = |status: u16, body: String| Ok(Fetched { status, mime: mime.clone(), etag: String::new(), body: body.into_bytes(), at });
         if let Some(file) = self.files.get(&question.url) {
             assert!(file.len() <= question.most, "{} is too long", question.url);
-            return Ok(Fetched { status: 200, mime: mime.clone(), body: file.clone(), at });
+            return Ok(Fetched { status: 200, mime: mime.clone(), etag: String::new(), body: file.clone(), at });
         }
         if let Some(page) = self.pages.get(&question.url) {
             let (status, body) = page.clone()?;
@@ -474,6 +525,13 @@ impl Net {
             assert!(question.is_post && question.headers.contains(&("Content-Type".into(), "application/json".into())));
             self.mails.push(json::parse(&question.body, &cbor::Limits::RECORD).unwrap_or_else(|_| panic!("not JSON")));
             return Some((204, String::new()));
+        }
+        if self.syncers.iter().any(|syncer| question.url.starts_with(&format!("{syncer}/xrpc/"))) {
+            let said = json::parse(&question.body, &cbor::Limits::RECORD).unwrap_or(Json::Null);
+            let challenge = said.get("challenge").and_then(Json::text).unwrap_or_default().to_string();
+            let token = question.headers.iter().find(|header| header.0 == "Authorization").map(|header| header.1.clone());
+            self.told.push((question.url.clone(), said, token));
+            return Some((200, if question.url.ends_with("confirmRegistration") { format!(r#"{{"challenge":"{challenge}"}}"#) } else { String::new() }));
         }
         let (place, wants) = question.url.strip_prefix("https://plc.test/")?.split_once('/')?;
         let did = place.replace("%3A", ":");

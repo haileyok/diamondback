@@ -349,7 +349,7 @@ that only the proof refuses needs a value for which the goal is false, or it was
 
 ## Tests
 
-`tools/rig/check-all.sh` runs the crates' own tests, under rustc. Each part has a script of its own too: `tools/codec/check.sh` (encoding, hash, cbor, car), `tools/crypto/check.sh` (hash, curve, password), `tools/token/check.sh`, `tools/data/test.sh` (syntax, json, lexicon),
+`tools/rig/check-all.sh` runs the crates' own tests, under rustc. Each part has a script of its own too: `tools/codec/check.sh` (encoding, hash, cbor, car), `tools/crypto/check.sh` (hash, curve, password), `tools/token/check.sh`, `tools/space/check.sh`, `tools/data/test.sh` (syntax, json, lexicon),
 `tools/tree/run.sh` (mst, repo), `tools/net/build.sh` (http, http_wire) and `tools/surface/check.sh` (server, oauth, diamondback). Two aren't in check-all: `tools/gzip/check.sh`, and `crates/store/tools/build.py WORK`, the store's tests on a simulated disk that crashes. Of the store check-all's `store` runs what INTERFACES.md promises, on a model of the store in memory. `tools/rig/build.py --real store test -p rig_tests` runs the same on the real one.
 
 ### The server as a program
@@ -357,6 +357,8 @@ that only the proof refuses needs a value for which the goal is false, or it was
 ```bash
 tools/rig/build.py --real store build    # rustc, into $RIG
 tools/surface/life.py                    # one account's whole life, with kills between the scenes. It prints how many checks there were
+tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills
+tools/surface/goat.py --directory DID_METHOD_PLC   # what an owner does with goat, against the same. In a network of its own: it says how
 tools/oauth/library.py                   # apps that sign people in, by the reference's own client library. 10 s
 tools/oauth/browser.py                   # the sign-in page in Chromium, and other sites that try to use it. 20 s
 tools/oauth/library.py --slow 230        # files that take longer than an app's proof is good. 4 minutes, and nearly nothing for the processor

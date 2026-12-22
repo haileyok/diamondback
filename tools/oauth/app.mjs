@@ -80,4 +80,7 @@ export const signing = async (name, keyset, isBeside) => {
 /** An app that asks for sets of permissions by their names, and what it has at its URL. */
 export const SETS = ['com.example.authFull', 'com.example.authNone']
 export const naming = { ...hosted, client_id: 'https://app.example.com/names-sets.json', scope: ['atproto', ...SETS.map((id) => `include:${id}`)].join(' ') }
+/** One that asks for what is in spaces of one type, and may make such a space. Which records it may write there is for the type to say. */
+export const FORUM = 'com.example.forum'
+export const spacing = { ...hosted, client_id: 'https://app.example.com/spaces.json', scope: `atproto space:${FORUM}?manage=create` }
 export const newKey = (name) => JoseKey.generate(['ES256'], name)

@@ -317,6 +317,28 @@ fn refuses_malformed_did_keys() {
     println!("{} refused", bad.len());
 }
 
+/// The x of the shared point, for secrets and points at the edges, as noble and OpenSSL have it.
+#[test]
+fn shares_a_point() {
+    let (mut done, mut keys) = (0, Vec::new());
+    for line in lines("reference-shared.txt") {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (secret, public) = (SecretKey::from_bytes(curve(words[0]), &fixed(words[1])).unwrap(), PublicKey::from_compressed(curve(words[0]), &fixed(words[2])).unwrap());
+        assert_eq!(hex(&public.to_uncompressed()), words[3], "{line}");
+        assert_eq!(secret.shared_x(&public).map(|x| hex(&x)).as_deref(), Some(words[4]), "{line}");
+        keys.push((secret, public));
+        done += 1;
+    }
+    // Both sides come to the same, and two curves to nothing.
+    for pair in keys.windows(2) {
+        let [(one, _), (other, _)] = pair else { unreachable!() };
+        let x = one.shared_x(&other.public());
+        assert!(x == other.shared_x(&one.public()) && x.is_some() == (one.curve() == other.curve()));
+    }
+    println!("{done} shared points");
+    assert!(done > 1000);
+}
+
 /// Writes our own signatures for Go to verify. check.sh hands the file to `gen check`.
 #[test]
 fn signs_for_go() {

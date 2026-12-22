@@ -1,0 +1,312 @@
+//! STAR archives (dasl.ing/star.html): some metadata, then pairs of a key and a value, and a mark for the end.
+//!
+//! ```text
+//! magic | size | metadata    (1 | size | key | size | value)*    0
+//! ```
+//!
+//! A size is a varint in its shortest form, for the bytes behind it. What keys and values are says the metadata's `$type`: `archive` and
+//! `meta` have the two kinds that spaces use.
+
+use crate::refused::Refused;
+use cbor::{CborError, Limits, Value, decode};
+use encoding::{varint_decode, varint_encode};
+use std::marker::Model;
+
+ghost { from Rattle.cbor.specs use value_data };
+
+const CODE: &str = "InvalidStar";
+const MAGIC: [u8; 4] = [0x2a, 0x6c, 1, 0];
+const PAIR: u8 = 1;
+const END: u8 = 0;
+/// A varint of more bytes is none.
+const LONGEST_SIZE: usize = 9;
+
+/// How many bytes the metadata, a key and a value may have.
+#[derive(Clone, Copy)]
+pub struct StarLimits {
+    pub meta: usize,
+    pub key: usize,
+    pub value: usize,
+}
+
+impl Model for StarLimits {
+    ghost Value = { specs.star.Limits };
+    ghost StarLimits = { λ meta key value. record { meta = meta; key = key; value = value } };
+}
+
+/// The limits for a repo's archive, which the proposal names. A record of a space may have 1 MiB.
+pub const REPO_LIMITS: StarLimits = StarLimits { meta: 64 * 1024, key: 4 * 1024, value: 1024 * 1024 };
+/// And for a space's.
+pub const META_LIMITS: StarLimits = StarLimits { meta: 64 * 1024, key: 4 * 1024, value: 1024 * 1024 };
+
+// ---- Writing
+
+/// Starts an archive. The metadata is a map in canonical CBOR, with a text `$type`.
+pub fn write_star(meta: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.star.opening meta.now }
+{
+    out.extend_from_slice(&MAGIC);
+    write_sized(meta, out);
+}
+
+pub fn write_pair(key: &[u8], value: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.star.pair key.now value.now }
+{
+    out.push(PAIR);
+    write_sized(key, out);
+    write_sized(value, out);
+}
+
+pub fn write_star_end(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ [ 0 ] }
+{
+    out.push(END);
+}
+
+fn write_sized(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.star.sized bytes.now }
+{
+    varint_encode(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
+// ---- Reading
+
+/// Where the reader is.
+#[derive(Clone, Copy)]
+enum Place {
+    Start,
+    Pairs,
+    Ended,
+}
+
+impl Model for Place {
+    ghost Value = { specs.star.Place };
+    ghost Start = { specs.star.at_start };
+    ghost Pairs = { specs.star.in_pairs };
+    ghost Ended = { specs.star.at_end };
+}
+
+/// What comes next in an archive.
+#[derive(Drop)]
+pub enum StarStep {
+    /// Nothing can be said without more bytes. After `end` this never comes.
+    More,
+    /// The metadata, which comes first and once: a map with a text `$type`.
+    Meta(Value),
+    Pair { key: Vec<u8>, value: Vec<u8> },
+    /// There was nothing behind the end.
+    End,
+}
+
+impl Model for StarStep {
+    ghost Value = { specs.star.Step };
+    ghost More = { specs.star.waits };
+    ghost Meta = { λ meta. specs.star.opened (value_data meta) };
+    ghost Pair = { λ key value. specs.star.paired key value };
+    ghost End = { specs.star.ended };
+}
+
+/// An archive whose bytes come in pieces, of any size. `push` a piece, then call `next` until it says `More`. After the last piece call `end`,
+/// and `next` until `End`.
+///
+/// It keeps what was pushed and not read yet. So whoever reads all before the next piece never makes it keep more than a key and a value,
+/// within the limits, and that piece. After an error it says the same error again.
+#[derive(Drop)]
+pub struct StarReader {
+    limits: StarLimits,
+    place: Place,
+    /// The bytes before `at` are read.
+    kept: Vec<u8>,
+    at: usize,
+    /// There is nothing behind `kept`.
+    is_whole: bool,
+    failure: Option<Refused>,
+    ghost inside: { at ≤ length kept },
+}
+
+impl Model for StarReader {
+    ghost Value = { specs.star.Reader };
+    ghost StarReader = {
+        λ limits place kept at is_whole failure.
+            record { limits = limits; place = place; unread = drop at kept; is_whole = is_whole; has_failed = specs.star.is_there failure }
+    };
+}
+
+impl StarReader {
+    pub fn new(limits: StarLimits) -> StarReader
+        ensures { result ≡ specs.star.fresh limits }
+    {
+        StarReader { limits, place: Place::Start, kept: Vec::new(), at: 0, is_whole: false, failure: None }
+    }
+
+    /// The next piece of the archive.
+    pub fn push(&mut self, piece: &[u8])
+        ensures { self.new ≡ specs.star.push self.old piece.now }
+    {
+        if self.failure.is_some() {
+            return;
+        }
+        if self.at > 0 {
+            // What is left is less than a pair, and is moved once for each piece.
+            let (_, rest) = self.kept.as_slice().split_at(self.at);
+            let mut kept = Vec::with_capacity(rest.len() + piece.len());
+            kept.extend_from_slice(rest);
+            self.kept = kept;
+            self.at = 0;
+        }
+        self.kept.extend_from_slice(piece);
+    }
+
+    /// No more pieces come.
+    pub fn end(&mut self)
+        ensures { self.new ≡ specs.star.end self.old }
+    {
+        self.is_whole = true;
+    }
+
+    pub fn next(&mut self) -> Result<StarStep, Refused>
+        ensures { specs.star.Reads self.old (specs.said result) self.new }
+    {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        match self.step() {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                self.kept = Vec::new();
+                self.at = 0;
+                self.failure = Some(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<StarStep, Refused>
+        requires { self.old.has_failed ≡ false }
+        ensures { specs.star.Steps self.old (specs.said result) self.new }
+    {
+        if let Place::Ended = self.place {
+            return self.behind();
+        }
+        let (_, rest) = self.kept.as_slice().split_at(self.at);
+        let found = match self.place {
+            Place::Start => start(rest, &self.limits)?,
+            _ => pair(rest, &self.limits)?,
+        };
+        let Some((step, size)) = found else {
+            if !self.is_whole {
+                return Ok(StarStep::More);
+            }
+            return Err(wrong(match self.place {
+                Place::Start if rest.len() < MAGIC.len() => "invalid magic bytes",
+                _ => "unexpected end of archive",
+            }));
+        };
+        self.at += size;
+        if let StarStep::End = step {
+            self.place = Place::Ended;
+            return self.behind();
+        }
+        self.place = Place::Pairs;
+        Ok(step)
+    }
+
+    /// Behind the mark for the end. `End` is only said once it's known that nothing follows.
+    fn behind(&self) -> Result<StarStep, Refused>
+        requires { self.now.place ≡ specs.star.at_end }
+        ensures { specs.star.Behind self.now (specs.said result) }
+    {
+        if self.at < self.kept.len() {
+            Err(wrong("unexpected bytes after end of archive"))
+        } else if self.is_whole {
+            Ok(StarStep::End)
+        } else {
+            Ok(StarStep::More)
+        }
+    }
+}
+
+pub(crate) fn wrong(message: &str) -> Refused {
+    Refused::new(CODE, message)
+}
+
+/// The metadata at the front, and how many bytes it takes with all before it. `None`: that takes more bytes.
+fn start(bytes: &[u8], limits: &StarLimits) -> Result<Option<(StarStep, usize)>, Refused>
+    ensures { specs.star.Cuts (specs.star.IsPiece limits.now specs.star.at_start) specs.star.written bytes.now (specs.cut (λ it. it) result) }
+{
+    let mut at = 0;
+    'magic: while at < MAGIC.len() {
+        match bytes.get(at) {
+            Some(byte) if *byte == MAGIC[at] => at += 1,
+            Some(_) => return Err(wrong("invalid magic bytes")),
+            None => return Ok(None),
+        }
+    }
+    let (_, rest) = bytes.split_at(at);
+    let Some((meta, size)) = sized(rest, limits.meta)? else { return Ok(None) };
+    // Both kinds have a handful of values there, and what more there is, nobody reads.
+    let value = match decode(meta, &Limits { depth: 32, items: 1024 }) {
+        Ok(value) => value,
+        Err(CborError::NotShortest) | Err(CborError::KeyOrder) => return Err(wrong("metadata is not canonical DRISL")),
+        Err(_) => return Err(wrong("invalid metadata")),
+    };
+    match value.get("$type") {
+        Some(Value::Text(_)) => Ok(Some((StarStep::Meta(value), at + size))),
+        _ => Err(wrong("metadata must be a map with a $type")),
+    }
+}
+
+/// The pair at the front, or the end, and how many bytes it takes.
+fn pair(bytes: &[u8], limits: &StarLimits) -> Result<Option<(StarStep, usize)>, Refused>
+    ensures { specs.star.Cuts (specs.star.IsPiece limits.now specs.star.in_pairs) specs.star.written bytes.now (specs.cut (λ it. it) result) }
+{
+    let Some((mark, rest)) = bytes.split_first() else { return Ok(None) };
+    if *mark == END {
+        return Ok(Some((StarStep::End, 1)));
+    }
+    if *mark != PAIR {
+        return Err(Refused::of(CODE, &["invalid control byte: ", json::integer_text(*mark as i64).as_str()]));
+    }
+    let Some((key, key_size)) = sized(rest, limits.key)? else { return Ok(None) };
+    let (_, rest) = rest.split_at(key_size);
+    let Some((value, value_size)) = sized(rest, limits.value)? else { return Ok(None) };
+    Ok(Some((StarStep::Pair { key: key.to_vec(), value: value.to_vec() }, 1 + key_size + value_size)))
+}
+
+/// The bytes behind a size, and how many bytes both take.
+fn sized(bytes: &[u8], limit: usize) -> Result<Option<(&[u8], usize)>, Refused>
+    ensures { specs.star.Cuts (specs.star.Short limit) specs.star.sized bytes.now (specs.cut (λ it. it.now) result) }
+{
+    let Some((size, start)) = varint_decode(bytes) else {
+        let on = going_on(bytes);
+        return if on == LONGEST_SIZE {
+            Err(wrong("varint too long"))
+        } else if on < bytes.len() {
+            Err(wrong("non-canonical varint"))
+        } else {
+            Ok(None)
+        };
+    };
+    if size > limit as u64 {
+        let (size, limit) = (json::integer_text((size % (1 << 63)) as i64), json::integer_text((limit % (1 << 63)) as i64));
+        return Err(Refused::of(CODE, &["length ", size.as_str(), " exceeds limit of ", limit.as_str()]));
+    }
+    let (_, rest) = bytes.split_at(start);
+    if rest.len() < size as usize {
+        return Ok(None);
+    }
+    let (content, _) = rest.split_at(size as usize);
+    Ok(Some((content, start + size as usize)))
+}
+
+/// How many bytes at the front say that a varint goes on behind them. Nine are too many.
+fn going_on(bytes: &[u8]) -> usize
+    ensures { specs.star.GoesOn bytes.now result }
+{
+    let mut on = 0;
+    'bytes: while on < LONGEST_SIZE && on < bytes.len() && bytes[on] >= 128 {
+        on += 1;
+    }
+    on
+}

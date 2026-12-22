@@ -80,6 +80,7 @@ impl World {
         options.event_bytes = *random.pick(&[1, 5000, 1 << 20]);
         options.checkpoint_bytes = 200 << 10;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         // The second is what a store says whose process was killed, as it is only dropped here.
         let known = ["checkpoints can't be read", "the log can't be written"];
         options.report = Arc::new(move |text| assert!(known.iter().any(|known| text.contains(known)), "{text}"));
@@ -281,10 +282,10 @@ impl World {
         self.now = self.durable.clone();
         self.events.truncate(self.durable.events);
         self.disk = disk;
-        let checkpoints: Vec<(String, usize)> = self.disk.files().into_iter().filter(|file| file.0.ends_with(".index")).collect();
-        if checkpoints.len() > 1 && self.random.one_in(2) {
-            let (name, length) = checkpoints.last().unwrap();
-            self.disk.flip(name, self.random.below(*length), 1 << self.random.below(8));
+        if let Some((name, length)) = self.disk.spare_checkpoint()
+            && self.random.one_in(2)
+        {
+            self.disk.flip(&name, self.random.below(length), 1 << self.random.below(8));
             self.counts.older += 1;
         }
         self.engine = Engine::open_on(self.disk.clone(), &self.options).unwrap();
@@ -300,7 +301,7 @@ impl World {
 #[test]
 fn whoever_is_behind_hears_of_every_gap() {
     let mut all = Counts::default();
-    for seed in 0..120 {
+    for seed in crate::seeds(0, 120) {
         let mut world = World::new(seed);
         world.readers.extend((0..6).map(|_| Reader { at: 0, since: 0, had: vec![] }));
         for _ in 0..60 {
@@ -343,7 +344,7 @@ fn whoever_is_behind_hears_of_every_gap() {
          {} deletions undone. {} events were old when they came",
         all.answers, all.events, all.gaps, all.careful, all.empty, all.starts, all.older, all.undone, all.old
     );
-    assert!(all.gaps > 500 && all.empty > 20 && all.starts > 500 && all.older > 100 && all.undone > 20);
+    crate::enough!(all.gaps > 500 && all.empty > 20 && all.starts > 500 && all.older > 100 && all.undone > 20);
 }
 
 /// An event that isn't durable yet when the housekeeper forgets old ones, and the clock has just gone far ahead. If it
@@ -356,6 +357,7 @@ fn a_clock_that_goes_ahead() {
         let mut options = Options::new();
         options.by_hand = true;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         let sim = Sim::new(1);
         let engine = Engine::open_on(sim.clone(), &options).unwrap();
         let submit = |bytes: u8| {
@@ -395,6 +397,7 @@ fn behind_a_crowd_that_is_gone() {
     let mut options = Options::new();
     options.by_hand = true;
     options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+    options.steady = crate::forwards(options.clock.clone());
     let sim = Sim::new(1);
     let engine = Engine::open_on(sim.clone(), &options).unwrap();
     let account = |did: &str| {

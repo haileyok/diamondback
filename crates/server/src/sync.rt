@@ -7,6 +7,7 @@ use crate::lanes::{Lane, Slot};
 use crate::obj::{Obj, number_param, param, text_param, texts};
 use crate::refusals::Why;
 use crate::rows;
+use crate::spaces::sync::Pages;
 use crate::turn::{Done, Stop, Turn};
 use cbor::Cid;
 use http::{Body, Next, Response, Source, Waker};
@@ -21,7 +22,7 @@ use store::{Export, ReadError, Reads, View, ViewBlocks};
 use syntax::Tid;
 
 /// A CAR file up to about this size is made before its answer starts, and a longer one while the client reads it.
-const WHOLE: usize = 256 * 1024;
+pub const WHOLE: usize = 256 * 1024;
 
 /// The least to make of a longer one at once, however little room the socket has.
 const LEAST: usize = 32 * 1024;
@@ -46,18 +47,26 @@ fn block(view: &View, cid: &Cid) -> Result<Vec<u8>, Stop> {
 
 // ---- CAR files
 
+const CAR: &str = "application/vnd.ipld.car";
+
 fn car_answer(body: Body) -> Done {
+    file_answer(body, CAR)
+}
+
+pub fn file_answer(body: Body, mime: &str) -> Done {
     let mut response = Response::new(200, body);
-    response.headers.add("Content-Type", "application/vnd.ipld.car");
+    response.headers.add("Content-Type", mime);
     answer::keep_as_is(&mut response);
     Done::read(response)
 }
 
 /// Where the blocks of a CAR file come from, piece by piece.
-enum Blocks {
+pub enum Blocks {
     Export(Export),
     /// These blocks of a View that may wait for the disk. `stream` takes no other.
     Listed { view: View, cids: Vec<Cid>, at: usize },
+    /// Not a CAR, but the records of a repository in a space. The same goes for its View.
+    Space(Pages),
 }
 
 impl Blocks {
@@ -78,6 +87,7 @@ impl Blocks {
                 *at += 1;
                 Ok(Some(out))
             }
+            Blocks::Space(pages) => pages.next(room, reads),
         }
     }
 
@@ -86,6 +96,7 @@ impl Blocks {
         match self {
             Blocks::Export(export) => export.held(),
             Blocks::Listed { cids, .. } => cids.capacity() * size_of::<Cid>(),
+            Blocks::Space(_) => 0,
         }
     }
 }
@@ -112,8 +123,8 @@ struct Download {
 
 /// `Cold` on an event loop if a View goes along: that one may not wait on the disk thread either. What it read a moment ago the kernel can refuse by then, as it
 /// does while memory is short, and nobody is left who would ask again. An export hears each time whether it may wait.
-fn stream(turn: &Turn, first: Vec<u8>, blocks: Blocks) -> Result<Done, Stop> {
-    if turn.reads == Reads::Cached && matches!(blocks, Blocks::Listed { .. }) {
+pub fn stream(turn: &Turn, first: Vec<u8>, blocks: Blocks, mime: &str) -> Result<Done, Stop> {
+    if turn.reads == Reads::Cached && matches!(blocks, Blocks::Listed { .. } | Blocks::Space(_)) {
         return Err(Stop::Cold);
     }
     let Some(slot) = turn.server.streams.take(turn.client) else {
@@ -122,7 +133,7 @@ fn stream(turn: &Turn, first: Vec<u8>, blocks: Blocks) -> Result<Done, Stop> {
     };
     let rest = Some(Rest { blocks, slot });
     let download = Download { disk: turn.server.disk.clone(), waker: None, first: Some(first), rest, reading: None, away: 0 };
-    Ok(car_answer(Body::Stream(Box::new(download))))
+    Ok(file_answer(Body::Stream(Box::new(download)), mime))
 }
 
 impl Download {
@@ -139,7 +150,7 @@ impl Download {
                     ReadError::Cold => "a read that may wait was cold",
                     ReadError::Failed => "a read failed",
                 };
-                say!("a repository's CAR breaks off: {}", why);
+                say!("a repository's file breaks off: {}", why);
                 Next::Fail
             }
         }
@@ -232,7 +243,7 @@ fn export(turn: &Turn, since: Option<Tid>) -> Result<Done, Stop> {
             None => return Ok(car_answer(Body::Bytes(first))),
         }
     }
-    stream(turn, first, Blocks::Export(export))
+    stream(turn, first, Blocks::Export(export), CAR)
 }
 
 // ---- Lists
@@ -385,7 +396,7 @@ pub fn get_blocks(turn: &mut Turn) -> Result<Done, Stop> {
     if rest.is_empty() {
         return Ok(car_answer(Body::Bytes(first)));
     }
-    stream(turn, first, Blocks::Listed { view: found.view, cids: rest, at: 0 })
+    stream(turn, first, Blocks::Listed { view: found.view, cids: rest, at: 0 }, CAR)
 }
 
 /// com.atproto.sync.getCheckout
@@ -438,7 +449,7 @@ pub fn get_record(turn: &mut Turn) -> Result<Done, Stop> {
     // layer. So a slow client gets them one by one.
     if blocks.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > WHOLE {
         let cids = blocks.iter().map(|(cid, _)| *cid).collect();
-        return stream(turn, out, Blocks::Listed { view: found.view, cids, at: 0 });
+        return stream(turn, out, Blocks::Listed { view: found.view, cids, at: 0 }, CAR);
     }
     for (cid, bytes) in &blocks {
         car::write_block(cid, bytes, &mut out);

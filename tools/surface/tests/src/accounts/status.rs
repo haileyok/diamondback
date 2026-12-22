@@ -3,9 +3,9 @@
 use super::sessions::{account, app_password, go, is_down, is_revoked, number_of, refresh, sign_in};
 use super::mails::{confirm, mailed, request_reset, reset, token, update};
 use super::signup::moving;
-use super::steps::{Act, Stranger, change, fetched, row, rows, text, walk};
+use super::steps::{Act, Stranger, alone, change, fetched, row, rows, text, walk};
 use super::warnings::sweep_for_code;
-use crate::world::{Ask, Reply, World, dig, now_ms};
+use crate::world::{Ask, Reply, World, dig, document as document_of, now_ms};
 use cbor::Value;
 use curve::{Curve, SecretKey};
 use server::{Failure, Job, Step};
@@ -160,6 +160,52 @@ fn an_account_that_is_on_again() {
     world.ask(&Ask::get("com.atproto.identity.resolveHandle", "handle=alice.pds.test")).ok();
 }
 
+/// Once the DID names another server, that one's news count, and events of two servers come in no order.
+#[test]
+fn an_account_that_has_moved_goes_off_without_a_word() {
+    let world = World::with(|config| config.hostnames_before = vec!["old.test".into()]);
+    let (_, token, did) = alice(&world);
+    let off = Ask::post(DEACTIVATE, "{}").bearer(&token);
+    let on = || walk(&world, &Ask::poke(ACTIVATE).bearer(&token), |_, _| Act::Go).reply.ok();
+    // The DID's document, with one text in the place of another
+    let document = |old: &str, new: &str| {
+        let body = document_of(&did, world.net.lock().unwrap().plc[&did].last().unwrap());
+        assert!(body.contains(old), "no {old} in {body}");
+        Act::Answer(fetched(200, &body.replace(old, new)))
+    };
+    let from = world.events().len();
+    let walked = walk(&world, &off, |_, _| document("https://pds.test", "https://other.zz"));
+    assert_eq!((walked.reply.status, walked.reply.body.len(), walked.names()), (200, 0, vec!["GET plc.test".to_string()]));
+    assert_eq!((status(&world, &did), news(&world, &did, from).len()), ("up, off".into(), 0));
+    // It is off all the same.
+    world.ask(&write(&token, &did)).is(401, "AccountDeactivated", "Account is deactivated");
+    // Whoever can't find out where the account is says it, also when there is no place to ask.
+    for answer in [
+        Act::Go,
+        document("AtprotoPersonalDataServer", "AnotherServer"),
+        // Where this server was before is no other one.
+        document("https://pds.test", "https://old.test"),
+        Act::Answer(fetched(200, "{")),
+        Act::Answer(fetched(404, "{}")),
+        Act::Answer(fetched(410, "{}")),
+        Act::Answer(fetched(500, "{}")),
+        Act::Answer(Err(Failure::Other)),
+        Act::Answer(Err(Failure::NoSuchName)),
+        Act::Refuse,
+    ] {
+        on();
+        let from = world.events().len();
+        let mut answer = Some(answer);
+        walk(&world, &off, |_, _| answer.take().expect("one question")).reply.ok();
+        assert_eq!((status(&world, &did), news(&world, &did, from)), ("up, off".into(), vec!["#account deactivated".to_string()]));
+    }
+    // An operator turns it off with a word, and nobody is asked.
+    on();
+    let from = world.events().len();
+    walk(&world, &order(&did, OFF), |_, _| panic!("somebody is asked")).reply.ok();
+    assert_eq!(news(&world, &did, from), ["#account deactivated"]);
+}
+
 /// The answer of the PLC directory for this account, with one text in the place of another.
 fn data(world: &World, did: &str, old: &str, new: &str) -> Act {
     let (_, body) = world.net.lock().unwrap().aside(&server::Question::get(format!("https://plc.test/{}/data", did.replace(':', "%3A")))).unwrap();
@@ -207,6 +253,7 @@ fn a_did_that_leads_elsewhere() {
     for (answer, status, name, message) in [
         (fetched(404, "{}"), 400, "InvalidRequest", unregistered.as_str()),
         (fetched(410, "{}"), 400, "InvalidRequest", "Could not resolve DID"),
+        (fetched(404, r#"{"message":"DID not available: x"}"#), 400, "InvalidRequest", "Could not resolve DID"),
         (fetched(500, "{}"), 500, "InternalServerError", "Internal Server Error"),
         (fetched(200, "{"), 500, "InternalServerError", "Internal Server Error"),
         (Err(Failure::Other), 500, "InternalServerError", "Internal Server Error"),
@@ -314,6 +361,12 @@ fn somebody_who_moves_here_with_a_did_web() {
     let session = go(&world, &Ask::get("com.atproto.server.getSession", "").bearer(&token)).ok();
     assert_eq!(session.at("didDoc/service/0/serviceEndpoint"), "https://pds.test");
     world.ask(&write(&token, &stranger.did)).ok();
+
+    // And when they leave.
+    let from = world.events().len();
+    let off = Ask::post(DEACTIVATE, "{}").bearer(&token);
+    walk(&world, &off, |_, _| answer(document(PDS, "https://other.zz", &theirs))).reply.ok();
+    assert_eq!((status(&world, &stranger.did), news(&world, &stranger.did, from).len()), ("up, off".into(), 0));
 }
 
 #[test]
@@ -730,7 +783,7 @@ pub fn meanwhile_job(world: &World, mut job: Job, ms: u64) {
     let server = world.server.clone();
     let hook = move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
-        assert!(matches!(job.run(&server, Reads::Wait), Step::Commit(..)));
+        assert!(matches!(alone(&server, &mut job), Step::Commit(..)));
     };
     world.server.store.standin_meanwhile(Box::new(hook));
 }

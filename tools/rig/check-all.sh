@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the tests of all crates on this tree, under rustc, each with a folder of its own under $RIG_CHECK, and says which failed.
 #
-#   tools/rig/check-all.sh [--since REVISION] [NAME...]      say codec crypto token data tree net surface store visitors
+#   tools/rig/check-all.sh [--since REVISION] [NAME...]      say codec crypto token space data tree net surface store visitors
 #
 # With --since, a check is left out if nothing that it looks at has changed since then.
 cd "$(dirname "$0")/../.." || exit
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.." || exit
 work=${RIG_CHECK:-$DIAMONDBACK_WORK/rig/check}
 mkdir -p "$work/tmp" "$work/net"
 export TMPDIR=$work/tmp CARGO_BUILD_JOBS=4
-export CODEC_WORK=$work/codec CRYPTO_WORK=$work/crypto TOKEN_WORK=$work/token DATA_WORK=$work/data TREE_SCRATCH=$work/tree SCRATCH=$work/surface
+export CODEC_WORK=$work/codec CRYPTO_WORK=$work/crypto TOKEN_WORK=$work/token SPACE_WORK=$work/space DATA_WORK=$work/data TREE_SCRATCH=$work/tree SCRATCH=$work/surface
 toolchain
 export RUSTUP_TOOLCHAIN=nightly-2026-08-15 RUST_BACKTRACE=0
 
@@ -27,6 +27,7 @@ run() {
 	codec) tools/codec/check.sh debug ;;
 	crypto) tools/crypto/check.sh debug ;;
 	token) tools/token/check.sh debug ;;
+	space) tools/space/check.sh debug ;;
 	data) tools/data/test.sh debug ;;
 	tree) tools/tree/run.sh ;;
 	net)
@@ -52,6 +53,7 @@ looks_at() {
 	codec) crates="encoding hash cbor car" ;;
 	crypto) crates="encoding hash curve password" ;;
 	token) crates="encoding hash cbor syntax json curve token" ;;
+	space) crates="encoding hash cbor syntax json curve token space" ;;
 	data) crates="encoding hash cbor syntax json lexicon" ;;
 	tree) crates="encoding hash cbor car curve syntax mst repo" ;;
 	net) echo tools/strip.py tools/paths.sh tools/net crates/http crates/http_wire; return ;;
@@ -62,7 +64,7 @@ looks_at() {
 
 since=
 [ "${1:-}" != --since ] || { since=$2; shift 2; }
-[ $# -gt 0 ] || set -- say codec crypto token data tree net surface store visitors
+[ $# -gt 0 ] || set -- say codec crypto token space data tree net surface store visitors
 failed=()
 for name in "$@"; do
 	if [ -n "$since" ] && git diff --quiet "$since" -- $(looks_at "$name"); then

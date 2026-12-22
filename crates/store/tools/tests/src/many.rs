@@ -42,6 +42,7 @@ impl World {
         options.segment_bytes = 1 << 20;
         options.base_bytes = 16 << 10;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(move |text| told.lock().unwrap().push(text.to_string()));
         let disk = Sim::new(seed);
         let engine = Engine::open_on(disk.clone(), &options).unwrap();
@@ -208,7 +209,7 @@ fn check(view: &View, records: &Map, rows: &Map, random: &mut Random, is_cold: b
 #[test]
 fn the_same_as_one_by_one() {
     let (mut found, mut cold) = (0, 0);
-    for seed in 0..6 {
+    for seed in crate::seeds(0, 6) {
         let mut world = World::new(seed);
         let mut old = Vec::new();
         for round in 0..90 {
@@ -232,7 +233,7 @@ fn the_same_as_one_by_one() {
         assert_eq!(*world.reports.lock().unwrap(), Vec::<String>::new());
     }
     println!("{found} records in lists that may read, {cold} in lists that sometimes couldn't");
-    assert!(found > 10_000 && cold > 0);
+    crate::enough!(found > 10_000 && cold > 0);
 }
 
 /// Neighbours come with few reads, and no read gives much more than what was asked for.

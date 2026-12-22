@@ -88,7 +88,11 @@ pub fn walk_job<F: FnMut(usize, &Stop) -> Act>(world: &World, job: &mut Job, mut
         let act = each(number, &stop);
         stops.push(stop);
         step = match act {
-            Act::Refuse => job.refuse(&world.server),
+            Act::Refuse => match job.refuse(&world.server) {
+                // It can do without.
+                Step::Again => world.run(job, Reads::Wait),
+                step => step,
+            },
             act => {
                 let reads = give(world, job, step, act);
                 world.run(job, reads)
@@ -96,6 +100,16 @@ pub fn walk_job<F: FnMut(usize, &Stop) -> Act>(world: &World, job: &mut Job, mut
         };
     }
     panic!("a job never ended: {:?}", stops);
+}
+
+/// Runs a job for which nobody has an answer, whatever it asks, to the end of a run that asks nothing.
+pub fn alone(server: &server::Server, job: &mut Job) -> Step {
+    loop {
+        match job.run(server, Reads::Wait) {
+            Step::Fetch(question) => job.fetched(question, Err(Failure::Other)),
+            step => return step,
+        }
+    }
 }
 
 /// A job that got everything that it asked for, `count` times. What it does with the last is still to come.
@@ -167,7 +181,7 @@ fn is_password(password: &str, stored: &str) -> bool {
 }
 
 pub fn fetched(status: u16, body: &str) -> Result<Fetched, Failure> {
-    Ok(Fetched { status, mime: "application/json".to_string(), body: body.as_bytes().to_vec(), at: now_ms() })
+    Ok(Fetched { status, mime: "application/json".to_string(), etag: String::new(), body: body.as_bytes().to_vec(), at: now_ms() })
 }
 
 // ---- Others' servers
@@ -178,7 +192,7 @@ pub fn answer(world: &World, question: &Question) -> Result<Fetched, Failure> {
     let mut net = world.net.lock().unwrap();
     net.asked.push(format!("{} {}", if question.is_post { "POST" } else { "GET" }, question.url));
     if let Some(file) = net.files.get(&question.url) {
-        return Ok(Fetched { status: 200, mime: String::new(), body: file.clone(), at: now_ms() - net.age });
+        return Ok(Fetched { status: 200, mime: String::new(), etag: String::new(), body: file.clone(), at: now_ms() - net.age });
     }
     if let Some(page) = net.pages.get(&question.url) {
         assert!(!question.is_post || question.url == "http://egress/mail", "something was sent to {}", question.url);
@@ -186,7 +200,12 @@ pub fn answer(world: &World, question: &Question) -> Result<Fetched, Failure> {
         return fetched(status, &body);
     }
     if let Some((status, body)) = net.aside(question) {
-        return fetched(status, &body);
+        let mut answer = fetched(status, &body);
+        // Like the real one, which names the last operation by its CID.
+        if let (Ok(answer), true, Ok(last)) = (&mut answer, status == 200 && question.url.ends_with("/log/last"), json::parse(body.as_bytes(), &Limits::RECORD)) {
+            answer.etag = format!("\"{}\"", cid_of(&last));
+        }
+        return answer;
     }
     let Some(did) = question.url.strip_prefix("https://plc.test/") else { return Err(Failure::NoSuchName) };
     assert!(!did.contains(':'));
@@ -360,8 +379,13 @@ impl Stranger {
 
     /// A token for one method of ours.
     pub fn token(&self, method: &str) -> String {
+        self.token_for("did:web:pds.test", method)
+    }
+
+    /// The same for somebody else.
+    pub fn token_for(&self, audience: &str, method: &str) -> String {
         let claims = format!(
-            r#"{{"iss":"{}","aud":"did:web:pds.test","exp":{},"iat":{},"lxm":"{method}","jti":"x"}}"#,
+            r#"{{"iss":"{}","aud":"{audience}","exp":{},"iat":{},"lxm":"{method}","jti":"x"}}"#,
             self.did,
             now_ms() / 1000 + 60,
             now_ms() / 1000,

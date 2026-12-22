@@ -884,6 +884,18 @@ impl Sim {
         found
     }
 
+    /// The newest checkpoint and its length, if a start can do without it: there is an older one, and the log from there on. A crash may bring back the names of others that were
+    /// removed, and what the log had for those can be gone.
+    pub fn spare_checkpoint(&self) -> Option<(String, usize)> {
+        let files = self.files();
+        let from = |path: &str| store::names::parse_checkpoint(path.strip_prefix("index/")?).filter(|it| it.1).map(|it| it.0);
+        // By their names, so the newest one is the last.
+        let mut checkpoints = files.iter().rev().filter_map(|(path, length)| Some((from(path)?, path, *length)));
+        let ((_, newest, length), (older, ..)) = (checkpoints.next()?, checkpoints.next()?);
+        let oldest = files.keys().filter_map(|path| store::names::parse_segment(path.strip_prefix("log/")?)).min()?;
+        if older >= oldest { Some((newest.clone(), length)) } else { None }
+    }
+
     pub fn bytes(&self, path: &str) -> Arc<Vec<u8>> {
         let state = self.state();
         let file = state.file(path).unwrap_or_else(|| panic!("no file {path}"));

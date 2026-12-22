@@ -206,7 +206,7 @@ impl View {
 #[test]
 fn all_maps_of_an_account() {
     let (mut most, mut kept, mut cut) = (0, 0, 0);
-    for seed in 1..=150 {
+    for seed in crate::seeds(1, 150) {
         let mut run = Run::new(seed);
         for _ in 0..80 {
             run.step();
@@ -215,5 +215,5 @@ fn all_maps_of_an_account() {
             cut += run.plain.0.iter().filter(|map| map.from() == run.top).count();
         }
     }
-    assert!(most > 2 && kept > 10_000 && cut > 100, "{most} {kept} {cut}");
+    crate::enough!(most > 2 && kept > 10_000 && cut > 100, "{most} {kept} {cut}");
 }

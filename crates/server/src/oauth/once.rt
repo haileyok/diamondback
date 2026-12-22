@@ -1,0 +1,285 @@
+//! Tokens of spaces that are good once: delegation tokens and client attestations. Unlike a proof, one says itself how long it is good, up to an hour (crates/space), and anybody can make as
+//! many as they like in the name of a DID or an app of their own. So those that last long have little room, all together, and can't take that of the usual ones, which are good for a minute.
+
+use crate::clock::{self, MINUTE};
+use crate::fault::Fault;
+use crate::oauth::used::{Mark, stays};
+use crate::turn::{Stop, Turn};
+use hash::sha256;
+use oauth::Nonces;
+use space::{SpaceToken, TokenKind};
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::sync::Mutex;
+use token::{milliseconds, parse_signed};
+
+/// What is over within this time counts as usual.
+const SOON: u64 = 2 * MINUTE;
+/// How many of the usual ones there may be for each minute in which they end: 1,670 a second. With all of the others that is what a table of 2^17 places takes before it doubles.
+const MOST_USUAL: usize = 100_352;
+/// How many others, whenever they end.
+const MOST_LONG: usize = 14_336;
+/// No token is good for longer than an hour, and its minute goes after the next one.
+const LONGEST: u64 = 62 * MINUTE;
+/// How wrong the clock of whoever makes such a token may be, as in crates/space.
+const TOLERANCE: u64 = 5_000;
+/// How long a token is thought to be good that doesn't say when it was made. All that others make are good for a minute, unless somebody has asked for more.
+const LASTS: u64 = MINUTE;
+
+const USED: &str = "has already been used";
+const FROM_BEFORE: &str = "is from before the last start of this server, which can't say whether it was used";
+
+pub struct Once {
+    /// All that were used before this are forgotten.
+    started: u64,
+    most_usual: usize,
+    most_long: usize,
+    seen: Mutex<Seen>,
+}
+
+struct Seen {
+    minutes: Vec<Minute>,
+    /// The newest minute that was forgotten.
+    gone: Option<u64>,
+}
+
+/// Those that end in one minute.
+struct Minute {
+    number: u64,
+    /// Until when they stay whatever somebody sets the clock to (`Used`).
+    stays: u64,
+    /// Strangers choose what is in it, so its keys are such that nobody knows.
+    marks: HashSet<[u8; 16], RandomState>,
+    /// How many of them had long to go when they came.
+    long: usize,
+}
+
+impl Once {
+    pub fn new() -> Once {
+        Once { started: clock::steady_ms(), most_usual: MOST_USUAL, most_long: MOST_LONG, seen: Mutex::new(Seen { minutes: Vec::new(), gone: None }) }
+    }
+
+    /// Remembers one until `until`. Only for a token that is right otherwise, or strangers could fill this for nothing. `steady`: the time that nobody sets.
+    fn add(&self, mark: [u8; 16], until: u64, now: u64, steady: u64) -> Mark {
+        let Seen { minutes, gone } = &mut *self.seen.lock().unwrap();
+        minutes.retain(|minute| {
+            // As for proofs, whose minutes go when the one after them is over.
+            let is_past = Nonces::is_past(minute.number, now) && minute.stays <= steady;
+            if is_past {
+                *gone = (*gone).max(Some(minute.number));
+            }
+            !is_past
+        });
+        // Somebody has set the clock back (`Used::add`).
+        if *gone > Some(now / MINUTE) {
+            *gone = None;
+        }
+        let number = (until / MINUTE).saturating_sub(1);
+        if Some(number) <= *gone {
+            return Mark::Late;
+        }
+        let long: usize = minutes.iter().map(|minute| minute.long).sum();
+        let at = match minutes.iter().position(|minute| minute.number == number) {
+            Some(at) => at,
+            None => {
+                minutes.push(Minute { number, stays: 0, marks: HashSet::with_hasher(RandomState::new()), long: 0 });
+                minutes.len() - 1
+            }
+        };
+        let minute = &mut minutes[at];
+        minute.stays = minute.stays.max(stays(number, now, steady, LONGEST));
+        let is_long = until > now.saturating_add(SOON);
+        if minute.marks.contains(&mark) {
+            Mark::Old
+        } else if if is_long { long >= self.most_long } else { minute.marks.len() - minute.long >= self.most_usual } {
+            Mark::Full
+        } else {
+            minute.marks.insert(mark);
+            minute.long += is_long as usize;
+            Mark::New
+        }
+    }
+}
+
+/// Uses up a token that is good once: `Ok(Err(why))` if somebody has brought it before, or if nobody can know, in words that go behind its name. `text` is what `token` was read from. It counts once
+/// for each job, and every run of that hears the same. **Only after its signature was found right**: before that it is anybody's word. `Err`: there is no room to remember it.
+pub fn use_up(turn: &mut Turn, kind: TokenKind, token: &SpaceToken, text: &str) -> Result<Result<(), &'static str>, Stop> {
+    let once = &turn.server.apps.once;
+    let (mark, until) = (mark_of(kind, token.issuer(), token.id()), token.expires());
+    // When it began, by the clock as it is now.
+    let started = clock::now_ms().saturating_sub(clock::steady_ms() - once.started);
+    if is_from_before(made_at(text), until, started) {
+        return Ok(Err(FROM_BEFORE));
+    }
+    let name = match kind {
+        TokenKind::Attestation => "whether an attestation came before",
+        TokenKind::Delegation | TokenKind::Credential => "whether a delegation came before",
+    };
+    // By the clock, as what was forgotten goes by that.
+    match turn.drawn(name, || vec![once.add(mark, until, clock::now_ms(), clock::steady_ms()) as u8]).as_slice() {
+        [mark] if *mark == Mark::New as u8 => Ok(Ok(())),
+        [mark] if *mark == Mark::Full as u8 => Err(Fault::busy().into()),
+        // Or it has ended while we looked at it.
+        _ => Ok(Err(USED)),
+    }
+}
+
+/// When a token says that it was made (`iat`).
+fn made_at(text: &str) -> Option<u64> {
+    let signed = parse_signed(text).ok()?;
+    signed.claims().get("iat").and_then(milliseconds)
+}
+
+/// Whether it may have been used before this process began, which knows nothing of that. An honest client needs a new one then, and makes that for its next try anyway.
+fn is_from_before(made: Option<u64>, until: u64, started: u64) -> bool {
+    made.unwrap_or(until.saturating_sub(LASTS)).saturating_add(TOLERANCE) < started
+}
+
+/// No two have the same but by the same issuer: how long its name is comes first.
+fn mark_of(kind: TokenKind, issuer: &str, id: &str) -> [u8; 16] {
+    let digest = sha256(format!("{} {} {}{}", kind.name(), issuer.len(), issuer, id).as_bytes());
+    let mut mark = [0; 16];
+    mark.copy_from_slice(&digest[..16]);
+    mark
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = 60 * MINUTE;
+
+    fn mark(number: usize) -> [u8; 16] {
+        let mut mark = [0; 16];
+        mark[..8].copy_from_slice(&number.to_be_bytes());
+        mark
+    }
+
+    fn small(most_usual: usize, most_long: usize) -> Once {
+        Once { most_usual, most_long, ..Once::new() }
+    }
+
+    /// Nobody has set the clock.
+    fn add(once: &Once, mark: [u8; 16], until: u64, now: u64) -> Mark {
+        once.add(mark, until, now, now)
+    }
+
+    fn held(once: &Once) -> (usize, usize) {
+        let seen = once.seen.lock().unwrap();
+        (seen.minutes.len(), seen.minutes.iter().map(|minute| minute.marks.len()).sum())
+    }
+
+    /// For as long as the token is good, also if that is an hour, and whichever of the two it was when it came.
+    #[test]
+    fn a_token_counts_once() {
+        let once = Once::new();
+        let now = 1000 * MINUTE + 17_000;
+        for (number, lasts) in [(1, 1000), (2, 65_000), (3, SOON), (4, SOON + 1), (5, HOUR)] {
+            assert_eq!(add(&once, mark(number), now + lasts, now), Mark::New, "{number}");
+            for later in [0, lasts / 2, lasts - 1] {
+                assert_eq!(add(&once, mark(number), now + lasts, now + later), Mark::Old, "{number}, {later}");
+            }
+        }
+        // Another one that ends at the same moment is another one.
+        assert_eq!(add(&once, mark(6), now + HOUR + 1, now + HOUR - 1), Mark::New);
+        // All that has ended is gone within two minutes.
+        assert_eq!(add(&once, mark(7), now + 2 * HOUR, now + HOUR + 2 * MINUTE), Mark::New);
+        assert_eq!(held(&once), (1, 1));
+    }
+
+    #[test]
+    fn what_was_forgotten_is_too_old() {
+        let once = Once::new();
+        assert_eq!(add(&once, mark(1), 100 * MINUTE, 99 * MINUTE), Mark::New);
+        assert_eq!(add(&once, mark(2), 103 * MINUTE, 102 * MINUTE), Mark::New);
+        // Somebody whose clock was read before that comes a little later.
+        assert_eq!(add(&once, mark(1), 100 * MINUTE, 100 * MINUTE - 1), Mark::Late);
+        // The clock is set back by an hour: what comes then counts again.
+        assert_eq!(add(&once, mark(3), 43 * MINUTE, 42 * MINUTE), Mark::New);
+        assert_eq!(add(&once, mark(3), 43 * MINUTE, 42 * MINUTE), Mark::Old);
+    }
+
+    /// Somebody sets the clock an hour ahead and back at once, and one that is good for long can't be used again.
+    #[test]
+    fn a_clock_that_is_wrong_for_a_moment() {
+        let once = Once::new();
+        let (now, steady) = (100 * MINUTE, 7000 * MINUTE);
+        assert_eq!(once.add(mark(1), now + HOUR, now, steady), Mark::New);
+        assert_eq!(once.add(mark(2), now + 3 * HOUR, now + 2 * HOUR, steady + 1), Mark::New);
+        for later in [2, 30 * MINUTE, HOUR - 1] {
+            assert_eq!(once.add(mark(1), now + HOUR, now + later, steady + later), Mark::Old, "{later}");
+        }
+        assert_eq!(once.add(mark(3), now + 2 * HOUR, now + HOUR + 2 * MINUTE, steady + HOUR + 2 * MINUTE), Mark::New);
+        assert_eq!(held(&once).0, 2);
+    }
+
+    /// Whoever makes many that last long fills only the room of those.
+    #[test]
+    fn long_ones_leave_room_for_the_usual() {
+        let once = small(10, 4);
+        let now = 1000 * MINUTE;
+        for number in 0..4 {
+            assert_eq!(add(&once, mark(number), now + HOUR - number as u64 * MINUTE, now), Mark::New);
+        }
+        assert_eq!(add(&once, mark(4), now + HOUR, now), Mark::Full);
+        assert_eq!(add(&once, mark(4), now + SOON + 1, now), Mark::Full);
+        for number in 10..20 {
+            assert_eq!(add(&once, mark(number), now + MINUTE, now), Mark::New);
+        }
+        assert_eq!(add(&once, mark(20), now + MINUTE, now), Mark::Full);
+        // Another minute has room of its own, and what is there is still known.
+        assert_eq!(add(&once, mark(20), now + 2 * MINUTE, now), Mark::New);
+        assert_eq!([add(&once, mark(0), now + HOUR, now), add(&once, mark(10), now + MINUTE, now)], [Mark::Old, Mark::Old]);
+        // An hour later all of them are over. Those that were long to go don't count among the usual ones of their last minutes.
+        let later = now + HOUR - 4 * MINUTE + 1;
+        assert_eq!((30..40).filter(|number| add(&once, mark(*number), now + HOUR - 3 * MINUTE, later) == Mark::New).count(), 10);
+        assert_eq!(add(&once, mark(5), later + HOUR, later + 10 * MINUTE), Mark::New);
+    }
+
+    #[test]
+    fn it_never_takes_more_than_there_is_room_for() {
+        let once = Once::new();
+        let now = 1000 * MINUTE;
+        for number in 0..MOST_LONG {
+            assert_eq!(add(&once, mark(number), now + 3 * MINUTE, now), Mark::New);
+        }
+        for number in 0..MOST_USUAL {
+            assert_eq!(add(&once, mark(MOST_LONG + number), now + 3 * MINUTE, now + MINUTE), Mark::New);
+        }
+        assert_eq!(add(&once, mark(MOST_LONG + MOST_USUAL), now + 3 * MINUTE, now + MINUTE), Mark::Full);
+        assert_eq!(held(&once), (1, MOST_LONG + MOST_USUAL));
+        assert!(once.seen.lock().unwrap().minutes[0].marks.capacity() <= 1 << 17);
+    }
+
+    /// What was used before a start is forgotten with it, so nothing from then counts, but for what clocks may differ.
+    #[test]
+    fn what_is_from_before_the_start() {
+        let started = 1000 * MINUTE + 900;
+        for (made, until, is_old) in [
+            (Some(started - TOLERANCE - 1), started + MINUTE, true),
+            (Some(started - TOLERANCE), started + MINUTE, false),
+            // Whole seconds, as a token has them.
+            (Some(1000 * MINUTE), started + MINUTE, false),
+            (Some(started + MINUTE), started + 2 * MINUTE, false),
+            // One that lasts long isn't new for that.
+            (Some(started - 10 * MINUTE), started + 50 * MINUTE, true),
+            (None, started + LASTS - TOLERANCE - 1, true),
+            (None, started + LASTS - TOLERANCE, false),
+            (None, 0, true),
+        ] {
+            assert_eq!(is_from_before(made, until, started), is_old, "{made:?}, {until}");
+        }
+    }
+
+    /// A DID, an app and an ID may be any text, and none of them can be written so that it looks like another pair.
+    #[test]
+    fn whose_token_it_is() {
+        let all = [
+            mark_of(TokenKind::Attestation, "https://a.zz/b", "c"), mark_of(TokenKind::Delegation, "https://a.zz/b", "c"), mark_of(TokenKind::Attestation, "https://a.zz/", "bc"), mark_of(TokenKind::Attestation, "https://a.zz/bc", ""),
+            mark_of(TokenKind::Attestation, "https://a.zz/b", "d"), mark_of(TokenKind::Attestation, "https://b.zz/b", "c"), mark_of(TokenKind::Attestation, "1", "1 x"), mark_of(TokenKind::Attestation, "11", " x"),
+        ];
+        for (at, one) in all.iter().enumerate() {
+            assert!(!all[..at].contains(one), "{at}");
+        }
+    }
+}

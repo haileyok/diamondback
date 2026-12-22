@@ -1,0 +1,269 @@
+//! What the authority's host knows of a space, as a STAR archive that goes along when the account moves: the policy, what else belongs to it,
+//! such as a list of members, and who writes in the space. Each of the three parts is in the order of its keys' bytes.
+
+use crate::archive::{Kind, comes_after, kind_of};
+use crate::names::SpaceRef;
+use crate::refused::Refused;
+use crate::star::{META_LIMITS, StarReader, StarStep, write_pair, write_star, write_star_end};
+use cbor::{Limits, Value, decode, encode, write_bytes, write_int, write_map, write_text};
+use syntax::{Did, Tid};
+
+const CODE: &str = "InvalidSpaceMeta";
+const TYPE: &str = "atproto-space-meta";
+const POLICY: &str = "policy";
+const WRITER: &str = "writer/";
+
+/// The three parts, in their order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Policy,
+    State,
+    Writers,
+}
+
+fn part_of(key: &str) -> Part {
+    if key == POLICY {
+        Part::Policy
+    } else if key.starts_with(WRITER) {
+        Part::Writers
+    } else {
+        Part::State
+    }
+}
+
+/// Which part it is in, and its last key.
+#[derive(Drop)]
+struct Place {
+    part: Part,
+    last: Option<Vec<u8>>,
+}
+
+/// How a key fits behind what was there.
+#[derive(Clone, Copy)]
+enum Fit {
+    Right,
+    /// Its part is over already.
+    Part,
+    Key,
+}
+
+impl Place {
+    fn start() -> Place {
+        Place { part: Part::Policy, last: None }
+    }
+
+    /// Goes on to this key, if it fits.
+    fn go_to(&mut self, key: &str) -> Fit {
+        let part = part_of(key);
+        if part < self.part {
+            return Fit::Part;
+        }
+        if part == self.part && !comes_after(&self.last, key.as_bytes()) {
+            return Fit::Key;
+        }
+        self.part = part;
+        self.last = Some(key.as_bytes().to_vec());
+        Fit::Right
+    }
+}
+
+/// Somebody who writes in the space, and how far their repo was when their host last said so.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct SpaceWriter {
+    pub did: Did,
+    /// The rev of their commit, and its digest.
+    pub rev: Tid,
+    pub data: Vec<u8>,
+    /// Where this stands in the space's own order of changes.
+    pub space_rev: Tid,
+}
+
+// ---- Writing
+
+/// Writes an archive piece by piece, for `exportSpaceMeta`.
+#[derive(Drop)]
+pub struct MetaWriter {
+    place: Place,
+}
+
+impl MetaWriter {
+    /// Starts an archive. The policy is a map.
+    pub fn new(space: &SpaceRef, policy: &Value, out: &mut Vec<u8>) -> MetaWriter {
+        let mut meta = Vec::with_capacity(256);
+        write_map(3, &mut meta);
+        write_text("ver", &mut meta);
+        write_int(1, &mut meta);
+        write_text("$type", &mut meta);
+        write_text(TYPE, &mut meta);
+        write_text("space", &mut meta);
+        write_text(space.as_str(), &mut meta);
+        write_star(meta.as_slice(), out);
+        write_value(POLICY, policy, out);
+        MetaWriter { place: Place { part: Part::Policy, last: Some(POLICY.as_bytes().to_vec()) } }
+    }
+
+    /// Something that belongs to the policy, by a key like a record's path. `false`, and nothing written: it comes too late, or `value` is no
+    /// map.
+    pub fn state(&mut self, key: &str, value: &Value, out: &mut Vec<u8>) -> bool {
+        let Part::State = part_of(key) else { return false };
+        let (Value::Map(_), Fit::Right) = (value, self.place.go_to(key)) else { return false };
+        write_value(key, value, out);
+        true
+    }
+
+    /// Somebody who writes. `false`, and nothing written: they come too late.
+    pub fn writer(&mut self, writer: &SpaceWriter, out: &mut Vec<u8>) -> bool {
+        let mut key = String::from(WRITER);
+        key.push_str(writer.did.as_str());
+        let Fit::Right = self.place.go_to(key.as_str()) else { return false };
+        let mut value = Vec::with_capacity(96);
+        write_map(3, &mut value);
+        write_text("data", &mut value);
+        write_bytes(writer.data.as_slice(), &mut value);
+        write_text("repoRev", &mut value);
+        write_text(writer.rev.to_text().as_str(), &mut value);
+        write_text("spaceRev", &mut value);
+        write_text(writer.space_rev.to_text().as_str(), &mut value);
+        write_pair(key.as_bytes(), value.as_slice(), out);
+        true
+    }
+
+    pub fn finish(self, out: &mut Vec<u8>) {
+        write_star_end(out);
+    }
+}
+
+fn write_value(key: &str, value: &Value, out: &mut Vec<u8>) {
+    let mut bytes = Vec::new();
+    encode(value, &mut bytes);
+    write_pair(key.as_bytes(), bytes.as_slice(), out);
+}
+
+// ---- Reading
+
+/// What comes next in a space's archive.
+#[derive(Drop)]
+pub enum MetaStep {
+    /// Nothing can be said without more bytes. After `end` this never comes.
+    More,
+    /// It comes first and once.
+    Space(SpaceRef),
+    /// Then this, once: a map. What it has to have is for the caller to say, and also for the next.
+    Policy(Value),
+    State { key: String, value: Value },
+    Writer(SpaceWriter),
+    End,
+}
+
+/// A space whose archive comes in pieces. It is used like a `StarReader`, and keeps as little. Nothing in the archive says whether it is whole
+/// but its end.
+#[derive(Drop)]
+pub struct MetaReader {
+    archive: StarReader,
+    place: Place,
+    has_policy: bool,
+    failure: Option<Refused>,
+}
+
+impl MetaReader {
+    pub fn new() -> MetaReader {
+        MetaReader { archive: StarReader::new(META_LIMITS), place: Place::start(), has_policy: false, failure: None }
+    }
+
+    /// The next piece of the archive.
+    pub fn push(&mut self, piece: &[u8]) {
+        if self.failure.is_none() {
+            self.archive.push(piece);
+        }
+    }
+
+    /// No more pieces come.
+    pub fn end(&mut self) {
+        self.archive.end();
+    }
+
+    pub fn next(&mut self) -> Result<MetaStep, Refused> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        match self.step() {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                self.failure = Some(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<MetaStep, Refused> {
+        let refused = |parts: &[&str]| Err(Refused::of(CODE, parts));
+        match self.archive.next()? {
+            StarStep::More => Ok(MetaStep::More),
+            StarStep::Meta(meta) => Ok(MetaStep::Space(read_space(&meta)?)),
+            StarStep::Pair { key, value } => {
+                let Ok(key) = String::from_utf8(key) else { return refused(&["key is not UTF-8"]) };
+                match self.place.go_to(key.as_str()) {
+                    Fit::Right => {}
+                    Fit::Part => return refused(&["section out of order at ", key.as_str()]),
+                    Fit::Key => return refused(&["duplicate or out-of-order key: ", key.as_str()]),
+                }
+                match kind_of(value.as_slice()) {
+                    Kind::Map => {}
+                    Kind::Other => return refused(&["value at ", key.as_str(), " is not a map"]),
+                    Kind::Nothing => return refused(&["invalid cbor at ", key.as_str()]),
+                }
+                // A megabyte can have a million values, and here they would all be made.
+                let part = part_of(key.as_str());
+                let limits = if let Part::Policy = part { MOST_IN_POLICY } else { MOST_IN_STATE };
+                let Ok(value) = decode(value.as_slice(), &limits) else {
+                    return refused(&["too many values at ", key.as_str()]);
+                };
+                match part {
+                    Part::Policy => {
+                        self.has_policy = true;
+                        Ok(MetaStep::Policy(value))
+                    }
+                    // The policy comes first, or never.
+                    _ if !self.has_policy => refused(&["missing policy"]),
+                    Part::State => Ok(MetaStep::State { key, value }),
+                    Part::Writers => Ok(MetaStep::Writer(read_writer(key.as_str(), &value)?)),
+                }
+            }
+            StarStep::End if !self.has_policy => refused(&["missing policy"]),
+            StarStep::End => Ok(MetaStep::End),
+        }
+    }
+}
+
+/// What a policy may have. The largest that we know has a list of allowed apps, and one that comes as JSON may have as many.
+const MOST_IN_POLICY: Limits = Limits { depth: 32, items: 4096 };
+/// And something that belongs to it, or a writer. There are many of them. The largest that we know have three values, side by side.
+const MOST_IN_STATE: Limits = Limits { depth: 2, items: 8 };
+
+fn read_space(meta: &Value) -> Result<SpaceRef, Refused> {
+    let invalid = |what: &str| Refused::of(CODE, &["invalid space meta archive metadata: ", what]);
+    if !matches!(meta.get("$type"), Some(Value::Text(name)) if name.as_str() == TYPE) {
+        return Err(invalid("$type is not atproto-space-meta"));
+    }
+    let Some(Value::Int(1)) = meta.get("ver") else { return Err(invalid("ver is not 1")) };
+    let space = match meta.get("space") {
+        Some(Value::Text(space)) => SpaceRef::parse(space.as_str()),
+        _ => None,
+    };
+    space.ok_or_else(|| invalid("space is not a space"))
+}
+
+fn read_writer(key: &str, value: &Value) -> Result<SpaceWriter, Refused> {
+    let Some(did) = key.strip_prefix(WRITER).and_then(|did| Did::parse(did)) else {
+        return Err(Refused::of(CODE, &["invalid DID in writer key: ", key]));
+    };
+    let rev = |name: &str| match value.get(name) {
+        Some(Value::Text(rev)) => Tid::parse(rev.as_str()),
+        _ => None,
+    };
+    let invalid = |what: &str| Refused::of(CODE, &["invalid writer: ", what, " at ", key]);
+    let Some(repo_rev) = rev("repoRev") else { return Err(invalid("\"repoRev\" is not a TID")) };
+    let Some(Value::Bytes(data)) = value.get("data") else { return Err(invalid("\"data\" is not bytes")) };
+    let Some(space_rev) = rev("spaceRev") else { return Err(invalid("\"spaceRev\" is not a TID")) };
+    Ok(SpaceWriter { did, rev: repo_rev, data: data.clone(), space_rev })
+}

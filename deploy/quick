@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The server under a name that Cloudflare gives away for as long as a tunnel runs (a quick tunnel, *.trycloudflare.com). `open`
 # comes after docs/PUBLIC.md's list. An instance has a name, data and secrets of its own, and it is over when its
-# tunnel is: nothing is ever carried over to another name.
+# tunnel is: nobody gets that name again. Only `again` carries data and secrets over to another one.
 #
 #   deploy/quick open [--despite LINES]    refuses unless deploy/check-all has passed on this build. LINES, as 2,3b: these may have failed
 #   deploy/quick open --connected FILE [..]    the same, connected to the network that FILE names, with the lines PLC_URL=, APPVIEW= and CRAWLERS= (settings.example says what they
@@ -21,6 +21,9 @@
 #                                          they are). Whoever is signed in can use Bluesky's app with it, and what they write shows there. --stop takes that back, but not what others know
 #                                          by then. Without a word it says what it is, and how many requests have come. docs/PUBLIC.md, section 12
 #   deploy/quick mend                      brings back whatever of it has ended, with the same names, or the watcher
+#   deploy/quick again [BUILD]             an instance that is over runs once more, with the same data and secrets, under another name. It is for one whose people have a DID in a directory, which can say
+#                                          then where they are now. This writes nothing there: docs/PUBLIC.md, section 11, says how that is done. BUILD is a newer build's folder, as in an update,
+#                                          for an instance whose server can't be told of a name from before
 #   deploy/quick end [--now]               the tunnel first, then the rest. A connected one's account has to be gone, but for --now. Data and logs stay until:
 #   deploy/quick forget                    deletes all of an instance that has ended. If a directory has DIDs from here it wants --lose-keys-of DID,DID.., all of them, as their keys are gone after that
 #   deploy/first-account                   an account for it
@@ -55,7 +58,7 @@ end() { # why, --now or nothing
 	"$here/stop" ${2:+"$2"} || { log "NOT STOPPED, though $1" && return 1; }
 	note_dids || log "$unnoted"
 	over || { log "over: $1" && echo "$1" >"$STATE/over"; }
-	[[ ! -s $STATE/dids ]] || log "$(dids | wc -l) DIDs of a directory have their keys in $(data_volume) and $NAME-secrets, which stay. Their entries there name this address, and it is gone"
+	[[ ! -s $STATE/dids ]] || log "$(dids | wc -l) DIDs of a directory have their keys in $(data_volume) and $NAME-secrets, which stay. Their entries there name this address, and it is gone. deploy/quick again brings all of it back under another one, and then they can follow"
 	# It can't come back under this name.
 	for one in "$NAME"{,-identity}-cloudflared{-door,}; do
 		! exists "$one" || { docker logs "$one" >"$STATE/$one.log" 2>&1 && docker rm "$one" >/dev/null; }
@@ -181,6 +184,7 @@ lacking() {
 		! begun "$NAME-egress" || egress_fits || echo "$NAME-egress LETS OUT SOMETHING ELSE than the settings say"
 		! begun "$NAME-server" || apps_fit || echo "$NAME-server HAS OTHER APPS than the settings say"
 		! begun "$NAME-server" || others_fit || echo "$NAME-server HAS ANOTHER APPVIEW, OR OTHER RELAYS, than the settings say: deploy/quick mend"
+		! begun "$NAME-server" || keys_fit || echo "$NAME-server HASN'T HEARD OF THE ROTATION KEY that its secrets have now: deploy/quick mend"
 		! begun "$NAME-server" || directory_fits || echo "$NAME-server HAS ANOTHER DIRECTORY, OR WRITES THERE, and the settings say something else"
 	) || true
 }
@@ -201,7 +205,22 @@ others_fit() {
 }
 # directory_fits: the same for the directory, and whether it may write there.
 directory_fits() {
-	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep '^DIAMONDBACK_PLC_' | sort) == "$(printf '%s\n' "DIAMONDBACK_PLC_URL=$PLC_URL" "DIAMONDBACK_PLC_WRITES=$server_writes")" ]]
+	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep -E '^DIAMONDBACK_PLC_(URL|WRITES)=' | sort) == "$(printf '%s\n' "DIAMONDBACK_PLC_URL=$PLC_URL" "DIAMONDBACK_PLC_WRITES=$server_writes")" ]]
+}
+# keys_fit: the same for rotation keys from before (deploy/new-rotation-key), without which it can't change the DIDs that name one of them, and whether it has started since the key is another one.
+keys_fit() {
+	local began
+	if [[ -e $STATE/keys-before ]]; then
+		began=$(docker inspect -f '{{.State.StartedAt}}' "$NAME-server" 2>/dev/null) || return 1
+		(($(date -d "$began" +%s) >= $(stat -c %Y "$STATE/keys-before"))) || return 1
+	fi
+	[[ $(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | grep -c '^DIAMONDBACK_ROTATION_KEYS_BEFORE_FILE=') == "$([[ -e $STATE/keys-before ]] && echo 1 || echo 0)" ]]
+}
+# pace_fits: whether it knows how many operations the proxy lets out in an hour. One from before that setting doesn't.
+pace_fits() {
+	local told
+	told=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME-server" 2>/dev/null | sed -n 's/^DIAMONDBACK_PLC_OPERATIONS_AN_HOUR=//p') || return 1
+	[[ -z $told || $PLC_WRITES == no || $told == "$PLC_WRITES_AN_HOUR" ]]
 }
 # server_again: the server of $TAG once more on the same data, with what the settings say now, after check_plc. If it wouldn't start with them nothing is changed.
 server_again() {
@@ -450,7 +469,7 @@ home_known() {
 
 # as_settings: the server and its proxy, as the settings say, after check_plc. The server first, as it is what lets an app in. What is there and right stays as it is.
 as_settings() {
-	if ! exists "$NAME-server" || ! apps_fit || ! directory_fits || ! others_fit; then
+	if ! exists "$NAME-server" || ! apps_fit || ! directory_fits || ! others_fit || ! keys_fit || ! pace_fits; then
 		server_again
 		log "back: $NAME-server, which lets in $(who_gets_in)"
 	elif ! begun "$NAME-server"; then
@@ -478,6 +497,23 @@ as_settings() {
 watch_it() {
 	touch "$STATE/looked"
 	setsid "$here/quick" ${EDGE_STANDIN:+test-}watch </dev/null >/dev/null 2>&1 8>&- 9>&- &
+}
+
+# on_air: starts all of it, looks whether its walls stand, puts it on the internet, and has it watched.
+on_air() {
+	"$here/start"
+	"$here/check-walls" >"$STATE/walls" || { grep WRONG "$STATE/walls" && die "a wall is missing"; }
+	"$here/tunnel-up" --check >"$STATE/rules" || { grep WRONG "$STATE/rules" && die "the tunnel's rules are wrong"; }
+	"$here/tunnel-up"
+	for _ in $(seq 60); do
+		[[ $(connections "$NAME-cloudflared") == 0 ]] || break
+		running "$NAME-cloudflared" || break
+		sleep 0.5
+	done
+	[[ $(connections "$NAME-cloudflared") != 0 ]] || { docker logs --tail 5 "$NAME-cloudflared" >&2 && die "cloudflared has no connection"; }
+	# Until here it is one that has ended, for whoever is cut off in `again`.
+	rm -f "$STATE/over"
+	watch_it
 }
 
 case ${1:-} in
@@ -525,17 +561,7 @@ open)
 		TUNNEL_CREDENTIALS=$STATE/credentials.json
 		TUNNEL_CONNECTIONS=1
 	END
-	"$here/start"
-	"$here/check-walls" >"$STATE/walls" || { grep WRONG "$STATE/walls" && die "a wall is missing"; }
-	"$here/tunnel-up" --check >"$STATE/rules" || { grep WRONG "$STATE/rules" && die "the tunnel's rules are wrong"; }
-	"$here/tunnel-up"
-	for _ in $(seq 60); do
-		[[ $(connections "$NAME-cloudflared") == 0 ]] || break
-		running "$NAME-cloudflared" || break
-		sleep 0.5
-	done
-	[[ $(connections "$NAME-cloudflared") != 0 ]] || { docker logs --tail 5 "$NAME-cloudflared" >&2 && die "cloudflared has no connection"; }
-	watch_it
+	on_air
 	log "open: https://$name"
 	[[ -z $connected ]] || (load_settings && log "connected: it reads $PLC_URL, hands requests on to ${APPVIEW:-nobody}, asks ${CRAWLERS:-nobody} to come, and lets in $(who_gets_in)")
 	;;
@@ -569,6 +595,7 @@ state)
 	! running "$NAME-relay" || echo "data: $(data_size) MB of $((DATA_LIMIT / 1000000)) MB"
 	cat "$STATE/log"
 	;;
+again) again "${@:2}" ;;
 update | settle | back)
 	# `timeout` gives it and all that it starts a process group of their own, which stop_update needs. If the time is over it may kill only the script itself,
 	# and then the watcher's `settle` does the rest.
@@ -621,7 +648,7 @@ end)
 	fi
 	if [[ ${2:-} != --now && ! -e $STATE/over ]]; then
 		note_dids || die "$unnoted, so nobody knows whether anybody would lose something by this. Mend that first, or end --now: the data, the keys and the proxy's log stay in any case, and forget asks again"
-		[[ ! -s $STATE/dids ]] || die "$(dids | wc -l) DIDs of a directory say for good that they are at $(cat "$STATE/name"), and once this is over nobody gets that name again: deploy/quick plc has them. Their owners can move first (docs/PUBLIC.md, section 11), or end --now. The data and the keys stay in any case"
+		[[ ! -s $STATE/dids ]] || die "$(dids | wc -l) DIDs of a directory say for good that they are at $(cat "$STATE/name"), and once this is over nobody gets that name again: deploy/quick plc has them. Their owners can move first (docs/PUBLIC.md, section 11), or end --now. The data and the keys stay in any case, and deploy/quick again goes on with them under another name"
 	fi
 	end "${3:-somebody ended it}" "${2:-}"
 	;;
@@ -648,5 +675,5 @@ forget)
 	rm -rf "$STATE"
 	;;
 env) echo "env NAME=$NAME QUICK_BUILD=$QUICK_BUILD DIAMONDBACK_STATE=$DIAMONDBACK_STATE" ;;
-*) die "usage: deploy/quick open | state | update BUILD | back | apps | plc | connect | mend | end | forget | env" ;;
+*) die "usage: deploy/quick open | state | update BUILD | back | apps | plc | connect | mend | again | end | forget | env" ;;
 esac

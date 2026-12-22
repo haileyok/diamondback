@@ -1,6 +1,7 @@
 //! Apps that sign with a key of their own: what they may say of their keys, what they sign, and what that is good for. `vectors/signers.json` has
 //! what the reference says to each; signers.mjs makes it.
 
+use super::attestations;
 use super::pages::{account, allow_as, code_in, page, sent_to, world};
 use super::proofs;
 use super::pushes::{self, body, form, proof, publish, push, push_from};
@@ -523,6 +524,41 @@ fn metadata_that_are_gone_end_nothing() {
         push_with(&world, &one.sign()).is_refused(400, "invalid_client_metadata", why);
         exchange(&world, &waiting, &one.sign()).is_refused(400, "invalid_client_metadata", why);
         refresh(&world, &token, &one.sign()).is_refused(400, "invalid_client_metadata", why);
+        assert!((rows_of(&world, 0, ""), grants(&world)) == before);
+    }
+}
+
+/// The same for an app whose metadata are such by now that nobody could sign in with it, though its keys are the ones that it had. Whoever shows a space's host with them who they are gets nowhere else by that.
+#[test]
+fn metadata_with_only_keys_let_nobody_in() {
+    let one = Signer::new(0);
+    let why = format!("Invalid client metadata for \"{APP}\": token_endpoint_auth_signing_alg has to be ES256");
+    for has_attested in [false, true] {
+        let world = world();
+        age(&world, 11 * MINUTE);
+        has_at(&world, &[&one]);
+        let (waiting, token) = (login(&world, &one), begin(&world, &one));
+        let before = (rows_of(&world, 0, ""), grants(&world));
+        set_page(&world, APP, Ok(papers(APP, Some(KEYS), &[]).replace(r#""token_endpoint_auth_signing_alg":"ES256","#, "")));
+        age(&world, 0);
+        if has_attested {
+            let header = format!(r#"{{"alg":"ES256","typ":"atproto-client-attestation+jwt","kid":"{}"}}"#, one.name);
+            let claims = format!(r#"{{"iss":"{APP}","sub":"{APP}","aud":"{}","jti":"a","exp":{}}}"#, attestations::HOST, now_ms() / 1000 + 60);
+            assert_eq!(attestations::show(&world, &one.key.sign_under(&header, &claims)).ok().text(), APP);
+        }
+        for signed in [one.sign(), one.sign()] {
+            push_with(&world, &signed).is_refused(400, "invalid_client_metadata", &why);
+        }
+        push(&world, &body(APP)).is_refused(400, "invalid_client_metadata", &why);
+        exchange(&world, &waiting, &one.sign()).is_refused(400, "invalid_client_metadata", &why);
+        refresh(&world, &token, &one.sign()).is_refused(400, "invalid_client_metadata", &why);
+        // The page needs a request that was pushed, and one of another app doesn't do.
+        pushes::publish(&world, "https://other.zz/client.json");
+        let of_another = push(&world, &body("https://other.zz/client.json")).at("request_uri");
+        for uri in ["", "https://app.zz/request", &of_another] {
+            assert_eq!(page(&world, APP, uri).status, 400);
+            assert_eq!(allow_as(&world, APP, uri, "alice.pds.test", "alice-pass").status, 400);
+        }
         assert!((rows_of(&world, 0, ""), grants(&world)) == before);
     }
 }

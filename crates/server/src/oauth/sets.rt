@@ -1,10 +1,12 @@
 //! Permission sets: an app names one, `include:<set>`, and gets what the lexicon of that name lists. The lexicon is a record in the repository of whoever has
 //! the domain that the name starts with, and it counts with the proof that it is there (atproto.com/specs/lexicon).
 //!
+//! A type of spaces, `space:<type>`, is such a lexicon as well, and lists collections. So here a "set" is either of the two.
+//!
 //! **Strangers choose the names, and so whom we ask**: a domain's name server, whoever has the document of the DID that this names, and the server that the
 //! document names. `Limits` counts that together with apps' metadata.
 
-use crate::did::{self, Document, Resolved};
+use crate::did::{self, Document, Named, Resolved};
 use crate::fault::Fault;
 use crate::limits;
 use crate::oauth::{clients, refuse};
@@ -14,7 +16,7 @@ use cbor::{Cid, Codec, Limits, Value, decode, encode};
 use curve::PublicKey;
 use hash::sha256;
 use mst::{BlockError, Blocks, Tree};
-use oauth::{Set, domain_of, read_https, sets_in};
+use oauth::{LONGEST_GRANTED, Set, belong_to, declare, declare_again, domain_of, read_https, sets_in, types_in, without_spaces};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::sync::Arc;
@@ -25,90 +27,144 @@ const LONGEST: usize = 128 * 1024;
 const TIMEOUT: u64 = 5000;
 /// Who has the name's domain, where they are, and what they say.
 const QUESTIONS: u32 = 3;
+/// How many sets and types of spaces we look for because of one app.
+const MOST: usize = 10;
+/// Of an account: `did:web:` and the longest name of a host.
+const LONGEST_DID: usize = 8 + 253;
 /// The same at a refresh, and after how long that begins with no other question. So it takes 3 seconds at most, or 4 if the document of a did:web is what takes long.
 const SHORT: u64 = 2000;
 const ENOUGH: u64 = 1000;
 const COMMIT: Limits = Limits { depth: 4, items: 16 };
 const RECORD: Limits = Limits { depth: 16, items: 1 << 14 };
 
-/// What an app may do that asks for these scopes: the same ones, with what its sets list in their place.
-pub fn expand(turn: &mut Turn, app: &str, scope: &str) -> Result<String, Stop> {
-    let mut known = Vec::new();
-    for id in sets_in(scope) {
-        let set = find(turn, app, &id)?;
-        known.push((id, set));
-    }
-    oauth::expand(scope, &known).ok_or_else(|| refuse("invalid_scope", "The permission sets list too much"))
+/// What an app would get.
+pub struct Whole {
+    pub scope: String,
+    /// The types of spaces whose lexicons say to which collections it may write.
+    pub types: Vec<String>,
 }
 
-/// The same for an app that somebody has let in before. If a set can't be had now, the app goes on with what it had for that one, as the specification asks.
+/// What an app may do that asks for these scopes: the same ones, with what its sets list in their place, and with the collections of a type of spaces where it names none. `self` still stands
+/// there for whoever lets the app in.
+pub fn expand(turn: &mut Turn, app: &str, scope: &str) -> Result<Whole, Stop> {
+    let too_much = || refuse("invalid_scope", "The permission sets list too much");
+    let scope = &here(turn, scope.to_string());
+    let sets = sets_in(scope);
+    let is_right = |types: &[String]| sets.len() + types.len() <= MOST;
+    let too_many = || refuse("invalid_scope", &format!("An app may name {} permission sets and types of spaces at most that have to be looked up", MOST));
+    // Before anybody is asked, and once more with those types that the sets name.
+    if !is_right(&types_in(scope)) {
+        return Err(too_many());
+    }
+    let known = find_all(turn, app, &sets, false)?;
+    let whole = here(turn, oauth::expand(scope, &known).ok_or_else(too_much)?);
+    let types = types_in(&whole);
+    if !is_right(&types) {
+        return Err(too_many());
+    }
+    let known = find_all(turn, app, &types, true)?;
+    let whole = declare(&whole, &known).ok_or_else(too_much)?;
+    if belong_to(&whole, &"x".repeat(LONGEST_DID)).len() > LONGEST_GRANTED {
+        return Err(too_much());
+    }
+    // The request was right, so somebody uses these.
+    for id in sets.iter().chain(&types) {
+        turn.server.apps.clients.served_set(app, id);
+    }
+    Ok(Whole { scope: whole, types })
+}
+
+/// What of these scopes there is at this server: without `Config::has_spaces` nothing that is about spaces. So nobody is asked whether they allow it, and no lexicon is looked up for it.
+pub fn here(turn: &Turn, scope: String) -> String {
+    if turn.server.config.has_spaces { scope } else { without_spaces(&scope) }
+}
+
+fn find_all(turn: &mut Turn, app: &str, ids: &[String], is_type: bool) -> Result<Vec<(String, Arc<Set>)>, Stop> {
+    let mut known = Vec::new();
+    for id in ids {
+        known.push((id.clone(), find(turn, app, id, is_type)?));
+    }
+    Ok(known)
+}
+
+/// The same for an app that this account has let in before, with its DID for `self`. If a set can't be had now, the app goes on with what it had for that one, as the specification asks.
 ///
 /// Nobody watches this, and an app may give up soon and ask again with the same token, which would end its grant. So a refresh waits for nobody else who is looking for a set, begins with no
 /// question once `ENOUGH` has passed, and no question lasts long. What it didn't get to is for the next refresh. For a set whose server is slower than that they ask once a minute, all of them
 /// together (`Limits::was_slow`).
-pub fn renew(turn: &mut Turn, app: &str, scope: &str, before: &str) -> Result<String, Stop> {
-    turn.facts.renews_since.get_or_insert(turn.now);
+pub fn renew(turn: &mut Turn, app: &str, scope: &str, before: &str, did: &str) -> Result<String, Stop> {
+    turn.facts.renews_since.get_or_insert(turn.steady);
+    let sets = sets_in(scope);
+    let known = find_some(turn, app, &sets, false)?;
+    let scope = belong_to(&here(turn, oauth::renew(scope, &known, before)), did);
+    // The sets may name more types by now.
+    let mut types = types_in(&scope);
+    types.truncate(MOST.saturating_sub(sets.len()));
+    let known = find_some(turn, app, &types, true)?;
+    Ok(declare_again(&scope, &known, before))
+}
+
+/// Those that can be had now, in the time that a refresh has.
+fn find_some(turn: &mut Turn, app: &str, ids: &[String], is_type: bool) -> Result<Vec<(String, Arc<Set>)>, Stop> {
     let mut known = Vec::new();
-    for id in sets_in(scope) {
-        match find(turn, app, &id) {
-            Ok(set) => known.push((id, set)),
+    for id in ids {
+        match find(turn, app, id, is_type) {
+            Ok(set) => known.push((id.clone(), set)),
             Err(Stop::Need(Need::Join(_)) | Stop::Fault(_)) => {}
-            Err(Stop::Need(_)) if is_late(turn) => turn.is_found(&clients::name_of_set(&id)),
+            Err(Stop::Need(_)) if is_late(turn) => turn.is_found(&clients::name_of_set(id)),
             Err(stop) => return Err(stop),
         }
     }
-    Ok(oauth::renew(scope, &known, before))
+    Ok(known)
 }
 
 fn is_late(turn: &Turn) -> bool {
-    turn.facts.renews_since.is_some_and(|since| turn.now >= since + ENOUGH)
+    turn.facts.renews_since.is_some_and(|since| turn.steady >= since + ENOUGH)
 }
 
-/// An app had a request with these sets that was right.
-pub fn served(turn: &Turn, app: &str, scope: &str) {
-    for id in sets_in(scope) {
-        turn.server.apps.clients.served_set(app, &id);
-    }
-}
-
-fn find(turn: &mut Turn, app: &str, id: &str) -> Result<Arc<Set>, Stop> {
-    let found = look_or_ask(turn, app, id);
+/// `is_type`: which of the two it has to be.
+fn find(turn: &mut Turn, app: &str, id: &str, is_type: bool) -> Result<Arc<Set>, Stop> {
+    let found = look_or_ask(turn, app, id, is_type);
     // One set takes several questions, and others wait for the end of the last. But whoever goes on with something else keeps nobody waiting: that may be another set, whose finder waits for this one.
     if !matches!(found, Err(Stop::Need(Need::Fetch(_)) | Stop::Cold)) {
         turn.is_found(&clients::name_of_set(id));
     }
-    found
+    found.and_then(|set| if set.is_type() == is_type { Ok(set) } else { Err(unknown(id, is_type)) })
 }
 
-fn look_or_ask(turn: &mut Turn, app: &str, id: &str) -> Result<Arc<Set>, Stop> {
+/// One text for all reasons: what we find in the network isn't for a stranger to learn from us.
+fn unknown(id: &str, is_type: bool) -> Stop {
+    refuse("invalid_scope", &format!("Unable to resolve the {} \"{}\"", if is_type { "type of spaces" } else { "permission set" }, id))
+}
+
+fn look_or_ask(turn: &mut Turn, app: &str, id: &str, is_type: bool) -> Result<Arc<Set>, Stop> {
     let known = &turn.server.apps.clients;
     match turn.facts.sets.iter().find(|(name, _)| name == id).map(|(_, found)| found.clone()) {
         Some(Some(set)) => return Ok(set),
         // This job was sent to ask.
         Some(None) => {}
         None => {
-            let (now, is_late) = (turn.now, is_late(turn));
+            let (now, is_late) = (turn.steady, is_late(turn));
             let look = || known.set(app, id, now);
             let found = if is_late { Some(look().ok_or_else(Fault::busy)?) } else { turn.seek(&clients::name_of_set(id), look)? };
             if let Some(found) = found {
-                return found.map_err(|why| refuse("invalid_scope", &why));
+                return found.map_err(|_| unknown(id, is_type));
             }
             let counts = &turn.server.limits;
             let is_fine = turn.facts.renews_since.is_none() || counts.may_renew_set(id, now);
             if !is_fine || !clients::may_ask(turn, app, None, &clients::name_of_set(id), QUESTIONS)? {
-                return known.old_set(app, id, turn.now).ok_or_else(|| limits::exceeded().into());
+                return known.old_set(app, id, turn.steady).ok_or_else(|| limits::exceeded().into());
             }
-            known.asks_set(app, id, turn.now);
+            known.asks_set(app, id, turn.steady);
             turn.facts.sets.push((id.to_string(), None));
         }
     }
     let got = fetch(turn, id)?;
     let found = match got {
-        // One text for all reasons: what we find in the network isn't for a stranger to learn from us.
-        Got::Nothing => known.put_set(app, id, Err(format!("Unable to resolve the permission set \"{}\"", id)), turn.client, turn.now).map_err(|why| refuse("invalid_scope", &why)),
-        Got::Set(set, came) => known.put_set(app, id, Ok(set), turn.client, came).map_err(|why| refuse("invalid_scope", &why)),
+        Got::Nothing => known.put_set(app, id, Err("neither a set nor a type".to_string()), turn.client, turn.steady).map_err(|_| unknown(id, is_type)),
+        Got::Set(set, came) => known.put_set(app, id, Ok(set), turn.client, came).map_err(|_| unknown(id, is_type)),
         // That says nothing about the set, so nobody else hears of it.
-        Got::Later => known.old_set(app, id, turn.now).ok_or_else(|| limits::exceeded().into()),
+        Got::Later => known.old_set(app, id, turn.steady).ok_or_else(|| limits::exceeded().into()),
     };
     clients::keep_set(turn, app, id);
     let found = found?;
@@ -137,14 +193,17 @@ fn fetch(turn: &Turn, id: &str) -> Result<Got, Stop> {
     if is_cut(turn, id, &names) {
         return Ok(Got::Later);
     }
-    let Some(did) = did::named_in(names)?.filter(|did| did::is_atproto(did)) else { return Ok(Got::Nothing) };
+    let Named::One(did) = did::named_in(names)? else { return Ok(Got::Nothing) };
+    if !did::is_atproto(&did) {
+        return Ok(Got::Nothing);
+    }
     let Resolved::Found(document) = did::resolve(turn, &did, false)? else { return Ok(Got::Nothing) };
     let Some((key, host)) = owner(&document, &did).filter(|(_, host)| !clients::is_spared(&turn.server.config, host)) else { return Ok(Got::Nothing) };
     let mut question = Question::get(format!("https://{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}", host, did, COLLECTION, id));
     question.most = LONGEST;
     question.timeout_ms = most;
     if turn.known(&question).is_none() {
-        if clients::to_count(turn, Some(&host)).is_some_and(|host| !turn.server.limits.may_ask_host(host, turn.now)) {
+        if clients::to_count(turn, Some(&host)).is_some_and(|host| !turn.server.limits.may_ask_host(host, turn.steady)) {
             return Ok(Got::Later);
         }
     }
@@ -169,7 +228,7 @@ fn fetch(turn: &Turn, id: &str) -> Result<Got, Stop> {
 fn is_cut(turn: &Turn, id: &str, answer: &Result<Fetched, Failure>) -> bool {
     let is_cut = turn.facts.renews_since.is_some() && matches!(answer, Err(Failure::Other));
     if is_cut {
-        turn.server.limits.was_slow(id, turn.now);
+        turn.server.limits.was_slow(id, turn.steady);
     }
     is_cut
 }

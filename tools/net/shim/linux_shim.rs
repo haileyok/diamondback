@@ -118,6 +118,17 @@ pub fn run_faster(times: u64) {
 
 pub fn clock_gettime(clock: u32, time: &mut [u8]) -> isize {
     assert!(clock <= 7 && time.len() == 16);
+    // CLOCK_BOOTTIME by way of libc, so that a library that is loaded before the program can move it (tools/rig/crash/ahead.c).
+    if clock == 7 {
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, time: *mut u8) -> i32;
+        }
+        let mut words = [0u64; 2];
+        let answer = unsafe { clock_gettime(7, words.as_mut_ptr().cast()) };
+        time[..8].copy_from_slice(&words[0].to_le_bytes());
+        time[8..].copy_from_slice(&words[1].to_le_bytes());
+        return answer as isize;
+    }
     let answer = unsafe { call(228, clock as usize, time.as_mut_ptr() as usize, 0, 0, 0, 0) };
     let times = TIMES.load(SeqCst);
     // CLOCK_MONOTONIC_COARSE

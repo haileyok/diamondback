@@ -27,7 +27,7 @@ fn check(views: &[View], rows: &Rows, random: &mut Random) {
 
 #[test]
 fn rows_of_every_state() {
-    for seed in 0..12 {
+    for seed in crate::seeds(0, 12) {
         let mut random = Random::new(seed);
         let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
         let time = clock.clone();
@@ -35,6 +35,7 @@ fn rows_of_every_state() {
         options.by_hand = true;
         options.row_bytes = *random.pick(&[0, 1000, 8000, 1 << 20]);
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(|text| panic!("{text}"));
         let disk = Sim::new(seed);
         let engine = Engine::open_on(disk.clone(), &options).unwrap();

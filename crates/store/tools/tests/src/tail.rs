@@ -13,7 +13,7 @@ type State = BTreeMap<Vec<u8>, Entry>;
 /// A map against copies of all states that it went through.
 #[test]
 fn every_state_stays() {
-    for seed in 1..=60 {
+    for seed in crate::seeds(1, 60) {
         let mut random = crate::random(seed);
         let mut map = Map::new();
         // Each state's version, entries by key, and copies.

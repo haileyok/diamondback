@@ -779,3 +779,54 @@ fn a_takedown_of_what_can_never_come() {
     world.ask(&take(&alice.did, &cid_of(b"bad").to_text(), DOWN)).ok();
     assert_eq!(rows(&world, alice.number, "f/").len(), 1);
 }
+
+/// The clock was a year ahead for a moment. What came then mustn't stay for a year, and it mustn't go at once either, as somebody may be about to name it in a record.
+#[test]
+fn an_upload_from_a_clock_that_was_ahead() {
+    const YEAR: u64 = 365 * 24 * HOUR;
+    let world = World::new();
+    let (alice, bob) = (Owner::new(&world, "alice"), Owner::new(&world, "bob"));
+    alice.upload(&world, "text/plain", b"hers").ok();
+    let notes = || rows(&world, 0, "b/");
+    let note = notes().remove(0).0;
+    let [_, created, account, cid] = note.split('/').collect::<Vec<_>>()[..] else { panic!("{note}") };
+    let created = u64::from_str_radix(created, 16).unwrap();
+    let key = row_key(&Cid::of(cbor::Codec::Raw, b"hers"));
+    let mut blob = server::Blob::read(&row(&world, alice.number, &key).unwrap()).unwrap();
+    blob.created += YEAR;
+    alice.meta(&world, &key, Some(blob.write()));
+    let ahead = format!("b/{:016x}/{account}/{cid}", created + YEAR);
+    put(&world, 0, vec![(note.clone().into_bytes(), None), (ahead.clone().into_bytes(), Some(vec![]))]);
+    // One that is new and right goes before it.
+    bob.upload(&world, "text/plain", b"his").ok();
+    for hours in [0, 5] {
+        server::sweep_staged(&world.server, now_ms() + hours * HOUR, &|_| panic!("nothing is deleted"));
+        assert_eq!((files(&world, &alice), files(&world, &bob), notes().len()), (1, 1, 2));
+    }
+    // This process has seen six hours go by.
+    server::sweep_staged(&world.server, now_ms() + 7 * HOUR, &|_| {});
+    assert_eq!((files(&world, &alice), files(&world, &bob), notes().len()), (0, 0, 0));
+}
+
+/// The clock is behind for a moment, and what came a minute ago looks as if it were from far ahead. Or it was behind when that came, and it looks as old as that.
+#[test]
+fn an_upload_while_the_clock_is_behind() {
+    let world = World::new();
+    let alice = Owner::new(&world, "alice");
+    alice.upload(&world, "text/plain", b"hers").ok();
+    for hours in [7, 24, 365 * 24] {
+        server::sweep_staged(&world.server, now_ms() - hours * HOUR, &|_| panic!("nothing is deleted"));
+    }
+    let (note, key) = (rows(&world, 0, "b/").remove(0).0, row_key(&Cid::of(cbor::Codec::Raw, b"hers")));
+    let [_, created, account, cid] = note.split('/').collect::<Vec<_>>()[..] else { panic!("{note}") };
+    let behind = u64::from_str_radix(created, 16).unwrap() - 24 * HOUR;
+    let mut blob = server::Blob::read(&row(&world, alice.number, &key).unwrap()).unwrap();
+    blob.created = behind;
+    alice.meta(&world, &key, Some(blob.write()));
+    put(&world, 0, vec![(note.clone().into_bytes(), None), (format!("b/{behind:016x}/{account}/{cid}").into_bytes(), Some(vec![]))]);
+    // Somebody has stopped the server, set the clock right, and started it again.
+    server::sweep_staged(&world.server, now_ms(), &|_| panic!("nothing is deleted"));
+    assert_eq!(files(&world, &alice), 1);
+    server::sweep_staged(&world.server, now_ms() + 6 * HOUR, &|_| {});
+    assert_eq!((files(&world, &alice), rows(&world, 0, "b/").len()), (0, 0));
+}

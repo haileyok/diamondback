@@ -15,11 +15,12 @@
 
 use crate::account::Found;
 use crate::blob;
-use crate::clock::{self, HOUR};
+use crate::clock::{self, HOUR, MINUTE};
 use crate::fault::Fault;
 use crate::oauth::grants;
 use crate::pay::{self, Free, PASSWORDS};
 use crate::rows::{self, Account, Blob, Staged};
+use crate::spaces;
 use crate::turn::{Server, Stop, Turn, batch};
 use cbor::Cid;
 use say::say;
@@ -187,21 +188,26 @@ pub fn note(account: u32, cid: &Cid, before: Option<u64>, now: Option<u64>, batc
 /// Records name these now for the first time, or no longer and will again soon, and the rows of others go that had `freed` bytes. All with their rows
 /// as they were, but for those that wait: they come with their new ones.
 pub fn take(turn: &Turn, found: &Found, blobs: &[(Cid, Blob)], waiting: &[(Cid, Blob)], freed: u64, batch: &mut Batch) -> Result<(), Stop> {
+    take_from(&found.view, found.number, turn.reads, blobs, waiting, freed, batch)
+}
+
+/// The same for whoever has no request: the account by its number, as it is in this View.
+pub fn take_from(view: &View, account: u32, reads: Reads, blobs: &[(Cid, Blob)], waiting: &[(Cid, Blob)], freed: u64, batch: &mut Batch) -> Result<(), Stop> {
     if blobs.is_empty() && waiting.is_empty() && freed == 0 {
         return Ok(());
     }
     let named: Vec<&Blob> = blobs.iter().map(|one| &one.1).collect();
-    let mut staged = read_without(&found.view, turn.reads, &named)?;
+    let mut staged = read_without(view, reads, &named)?;
     staged.free(freed);
     for (cid, blob) in blobs {
-        note(found.number, cid, Some(blob.created), None, batch);
+        note(account, cid, Some(blob.created), None, batch);
     }
     // It had room for them, so nobody is refused.
     for (cid, blob) in waiting {
         staged.add(&blob.by, blob.size);
-        note(found.number, cid, None, Some(blob.created), batch);
+        note(account, cid, None, Some(blob.created), batch);
     }
-    put(&found.view, found.number, &staged, batch);
+    put(view, account, &staged, batch);
     Ok(())
 }
 
@@ -388,18 +394,28 @@ fn clear_part(server: &Server, account: u32, ended: &[Option<String>], uploads: 
     Ok(Some(part))
 }
 
-/// Deletes those whose time is over. `sync` waits until a batch is on disk. Only for a thread that may take long.
+/// Deletes those whose time is over. As long as the clock leaves a doubt they stay, since somebody may be about to name them in a record. `sync` waits until a batch is on disk. Only for a
+/// thread that may take long.
 pub fn sweep<S: Fn(Ticket)>(server: &Server, now: u64, sync: &S) {
     let mut last: Option<Vec<u8>> = None;
-    loop {
+    let mut has_jumped = false;
+    'pages: loop {
         let Some(notes) = notes(server, last.as_deref()) else { return };
         for (key, _) in &notes {
             let Some((created, account, cid)) = rows::staged_of(key) else {
                 say!("a note about an upload can't be read");
                 continue;
             };
-            // They are in the order of their times.
-            if now < created.saturating_add(KEEPS) || !end(server, key, (created, account, &cid), sync) {
+            if !clock::may_go(created.saturating_add(KEEPS), now, KEEPS) {
+                if has_jumped {
+                    return;
+                }
+                // They are in the order of their times. Behind all that wait there may be some from a clock that was far ahead.
+                has_jumped = true;
+                last = Some(rows::staged_key(now + MINUTE, u32::MAX, &cid));
+                continue 'pages;
+            }
+            if !end(server, key, (created, account, &cid), sync) {
                 return;
             }
         }
@@ -458,8 +474,8 @@ fn end_one(server: &Server, created: u64, account: u32, cid: &Cid, batch: &mut B
 /// The end of an upload that waited for a record until now. `staged` is without it already. `true`: its file goes then.
 fn delete(view: &View, account: u32, cid: &Cid, row: Blob, staged: &mut Staged, batch: &mut Batch) -> Result<bool, Stop> {
     batch.expect.push((account, rows::blob_key(cid), view.version()));
-    // An imported record may name it.
-    let is_used = blob::is_used(view, cid)?;
+    // An imported record may name it, or one in a space of an import that wasn't at its end when the blob came.
+    let is_used = blob::is_used(view, cid)? || spaces::blobs::is_named(view, cid)?;
     if !is_used {
         staged.free(row.size);
     }

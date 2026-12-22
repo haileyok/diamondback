@@ -30,13 +30,20 @@ something else. AppView, moderation and reports are view.zz, mods.zz and reports
 | com.atproto.admin.updateAccountEmail | | **no app**: 401 as for nobody |
 | com.atproto.admin.updateAccountHandle | | **no app**: 401 as for nobody |
 | com.atproto.admin.updateAccountPassword | | **no app**: 401 as for nobody |
+| com.atproto.admin.updateAccountSigningKey | | **no app**: 401 as for nobody |
 | com.atproto.admin.updateSubjectStatus | | **no app**: 401 as for nobody |
 | com.atproto.identity.getRecommendedDidCredentials |  | any app |
+| com.atproto.identity.refreshIdentity | `{"identifier":"DID"}` | `identity:handle` |
 | com.atproto.identity.requestPlcOperationSignature |  | `identity:*` |
+| com.atproto.identity.resolveDid | | takes no session, and doesn't look at the token |
 | com.atproto.identity.resolveHandle | | takes no session, and doesn't look at the token |
+| com.atproto.identity.resolveIdentity | | takes no session, and doesn't look at the token |
 | com.atproto.identity.signPlcOperation | `{}` | `identity:*` |
 | com.atproto.identity.submitPlcOperation | `{"operation":{}}` | `identity:*` |
 | com.atproto.identity.updateHandle | `{"handle":"alice-new.pds.test"}` | `identity:handle` |
+| com.atproto.memberspace.listMembers | `space=at:space/DID/com.example.forum/main` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.memberspace.putMembers | `{"space":"at:space/DID/com.example.forum/main","members":[{"did":"did:web:a.zz","read":true,"write":true}]}` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update` |
+| com.atproto.memberspace.removeMembers | `{"space":"at:space/DID/com.example.forum/main","dids":["did:web:a.zz"]}` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update` |
 | com.atproto.moderation.createReport | `{"reasonType":"com.atproto.moderation.defs#reasonSpam","subject":{"$type":"com.atproto.admin.defs#repoRef","did":"did:web:a.zz"}}` | `rpc:com.atproto.moderation.createReport?aud=did:web:reports.zz%23atproto_labeler` |
 | com.atproto.repo.applyWrites | `{"repo":"DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.note","rkey":"a-create","value":{}}]}` | `repo:com.example.note?action=create` |
 | com.atproto.repo.createRecord | `{"repo":"DID","collection":"com.example.note","record":{}}` | `repo:com.example.note?action=create` |
@@ -74,6 +81,32 @@ something else. AppView, moderation and reports are view.zz, mods.zz and reports
 | com.atproto.server.resetPassword | | takes no session, and doesn't look at the token |
 | com.atproto.server.revokeAppPassword | `{"name":"x"}` | **no app**: 403 OAuth credentials are not supported for this endpoint |
 | com.atproto.server.updateEmail | `{"email":"other@example.com"}` | **no app**: 403 Use the account manager interface to update email address associated with an account |
+| com.atproto.space.applyWrites | `{"space":"at:space/DID/com.example.forum/main","repo":"DID","writes":[{"$type":"com.atproto.space.applyWrites#create","collection":"com.example.note","value":{}}]}` | `space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=create` |
+| com.atproto.space.authorizeSpaceSync | | takes no session, and doesn't look at the token |
+| com.atproto.space.clearRecords | `{"space":"at:space/DID/com.example.forum/main","repo":"DID"}` | `space:com.example.forum?authority=DID&skey=main&collection=*&action=delete` |
+| com.atproto.space.createRecord | `{"space":"at:space/DID/com.example.forum/main","repo":"DID","collection":"com.example.note","record":{}}` | `space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=create` |
+| com.atproto.space.createSpace | `{"spaceType":"com.example.forum","skey":"other","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}` | `space:com.example.forum?authority=DID&skey=other&action=read_self&manage=create` |
+| com.atproto.space.deleteRecord | `{"space":"at:space/DID/com.example.forum/main","repo":"DID","collection":"com.example.note","rkey":"a"}` | `space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=delete` |
+| com.atproto.space.deleteSpace | `{"space":"at:space/DID/com.example.forum/main"}` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=delete` |
+| com.atproto.space.exportSpaceMeta | `space=at:space/DID/com.example.forum/main` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.getBlob | `space=at:space/DID/com.example.forum/main&repo=DID&cid=bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.getDelegationToken | `space=at:space/DID/com.example.forum/main` | `space:com.example.forum?authority=DID&skey=main&action=read` |
+| com.atproto.space.getLatestCommit | `space=at:space/DID/com.example.forum/main&repo=DID` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.getRecord | `space=at:space/DID/com.example.forum/main&repo=DID&collection=com.example.note&rkey=a` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.getRepo | `space=at:space/DID/com.example.forum/main&repo=DID` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.getSpace | `space=at:space/DID/com.example.forum/main` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.importRepo | `an archive` | `space:com.example.forum?authority=DID&skey=main&action=read` and `space:com.example.forum?authority=DID&skey=main&collection=*&action=create` and `space:com.example.forum?authority=DID&skey=main&collection=*&action=update` and `space:com.example.forum?authority=DID&skey=main&collection=*&action=delete` |
+| com.atproto.space.importSpaceMeta | `an archive` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=create` and `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update` |
+| com.atproto.space.listBlobs | `space=at:space/DID/com.example.forum/main&repo=DID` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.listRecords | `space=at:space/DID/com.example.forum/main&repo=DID` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.listRepoOps | `space=at:space/DID/com.example.forum/main&repo=DID` | `space:com.example.forum?authority=DID&skey=main&action=read_self` |
+| com.atproto.space.listSpaces |  | `space:*?authority=*&action=read_self` |
+| com.atproto.space.listWriters | | **no app**: 401 as for nobody |
+| com.atproto.space.notifyCredentialsRevoked | | **no app**: 401 as for nobody |
+| com.atproto.space.notifyRepoUpdate | | **no app**: 401 as for nobody |
+| com.atproto.space.putRecord | `{"space":"at:space/DID/com.example.forum/main","repo":"DID","collection":"com.example.note","rkey":"a","record":{"x":1}}` | `space:com.example.forum?authority=DID&skey=main&collection=com.example.note&action=create&action=update` |
+| com.atproto.space.removeWriter | `{"space":"at:space/DID/com.example.forum/main","repo":"DID"}` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update` |
+| com.atproto.space.updateSpace | `{"space":"at:space/DID/com.example.forum/main","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}` | `space:com.example.forum?authority=DID&skey=main&action=read_self&manage=update` |
 | com.atproto.sync.getBlob | `did=DID&cid=bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku` | any app |
 | com.atproto.sync.getBlocks | `did=DID&cids=bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku` | any app |
 | com.atproto.sync.getCheckout | `did=DID` | any app |
@@ -86,4 +119,8 @@ something else. AppView, moderation and reports are view.zz, mods.zz and reports
 | com.atproto.sync.listRepos | | takes no session, and doesn't look at the token |
 | com.atproto.temp.checkSignupQueue |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
 | com.example.thing (not ours) | `{}` | `rpc:com.example.thing?aud=did:web:view.zz%23bsky_appview` |
+| internal.pds.checkSpacesMigration | | **no app**: 401 as for nobody |
+| internal.pds.completeSpacesMigration | | **no app**: 401 as for nobody |
+| internal.pds.prepareSpacesMigration | | **no app**: 401 as for nobody |
+| internal.pds.recountSpacesMigration | | **no app**: 401 as for nobody |
 | tools.ozone.moderation.emitEvent (not ours) | `{}` | `rpc:tools.ozone.moderation.emitEvent?aud=did:web:mods.zz%23atproto_labeler` |

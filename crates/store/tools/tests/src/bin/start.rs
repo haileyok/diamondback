@@ -24,6 +24,7 @@ fn options(ahead: &Arc<AtomicU64>) -> Options {
     options.report = Arc::new(|text| println!("the store says: {text}"));
     let ahead = ahead.clone();
     options.clock = Arc::new(move || now_ms() + ahead.load(Ordering::Relaxed));
+    options.steady = tests::forwards(options.clock.clone());
     options
 }
 

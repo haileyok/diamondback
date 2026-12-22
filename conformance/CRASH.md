@@ -542,6 +542,20 @@ pages. "Measured" is `tools/rig/rows.py` on 403cdc1, under rustc (`63f84b85b07f`
 | Uploads that are packed | measured: 561, 416 with 16 accounts that send 40 each at once, 5 MB from 5 KB | accounts | eight threads unpack, and 640 at once that all succeed take 49. **But one that fails once its file is written keeps its unpacked body until that file is gone**, and nothing counts that |
 | What the allocator keeps | Rattle's: 928, and room inside its segments that nobody counts. glibc's: no limit is known, 206 seen in 25 minutes, and 12 with the two settings above | - | 400 of freed large blocks, twice that if they were made smaller, and 128 of empty segments (library/heap) |
 
+With spaces on there are these too. Measured with Rattle's program, `--checked` and 3 GB, and one request at a time unless it says otherwise.
+
+| What | At most | Who can fill it | Its limit |
+|---|---|---|---|
+| importRepo into a space | measured: 484 for a million records in 264 MB, 548 for 1.3 million references to blobs in 98 MB. Without rate limits 876 for three million in 228 MB | accounts | in the one lane that all imports have. The whole file is weighed first, and more than 600 MB of rows is a 413, 100 MB for an account that is active. Before each part of 8 MB the import waits for the store |
+| importSpaceMeta | measured: 11 for 11 MB that a wrong file has, 6 for the largest right one with DIDs of did:plc | accounts | 12 MB of file, in the same lane. No part of it is held as it came |
+| exportSpaceMeta of the largest space | measured: 270 for 8 at once | accounts | 20,000 members and 50,000 writers, and DIDs of 300 bytes. Eight threads |
+| A change of the policy that publishes 20,000 members | measured: 360 for 8 at once, when a DID could have 900 bytes. Reckoned with 300: 150 | accounts | one batch each, and eight threads |
+| Writes that replace or delete large records | reckoned: 32 for eight threads | accounts | one old record is in memory at a time, and what they name. Over 32 MB of old records, or of rows, a request is a 413 |
+| Updates that wait for syncers | reckoned: 9 | accounts, with syncers that are slow | 10,000 of up to 812 bytes. The update itself is there once for all syncers of a space |
+| Messages under way | reckoned: 5 | accounts | 64, with answers of 64 KB |
+| Tokens that count once | reckoned: 9 | strangers | crates/server/OAUTH.md, "Spaces" |
+| Refusals that wait for their four seconds | in the first row above | strangers | only the answer waits, and the connection counts |
+
 - **Strangers alone** can fill 2.2 GB, and 3.1 GB with all that Rattle's heap may keep. All of their rows at once: 1,648 and 1,379 measured, 2,078 with OAuth on (Rattle's). It fits into 4 GB.
 - **Strangers and accounts together** can fill 4.0 to 4.4 GB, and 5.3 GB with what the heap may keep. That doesn't fit. So
   deploy/settings.example has 6 GB.

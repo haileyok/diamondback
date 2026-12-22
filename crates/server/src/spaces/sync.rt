@@ -1,0 +1,273 @@
+//! What syncers read of a repository in a space: its commit, the log of what was done, and all of it as a file. Each answer has a MAC that only whoever asked can check,
+//! so nobody can prove to somebody else what was in a space (crates/space, `mac.rs`).
+
+use crate::account::Found;
+use crate::auth::Who;
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_param, number_param, raw_response, text_param};
+use crate::rows as keys;
+use crate::spaces::manage::malformed_cursor;
+use crate::spaces::records::{MOST_IN_PAGE, value};
+use crate::spaces::repo;
+use crate::spaces::rows::{Op, Record, Repo};
+use crate::spaces::{joined, named, reads, unreadable};
+use crate::sync::{self, Blocks, WHOLE};
+use crate::turn::{Done, Stop, Turn};
+use cbor::Cid;
+use http::Response;
+use json::Json;
+use say::say;
+use space::{Commit, MacRequest, Profile, RepoWriter, Shared, SpaceRef, commit_headers, decapsulate, parse_mac_request, record_headers};
+use store::{ReadError, Reads, View};
+use syntax::Did;
+
+pub const STAR: &str = "application/vnd.dasl.star";
+/// How many records of a repository are read at a time.
+const PAGE: usize = 500;
+
+/// What an answer has to be signed with, if whoever asks wants that.
+pub struct Asked(Option<(MacRequest, Shared)>);
+
+impl Asked {
+    /// Whoever comes with a credential has to ask for it. An account that reads its own may.
+    pub fn read(turn: &mut Turn, found: &Found, profile: Profile) -> Result<Asked, Stop> {
+        turn.facts.signs = Some(&[]);
+        let wrong = |message: &str| Fault::named("InvalidSpaceMac", message);
+        let header = joined(turn.head, "accept-signature");
+        let request = parse_mac_request(header.as_deref(), profile).map_err(|refused| wrong(&refused.message))?;
+        let Some(request) = request else {
+            if matches!(turn.who, Who::Credential { .. }) {
+                return Err(wrong(&format!("A MAC must be requested with tag \"{}\"", profile.name())).into());
+            }
+            return Ok(Asked(None));
+        };
+        turn.facts.signs = Some(match profile {
+            Profile::Commit => &["atproto-space-commit", "signature-input", "signature"],
+            Profile::Record => &["atproto-space-record", "signature-input", "signature"],
+        });
+        let Some(key) = found.kem_key()? else {
+            return Err(Fault::internal(&format!("{} has no KEM key", found.did)).into());
+        };
+        let secret = decapsulate(&key, request.share()).map_err(|refused| wrong(&refused.message))?;
+        Ok(Asked(Some((request, secret))))
+    }
+
+    pub fn sign_record(&self, uri: &str, cid: &Cid, response: &mut Response) {
+        self.add(self.0.as_ref().map(|(request, secret)| record_headers(uri, cid, request, secret)), response);
+    }
+
+    pub fn sign_commit(&self, commit: &Commit, response: &mut Response) {
+        self.add(self.0.as_ref().map(|(request, secret)| commit_headers(commit, request, secret)), response);
+    }
+
+    fn add(&self, signature: Option<[(&'static str, String); 3]>, response: &mut Response) {
+        let Some(signature) = signature else { return };
+        for (name, value) in &signature {
+            response.headers.set(name, value);
+        }
+    }
+}
+
+fn repo_param<'a>(turn: &Turn<'a>) -> &'a str {
+    let params: &'a [(String, Json)] = turn.params;
+    text_param(params, "repo").unwrap_or("")
+}
+
+/// The repository, and its commit as it is now.
+fn state(found: &Found, space: &SpaceRef) -> Result<(u32, Repo, Commit), Stop> {
+    let (Some((data, repo)), Some(did)) = (repo::of(&found.view, space)?, Did::parse(&found.did)) else {
+        return Err(Fault::named("RepoNotFound", &format!("Could not find repo for space: {}", space.as_str())).into());
+    };
+    let commit = Commit { repo: did, space: space.clone(), rev: repo.rev, data: repo.hash.digest() };
+    Ok((data, repo, commit))
+}
+
+/// com.atproto.space.getLatestCommit
+pub fn get_latest_commit(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let asked = Asked::read(turn, &found, Profile::Commit)?;
+    let (_, _, commit) = state(&found, &space)?;
+    let mut response = Obj::new().put("commit", commit.to_json()).response();
+    asked.sign_commit(&commit, &mut response);
+    Ok(Done::read(response))
+}
+
+/// Where a page of the log begins: behind this rev, or behind one operation of it.
+fn cursor_of(text: &str) -> Result<(String, i64), Fault> {
+    let mut parts = text.split('/');
+    let rev = parts.next().unwrap_or("").to_string();
+    // As `parseInt` reads it: digits up to anything else
+    let index = parts.next().unwrap_or("").trim_start();
+    let (sign, digits) = match index.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, index.strip_prefix('+').unwrap_or(index)),
+    };
+    let end = digits.bytes().position(|byte| !byte.is_ascii_digit()).unwrap_or(digits.len());
+    if end == 0 {
+        return Err(malformed_cursor());
+    }
+    Ok((rev, sign * digits[..end].parse::<i64>().unwrap_or(i64::MAX)))
+}
+
+/// com.atproto.space.listRepoOps
+pub fn list_repo_ops(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let asked = Asked::read(turn, &found, Profile::Commit)?;
+    let since = text_param(turn.params, "since");
+    let most = number_param(turn.params, "limit").unwrap_or(100) as usize;
+    let has_values = flag_param(turn.params, "excludeValues") != Some(true);
+    let cursor = match text_param(turn.params, "cursor") {
+        Some(cursor) if !cursor.is_empty() => Some(cursor_of(cursor)?),
+        _ => None,
+    };
+    let (data, _, commit) = state(&found, &space)?;
+    let start = keys::space_rows('o', data);
+    // Only the later one of the two counts.
+    let mut after = match (&cursor, since) {
+        (Some((rev, index)), since) if since.is_none_or(|since: &str| rev.as_str() > since) => Some(match u32::try_from(*index) {
+            Ok(index) => keys::space_op_key(data, rev, index),
+            Err(_) if *index < 0 => [&start, rev.as_bytes(), b"/"].concat(),
+            Err(_) => [&start, rev.as_bytes(), b"/\x7f"].concat(),
+        }),
+        (_, Some(since)) => Some([&start, since.as_bytes(), b"/\x7f"].concat()),
+        _ => None,
+    };
+    let mut out = b"{\"ops\":[".to_vec();
+    let (mut count, mut last) = (0, None);
+    let page = found.view.scan_meta(&start, after.as_deref(), most)?;
+    let is_full = page.len() == most;
+    let mut is_cut = false;
+    for (key, row) in page {
+        let op = Op::read(&row).ok_or_else(|| unreadable("an operation in a space"))?;
+        let end = out.len();
+        let Some((rev, index)) = place_of(&key[start.len()..]) else { return Err(unreadable("an operation in a space").into()) };
+        write_op(&found.view, data, &rev, &op, has_values, count > 0, &mut out)?;
+        if count > 0 && out.len() > MOST_IN_PAGE {
+            out.truncate(end);
+            is_cut = true;
+            break;
+        }
+        count += 1;
+        after = Some(key);
+        last = Some(format!("{}/{}", rev, index));
+    }
+    out.push(b']');
+    // One that is full may be the last one all the same. Then the next one is empty.
+    if let Some(last) = last.filter(|_| is_full || is_cut) {
+        out.extend_from_slice(b",\"cursor\":");
+        json::write_text(last.as_bytes(), &mut out);
+    }
+    out.extend_from_slice(b",\"commit\":");
+    json::write(&commit.to_json(), &mut out);
+    out.push(b'}');
+    let mut response = raw_response(out);
+    asked.sign_commit(&commit, &mut response);
+    Ok(Done::read(response))
+}
+
+/// The rev and the number of an operation, from the end of its key.
+fn place_of(end: &[u8]) -> Option<(String, u32)> {
+    let (rev, index) = str::from_utf8(end).ok()?.split_once('/')?;
+    Some((rev.to_string(), u32::from_str_radix(index, 16).ok()?))
+}
+
+fn write_op(view: &View, data: u32, rev: &str, op: &Op, has_values: bool, has_before: bool, out: &mut Vec<u8>) -> Result<(), Stop> {
+    let (collection, rkey) = op.path.split_once('/').unwrap_or((&op.path, ""));
+    let name = |cid: &Option<Cid>| cid.as_ref().map_or(Json::Null, |cid: &Cid| Json::Text(cid.to_text()));
+    let head = Obj::new().text("rev", rev).text("collection", collection).text("rkey", rkey).put("cid", name(&op.cid)).put("prev", name(&op.prev)).done();
+    if has_before {
+        out.push(b',');
+    }
+    json::write(&head, out);
+    // A record that has changed since isn't what this operation has written.
+    if has_values
+        && let Some(cid) = &op.cid
+        && let Some(record) = repo::record(view, data, &op.path)?
+        && record.cid == *cid
+    {
+        out.pop();
+        out.extend_from_slice(b",\"value\":");
+        value(&record, out)?;
+        out.push(b'}');
+    }
+    Ok(())
+}
+
+/// The records of a repository, for a file that is made while it is read.
+pub struct Pages {
+    /// It may wait for the disk.
+    view: View,
+    data: u32,
+    writer: Option<RepoWriter>,
+    after: Option<Vec<u8>>,
+}
+
+impl Pages {
+    pub fn next(&mut self, room: usize, reads: Reads) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(mut writer) = self.writer.take() else { return Ok(None) };
+        if reads == Reads::Cached {
+            self.writer = Some(writer);
+            return Err(ReadError::Cold);
+        }
+        let mut out = Vec::new();
+        let is_full = write_page(&self.view, self.data, &mut self.after, room, &mut writer, &mut out)?;
+        if is_full {
+            self.writer = Some(writer);
+        } else {
+            writer.finish(&mut out);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Some of the records behind `after`. `true`: there may be more.
+fn write_page(view: &View, data: u32, after: &mut Option<Vec<u8>>, room: usize, writer: &mut RepoWriter, out: &mut Vec<u8>) -> Result<bool, ReadError> {
+    let start = keys::space_rows('r', data);
+    let (rows, is_full) = view.scan_rows(&start, after.as_deref(), PAGE, room, false)?;
+    for (key, row) in rows {
+        let is_written = Record::read(row).is_some_and(|record: Record| writer.record(&key[start.len()..], &record.bytes, out));
+        if !is_written {
+            say!("a repository in a space can't be written, as one of its records is wrong");
+            return Err(ReadError::Failed);
+        }
+        *after = Some(key);
+    }
+    Ok(is_full)
+}
+
+/// com.atproto.space.getRepo
+pub fn get_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let asked = Asked::read(turn, &found, Profile::Commit)?;
+    let (data, _, commit) = state(&found, &space)?;
+    let mut out = Vec::new();
+    let mut writer = RepoWriter::new(&commit, &mut out);
+    let mut after = None;
+    let is_full = write_page(&found.view, data, &mut after, WHOLE, &mut writer, &mut out)?;
+    let mut done = if is_full {
+        sync::stream(turn, out, Blocks::Space(Pages { view: found.view, data, writer: Some(writer), after }), STAR)?
+    } else {
+        writer.finish(&mut out);
+        sync::file_answer(http::Body::Bytes(out), STAR)
+    };
+    asked.sign_commit(&commit, &mut done.response);
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursors_are_read_as_javascript_does() {
+        let read = |text: &str| cursor_of(text).ok();
+        let some = |rev: &str, index: i64| Some((rev.to_string(), index));
+        assert_eq!(read("3kaaaaaaaaa2a/7"), some("3kaaaaaaaaa2a", 7));
+        assert_eq!((read("x/12ab"), read("x/-3"), read("x/ 4"), read("x/1/2")), (some("x", 12), some("x", -3), some("x", 4), some("x", 1)));
+        assert_eq!((read("3kaaaaaaaaa2a"), read("x/"), read("x/a"), read("")), (None, None, None, None));
+        assert_eq!(read("x/99999999999999999999"), some("x", i64::MAX));
+    }
+}

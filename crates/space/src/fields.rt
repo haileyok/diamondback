@@ -1,0 +1,490 @@
+//! Structured fields (RFC 9651): the dictionaries that `Signature`, `Signature-Input` and `Accept-Signature` are, read from a stranger's
+//! header, and written again in their one form.
+//!
+//! Who signs a request writes the parameters of the signature into it, and that text is signed too. So what is read here has to be
+//! written as the signer did, and nothing of it may get lost.
+
+use json::integer_text;
+
+/// The longest header that is read. Honest ones have some hundred characters.
+const LONGEST: usize = 8192;
+
+/// How many members a dictionary may have, or an item parameters, or a list items. Each new name is compared with all before it.
+const MOST: usize = 64;
+
+/// A value without its parameters.
+#[derive(Clone, Drop)]
+pub(crate) enum Bare {
+    Integer(i64),
+    /// In thousandths, as there are three digits behind the point at most.
+    Decimal(i64),
+    /// Only printable ASCII.
+    Text(String),
+    Token(String),
+    /// Base64 as it came. Nobody has looked yet whether it is some.
+    Bytes(String),
+    Bool(bool),
+}
+
+/// Names and values, in the order in which the names came first. Of a name that came twice this is the last value.
+pub(crate) type Params = Vec<(String, Bare)>;
+
+#[derive(Clone, Drop)]
+pub(crate) struct Item {
+    pub(crate) value: Bare,
+    pub(crate) params: Params,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum Member {
+    One(Item),
+    Several { items: Vec<Item>, params: Params },
+}
+
+/// In the order in which the names came first, as for `Params`.
+pub(crate) type Dictionary = Vec<(String, Member)>;
+
+/// What is left of a header.
+#[derive(Drop)]
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+/// Kinds of characters.
+#[derive(Clone, Copy)]
+enum Kind {
+    Space,
+    /// A space or a tab.
+    Blank,
+    Name,
+    Token,
+    Digit,
+    Base64,
+}
+
+fn is_lower(c: u8) -> bool {
+    b'a' <= c && c <= b'z'
+}
+
+fn is_digit(c: u8) -> bool {
+    b'0' <= c && c <= b'9'
+}
+
+fn is_letter(c: u8) -> bool {
+    is_lower(c) || (b'A' <= c && c <= b'Z')
+}
+
+/// The characters of a token in RFC 9110 that are neither letters nor digits, and `:` and `/`.
+fn is_mark(c: u8) -> bool {
+    match c {
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/' => true,
+        _ => false,
+    }
+}
+
+fn is_of(kind: Kind, c: u8) -> bool {
+    match kind {
+        Kind::Space => c == b' ',
+        Kind::Blank => c == b' ' || c == b'\t',
+        Kind::Name => is_lower(c) || is_digit(c) || c == b'_' || c == b'-' || c == b'.' || c == b'*',
+        Kind::Token => is_letter(c) || is_digit(c) || is_mark(c),
+        Kind::Digit => is_digit(c),
+        Kind::Base64 => is_letter(c) || is_digit(c) || c == b'+' || c == b'/' || c == b'=',
+    }
+}
+
+/// A dictionary (section 4.2.2). An empty text is one without members. `None` for whatever breaks the grammar or is too much.
+pub(crate) fn read(text: &str) -> Option<Dictionary> {
+    if text.len() > LONGEST {
+        return None;
+    }
+    let mut reader = Reader { rest: text.as_bytes() };
+    reader.skip(Kind::Space);
+    let mut members = Vec::new();
+    if reader.is_empty() {
+        return Some(members);
+    }
+    'members: loop {
+        let name = reader.name()?;
+        let member = if reader.takes(b'=') {
+            reader.member()?
+        } else {
+            Member::One(Item { value: Bare::Bool(true), params: reader.params()? })
+        };
+        put(&mut members, name, member);
+        if members.len() > MOST {
+            return None;
+        }
+        reader.skip(Kind::Blank);
+        if reader.is_empty() {
+            return Some(members);
+        }
+        if !reader.takes(b',') {
+            return None;
+        }
+        reader.skip(Kind::Blank);
+    }
+}
+
+/// Puts the value where the name is already, or behind all others.
+fn put<T: Drop>(all: &mut Vec<(String, T)>, name: String, value: T) {
+    let mut at = 0;
+    while at < all.len() {
+        if all[at].0 == name {
+            all[at].1 = value;
+            return;
+        }
+        at += 1;
+    }
+    all.push((name, value));
+}
+
+impl<'a> Reader<'a> {
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    fn next(&mut self) -> Option<u8>
+        ensures { elim result [ | Some _ ↦ length self.new.rest.now < length self.old.rest.now | None ↦ self.new ≡ self.old ] }
+    {
+        let (c, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(*c)
+    }
+
+    /// Whether this character comes next, and then goes on behind it.
+    fn takes(&mut self, wanted: u8) -> bool
+        ensures yes { result ≡ true → length self.new.rest.now < length self.old.rest.now }
+        ensures no { result ≡ false → self.new ≡ self.old }
+    {
+        match self.rest.split_first() {
+            Some((c, rest)) if *c == wanted => {
+                self.rest = rest;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// All that comes next of one kind.
+    fn run(&mut self, kind: Kind) -> &'a [u8]
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        let mut end = 0;
+        while end < self.rest.len() && is_of(kind, self.rest[end]) {
+            end += 1;
+        }
+        let (run, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        run
+    }
+
+    fn skip(&mut self, kind: Kind)
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        self.run(kind);
+    }
+
+    /// Section 4.2.3.3.
+    fn name(&mut self) -> Option<String>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        match self.rest.first() {
+            Some(c) if is_lower(*c) || *c == b'*' => Some(text_of(self.run(Kind::Name))),
+            _ => None,
+        }
+    }
+
+    /// Section 4.2.1.1: an item, or a list in brackets.
+    fn member(&mut self) -> Option<Member>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        if !self.takes(b'(') {
+            return Some(Member::One(self.item()?));
+        }
+        let mut items = Vec::new();
+        'items: loop {
+            self.skip(Kind::Space);
+            if self.takes(b')') {
+                return Some(Member::Several { items, params: self.params()? });
+            }
+            items.push(self.item()?);
+            if items.len() > MOST {
+                return None;
+            }
+            match self.rest.first() {
+                Some(b' ') | Some(b')') => {}
+                _ => return None,
+            }
+        }
+    }
+
+    fn item(&mut self) -> Option<Item>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        let value = self.bare()?;
+        Some(Item { value, params: self.params()? })
+    }
+
+    /// Section 4.2.3.2.
+    fn params(&mut self) -> Option<Params>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        let mut params = Vec::new();
+        'params: while self.takes(b';') {
+            self.skip(Kind::Space);
+            let name = self.name()?;
+            let value = if self.takes(b'=') { self.bare()? } else { Bare::Bool(true) };
+            put(&mut params, name, value);
+            if params.len() > MOST {
+                return None;
+            }
+        }
+        Some(params)
+    }
+
+    /// Section 4.2.3.1.
+    fn bare(&mut self) -> Option<Bare>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        let first = *self.rest.first()?;
+        if first == b'-' || is_digit(first) {
+            self.number()
+        } else if first == b'"' {
+            self.text()
+        } else if first == b'*' || is_letter(first) {
+            Some(Bare::Token(text_of(self.run(Kind::Token))))
+        } else if first == b':' {
+            self.takes(b':');
+            let bytes = text_of(self.run(Kind::Base64));
+            if self.takes(b':') { Some(Bare::Bytes(bytes)) } else { None }
+        } else if first == b'?' {
+            self.takes(b'?');
+            match self.next()? {
+                b'1' => Some(Bare::Bool(true)),
+                b'0' => Some(Bare::Bool(false)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Section 4.2.4: 15 digits at most, or 12 with a point and one to three more behind them.
+    fn number(&mut self) -> Option<Bare>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        let is_negative = self.takes(b'-');
+        let whole = self.run(Kind::Digit);
+        if whole.is_empty() || whole.len() > 15 {
+            return None;
+        }
+        let whole_value = value_of(whole) as i64;
+        if !self.takes(b'.') {
+            return Some(Bare::Integer(if is_negative { -whole_value } else { whole_value }));
+        }
+        let part = self.run(Kind::Digit);
+        if whole.len() > 12 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        let scale = match part.len() {
+            1 => 100,
+            2 => 10,
+            _ => 1,
+        };
+        let thousandths = whole_value * 1000 + value_of(part) as i64 * scale;
+        Some(Bare::Decimal(if is_negative { -thousandths } else { thousandths }))
+    }
+
+    /// Section 4.2.5.
+    fn text(&mut self) -> Option<Bare>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
+        if !self.takes(b'"') {
+            return None;
+        }
+        let mut text = String::new();
+        'text: loop {
+            let c = self.next()?;
+            if c == b'"' {
+                return Some(Bare::Text(text));
+            }
+            if c == b'\\' {
+                let c = self.next()?;
+                if c != b'"' && c != b'\\' {
+                    return None;
+                }
+                text.push(c as char);
+            } else if c < b' ' || c > b'~' {
+                return None;
+            } else {
+                text.push(c as char);
+            }
+        }
+    }
+}
+
+/// The number that these digits are.
+fn value_of(digits: &[u8]) -> u64
+    requires { length digits.now ≤ 15 }
+    ensures { result ≤ 2 * 10 ^ 15 }
+{
+    let mut value = 0u64;
+    'digits: for digit in digits {
+        // The low half of a digit's byte is its number.
+        value = value * 10 + (*digit % 16) as u64;
+    }
+    value
+}
+
+/// Characters of a `Kind`, all of which are ASCII.
+fn text_of(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    'bytes: for c in bytes {
+        text.push(*c as char);
+    }
+    text
+}
+
+// ---- Writing (section 4.1)
+
+pub(crate) fn write(members: &Dictionary, out: &mut String) {
+    let mut at = 0;
+    while at < members.len() {
+        if at > 0 {
+            out.push_str(", ");
+        }
+        let (name, member) = &members[at];
+        out.push_str(name.as_str());
+        match member {
+            // This one is there or not, so its value isn't written.
+            Member::One(Item { value: Bare::Bool(true), params }) => write_params(params, out),
+            Member::One(item) => {
+                out.push('=');
+                write_item(item, out);
+            }
+            Member::Several { items, params } => {
+                out.push('=');
+                write_list(items, params, out);
+            }
+        }
+        at += 1;
+    }
+}
+
+pub(crate) fn write_list(items: &Vec<Item>, params: &Params, out: &mut String) {
+    out.push('(');
+    let mut at = 0;
+    while at < items.len() {
+        if at > 0 {
+            out.push(' ');
+        }
+        write_item(&items[at], out);
+        at += 1;
+    }
+    out.push(')');
+    write_params(params, out);
+}
+
+fn write_item(item: &Item, out: &mut String) {
+    write_bare(&item.value, out);
+    write_params(&item.params, out);
+}
+
+fn write_params(params: &Params, out: &mut String) {
+    let mut at = 0;
+    while at < params.len() {
+        let (name, value) = &params[at];
+        out.push(';');
+        out.push_str(name.as_str());
+        if !matches!(value, Bare::Bool(true)) {
+            out.push('=');
+            write_bare(value, out);
+        }
+        at += 1;
+    }
+}
+
+fn write_bare(value: &Bare, out: &mut String) {
+    match value {
+        Bare::Integer(number) => out.push_str(integer_text(*number).as_str()),
+        Bare::Decimal(thousandths) => write_decimal(*thousandths, out),
+        Bare::Text(text) => write_text(text.as_str(), out),
+        Bare::Token(token) => out.push_str(token.as_str()),
+        Bare::Bytes(base64) => {
+            out.push(':');
+            out.push_str(base64.as_str());
+            out.push(':');
+        }
+        Bare::Bool(it) => out.push_str(if *it { "?1" } else { "?0" }),
+    }
+}
+
+/// At least one digit behind the point, and no zeros at the end but that one.
+fn write_decimal(thousandths: i64, out: &mut String) {
+    if thousandths < 0 {
+        out.push('-');
+    }
+    let size = thousandths.unsigned_abs();
+    out.push_str(integer_text((size / 1000) as i64).as_str());
+    out.push('.');
+    let (a, b, c) = (size / 100 % 10, size / 10 % 10, size % 10);
+    out.push(digit(a));
+    if b != 0 || c != 0 {
+        out.push(digit(b));
+    }
+    if c != 0 {
+        out.push(digit(c));
+    }
+}
+
+fn digit(value: u64) -> char
+    requires { value < 10 }
+{
+    (b'0' + value as u8) as char
+}
+
+/// A text in quotes. What isn't printable ASCII has no way to be written here, and none of ours has any.
+pub(crate) fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    'bytes: for c in text.as_bytes() {
+        if *c == b'"' || *c == b'\\' {
+            out.push('\\');
+        }
+        out.push(if *c < 128 { *c as char } else { '?' });
+    }
+    out.push('"');
+}
+
+// ---- Looking
+
+/// The value of a parameter.
+pub(crate) fn param<'a>(params: &'a Params, name: &str) -> Option<&'a Bare> {
+    let mut at = 0;
+    while at < params.len() {
+        if params[at].0.as_str() == name {
+            return Some(&params[at].1);
+        }
+        at += 1;
+    }
+    None
+}
+
+pub(crate) fn member<'a>(members: &'a Dictionary, name: &str) -> Option<&'a Member> {
+    let mut at = 0;
+    while at < members.len() {
+        if members[at].0.as_str() == name {
+            return Some(&members[at].1);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether this is that text. A token with the same characters is something else.
+pub(crate) fn is_text(value: Option<&Bare>, wanted: &str) -> bool {
+    match value {
+        Some(Bare::Text(text)) => text.as_str() == wanted,
+        _ => false,
+    }
+}

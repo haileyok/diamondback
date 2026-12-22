@@ -276,6 +276,7 @@ impl Thief<'_> {
             }
             "com.atproto.identity.signPlcOperation" => drop(self.repeat(200, |thief, _| post(thief, &format!(r#"{{"token":"{WRONG}"}}"#)))),
             "com.atproto.identity.submitPlcOperation" => drop(self.repeat(20, |thief, _| post(thief, r#"{"operation":{}}"#))),
+            "com.atproto.identity.refreshIdentity" => drop(self.repeat(200, |thief, _| post(thief, &format!(r#"{{"identifier":"{did}"}}"#)))),
             "com.atproto.identity.updateHandle" => {
                 self.repeat(200, |thief, number| post(thief, &format!(r#"{{"handle":"mallory{}.pds.test"}}"#, number % 2)));
             }
@@ -304,6 +305,23 @@ impl Thief<'_> {
                 self.repeat(100, |thief, number| {
                     post(thief, &format!(r#"{{"repo":"{did}","collection":"{NOTE}","rkey":"a{}"{record}}}"#, number / 2))
                 });
+            }
+            // What anybody may send, with a token of their own if they have one. A thief has none.
+            "com.atproto.space.authorizeSpaceSync" | "com.atproto.space.notifyRepoUpdate" | "com.atproto.space.notifyCredentialsRevoked" => drop(self.repeat(100, |thief, _| post(thief, "{}"))),
+            _ if name.starts_with("com.atproto.space.") || name.starts_with("com.atproto.memberspace.") => {
+                // One of the account's own, which is there if the thief may make one.
+                let space = format!("at:space/{did}/com.example.forum/thiefs");
+                self.go(Ask::post("com.atproto.space.createSpace", r#"{"spaceType":"com.example.forum","skey":"thiefs","policy":{"$type":"com.atproto.memberspace.policy"}}"#).bearer(&self.access));
+                let many = |one: &dyn Fn(usize) -> String| (0..100).map(one).collect::<Vec<_>>().join(",");
+                let rest = match name.rsplit('.').next().unwrap() {
+                    "putMembers" => format!(r#","members":[{}]"#, many(&|n| format!(r#"{{"did":"did:web:m{n}.zz","read":true,"write":true}}"#))),
+                    "removeMembers" => format!(r#","dids":[{}]"#, many(&|n| format!(r#""did:web:m{n}.zz""#))),
+                    "applyWrites" => format!(r#","repo":"{did}","writes":[{}]"#, many(&|_| format!(r#"{{"$type":"{name}#create","collection":"{NOTE}","value":{{}}}}"#))),
+                    "deleteRecord" => format!(r#","repo":"{did}","collection":"{NOTE}","rkey":"a""#),
+                    "createSpace" => r#","spaceType":"com.example.forum""#.to_string(),
+                    _ => format!(r#","repo":"{did}","collection":"{NOTE}","rkey":"a","record":{{}}"#),
+                };
+                self.repeat(100, |thief, _| post(thief, &format!(r#"{{"space":"{space}","policy":{{"$type":"com.atproto.personalspace.policy"}}{rest}}}"#)));
             }
             "com.atproto.repo.uploadBlob" => {
                 // Files as large as they can be, and more than may wait for a record.

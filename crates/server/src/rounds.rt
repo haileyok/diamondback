@@ -1,0 +1,631 @@
+//! Goes through all accounts for the operator, one after the other, and has identities.rt do or look at what is to be done at each. A thread of its own runs `step` again and again.
+//!
+//! How far a round is stands in rows of owner 0 (`rows::Round`), and what it found at each account that isn't as it should be beside that (`rows::Finding`). So a process that ends in the middle loses
+//! nothing: the next one goes on with the account after the last that was done. An account that a round has changed is noted in the same batch as the change, so none is done twice.
+//!
+//! **A round that sends operations goes on by itself after a restart only if doing it again could do no harm:** `renew`, under the same name. Its answers don't depend on which copy of the data this
+//! is. The two that send keys out of the data do. In an old copy these are old keys, and would put out the server that went on. So they stand still until the operator has them go on.
+//!
+//! While the directory is away, or lets us write no more for now, no account would fare better than the last one. So all wait, at first a minute and then ever longer.
+
+use crate::auth::Auth;
+use crate::clock::{self, HOUR, MINUTE, SECOND};
+use crate::fault::Fault;
+use crate::identities::{self, AWAY, BLIND, BUSY, CHANGED, OFTEN, OVERTAKEN, REFUSED, RIGHT, Task, WOULD_CHANGE};
+use crate::job::{Asked, Job, Sent, Step};
+use crate::obj::{Obj, flag_of, json_response, number_of, text_of, text_param};
+use crate::operator::only;
+use crate::pay::{self, Free};
+use crate::plc::Writer;
+use crate::route::{Body as Takes, Kind, Limit, Route, Verb};
+use crate::rows::{self, Finding, Names, Round, Sending};
+use crate::turn::{Done, Failure, Fetched, Question, Server, Stop, Turn, batch};
+use http::{Body, Head, Headers, Method, Response};
+use json::Json;
+use say::say;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
+use std::thread;
+use store::{Batch, Reads, SubmitError, Ticket, Version, View};
+
+/// How long a round waits after each account if the operator doesn't say, and how long at most.
+const PAUSE: u64 = 500;
+const LONGEST_PAUSE: u64 = MINUTE;
+/// What an account takes besides that, in ms: two questions to the directory, and two batches on the disk.
+const WORK: u64 = 40;
+/// The longest time between two tries while the directory is away.
+const LONGEST: u64 = HOUR;
+/// How often one account is tried that is `BUSY`, `OVERTAKEN` or `OFTEN`.
+const MOST_TRIES: u64 = 10;
+/// How often somebody looks for operations of which our rows know nothing yet, and how old one has to be. No request takes so long.
+pub const LOOK: u64 = 5 * MINUTE;
+/// How often the thread looks whether there is something to do. The operator is there and waits for it.
+pub const SOON: u64 = SECOND;
+const SETTLED: u64 = 2 * MINUTE;
+/// How many rows are read, or removed, at a time.
+const PAGE: usize = 500;
+/// How many findings one answer has.
+const USUAL: usize = 100;
+/// Why a round stands still that another process has begun.
+const ANOTHER: &str = "the server was started again";
+/// So many names of this server are remembered.
+const NAMES: usize = 20;
+
+// ---- What the operator asks for
+
+fn round_of(root: &View) -> Result<Option<Round>, Stop> {
+    match root.meta(rows::ROUND)? {
+        Some(row) => match Round::read(&row) {
+            Some(round) => Ok(Some(round)),
+            None => Err(Fault::internal("the row of a round can't be read").into()),
+        },
+        None => Ok(None),
+    }
+}
+
+fn put_round(turn: &Turn, round: &Round) -> Batch {
+    let mut batch = batch();
+    batch.expect.push((0, rows::ROUND.to_vec(), turn.root.version()));
+    batch.meta.push((0, rows::ROUND.to_vec(), Some(round.write())));
+    batch
+}
+
+/// POST /operator/identities: begins a round.
+pub fn begin(turn: &mut Turn) -> Result<Done, Stop> {
+    if let Json::Object(members) = turn.input {
+        only(members, &["do", "send", "pause", "anyway"])?;
+    }
+    let task = Task::asked(turn.input)?;
+    let sends = match turn.input.get("send") {
+        None => false,
+        Some(_) => flag_of(turn.input, "send").ok_or_else(|| Fault::invalid("`send` has to be true or false"))?,
+    };
+    let pause = match turn.input.get("pause") {
+        None => PAUSE,
+        Some(_) => match number_of(turn.input, "pause") {
+            Some(pause) if pause >= 0 && pause as u64 <= LONGEST_PAUSE => pause as u64,
+            _ => return Err(Fault::invalid(&format!("`pause` has to be a number of milliseconds, {} at most", LONGEST_PAUSE)).into()),
+        },
+    };
+    if sends && Writer::of(&turn.server.config).is_none() {
+        return Err(Fault::invalid("This server changes no DIDs in the PLC directory (DIAMONDBACK_PLC_WRITES). Without `send` it only looks").into());
+    }
+    let before = round_of(&turn.root)?;
+    if before.as_ref().is_some_and(|round: &Round| round.goes_on()) {
+        return Err(Fault::new(409, "RoundUnderWay", "Another round is under way. POST /operator/identities/stop ends it").into());
+    }
+    // A copy of the data that is started under another name would take all accounts away from the server that it was made from.
+    let is_anyway = identities::is_anyway(turn.input)?;
+    let mut addresses = Vec::new();
+    for name in &turn.server.config.hostnames_before {
+        let who = identities::who_answers(turn, name)?;
+        if sends && !is_anyway && who == identities::ANOTHER_SERVER {
+            return Err(identities::still_there(name).into());
+        }
+        addresses.push(Obj::new().text("address", &format!("https://{}", name)).text("answers", who).done());
+    }
+    let round = Round {
+        task: task.name().to_string(),
+        sends,
+        pause,
+        is_anyway,
+        accounts: count_accounts(turn.server),
+        // By this what it finds is told from what the one before has found, however soon it comes or wherever the clock is.
+        began: before.map_or(turn.now, |before: Round| turn.now.max(before.began + 1)),
+        ended: None,
+        stands: None,
+        last: 0,
+        seen: 0,
+        right: 0,
+        others: Vec::new(),
+        by: turn.server.process.clone(),
+        url: turn.server.config.url.clone(),
+        away: None,
+        next: 0,
+        tries: 0,
+    };
+    let batch = put_round(turn, &round);
+    let mut answer = shown(turn, Some(&round), Vec::new(), None)?;
+    crate::obj::set(&mut answer, "addressesBefore", Some(Json::Array(addresses)));
+    Ok(Done::write(json_response(&answer), batch))
+}
+
+/// POST /operator/identities/stop
+pub fn stop(turn: &mut Turn) -> Result<Done, Stop> {
+    if let Json::Object(members) = turn.input {
+        only(members, &[])?;
+    }
+    let Some(mut round) = round_of(&turn.root)?.filter(|round: &Round| round.ended.is_none()) else { return Err(none()) };
+    round.stands = Some("the operator has stopped it".to_string());
+    let batch = put_round(turn, &round);
+    Ok(Done::write(json_response(&shown(turn, Some(&round), Vec::new(), None)?), batch))
+}
+
+/// POST /operator/identities/go-on
+pub fn go_on(turn: &mut Turn) -> Result<Done, Stop> {
+    if let Json::Object(members) = turn.input {
+        only(members, &[])?;
+    }
+    let Some(mut round) = round_of(&turn.root)?.filter(|round: &Round| round.ended.is_none()) else { return Err(none()) };
+    if round.sends && Writer::of(&turn.server.config).is_none() {
+        return Err(Fault::invalid("This server changes no DIDs in the PLC directory (DIAMONDBACK_PLC_WRITES)").into());
+    }
+    (round.stands, round.next, round.tries) = (None, 0, 0);
+    (round.by, round.url) = (turn.server.process.clone(), turn.server.config.url.clone());
+    let batch = put_round(turn, &round);
+    Ok(Done::write(json_response(&shown(turn, Some(&round), Vec::new(), None)?), batch))
+}
+
+fn count_accounts(server: &Server) -> u64 {
+    let (mut count, mut last) = (0, None);
+    loop {
+        let page = server.store.accounts_after(last, 1000);
+        count += page.len() as u64;
+        match page.last() {
+            Some((number, _)) => last = Some(*number),
+            None => return count,
+        }
+    }
+}
+
+/// How many minutes a round still takes at most, if each account that is left needs an operation: about 40 ms and the pause for each, or as long as it takes until the egress proxy lets out so many.
+fn minutes_left(round: &Round, an_hour: Option<u64>) -> u64 {
+    let left = round.accounts.saturating_sub(round.seen);
+    let at_this_pace = left.saturating_mul(round.pause + WORK).div_ceil(MINUTE);
+    match an_hour {
+        // The first of them go out at once.
+        Some(most) if round.sends && most > 0 => at_this_pace.max(left.saturating_sub(1) / most * 60),
+        _ => at_this_pace,
+    }
+}
+
+fn none() -> Stop {
+    Fault::new(409, "NoRound", "No round is under way").into()
+}
+
+/// GET /operator/identities: how far the last round is, and what it found.
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    only(turn.params, &["is", "cursor", "limit"])?;
+    let limit = match text_param(turn.params, "limit") {
+        Some(text) => text.parse::<usize>().ok().filter(|limit: &usize| *limit > 0 && *limit <= PAGE).ok_or_else(|| Fault::invalid(&format!("`limit` has to be from 1 to {}", PAGE)))?,
+        None => USUAL,
+    };
+    let mut last = match text_param(turn.params, "cursor") {
+        Some(text) => Some(rows::found_key(text.parse::<u32>().map_err(|_| Fault::invalid("Malformed cursor"))?)),
+        None => None,
+    };
+    let is = text_param(turn.params, "is");
+    let round = round_of(&turn.root)?;
+    let began = round.as_ref().map_or(0, |round: &Round| round.began);
+    let (mut found, mut cursor) = (Vec::new(), None);
+    'pages: loop {
+        let page = turn.root.scan_meta(rows::FOUND, last.as_deref(), PAGE)?;
+        for (key, value) in &page {
+            // Those of the round before go when this one begins.
+            let Some(finding) = Finding::read(value).filter(|finding: &Finding| finding.round == began && is.is_none_or(|is: &str| finding.is == is)) else { continue };
+            if found.len() == limit {
+                break 'pages;
+            }
+            cursor = rows::account_of(key).map(|number| number.to_string());
+            found.push(answer_of(&finding));
+        }
+        match page.last() {
+            Some((key, _)) if page.len() == PAGE => last = Some(key.clone()),
+            _ => {
+                cursor = None;
+                break;
+            }
+        }
+    }
+    Ok(Done::read(json_response(&shown(turn, round.as_ref(), found, cursor)?)))
+}
+
+fn answer_of(finding: &Finding) -> Json {
+    let mut answer = json::parse(finding.answer.as_bytes(), &cbor::Limits { depth: 8, items: 1000 }).unwrap_or(Json::Null);
+    if finding.next > 0 {
+        crate::obj::set(&mut answer, "again", Some(Json::Text(clock::iso(finding.next))));
+    }
+    answer
+}
+
+fn shown(turn: &Turn, round: Option<&Round>, found: Vec<Json>, cursor: Option<String>) -> Result<Json, Stop> {
+    let config = &turn.server.config;
+    let mut answer = Obj::new().text("server", &config.url).put("before", crate::obj::texts(&config.hostnames_before.iter().map(|name| format!("https://{}", name)).collect::<Vec<String>>()));
+    // Under these it has run with these data, and nobody has set them. If the accounts say one of them, this is what to set.
+    let names = turn.root.meta(rows::NAME)?.and_then(|row: Vec<u8>| Names::read(&row)).map_or(Vec::new(), |names: Names| names.0);
+    let unset: Vec<String> = names.into_iter().filter(|name| *name != config.hostname && !config.hostnames_before.contains(name)).collect();
+    if !unset.is_empty() {
+        answer = answer.put("alsoRanAs", crate::obj::texts(&unset));
+    }
+    if let Some(round) = round {
+        let mut counts = Obj::new().number(RIGHT, round.right);
+        for (is, count) in &round.others {
+            counts = counts.number(is, *count);
+        }
+        let state = if round.ended.is_some() {
+            "over"
+        } else if round.stands.is_some() || round.by != turn.server.process && !goes_on_alone(turn.server, round) {
+            "stands"
+        } else if round.away.is_some() {
+            "waits"
+        } else {
+            "runs"
+        };
+        let mut about = Obj::new().text("do", &round.task).flag("send", round.sends).text("state", state).text("began", &clock::iso(round.began));
+        about = about.maybe("ended", round.ended.map(clock::iso).as_deref()).maybe("why", if state == "stands" { Some(round.stands.as_deref().unwrap_or(ANOTHER)) } else { round.away.as_deref() });
+        if round.away.is_some() && round.ended.is_none() {
+            about = about.text("again", &clock::iso(round.next));
+        }
+        about = about.number("accounts", round.accounts).number("seen", round.seen);
+        if round.ended.is_none() {
+            about = about.number("minutesLeft", minutes_left(round, config.plc_operations_an_hour));
+        }
+        answer = answer.put("round", about.put("counts", counts.done()).done());
+    }
+    Ok(answer.put("found", Json::Array(found)).maybe("cursor", cursor.as_deref()).done())
+}
+
+// ---- One account after the other
+
+/// What a round has done at one account. No table has it, so nobody gets here by a request.
+static AT_ONE: Route = Route {
+    nsid: "an account in a round",
+    kind: Kind::Operator,
+    verb: Verb::Post,
+    auth: Auth::Ours,
+    body: Takes::Json { most: 4096, items: 16, is_record: None },
+    limit: Limit::None,
+    floor_ms: 0,
+    is_secret: true,
+    is_loose: false,
+    handler: identities::in_round,
+};
+
+/// Runs a job for one account to its end on this thread. Without a round it only finishes what was begun. `None`: the store is closed.
+fn run<A, S>(server: &Server, did: &str, round: Option<&Round>, ask: &A, sync: &S) -> Option<(u16, Json)>
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    let mut body = Vec::new();
+    let asked = match round {
+        Some(round) => Obj::new().text("did", did).text("do", &round.task).flag("send", round.sends).flag("anyway", round.is_anyway).number("round", round.began),
+        None => Obj::new().text("did", did).text("do", Task::Finish.name()),
+    };
+    json::write(&asked.done(), &mut body);
+    let mut headers = Headers::new();
+    headers.add("Content-Type", "application/json");
+    headers.add("Content-Length", &body.len().to_string());
+    let nobody = IpAddr::from([0, 0, 0, 0]);
+    let head = Head {
+        method: Method::Post,
+        target: String::new(),
+        path: String::new(),
+        query: Vec::new(),
+        headers,
+        peer: SocketAddr::new(nobody, 0),
+        client: Some(nobody),
+        upgrades: false,
+        note: OnceLock::new(),
+    };
+    let mut job = Job::new(Asked { route: &AT_ONE, head, body: Sent::Whole(body), client: nobody });
+    let response = loop {
+        match job.run(server, Reads::Wait) {
+            Step::Answer(response) => break response,
+            Step::Commit(ticket, response) => {
+                sync(ticket);
+                break response;
+            }
+            Step::Fetch(question) => {
+                let answer = ask(question.clone());
+                job.fetched(question, answer);
+            }
+            Step::Publish(ticket, question) => {
+                sync(ticket);
+                let answer = ask(question.clone());
+                job.fetched(question, answer);
+            }
+            Step::Later(pause) => thread::sleep(pause),
+            Step::Exit => return None,
+            // Nothing that this job needs.
+            _ => break Fault::internal("a round needs something that it can't have").response(),
+        }
+    };
+    let bytes = match response.body {
+        Body::Bytes(bytes) => bytes,
+        _ => Vec::new(),
+    };
+    Some((response.status, json::parse(&bytes, &cbor::Limits { depth: 8, items: 1000 }).unwrap_or(Json::Null)))
+}
+
+/// When there is something to do next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    Now,
+    /// In so many milliseconds.
+    In(u64),
+    /// Once the operator has asked for something.
+    Never,
+}
+
+/// Brings our rows up to the directory where an operation went out and its request came to no end, as after a crash. For the start of the process (`is_first`: then nobody else is at any of them), and from time to
+/// time. Such an account signs with a key that the directory doesn't know any more, or has a handle that nobody else sees.
+pub fn finish<A, S>(server: &Server, now: u64, is_first: bool, ask: &A, sync: &S)
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some(root) = server.store.view(0, Reads::Wait) else { return };
+        let Ok(page) = root.scan_meta(rows::SENDING, last.as_deref(), PAGE) else {
+            say!("can't read whose DID is being changed");
+            return;
+        };
+        for (key, value) in &page {
+            let Some(sending) = Sending::read(value) else {
+                say!("the row of an account whose DID is being changed can't be read");
+                continue;
+            };
+            let is_old = is_first || clock::has_come(sending.at + SETTLED, now, SETTLED + HOUR);
+            if !is_old || server.holds.is_held(format!("plc/{}", sending.did).as_bytes(), clock::steady_at(now)) {
+                continue;
+            }
+            match run(server, &sending.did, None, ask, sync) {
+                Some((200, answer)) => {
+                    if text_of(&answer, "is").as_deref() == Some(CHANGED) {
+                        say!("the DID of {} was changed, and this server hadn't heard of it yet. Now it has", sending.did);
+                    }
+                }
+                // Its rows are gone with it.
+                Some((400, _)) => remove(server, key, root.version()),
+                // The directory is away, for the others too.
+                Some(_) | None => return,
+            }
+        }
+        match page.last() {
+            Some((key, _)) if page.len() == PAGE => last = Some(key.clone()),
+            _ => return,
+        }
+    }
+}
+
+fn remove(server: &Server, key: &[u8], version: Version) {
+    let mut batch = batch();
+    batch.expect.push((0, key.to_vec(), version));
+    batch.meta.push((0, key.to_vec(), None));
+    let _ = pay::submit_free(server, Free::Sweep, batch);
+}
+
+/// Notes the server's name, and says so in the log if it is another one than at the last start: the DIDs of all accounts may still say that one.
+pub fn note_name(server: &Server) {
+    let Some(root) = server.store.view(0, Reads::Wait) else { return };
+    let config = &server.config;
+    let mut names = match root.meta(rows::NAME) {
+        Ok(row) => row.and_then(|row: Vec<u8>| Names::read(&row)).map_or(Vec::new(), |names: Names| names.0),
+        Err(_) => return,
+    };
+    match names.last() {
+        Some(last) if *last == config.hostname => return,
+        Some(last) => say!(
+            "diamondback: this server was called {} at its last start, and is {} now. The DIDs of accounts here say where they are, so {}",
+            last,
+            config.hostname,
+            if config.hostnames_before.contains(last) {
+                "ask POST /operator/identities whether they still say that name".to_string()
+            } else {
+                format!("set DIAMONDBACK_HOSTNAMES_BEFORE={}, and ask POST /operator/identities whether they still say it", last)
+            }
+        ),
+        None => {}
+    }
+    names.retain(|name| *name != config.hostname);
+    names.push(config.hostname.clone());
+    if names.len() > NAMES {
+        names.remove(0);
+    }
+    let mut batch = batch();
+    batch.expect.push((0, rows::NAME.to_vec(), root.version()));
+    batch.meta.push((0, rows::NAME.to_vec(), Some(Names(names).write())));
+    if pay::submit_free(server, Free::Sweep, batch).is_err() {
+        say!("can't write down the server's name");
+    }
+}
+
+/// Whether a round that another process has begun goes on here without the operator's word.
+fn goes_on_alone(server: &Server, round: &Round) -> bool {
+    !round.sends || round.task == Task::Renew.name() && round.url == server.config.url && Writer::of(&server.config).is_some()
+}
+
+/// The next piece of a round, which is one account at most.
+pub fn step<A, S>(server: &Server, now: u64, ask: &A, sync: &S) -> Next
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    let Some(root) = server.store.view(0, Reads::Wait) else { return Next::Never };
+    let round = match root.meta(rows::ROUND) {
+        Ok(row) => row.and_then(|row: Vec<u8>| Round::read(&row)),
+        Err(_) => return Next::In(MINUTE),
+    };
+    let Some(mut round) = round.filter(|round: &Round| round.goes_on()) else { return Next::Never };
+    let version = root.version();
+    if round.by != server.process {
+        if goes_on_alone(server, &round) {
+            round.by = server.process.clone();
+            say!("a round through the DIDs of all accounts goes on ({}, {} accounts so far)", round.task, round.seen);
+        } else {
+            round.stands = Some(ANOTHER.to_string());
+            say!(
+                "a round that changes the DIDs of all accounts ({}) stood at {} accounts when the last process ended. If these data are no copy, POST /operator/identities/go-on has it go on",
+                round.task,
+                round.seen
+            );
+        }
+        return after(put(server, &round, version, Vec::new()), Next::Now);
+    }
+    if !clock::has_come(round.next, now, LONGEST) {
+        return Next::In(round.next - now);
+    }
+    if round.last == 0 && round.seen == 0 {
+        // What the round before has found
+        let Ok(old) = root.scan_meta(rows::FOUND, None, PAGE) else { return Next::In(MINUTE) };
+        let gone: Vec<Vec<u8>> = old.iter().filter(|row| Finding::read(&row.1).is_none_or(|finding: Finding| finding.round != round.began)).map(|row| row.0.clone()).collect();
+        if !gone.is_empty() {
+            return after(put(server, &round, version, gone.into_iter().map(|key| (key, None)).collect()), Next::Now);
+        }
+    }
+    if let Some((number, did)) = server.store.accounts_after(if round.last == 0 { None } else { Some(round.last) }, 1).pop() {
+        // One that was changed right before the process ended says so itself (`identities::in_round`).
+        return at_one(server, round, version, (number, &did), None, ask, sync);
+    }
+    // All have had their turn. Some may have to have another one.
+    let mut soonest: Option<u64> = None;
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Ok(page) = root.scan_meta(rows::FOUND, last.as_deref(), PAGE) else { return Next::In(MINUTE) };
+        for (key, value) in &page {
+            let (Some(number), Some(finding)) = (rows::account_of(key), Finding::read(value)) else { continue };
+            if finding.next == 0 || finding.round != round.began {
+                continue;
+            }
+            if clock::has_come(finding.next, now, HOUR) {
+                let did = finding.did.clone();
+                return at_one(server, round, version, (number, &did), Some(finding), ask, sync);
+            }
+            soonest = Some(soonest.map_or(finding.next, |known: u64| known.min(finding.next)));
+        }
+        match page.last() {
+            Some((key, _)) if page.len() == PAGE => last = Some(key.clone()),
+            _ => break,
+        }
+    }
+    if let Some(soonest) = soonest {
+        return Next::In(soonest - now);
+    }
+    round.ended = Some(now);
+    let others: Vec<String> = round.others.iter().map(|(is, count)| format!("{} {}", count, is)).collect();
+    say!("a round through the DIDs of {} accounts is over ({}{}): {} right, {}", round.seen, round.task, if round.sends { "" } else { ", only a look" }, round.right, if others.is_empty() { "and no others".to_string() } else { others.join(", ") });
+    after(put(server, &round, version, Vec::new()), Next::Never)
+}
+
+/// Counts one more account of a kind, and one less of the kind that it was before.
+fn count(round: &mut Round, before: Option<&str>, is: &str) {
+    if let Some(before) = before
+        && let Some(count) = round.others.iter_mut().find(|other| other.0 == before)
+    {
+        count.1 = count.1.saturating_sub(1);
+    }
+    if is == RIGHT {
+        round.right += 1;
+    } else {
+        match round.others.iter_mut().find(|other| other.0 == is) {
+            Some(count) => count.1 += 1,
+            None => round.others.push((is.to_string(), 1)),
+        }
+    }
+    round.others.retain(|other| other.1 > 0);
+}
+
+/// `before`: what the round has found there already, if this is another try.
+fn at_one<A, S>(server: &Server, mut round: Round, version: Version, account: (u32, &str), before: Option<Finding>, ask: &A, sync: &S) -> Next
+where
+    A: Fn(Question) -> Result<Fetched, Failure>,
+    S: Fn(Ticket),
+{
+    let (number, did) = account;
+    let Some((status, mut answer)) = run(server, did, Some(&round), ask, sync) else { return Next::Never };
+    let now = clock::now_ms();
+    if status == 502 && text_of(&answer, "error").as_deref() == Some(AWAY) {
+        let why = text_of(&answer, "message").unwrap_or_default();
+        if round.away.as_ref() != Some(&why) {
+            say!("a round through the DIDs of all accounts waits: {}", why);
+        }
+        (round.away, round.tries) = (Some(why), round.tries + 1);
+        // 1 minute, 2, 4, and so on
+        round.next = now + LONGEST.min(MINUTE << (round.tries - 1).min(10));
+        return after(put(server, &round, version, Vec::new()), Next::In(round.next - now));
+    }
+    if status == 409 && text_of(&answer, "error").as_deref() == Some(BLIND) {
+        // So it is for all of them.
+        let why = text_of(&answer, "message").unwrap_or_default();
+        say!("a round that changes the DIDs of all accounts stands: {}", why);
+        round.stands = Some(why);
+        return after(put(server, &round, version, Vec::new()), Next::Never);
+    }
+    (round.away, round.tries, round.next) = (None, 0, 0);
+    if before.is_none() {
+        (round.last, round.seen) = (number, round.seen + 1);
+    }
+    let key = rows::found_key(number);
+    if status == 400 && text_of(&answer, "error").as_deref() == Some("AccountNotFound") {
+        // Deleted meanwhile
+        count_out(&mut round, before.as_ref());
+        return after(put(server, &round, version, vec![(key, None)]), Next::Now);
+    }
+    if status != 200 {
+        // Not for want of the directory: the store has no room now, or something is wrong here, which the log has.
+        let said = text_of(&answer, "message").unwrap_or_default();
+        answer = Obj::new().text("did", did).text("is", if status == 503 { BUSY } else { REFUSED }).text("said", &said).done();
+    }
+    let is = text_of(&answer, "is").unwrap_or_default();
+    count(&mut round, before.as_ref().map(|before: &Finding| before.is.as_str()), &is);
+    let tries = before.as_ref().map_or(0, |before: &Finding| before.tries) + 1;
+    let wait = match is.as_str() {
+        OVERTAKEN => 5 * SECOND * tries,
+        BUSY => MINUTE * tries,
+        OFTEN => HOUR,
+        _ => 0,
+    };
+    let mut text = Vec::new();
+    json::write(&answer, &mut text);
+    let finding = Finding {
+        did: did.to_string(),
+        is: is.clone(),
+        answer: String::from_utf8(text).unwrap_or_default(),
+        round: round.began,
+        next: if wait > 0 && tries < MOST_TRIES { now + wait } else { 0 },
+        tries,
+    };
+    let row = if is == RIGHT { None } else { Some(finding.write()) };
+    let rests = round.pause;
+    if is == WOULD_CHANGE || is == CHANGED || row.is_some() || before.is_some() {
+        return after(put(server, &round, version, vec![(key, row)]), Next::In(rests));
+    }
+    after(put(server, &round, version, Vec::new()), Next::In(rests))
+}
+
+fn count_out(round: &mut Round, before: Option<&Finding>) {
+    if let Some(before) = before
+        && let Some(count) = round.others.iter_mut().find(|other| other.0 == before.is)
+    {
+        count.1 = count.1.saturating_sub(1);
+    }
+    round.others.retain(|other| other.1 > 0);
+}
+
+/// Writes how far the round is. If somebody has stopped it meanwhile, or has begun another, that is what counts.
+fn put(server: &Server, round: &Round, version: Version, found: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Result<Ticket, SubmitError> {
+    let mut batch = batch();
+    batch.expect.push((0, rows::ROUND.to_vec(), version));
+    batch.meta.push((0, rows::ROUND.to_vec(), Some(round.write())));
+    for (key, value) in found {
+        batch.meta.push((0, key, value));
+    }
+    pay::submit_free(server, Free::Sweep, batch)
+}
+
+fn after(put: Result<Ticket, SubmitError>, next: Next) -> Next {
+    match put {
+        Ok(_) => next,
+        Err(SubmitError::Conflict) => Next::Now,
+        Err(SubmitError::Closed) => Next::Never,
+        Err(_) => Next::In(SECOND),
+    }
+}
+
+/// For the batch that deletes an account.
+pub fn forget(account: u32, batch: &mut Batch) {
+    batch.meta.push((0, rows::sending_key(account), None));
+    batch.meta.push((0, rows::found_key(account), None));
+}

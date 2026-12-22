@@ -22,7 +22,7 @@ storage engine, the hashes, the curves and the parsers are all here, in Rattle, 
 
 ## What works
 
-79 of the reference PDS's 112 methods. We compare the two request by request, in 217 scenarios with 3,311 steps, and the only differences left are ones that we made on purpose.
+All 112 methods of the reference PDS. We compare the two request by request, in 336 scenarios with 5,534 steps, and the only differences left are ones that we made on purpose.
 
 | | |
 |---|---|
@@ -30,15 +30,15 @@ storage engine, the hashes, the curves and the parsers are all here, in Rattle, 
 | Records | create, put, delete, `applyWrites`, reads, lists, validation against lexicons |
 | Blobs | uploads, reads, limits for each account |
 | Sync | the firehose with backfill, `getRepo` and the other exports, asking relays to crawl |
-| Identity | `did:plc` and `did:web`, handle changes, PLC operations |
+| Identity | `did:plc` and `did:web`, handle changes, PLC operations, recovery keys, new signing keys, and moving all accounts to another address of the server |
 | Moving | accounts in and out, with their repositories, blobs and preferences |
 | OAuth | any app, as in the reference, or only those that you name; permission sets; a page where people see which apps have access and end it |
+| Spaces | records that only some may read, with members, syncers and credentials, and their move to another server. Off unless you turn it on |
 | Other services | requests passed on to an AppView or a moderation service, service tokens |
 | Administration | takedowns, invite codes, account changes, by password or by a moderation service |
 
 **What's missing:**
 
-- **Spaces.** `com.atproto.space.*` and `com.atproto.memberspace.*` are 29 of the 33 methods that aren't here. The other four are `internal.pds.*`.
 - **Backups.** The only safe one today is to stop the server and copy its folder and its secrets.
 - **TLS.** The server listens on loopback only. A reverse proxy or a tunnel in front has the certificate, and a small egress proxy, in Go, makes all outgoing requests.
 - **Any system but Linux on x86-64.**
@@ -168,11 +168,11 @@ All are environment variables that start with `DIAMONDBACK_`. A mistake in one s
 | `DATA` | the folder for everything that it keeps. Nobody else may be able to look into it |
 | `EGRESS` | the egress proxy, on loopback |
 | `PLC_URL` | the PLC directory |
-| `ROTATION_KEY` | a secp256k1 key as 64 hex digits. It signs PLC operations |
+| `ROTATION_KEY` | a secp256k1 key as 64 hex digits, or a key of either curve as `goat key generate` prints it. It signs PLC operations |
 | `SESSION_SECRET` | at least 32 bytes. With another one all sessions end |
 | `ADMIN_PASSWORD` | for the admin methods |
 
-The last three can come from a file instead: `ROTATION_KEY_FILE` and so on.
+The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So can `ROTATION_KEYS_BEFORE`.
 
 **Who may do what**
 
@@ -182,6 +182,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on.
 | `INVITE_REQUIRED` | `true` | whether a sign-up needs a code |
 | `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
 | `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
+| `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. **New, and still under review:** don't turn it on for people whom you don't know yet |
 | `RATE_LIMITS` | `true` | whether clients are limited |
 | `LOOKUPS_ACCOUNTS_ONLY` | `false` | whether records and handles from elsewhere are looked up only for people who are signed in. Good for a public server |
 | `ANY_SERVICE` | `false` | whether an `atproto-proxy` header may name any service, and not only those below |
@@ -196,6 +197,8 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on.
 | `MODERATION`, `REPORTS` | the service that may take things down here, and the one that gets reports |
 | `MAIL_FROM` | the sender of mails. Without it none are sent. The egress proxy is told the mail server |
 | `RECOVERY_KEY` | a `did:key` that stands before ours in new DIDs, for a key that you keep elsewhere |
+| `HOSTNAMES_BEFORE` | names that the server had before, with commas between them. With them [all accounts can be moved to the new name](docs/PUBLIC.md#the-same-accounts-at-another-address) |
+| `ROTATION_KEYS_BEFORE` | rotation keys from before, which sign for DIDs that don't know the new one yet |
 
 **Limits, and the rest**
 
@@ -212,6 +215,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on.
 | `HANDLE_DOMAINS` | below the host's name | where people get a handle |
 | `DID` | `did:web:` and the host's name | the server's own DID |
 | `DID_DOC_IN_SESSIONS` | `false` | whether session methods also give the DID document |
+| `PLC_OPERATIONS_AN_HOUR` | | how many operations whatever is in front of the server lets out to it in an hour, such as the egress proxy of `deploy/`. Only to say how long a round through all accounts takes |
 | `END_DIDS` | | DIDs that an interrupted sign-up left behind and that are to be ended for good. Read [crates/server/DESIGN.md](crates/server/DESIGN.md) first |
 | `CONTACT_EMAIL`, `PRIVACY_URL`, `TERMS_URL` | | for `describeServer` |
 
@@ -248,7 +252,7 @@ only `encoding` goes without them.
 |---|---|
 | `encoding`, `hash`, `curve`, `password`, `gzip` | encodings, SHA-2, secp256k1 and P-256, scrypt, compression |
 | `cbor`, `json`, `car`, `syntax`, `lexicon` | the data formats, and the grammar and schemas of atproto |
-| `mst`, `repo`, `token`, `oauth` | the search tree, commits, JWTs, and the part of OAuth that needs no server |
+| `mst`, `repo`, `token`, `oauth`, `space` | the search tree, commits, JWTs, and the parts of OAuth and of permissioned spaces that need no server |
 | `store` | the storage engine |
 | `http_wire`, `http` | HTTP/1.1 and WebSockets: the parsing, and the event loops |
 | `server`, `diamondback`, `say` | the XRPC methods, the program and its settings, and the log |
@@ -271,6 +275,7 @@ vectors/       test files that other implementations made
 | `tools/rig/check-all.sh` | every crate's own tests |
 | `conformance/run.sh diff SERVER` | the same requests to the reference and to us, and every difference |
 | `tools/surface/life.py` | one account's whole life, with the server killed between the scenes |
+| `tools/surface/dids.py` | DIDs, handles and keys against the PLC directory's own server, while accounts move to another address and get other keys, with kills in between |
 | `tools/oauth/library.py`, `browser.py` | sign-ins with the reference's own client library, and in a real browser |
 | `tools/rig/crash.py` | kills at random moments under load, and whether anything that was confirmed is lost |
 | `tools/net/attack/` | hostile clients: slow ones, half-sent requests, floods, random bytes |

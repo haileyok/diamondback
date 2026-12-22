@@ -21,12 +21,15 @@ use crate::later::Later;
 use crate::mail;
 use crate::moving;
 use crate::oauth::{self, grants};
+use crate::operator;
 use crate::orphans;
 use crate::pace;
 use crate::packing::Packer;
 use crate::proxy::{self, Passage};
 use crate::refusals::Why;
-use crate::route::{Body as Takes, Route, Verb, route_for};
+use crate::rounds;
+use crate::spaces::courier;
+use crate::route::{Body as Takes, MISSING, Route, Verb, is_of_spaces, route_for};
 use crate::shares::{Outgoing, Passing};
 use crate::staged;
 use crate::turn::{Failure, Fetched, Hashed, Hashing, Question, Server};
@@ -61,6 +64,9 @@ const SHORT: u64 = 64 * 1024;
 
 /// How often somebody looks whether refusals are to be logged.
 const LOOK: Duration = Duration::from_secs(10);
+
+/// If the clock is set by more milliseconds than this, whoever runs the server reads it in the log.
+const NOTED: u64 = 60_000;
 
 /// The handler that `http::serve` gets.
 pub struct Pds(Arc<Shared>);
@@ -252,12 +258,15 @@ fn route_of(server: &Server, head: &Head) -> Result<&'static Route, Response> {
     if let Some(route) = oauth::route_for(server, path, head.method) {
         return route;
     }
+    if let Some(route) = operator::route_for(head) {
+        return route;
+    }
     let Some(name) = answer::method_of(path) else { return Err(Fault::invalid("invalid xrpc path").response()) };
     let is_read = head.method == Method::Get || head.method == Method::Head;
     if !is_read && head.method != Method::Post {
         return Err(Fault::invalid("XRPC requests only supports GET and POST").response());
     }
-    let route = route_for(name);
+    let route = if is_of_spaces(name) && !server.config.has_spaces { &MISSING } else { route_for(name) };
     match route.verb {
         Verb::Get if !is_read => Err(answer::wrong_verb(head, "GET")),
         Verb::Post if is_read => Err(answer::wrong_verb(head, "POST")),
@@ -287,7 +296,7 @@ fn is_endless(head: &Head) -> bool {
 
 /// A repository that is too long for memory goes into a file, once it is clear that it may come.
 fn is_kept(route: &Route, head: &Head) -> bool {
-    matches!(route.body, Takes::Car { .. }) && head.content_length().is_none_or(|length| length <= import::MOST_FILE)
+    matches!(route.body, Takes::Car { longest, .. } if head.content_length().is_none_or(|length| length <= longest))
 }
 
 fn is_unread(route: &Route) -> bool {
@@ -702,7 +711,8 @@ impl Run {
             let ticket = self.shared.server.store.now();
             return self.answer_after(ticket, response);
         }
-        let Run { shared, job, asker, reply, due, room, mail, token, .. } = self;
+        let due = self.due.max(self.job.not_before());
+        let Run { shared, job, asker, reply, room, mail, token, .. } = self;
         let response = asker.finish(response);
         // Before the answer: whoever has that may ask for the same name again, and must find it free.
         drop((room, mail));
@@ -715,7 +725,8 @@ impl Run {
     /// end here: from now on the batch's rows say who has the names, or nobody has them.
     fn answer_after(self, ticket: Ticket, response: Response) {
         let account = self.account();
-        let Run { shared, mut job, asker, reply, client, due, room, mail, token, .. } = self;
+        let due = self.due.max(self.job.not_before());
+        let Run { shared, mut job, asker, reply, client, room, mail, token, .. } = self;
         let response = asker.finish(response);
         drop((room, mail));
         let unclean = if job.needs_cleaning() {
@@ -747,7 +758,7 @@ impl Run {
 /// that it is done, though the write that did it may still be under way. For com.atproto.sync: a relay must not see a commit that
 /// then never was.
 fn is_lasting(asked: &Asked) -> bool {
-    asked.head.method == Method::Post || asked.route.nsid.starts_with("com.atproto.sync.")
+    asked.head.method == Method::Post || ["com.atproto.sync.", "com.atproto.space."].iter().any(|start| asked.route.nsid.starts_with(start))
 }
 
 /// A place among those who wait for a thread that hashes. Whoever is known has one of theirs, or else one that a stranger would have too.
@@ -757,7 +768,7 @@ fn room_to_hash(server: &Server, client: IpAddr, trusted: Option<&str>) -> Optio
     {
         return Some(room);
     }
-    if server.limits.is_often_wrong(client, clock::now_ms()) { server.scrypt.place_last(client) } else { server.scrypt.place(client, None) }
+    if server.limits.is_often_wrong(client, clock::steady_ms()) { server.scrypt.place_last(client) } else { server.scrypt.place(client, None) }
 }
 
 fn hash(question: &Hashing) -> Hashed {
@@ -816,12 +827,13 @@ fn read_answer(server: &Server, result: Result<Response, ClientError>) -> Result
         None => {}
     }
     let mime = response.headers.get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let etag = response.headers.get("etag").unwrap_or("").chars().take(200).collect();
     let body = match response.body {
         Body::Bytes(bytes) => bytes,
         Body::Empty => Vec::new(),
         _ => return Err(Failure::Other),
     };
-    Ok(Fetched { status: response.status, mime, body, at: clock::now_ms() })
+    Ok(Fetched { status: response.status, mime, etag, body, at: clock::steady_ms() })
 }
 
 // ---- What nobody asks for
@@ -846,9 +858,9 @@ fn ask_relays(server: &Server, client: &Client) {
     }));
 }
 
-/// Two threads. One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what was refused. The other one sends
-/// warnings, which must not wait for the PLC directory.
-struct Sweeper(Arc<Closing>);
+/// Four threads. One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what was refused. Another sends
+/// warnings, which must not wait for the PLC directory. The third goes through all accounts if the operator says so (rounds.rt), which can take hours. The fourth is the courier's (spaces/courier.rt).
+struct Sweeper(Arc<Closing>, Arc<Server>);
 
 struct Closing {
     is_closing: Mutex<bool>,
@@ -859,20 +871,57 @@ impl Sweeper {
     fn start(server: Arc<Server>, client: Client) -> Sweeper {
         let closing = Arc::new(Closing { is_closing: Mutex::new(false), changed: Condvar::new() });
         let (also_server, also_client, also_closing) = (server.clone(), client.clone(), closing.clone());
+        let (third_server, third_client, third_closing) = (server.clone(), client.clone(), closing.clone());
+        if let Err(error) = thread::Builder::new().name("rounds".to_string()).spawn(move || go_round(&third_server, &third_client, &third_closing)) {
+            panic!("can't start a thread: {}", error);
+        }
+        let (courier_server, courier_client, stopped) = (server.clone(), client.clone(), server.clone());
         let shared = closing.clone();
         if let Err(error) = thread::Builder::new().name("orphans".to_string()).spawn(move || sweep(&server, &client, &shared)) {
+            panic!("can't start a thread: {}", error);
+        }
+        if let Err(error) = thread::Builder::new().name("spaces".to_string()).spawn(move || carry(&courier_server, &courier_client)) {
             panic!("can't start a thread: {}", error);
         }
         if let Err(error) = thread::Builder::new().name("warnings".to_string()).spawn(move || warn(&also_server, &also_client, &also_closing)) {
             panic!("can't start a thread: {}", error);
         }
-        Sweeper(closing)
+        Sweeper(closing, stopped)
     }
 
     /// It asks for nothing more, but for what it is waiting for.
     fn stop(&self) {
         *self.0.is_closing.lock().unwrap() = true;
+        self.1.courier.stop();
         self.0.changed.notify_all();
+    }
+}
+
+fn go_round(server: &Server, client: &Client, closing: &Closing) {
+    let ask = |question: Question| {
+        let (request, limits) = request_of(&question);
+        read_answer(server, client.send_and_wait(request, limits))
+    };
+    let sync = |ticket: Ticket| server.wait_for_disk(ticket);
+    rounds::note_name(server);
+    let mut looked: Option<Instant> = None;
+    let mut is_closing = closing.is_closing.lock().unwrap();
+    while !*is_closing {
+        drop(is_closing);
+        if looked.is_none_or(|looked: Instant| looked.elapsed() >= Duration::from_millis(rounds::LOOK)) {
+            rounds::finish(server, clock::now_ms(), looked.is_none(), &ask, &sync);
+            looked = Some(Instant::now());
+        }
+        // The operator may stop a round that waits.
+        let pause = match rounds::step(server, clock::now_ms(), &ask, &sync) {
+            rounds::Next::Now => 0,
+            rounds::Next::In(pause) => pause.min(rounds::SOON),
+            rounds::Next::Never => rounds::SOON,
+        };
+        is_closing = closing.is_closing.lock().unwrap();
+        if !*is_closing && pause > 0 {
+            is_closing = closing.changed.wait_timeout(is_closing, Duration::from_millis(pause)).unwrap().0;
+        }
     }
 }
 
@@ -892,13 +941,115 @@ fn warn(server: &Server, client: &Client, closing: &Closing) {
     }
 }
 
+/// A message about spaces that can go on.
+enum Back {
+    Answered(Job, courier::Flight, Question, Result<Fetched, Failure>),
+    /// Somebody else has found out what it waited for.
+    Again(Job, courier::Flight),
+}
+
+/// Sends what other servers have to hear of spaces, and removes what has ended there. All jobs run on this thread, and the answers come back to it.
+fn carry(server: &Arc<Server>, client: &Client) {
+    let back: Arc<Mutex<Vec<Back>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut is_more = false;
+    while server.courier.wait(is_more) {
+        let returned = std::mem::take(&mut *back.lock().unwrap());
+        for one in returned {
+            match one {
+                Back::Answered(mut job, flight, question, answer) => {
+                    job.fetched(question, answer);
+                    fly(server, client, &back, job, flight);
+                }
+                Back::Again(job, flight) => fly(server, client, &back, job, flight),
+            }
+        }
+        for (news, flight) in server.courier.next_news() {
+            let Some(question) = courier::question_of(&news) else {
+                server.courier.land(flight, true);
+                continue;
+            };
+            let (request, limits) = request_of(&question);
+            let server = server.clone();
+            let done = move |result| {
+                // Whoever didn't hear it finds out by the next one.
+                if !matches!(read_answer(&server, result), Ok(Fetched { status: 200..=299, .. })) {
+                    server.refusals.add(Why::Syncers);
+                }
+                server.courier.land(flight, true);
+            };
+            client.send(request, limits, Box::new(done));
+        }
+        let (messages, rest) = courier::due(server, clock::now_ms());
+        is_more = rest;
+        for message in messages {
+            if let Some(flight) = server.courier.take_off(&message) {
+                fly(server, client, &back, courier::job_of(&message), flight);
+            }
+        }
+    }
+}
+
+/// `https://name` or `https://name:port`
+fn server_in(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |at| at + 3);
+    url[start..].find('/').map_or(url, |end| &url[..start + end])
+}
+
+/// Runs a message's job until it needs somebody's answer, or is at its end.
+fn fly(server: &Arc<Server>, client: &Client, back: &Arc<Mutex<Vec<Back>>>, job: Job, flight: courier::Flight) {
+    let (mut job, mut flight) = (job, flight);
+    loop {
+        match job.run(server, Reads::Wait) {
+            Step::Fetch(question) => {
+                // The directory of DIDs is asked by everybody. All others have few of these at once.
+                let place = server_in(&question.url);
+                if !question.url.starts_with(&server.config.plc_url) && !server.courier.turn_to(&mut flight, place) {
+                    job.clean(server);
+                    return server.courier.stand_by(flight, place.to_string());
+                }
+                let (request, limits) = request_of(&question);
+                let (server, back) = (server.clone(), back.clone());
+                let done = move |result| {
+                    let answer = read_answer(&server, result);
+                    back.lock().unwrap().push(Back::Answered(job, flight, question, answer));
+                    server.courier.wake();
+                };
+                return client.send(request, limits, Box::new(done));
+            }
+            Step::Join(name) => {
+                let mut waiting = Some((job, flight));
+                let joined = server.crowds.join(&name, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), |place| {
+                    let (waiting, server, back) = (waiting.take(), server.clone(), back.clone());
+                    Box::new(move || {
+                        drop(place);
+                        if let Some((job, flight)) = waiting {
+                            back.lock().unwrap().push(Back::Again(job, flight));
+                            server.courier.wake();
+                        }
+                    })
+                });
+                let Some(left) = waiting else { return };
+                (job, flight) = left;
+                if joined == Joined::Full {
+                    return server.courier.land(flight, false);
+                }
+            }
+            step => {
+                job.clean(server);
+                // If it couldn't write down what came of it, it's still due, and would come again at once.
+                return server.courier.land(flight, matches!(step, Step::Commit(..)));
+            }
+        }
+    }
+}
+
 fn sweep(server: &Server, client: &Client, closing: &Closing) {
     let ask = |question: Question| {
         let (request, limits) = request_of(&question);
         read_answer(server, client.send_and_wait(request, limits))
     };
     let sync = |ticket: Ticket| server.wait_for_disk(ticket);
-    let mut is_first = true;
+    let (mut is_first, mut moved) = (true, clock::moved_ms());
     loop {
         staged::clear_all(server, &sync);
         staged::sweep(server, clock::now_ms(), &sync);
@@ -918,6 +1069,11 @@ fn sweep(server: &Server, client: &Client, closing: &Closing) {
             }
             is_closing = closing.changed.wait_timeout(is_closing, (until - now).min(LOOK)).unwrap().0;
             server.refusals.log(false);
+            let by = clock::moved_ms() - moved;
+            if by.unsigned_abs() >= NOTED {
+                moved += by;
+                say!("the clock was set {} by {} s. What was written by the other time may count for longer or shorter than it should", if by > 0 { "forwards" } else { "back" }, by.unsigned_abs() / 1000);
+            }
         }
     }
 }

@@ -1,0 +1,233 @@
+//! What is left of spaces that were deleted, of repositories that were cleared or replaced, and of imports that never came to their end. It lies below a number that counts for nothing any
+//! more, and goes some hundred rows at a time. DESIGN.md, "What goes piece by piece".
+
+use crate::clock;
+use crate::pay::{self, Free};
+use crate::rows as keys;
+use crate::spaces::authority::{self, REMOVED};
+use crate::spaces::blobs::give_up;
+use crate::spaces::credentials::REVOKED;
+use crate::spaces::repo::{self, GONE};
+use crate::spaces::rows::{All, Space, Writer, read_until};
+use crate::staged;
+use crate::turn::{Server, Stop, batch};
+use cbor::Cid;
+use say::say;
+use std::collections::BTreeSet;
+use store::{Batch, Reads, SubmitError, Version, View};
+
+/// How many rows a batch removes, and about how many bytes it reads for that.
+const PAGE: usize = 500;
+const BYTES: usize = 4 << 20;
+/// How many batches are written before others have their turn.
+const TURNS: usize = 40;
+/// How often others may come first.
+const TRIES: usize = 30;
+
+/// The kinds of rows that there are many of, by their second letter. Those about blobs come first, so that files go soon.
+const MANY: [char; 7] = ['b', 'r', 'o', 'm', 'w', 'c', 'n'];
+
+pub enum Swept {
+    /// Nothing is left.
+    All,
+    /// There is more, and it's the turn of others.
+    Some,
+    /// The store takes nothing now, or something can't be read. The next round tries again.
+    Later,
+}
+
+/// Removes what lies below this number of an account. `row`: the key that says that it counts for nothing, which the note is about.
+pub fn sweep(server: &Server, account: u32, row: &[u8], note: &[u8]) -> Swept {
+    let Some(number) = keys::number_at_end(row) else { return forget(server, account, note, None) };
+    let (mut turns, mut tries) = (0, 0);
+    while turns < TURNS {
+        let Some(view) = server.store.view(account, Reads::Wait) else { return forget(server, account, note, None) };
+        let next = match view.meta(row) {
+            // An import that has come to no end. If it is at work after all, from here on none of its parts is taken any more.
+            Ok(Some(value)) if !value.is_empty() => {
+                let mut batch = batch();
+                batch.expect.push((account, row.to_vec(), view.version()));
+                batch.meta.push((account, row.to_vec(), Some(Vec::new())));
+                Ok(Some((batch, Vec::new())))
+            }
+            Ok(_) => part(&view, account, number),
+            Err(error) => Err(error.into()),
+        };
+        let (batch, files) = match next {
+            Ok(Some(part)) => part,
+            Ok(None) => return forget(server, account, note, Some((number, view.version()))),
+            Err(_) => {
+                say!("can't look at what is left of a space, of account {}", account);
+                return Swept::Later;
+            }
+        };
+        match pay::submit_free(server, Free::Sweep, batch) {
+            Ok(ticket) => {
+                (turns, tries) = (turns + 1, 0);
+                if !files.is_empty() {
+                    server.wait_for_disk(ticket);
+                    for (account, cid) in &files {
+                        server.files.remove(server, *account, cid);
+                    }
+                }
+            }
+            Err(SubmitError::Conflict) if tries < TRIES => tries += 1,
+            Err(_) => return Swept::Later,
+        }
+    }
+    Swept::Some
+}
+
+/// The last batch: the rows that there is one of, and the note.
+fn forget(server: &Server, account: u32, note: &[u8], number: Option<(u32, Version)>) -> Swept {
+    let mut batch = batch();
+    if let Some((number, version)) = number {
+        batch.expect.push((account, keys::space_ended_key(number), version));
+        for key in [keys::space_repo_key(number), keys::space_policy_key(number), keys::space_authority_key(number), keys::space_unheard_key(number), keys::space_ended_key(number)] {
+            batch.meta.push((account, key, None));
+        }
+    }
+    batch.meta.push((0, note.to_vec(), None));
+    match pay::submit_free(server, Free::Sweep, batch) {
+        Ok(_) => Swept::All,
+        // The account may just have gone, and then the next round only has the note.
+        Err(_) => Swept::Later,
+    }
+}
+
+type Part = (Batch, Vec<(u32, Cid)>);
+
+/// Some of the rows, and the blobs that nobody names after that. None if there are none left.
+fn part(view: &View, account: u32, number: u32) -> Result<Option<Part>, Stop> {
+    for kind in MANY {
+        let start = keys::space_rows(kind, number);
+        let (rows, _) = view.scan_rows(&start, None, PAGE, BYTES, false)?;
+        if rows.is_empty() {
+            continue;
+        }
+        let mut batch = batch();
+        let mut files = Vec::new();
+        if kind == 'b' {
+            files = blobs(view, account, number, &start, &rows, &mut batch)?;
+        }
+        batch.meta.extend(rows.into_iter().map(|(key, _)| (account, key, None)));
+        return Ok(Some((batch, files)));
+    }
+    Ok(None)
+}
+
+fn blobs(view: &View, account: u32, number: u32, start: &[u8], rows: &[(Vec<u8>, Vec<u8>)], batch: &mut Batch) -> Result<Vec<(u32, Cid)>, Stop> {
+    let mut cids: BTreeSet<String> = BTreeSet::new();
+    for (key, _) in rows {
+        let name = &key[start.len()..];
+        cids.insert(String::from_utf8_lossy(&name[..name.iter().position(|byte| *byte == 0).unwrap_or(name.len())]).into_owned());
+    }
+    // More rows may name the last one. Then it is the first of the next page.
+    let last = rows.last().map(|row| row.0.as_slice());
+    let mut left = Vec::new();
+    for name in &cids {
+        let is_done = view.scan_meta(&keys::space_blob_use_key(number, name, b""), last, 1)?.is_empty();
+        if is_done && let Some(cid) = Cid::from_text(name) {
+            left.push(cid);
+        }
+    }
+    let mut taken = Vec::new();
+    let (freed, files) = give_up(view, account, number, &left, &mut taken, batch)?;
+    staged::take_from(view, account, Reads::Wait, &taken, &[], freed, batch)?;
+    Ok(files)
+}
+
+/// A space was deleted so long ago that nobody has to hear of it any more.
+pub fn forget_space(server: &Server, account: u32, row: &[u8], note: &[u8], due: u64, now: u64) -> Swept {
+    if !clock::may_go(due, now, GONE) {
+        return Swept::Later;
+    }
+    let mut batch = batch();
+    batch.meta.push((0, note.to_vec(), None));
+    if let Some(view) = server.store.view(account, Reads::Wait) {
+        batch.expect.push((account, row.to_vec(), view.version()));
+        match view.meta(row).map(|value| value.and_then(|value: Vec<u8>| Space::read(row, &value))) {
+            Ok(Some(Space { deleted: Some(deleted), .. })) if deleted + GONE == due => {
+                let Ok(all) = repo::all(&view) else { return Swept::Later };
+                batch.expect.push((account, keys::SPACES_ALL.to_vec(), view.version()));
+                batch.meta.push((account, keys::SPACES_ALL.to_vec(), Some(All { count: all.count.saturating_sub(1), ..all }.write())));
+                batch.meta.push((account, row.to_vec(), None));
+            }
+            // It was made again, and perhaps deleted once more. Then there is another note.
+            Ok(_) => {}
+            Err(_) => return Swept::Later,
+        }
+    }
+    match pay::submit_free(server, Free::Sweep, batch) {
+        Ok(_) => Swept::All,
+        Err(_) => Swept::Later,
+    }
+}
+
+/// A writer was removed from a space so long ago that every syncer has heard of it.
+pub fn forget_writer(server: &Server, account: u32, row: &[u8], note: &[u8], due: u64, now: u64) -> Swept {
+    if !clock::may_go(due, now, REMOVED) {
+        return Swept::Later;
+    }
+    for _ in 0..TRIES {
+        let mut batch = batch();
+        batch.meta.push((0, note.to_vec(), None));
+        if let Some(view) = server.store.view(account, Reads::Wait) {
+            match without_writer(&view, account, row, due, &mut batch) {
+                Ok(()) => {}
+                Err(_) => {
+                    say!("can't look at a writer who was removed from a space, of account {}", account);
+                    return Swept::Later;
+                }
+            }
+        }
+        match pay::submit_free(server, Free::Sweep, batch) {
+            Ok(_) => return Swept::All,
+            Err(SubmitError::Conflict) => {}
+            Err(_) => return Swept::Later,
+        }
+    }
+    Swept::Later
+}
+
+fn without_writer(view: &View, account: u32, key: &[u8], due: u64, batch: &mut Batch) -> Result<(), Stop> {
+    let Some(row) = view.meta(key)? else { return Ok(()) };
+    let Some(writer) = Writer::read(key, &row) else { return Ok(()) };
+    // They may have written again since, or were removed once more. Then there is another note.
+    if writer.removed.is_none_or(|removed: u64| removed + REMOVED != due) {
+        return Ok(());
+    }
+    let start = keys::space_rows('w', 0).len();
+    let Some(number) = key.get(..start - 1).and_then(keys::number_at_end) else { return Ok(()) };
+    if view.meta(&keys::space_ended_key(number))?.is_some() {
+        return Ok(());
+    }
+    let mut state = authority::state(view, number)?;
+    state.writers = state.writers.saturating_sub(1);
+    batch.expect.push((account, keys::space_authority_key(number), view.version()));
+    batch.meta.push((account, key.to_vec(), None));
+    batch.meta.push((account, keys::space_change_key(number, &writer.at.to_text()), None));
+    batch.meta.push((account, keys::space_authority_key(number), Some(state.write())));
+    Ok(())
+}
+
+/// A credential that was revoked can't be used any more anyway.
+pub fn forget_revoked(server: &Server, row: &[u8], note: &[u8], due: u64, now: u64) -> Swept {
+    if !clock::may_go(due, now, REVOKED) {
+        return Swept::Later;
+    }
+    let Some(root) = server.store.view(0, Reads::Wait) else { return Swept::Later };
+    let mut batch = batch();
+    batch.meta.push((0, note.to_vec(), None));
+    batch.expect.push((0, row.to_vec(), root.version()));
+    match root.meta(row) {
+        Ok(Some(value)) if read_until(&value).is_none_or(|until: u64| until == due) => batch.meta.push((0, row.to_vec(), None)),
+        // It was revoked once more, and has another note.
+        Ok(_) => {}
+        Err(_) => return Swept::Later,
+    }
+    match pay::submit_free(server, Free::Sweep, batch) {
+        Ok(_) => Swept::All,
+        Err(_) => Swept::Later,
+    }
+}

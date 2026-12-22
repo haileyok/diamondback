@@ -1,0 +1,775 @@
+//! What the operator has changed in the DIDs of accounts here: the server's address and rotation key after this server got another name or key, and the accounts' own keys. One account at a
+//! time; rounds.rt goes through all of them, by the same handler.
+//!
+//! A mistake here can take somebody's identity for good, and that of everybody here at once. So this is what holds (DESIGN.md, "Another address, and other keys"):
+//!
+//! - **Only a DID whose last operation says that the account lives here**, or lived here under a name that the operator has set as one from before (`Config::hostnames_before`), is changed at all. Any
+//!   other may have gone elsewhere, and then our rotation key may still be good for it.
+//! - The next operation is made out of that last one (`plc::Last::change`), and says nothing new but what is asked for. It follows on that one alone.
+//! - If the signing key in it isn't one of ours, somebody else has begun to change the DID, and it is left alone unless the operator asks for just that (`Task::Publish`).
+//! - Nothing goes out unless the request says `send`. Without it the answer is what would be done.
+//! - An account isn't taken away from a server that is still there (`who_answers`), as the one is that these data were copied from, unless the operator says that it is right.
+//! - Before an operation goes out, it is on disk that it does, with the secrets of all keys that it names. `finish` brings our rows up to the directory after a crash.
+
+use crate::account::{self, Found};
+use crate::clock::{self, SECOND};
+use crate::config::Config;
+use crate::did::{self, Resolved};
+use crate::directory::{self, hold, writer_for};
+use crate::fault::Fault;
+use crate::frames;
+use crate::keys::{self, Use};
+use crate::obj::{Obj, flag_of, number_of, text_of};
+use crate::operator::only;
+use crate::plc::{self, Change, Last, Said, Writer};
+use crate::rows::{self, Finding, NextKeys, Sending};
+use crate::status;
+use crate::turn::{Done, Failure, Fetched, Question, Stop, Turn, batch};
+use curve::{PublicKey, SecretKey};
+use http::{Body, Response};
+use json::Json;
+use store::Batch;
+
+/// What is to be done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Task {
+    /// What follows from another name or another rotation key of this server.
+    Renew,
+    /// That, and the account's keys as they are here, if the directory has others or none.
+    Publish,
+    /// That, and new keys for the account.
+    Rekey,
+    /// Nothing but what an operation that was sent already leaves to do here.
+    Finish,
+}
+
+impl Task {
+    pub fn name(self) -> &'static str {
+        match self {
+            Task::Renew => "renew",
+            Task::Publish => "publish",
+            Task::Rekey => "rekey",
+            Task::Finish => "finish",
+        }
+    }
+
+    /// One that an operator can ask for.
+    pub fn of(name: &str) -> Option<Task> {
+        [Task::Renew, Task::Publish, Task::Rekey].into_iter().find(|task: &Task| task.name() == name)
+    }
+
+    /// As it is in a request, where it may be left out.
+    pub fn asked(input: &Json) -> Result<Task, Fault> {
+        let wrong = || Fault::invalid("`do` has to be renew, publish or rekey");
+        match input.get("do") {
+            None => Ok(Task::Renew),
+            Some(name) => Task::of(name.text().ok_or_else(wrong)?).ok_or_else(wrong),
+        }
+    }
+}
+
+/// A request about one account.
+struct Wish {
+    task: Task,
+    /// Whether it does it, or only says what it would do.
+    sends: bool,
+    /// Which round it is for, if one is under way.
+    round: Option<u64>,
+    /// A key that is to stand before all others that can change the DID, as a `did:key`.
+    recovery: Option<String>,
+    /// Also if the server from before still answers at the address that the DID names, or the directory may not look at `If-Match`.
+    is_anyway: bool,
+}
+
+/// Who answers at an address where this server was, as the operator hears it. `ANOTHER_SERVER` still goes by the old name itself. If these data are a copy of its data, every account that is moved here is taken
+/// away from it.
+const THIS_SERVER: &str = "this server";
+pub const ANOTHER_SERVER: &str = "another server";
+const SOMETHING_ELSE: &str = "something else";
+const NOBODY: &str = "nobody";
+const NOT_KNOWN: &str = "not known";
+
+/// Asks for that at `https://NAME`.
+pub fn who_answers(turn: &Turn, name: &str) -> Result<&'static str, Stop> {
+    let mut question = Question::get(format!("https://{}/xrpc/com.atproto.server.describeServer", name));
+    question.timeout_ms = 5 * SECOND;
+    Ok(match turn.fetch(question)? {
+        Ok(answer) => {
+            let did = json::parse(&answer.body, &cbor::Limits { depth: 8, items: 1000 }).ok().and_then(|json: Json| text_of(&json, "did"));
+            match did {
+                Some(did) if answer.status == 200 && did == turn.server.config.did => THIS_SERVER,
+                Some(did) if answer.status == 200 && did.strip_prefix("did:web:") == Some(name) => ANOTHER_SERVER,
+                _ => SOMETHING_ELSE,
+            }
+        }
+        Err(Failure::NoSuchName | Failure::Unreachable) => NOBODY,
+        Err(_) => NOT_KNOWN,
+    })
+}
+
+/// Why nothing is sent then, unless the operator says that it is right.
+pub fn still_there(name: &str) -> Fault {
+    let message = format!(
+        "A server that calls itself did:web:{} still answers at https://{}. If these data are a copy of its data, this would take its accounts away from it. End that server first, or say `\"anyway\": true`",
+        name, name
+    );
+    Fault::new(409, "ServerStillThere", &message)
+}
+
+/// The name of the fault when the directory's answer doesn't show that it looks at `If-Match` (`plc::Last::is_named_by`).
+pub const BLIND: &str = "DirectoryWithoutIfMatch";
+
+fn blind() -> Fault {
+    let message = "The PLC directory's answer has no ETag that names the last operation of this DID, so it may not look at If-Match either. Then an operation of ours could undo another one that it hasn't told us of. \
+        Nothing was sent. If you know better, say `\"anyway\": true`";
+    Fault::new(409, BLIND, message)
+}
+
+/// `anyway` in a request.
+pub fn is_anyway(input: &Json) -> Result<bool, Fault> {
+    match input.get("anyway") {
+        None => Ok(false),
+        Some(_) => flag_of(input, "anyway").ok_or_else(|| Fault::invalid("`anyway` has to be true or false")),
+    }
+}
+
+/// How an account's DID is, in a word that a script can look for.
+pub const RIGHT: &str = "right";
+pub const WOULD_CHANGE: &str = "would change";
+pub const CHANGED: &str = "changed";
+/// Something is otherwise than here, and that isn't for us to change, or not by this task.
+const DIFFERS: &str = "differs";
+const ELSEWHERE: &str = "elsewhere";
+const ENDED: &str = "ended";
+const UNKNOWN: &str = "unknown";
+/// None of our rotation keys can change it.
+const LOCKED: &str = "locked";
+/// It isn't a did:plc, so its owner has to change the document.
+const OWNERS: &str = "its owner's";
+pub const REFUSED: &str = "refused";
+/// These three are worth another try, `OFTEN` after an hour.
+pub const OVERTAKEN: &str = "overtaken";
+pub const OFTEN: &str = "too often";
+pub const BUSY: &str = "busy";
+
+/// The name of the fault when the directory can't help anybody now.
+pub const AWAY: &str = "DirectoryAway";
+
+/// What there is to say about an account.
+struct Report {
+    is: &'static str,
+    /// What is new, or would be: what it is, what the DID says, and what it is to say.
+    changes: Vec<Json>,
+    /// What is otherwise than here and stays so.
+    differs: Vec<Json>,
+    /// Where the DID says that the account is, if that isn't here.
+    home: Option<String>,
+    said: Option<String>,
+}
+
+impl Report {
+    fn new(is: &'static str) -> Report {
+        Report { is, changes: Vec::new(), differs: Vec::new(), home: None, said: None }
+    }
+
+    fn said(is: &'static str, said: &str) -> Report {
+        Report { said: Some(said.to_string()), ..Report::new(is) }
+    }
+
+    /// `handle`: what it is called here now.
+    fn json(&self, did: &str, handle: &str) -> Json {
+        let mut answer = Obj::new().text("did", did).text("handle", handle).text("is", self.is);
+        for (name, list) in [("changes", &self.changes), ("differs", &self.differs)] {
+            if !list.is_empty() {
+                answer = answer.put(name, Json::Array(list.clone()));
+            }
+        }
+        answer.maybe("home", self.home.as_deref()).maybe("said", self.said.as_deref()).done()
+    }
+}
+
+/// One thing that is otherwise in the DID than here: what the DID says, and what it is to say. With `here` in its name it is about our own rows: what they say, and what they are to say.
+fn difference(what: &str, from: Option<&str>, to: Option<&str>) -> Json {
+    Obj::new().text("what", what).maybe("from", from).maybe("to", to).done()
+}
+
+/// What changes at an account, there and here.
+struct Plan {
+    change: Change,
+    report: Report,
+    /// The handle that its row is to have.
+    handle: Option<String>,
+    /// The keys that it is to have, and that its document names by then.
+    next: NextKeys,
+}
+
+impl Plan {
+    /// Whether our own rows change.
+    fn is_here(&self) -> bool {
+        self.handle.is_some() || self.next.signing.is_some() || self.next.kem.is_some()
+    }
+}
+
+/// POST /operator/identity: one account, by its DID or handle.
+pub fn one(turn: &mut Turn) -> Result<Done, Stop> {
+    if let Json::Object(members) = turn.input {
+        only(members, &["did", "do", "send", "recoveryKey", "anyway"])?;
+    }
+    let Some(name) = text_of(turn.input, "did") else { return Err(Fault::invalid("`did` has to be there").into()) };
+    let sends = match turn.input.get("send") {
+        None => false,
+        Some(_) => flag_of(turn.input, "send").ok_or_else(|| Fault::invalid("`send` has to be true or false"))?,
+    };
+    let task = Task::asked(turn.input)?;
+    let recovery = match turn.input.get("recoveryKey") {
+        None => None,
+        Some(key) => match key.text().filter(|key: &&str| PublicKey::from_did_key(key).is_some()) {
+            Some(key) if turn.server.config.is_rotation_key(key) => return Err(Fault::invalid("That key is this server's own").into()),
+            Some(key) => Some(key.to_string()),
+            None => return Err(Fault::invalid("`recoveryKey` has to be the public half of a secp256k1 or P-256 key, as did:key:z..").into()),
+        },
+    };
+    let is_anyway = is_anyway(turn.input)?;
+    settle(turn, &name, Wish { task, sends, round: None, recovery, is_anyway })
+}
+
+/// The same for a round, whose rows then have what became of it.
+pub fn in_round(turn: &mut Turn) -> Result<Done, Stop> {
+    let task = text_of(turn.input, "do").unwrap_or_default();
+    let Some(task) = [Task::Finish].into_iter().find(|finish: &Task| finish.name() == task).or(Task::of(&task)) else { return Err(Fault::internal("a round without a task").into()) };
+    let (did, sends) = (text_of(turn.input, "did").unwrap_or_default(), flag_of(turn.input, "send") == Some(true));
+    let round = number_of(turn.input, "round").and_then(|round: i64| u64::try_from(round).ok());
+    settle(turn, &did, Wish { task, sends, round, recovery: None, is_anyway: flag_of(turn.input, "anyway") == Some(true) })
+}
+
+fn not_here() -> Stop {
+    Fault::named("AccountNotFound", "Account not found").into()
+}
+
+/// The answer, for an account of which nothing changes here.
+fn unchanged(found: &Found, report: Report) -> Result<Done, Stop> {
+    Ok(Done::read(crate::obj::json_response(&report.json(&found.did, &found.account.handle))))
+}
+
+fn settle(turn: &mut Turn, name: &str, wish: Wish) -> Result<Done, Stop> {
+    let Wish { task, sends, round, .. } = wish;
+    let Some(found) = account::find(turn, name)? else { return Err(not_here()) };
+    let did = found.did.clone();
+    *turn.about = did.clone();
+    let is_plc = did.starts_with("did:plc:");
+    let writer = if sends && is_plc && task != Task::Finish { Some(writer_for(turn, &did)?) } else { None };
+    let is_write = sends || task == Task::Finish;
+    if is_write && hold(turn, &did).is_err() {
+        return unchanged(&found, Report::said(BUSY, "Another request is changing the identity of this account"));
+    }
+    if sends && task != Task::Finish {
+        settle_first(turn, &did, false)?;
+    }
+    // Again, as whoever had it before may have changed something.
+    let Some(found) = account::find(turn, &did)? else { return Err(not_here()) };
+    if let Some(round) = round
+        && let Some(finding) = turn.root.meta(&rows::found_key(found.number))?.and_then(|row: Vec<u8>| Finding::read(&row))
+        && finding.round == round
+        && finding.is == CHANGED
+    {
+        // What was cleared up just now was this very round's.
+        let answer = json::parse(finding.answer.as_bytes(), &cbor::Limits { depth: 8, items: 1000 }).unwrap_or(Json::Null);
+        return Ok(Done::read(crate::obj::json_response(&answer)));
+    }
+    let sending = sending_of(turn, &found)?;
+    if task == Task::Finish && sending.is_none() {
+        return unchanged(&found, Report::new(RIGHT));
+    }
+    conclude(turn, found, sending, wish, writer)
+}
+
+fn sending_of(turn: &Turn, found: &Found) -> Result<Option<Sending>, Stop> {
+    Ok(turn.root.meta(&rows::sending_key(found.number))?.and_then(|row: Vec<u8>| Sending::read(&row)))
+}
+
+/// An operation of an earlier request may be in the directory without our rows knowing it: the process ended, or nobody could say it at that time. Before anything else happens to the same DID that is cleared
+/// up, as `finish` would do it a little later. So there is never more than one operation of a DID that nobody knows about, and if the next one is refused it takes no key or handle of that one along.
+/// Whoever calls this has the DID's hold. If the directory can't say what it has, the operator's requests and rounds hear that by a name of its own (`AWAY`), and with `is_accounts` whoever has the account in the
+/// directory's words, as always.
+pub fn settle_first(turn: &mut Turn, did: &str, is_accounts: bool) -> Result<(), Stop> {
+    // From then on what is noted is this job's own.
+    if turn.facts.has_noted {
+        return Ok(());
+    }
+    let Some(found) = account::find(turn, did)? else { return Ok(()) };
+    let sending = sending_of(turn, &found)?;
+    if sending.is_none() {
+        return Ok(());
+    }
+    if is_accounts {
+        plc::body_of(&turn.fetch(Last::question(&turn.server.config.plc_url, did, false))?)?;
+    }
+    let done = conclude(turn, found, sending, Wish { task: Task::Finish, sends: false, round: None, recovery: None, is_anyway: false }, None)?;
+    if let Some(batch) = done.batch {
+        turn.fetch_noted(Last::question_anew(&turn.server.config.plc_url, did), || batch)?;
+    }
+    Ok(())
+}
+
+/// What there is to do at this account, once nobody else is at it.
+fn conclude(turn: &mut Turn, found: Found, sending: Option<Sending>, wish: Wish, writer: Option<Writer>) -> Result<Done, Stop> {
+    let Wish { task, sends, round, .. } = wish;
+    let did = found.did.clone();
+    let is_write = sends || task == Task::Finish;
+    if !did.starts_with("did:plc:") {
+        if wish.recovery.is_some() {
+            return Err(Fault::invalid(&format!("{} isn't in the PLC directory, so its owner changes its document", did)).into());
+        }
+        return by_document(turn, &found, sending, is_write, round);
+    }
+    let (last, looks_at_if_match) = match last_of(turn, &did)? {
+        Ok(last) => last,
+        Err(report) => return unchanged(&found, report),
+    };
+    let plan = plan(turn, &found, &last, sending.as_ref(), &wish, is_write)?;
+    if !is_write {
+        return unchanged(&found, plan.report);
+    }
+    let mut was_sent = sending.as_ref().is_some_and(|sending: &Sending| sending.operation == last.cid());
+    if !plan.change.is_none() {
+        let Some(writer) = writer else { return Err(Fault::internal("an operation without a writer").into()) };
+        // Whoever begins a round hears it for all accounts at once (`rounds::begin`).
+        if plan.change.home.is_some()
+            && round.is_none()
+            && !wish.is_anyway
+            && let Some(name) = last.home().and_then(|home: &str| home.strip_prefix("https://"))
+            && who_answers(turn, name)? == ANOTHER_SERVER
+        {
+            return Err(still_there(name).into());
+        }
+        if !looks_at_if_match && !wish.is_anyway {
+            return Err(blind().into());
+        }
+        match send(turn, &found, writer, &last, &plan, round)? {
+            Ok(()) => was_sent = true,
+            Err(report) => {
+                // The directory surely doesn't have it. What was noted about it may go.
+                let mut batch = batch();
+                expect_sending(turn, &found, &mut batch);
+                directory::is_done(turn, &found, &mut batch);
+                return Ok(Done { batch: Some(batch), ..unchanged(&found, report)? });
+            }
+        }
+    }
+    if !was_sent && !plan.is_here() {
+        // Nothing came of what was noted, and nothing else was to do.
+        let answer = unchanged(&found, plan.report)?;
+        if sending.is_none() {
+            return Ok(answer);
+        }
+        let mut batch = batch();
+        expect_sending(turn, &found, &mut batch);
+        directory::is_done(turn, &found, &mut batch);
+        return Ok(Done { batch: Some(batch), ..answer });
+    }
+    // Others hear of the address also if the last process sent that. And if it was for a round, that has done this account.
+    let mine = sending.filter(|_| was_sent && plan.change.is_none());
+    let has_moved = plan.change.home.is_some() || mine.as_ref().is_some_and(|sending: &Sending| sending.moves);
+    let was_for = mine.and_then(|sending: Sending| sending.round);
+    write(turn, &found, plan, has_moved, was_for.or(round))
+}
+
+/// The rest of it: our own rows, and what others hear. `has_moved`: the DID says another address than before, or its owner says that it does.
+fn write(turn: &mut Turn, found: &Found, plan: Plan, has_moved: bool, round: Option<u64>) -> Result<Done, Stop> {
+    let Plan { mut report, handle, next, .. } = plan;
+    let mut batch = batch();
+    let mut account = found.account.clone();
+    if let Some(handle) = &handle {
+        let version = turn.root.version();
+        let (old, new) = (rows::handle_key(&account.handle), rows::handle_key(handle));
+        batch.expect.push((0, new.clone(), version));
+        batch.expect.push((0, old.clone(), version));
+        batch.meta.push((0, old, None));
+        batch.meta.push((0, new, Some(rows::owner_value(found.number, &found.did))));
+        account.handle = handle.clone();
+    }
+    status::put(found, &account, &mut batch);
+    expect_sending(turn, found, &mut batch);
+    directory::is_done(turn, found, &mut batch);
+    let is_active = found.account.status().is_none();
+    batch.events.push(frames::identity(found.number, &found.did, Some(&account.handle), &clock::iso(turn.now), turn.now));
+    if has_moved {
+        // To a relay this is another server, which knows nothing of the account yet.
+        batch.events.push(status::event(turn, found.number, &found.did, found.account.status()));
+    }
+    let sync = keys::switch_if(turn, found, &next, &mut batch)?;
+    if is_active {
+        match sync {
+            Some(event) => batch.events.push(event),
+            None if has_moved => batch.events.push(status::sync(turn, found)?),
+            None => {}
+        }
+    }
+    did::forget(turn.server, &found.did);
+    if !report.changes.is_empty() || round.is_some() && found.did.starts_with("did:plc:") {
+        report.is = CHANGED;
+    }
+    let json = report.json(&found.did, &account.handle);
+    if let Some(round) = round
+        && report.is == CHANGED
+    {
+        // In the same batch, so a round that is cut off here never does this account again.
+        let mut answer = Vec::new();
+        json::write(&json, &mut answer);
+        let row = Finding { did: found.did.clone(), is: CHANGED.to_string(), answer: String::from_utf8(answer).unwrap_or_default(), round, next: 0, tries: 0 };
+        batch.meta.push((0, rows::found_key(found.number), Some(row.write())));
+    }
+    Ok(Done::write(crate::obj::json_response(&json), batch))
+}
+
+/// The answer rests on the account's row and its keys, and on what is noted about its operation.
+fn expect_sending(turn: &Turn, found: &Found, batch: &mut Batch) {
+    keys::expect(found, batch);
+    batch.expect.push((0, rows::sending_key(found.number), turn.root.version()));
+    batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
+}
+
+/// The directory's last operation, or what it means that there is none. And whether the answer shows that the directory looks at `If-Match`.
+fn last_of(turn: &Turn, did: &str) -> Result<Result<(Last, bool), Report>, Stop> {
+    let answer = turn.fetch(Last::question(&turn.server.config.plc_url, did, false))?;
+    match plc::said(&answer) {
+        Said::Taken => {}
+        Said::Refused(said) => return Ok(Err(Report::said(UNKNOWN, &said))),
+        Said::Overtaken | Said::Often => return Ok(Err(Report::new(BUSY))),
+        Said::Away(why) => return Err(away(&why)),
+    }
+    let last = answer.as_ref().ok().and_then(|answer: &Fetched| {
+        let last = Last::read(did, &answer.body)?;
+        let is_named = last.is_named_by(&answer.etag);
+        Some((last, is_named))
+    });
+    Ok(last.ok_or_else(|| Report::said(LOCKED, "Its last operation has something in it that this server doesn't know, so none can follow on it")))
+}
+
+fn away(why: &str) -> Stop {
+    Fault::new(502, AWAY, why).into()
+}
+
+/// Sends what is planned. `Err`: the directory doesn't have it, and why.
+fn send(turn: &Turn, found: &Found, writer: Writer, last: &Last, plan: &Plan, round: Option<u64>) -> Result<Result<(), Report>, Stop> {
+    let Some(update) = last.change(writer, &plan.change) else { return Ok(Err(Report::new(ENDED))) };
+    let before = || {
+        let note = Sending { moves: plan.change.home.is_some(), round, ..directory::note(turn, found, update.cid(), plan.handle.as_deref()) };
+        let mut batch = directory::put_note(turn, found, &note);
+        // A round goes on after a restart by itself, and whoever goes there with a hold of the DID finds this. So nobody else's is written over.
+        expect_sending(turn, found, &mut batch);
+        keys::note_next(turn, found, plan.next.signing.as_ref(), plan.next.kem.as_ref(), &mut batch);
+        batch
+    };
+    let answer: Result<Fetched, Failure> = turn.fetch_noted(update.question(writer), before)?;
+    if plc::is_unclear(&answer) {
+        let answer = turn.fetch(Last::question(&turn.server.config.plc_url, &found.did, true))?;
+        let now = plc::body_of(&answer).ok().and_then(|body| Last::read(&found.did, body));
+        if now.is_some_and(|now: Last| now.is_update(&update)) {
+            return Ok(Ok(()));
+        }
+    }
+    Ok(match plc::said(&answer) {
+        Said::Taken => Ok(()),
+        Said::Overtaken => Err(Report::said(OVERTAKEN, "Somebody else has changed it at the same moment")),
+        Said::Often => Err(Report::said(OFTEN, "The PLC directory takes no more operations for this DID for now")),
+        Said::Refused(said) => Err(Report::said(REFUSED, &said)),
+        Said::Away(why) => return Err(away(&why)),
+    })
+}
+
+/// Whether an account may have this handle: it is free, or its own.
+fn is_free(turn: &mut Turn, found: &Found, handle: &str, is_write: bool) -> Result<bool, Stop> {
+    let key = rows::handle_key(handle);
+    // Somebody may be signing up with it just now.
+    if is_write && !turn.hold(key.clone()) {
+        return Ok(false);
+    }
+    let owner = turn.root.meta(&key)?.and_then(|row: Vec<u8>| rows::read_owner(&row));
+    Ok(owner.is_none_or(|owner: (u32, String)| owner.0 == found.number))
+}
+
+fn plan(turn: &mut Turn, found: &Found, last: &Last, sending: Option<&Sending>, wish: &Wish, is_write: bool) -> Result<Plan, Stop> {
+    let task = wish.task;
+    let server = turn.server;
+    let config = &server.config;
+    let nothing = |report: Report| Ok(Plan { change: Change::default(), report, handle: None, next: NextKeys { signing: None, kem: None, at: 0 } });
+    if last.has_ended() {
+        return nothing(Report::new(ENDED));
+    }
+    let home = last.home();
+    let was_here = home.is_some_and(|home: &str| config.is_former_url(home));
+    if home != Some(config.url.as_str()) && !was_here {
+        return nothing(Report { home: home.map(|home: &str| home.to_string()), ..Report::new(ELSEWHERE) });
+    }
+    if !last.rotation().iter().any(|key: &String| config.is_rotation_key(key)) {
+        return nothing(Report::said(LOCKED, "None of its rotation keys is this server's, so only its owner can change it"));
+    }
+
+    let (mut change, mut report) = (Change::default(), Report::new(RIGHT));
+    let mut next = NextKeys { signing: None, kem: None, at: turn.now };
+    let own = found.signing_key()?.public().to_did_key();
+    let named = last.method("atproto");
+    if named != Some(own.as_str()) {
+        // An operation that names a key which waits here went out, by us or by the account's owner.
+        if let Some(key) = named {
+            next.signing = keys::find_waiting(turn, found, Use::Signing, key)?;
+        }
+        if next.signing.is_none() {
+            if task != Task::Publish {
+                return nothing(Report { differs: vec![difference("signing key", named, Some(&own))], ..Report::new(DIFFERS) });
+            }
+            report.changes.push(difference("signing key", named, Some(&own)));
+            change.keys.push(("atproto".to_string(), own.clone()));
+        }
+    }
+    let own_kem = found.kem_key()?.map(|key: SecretKey| key.public().to_did_key());
+    let named_kem = last.method("atproto_kem");
+    if named_kem != own_kem.as_deref() {
+        if let Some(key) = named_kem {
+            next.kem = keys::find_waiting(turn, found, Use::Kem, key)?;
+        }
+        match &own_kem {
+            _ if next.kem.is_some() => {}
+            Some(own) if task == Task::Publish => {
+                report.changes.push(difference("KEM key", named_kem, Some(own)));
+                change.keys.push(("atproto_kem".to_string(), own.clone()));
+            }
+            // Accounts from before there were such keys have none in the directory, and that is for `Task::Publish`.
+            _ if named_kem.is_none() => {}
+            _ => report.differs.push(difference("KEM key", named_kem, own_kem.as_deref())),
+        }
+    }
+    if task == Task::Rekey && next.signing.is_none() {
+        // One that never got to the directory does as well as another.
+        let waiting = keys::next_of(found)?;
+        let (signing, kem) = waiting.map_or((None, None), |next: NextKeys| (next.signing, next.kem));
+        let signing = match signing {
+            Some(key) if key.public().to_did_key() != own => key,
+            _ => keys::draw(turn, Use::Signing)?,
+        };
+        let key = signing.public().to_did_key();
+        report.changes.push(difference("signing key", named, if is_write { Some(&key) } else { None }));
+        change.keys.push(("atproto".to_string(), key));
+        next.signing = Some(signing);
+        if own_kem.is_some() && next.kem.is_none() {
+            let kem = match kem {
+                Some(key) if Some(key.public().to_did_key()) != own_kem => key,
+                _ => keys::draw(turn, Use::Kem)?,
+            };
+            let key = kem.public().to_did_key();
+            report.changes.push(difference("KEM key", named_kem, if is_write { Some(&key) } else { None }));
+            change.keys.retain(|other: &(String, String)| other.0 != "atproto_kem");
+            change.keys.push(("atproto_kem".to_string(), key));
+            next.kem = Some(kem);
+        }
+    }
+
+    if was_here && task != Task::Finish {
+        report.changes.push(difference("server", home, Some(&config.url)));
+        change.home = Some(config.url.clone());
+    }
+    if let Some(rotation) = renewed(config, last.rotation())
+        && task != Task::Finish
+    {
+        let former = last.rotation().iter().find(|key: &&String| config.is_former_key(key));
+        report.changes.push(difference("rotation key", former.map(|key: &String| key.as_str()), Some(&config.rotation_key.public().to_did_key())));
+        change.rotation = Some(rotation);
+    }
+
+    if let Some(key) = &wish.recovery
+        && last.rotation().first() != Some(key)
+    {
+        let mut rotation = change.rotation.take().unwrap_or(last.rotation().to_vec());
+        rotation.retain(|known: &String| known != key);
+        rotation.insert(0, key.clone());
+        if rotation.len() > plc::MOST_ROTATION_BY_SPECIFICATION && rotation.len() > last.rotation().len() {
+            return Err(Fault::invalid(&format!("This DID has {} rotation keys already, and did:plc allows no more than {}", last.rotation().len(), plc::MOST_ROTATION_BY_SPECIFICATION)).into());
+        }
+        report.changes.push(difference("recovery key", None, Some(key)));
+        change.rotation = Some(rotation);
+    }
+
+    // What an operation says that went out before our own row did. If all sessions have ended since, then perhaps because it wasn't the owner who wanted it.
+    let mut present = found.account.handle.clone();
+    let mut handle = None;
+    let wanted = sending.filter(|sending: &&Sending| sending.epoch == found.account.epoch).and_then(|sending: &Sending| sending.handle.clone());
+    if let Some(wanted) = wanted
+        && last.handle() == Some(wanted.as_str())
+        && wanted != present
+        && is_free(turn, found, &wanted, is_write)?
+    {
+        report.changes.push(difference("handle here", Some(&present), Some(&wanted)));
+        handle = Some(wanted.clone());
+        present = wanted;
+    }
+    match config.renamed(&present).filter(|_: &String| task != Task::Finish) {
+        Some(new) if last.handle() != Some(present.as_str()) && last.handle() != Some(new.as_str()) => {
+            report.differs.push(difference("handle", last.handle(), Some(&present)));
+        }
+        Some(new) if !is_free(turn, found, &new, is_write)? => {
+            report.differs.push(difference("handle", last.handle(), Some(&present)));
+            report.said = Some(format!("{} is another account's here, so this one's handle stays as it was", new));
+        }
+        Some(new) => {
+            report.changes.push(difference("handle", Some(&present), Some(&new)));
+            if last.handle() == Some(present.as_str()) {
+                change.handle = Some((present, new.clone()));
+            }
+            handle = Some(new);
+        }
+        None if last.handle() != Some(present.as_str()) => report.differs.push(difference("handle", last.handle(), Some(&present))),
+        None => {}
+    }
+    if !report.changes.is_empty() {
+        report.is = WOULD_CHANGE;
+    } else if next.signing.is_some() || next.kem.is_some() {
+        report.is = WOULD_CHANGE;
+        report.changes.push(difference("signing key here", Some(&own), named));
+    } else if !report.differs.is_empty() {
+        report.is = DIFFERS;
+    }
+    Ok(Plan { change, report, handle, next })
+}
+
+/// These rotation keys with our present one in the place of the first from before, and without the others from before. `None`: none of them is from before.
+fn renewed(config: &Config, rotation: &[String]) -> Option<Vec<String>> {
+    if !rotation.iter().any(|key: &String| config.is_former_key(key)) {
+        return None;
+    }
+    let present = config.rotation_key.public().to_did_key();
+    let mut renewed: Vec<String> = Vec::new();
+    for key in rotation {
+        let key = if config.is_former_key(key) { &present } else { key };
+        if !renewed.contains(key) {
+            renewed.push(key.clone());
+        }
+    }
+    Some(renewed)
+}
+
+/// An account whose DID isn't in the directory. Its owner changes the document, and here is what is wrong with it. If it is right others are told where the account is, for whoever knew it under a name from before.
+fn by_document(turn: &mut Turn, found: &Found, sending: Option<Sending>, is_write: bool, round: Option<u64>) -> Result<Done, Stop> {
+    let server = turn.server;
+    let config = &server.config;
+    let document = match did::resolve(turn, &found.did, true)? {
+        Resolved::Found(document) => document,
+        Resolved::Ended => return unchanged(found, Report::said(OWNERS, "Its DID has ended")),
+        Resolved::Missing => return unchanged(found, Report::said(OWNERS, "It has no document that anybody can get")),
+        Resolved::Failed(why) => return unchanged(found, Report::said(OWNERS, why)),
+    };
+    let mut report = Report::new(RIGHT);
+    let home = document.home(&found.did);
+    if home != Some(config.url.as_str()) {
+        report.differs.push(difference("server", home, Some(&config.url)));
+    }
+    let own = found.signing_key()?.public().to_did_key();
+    let key_of = |name: &str| document.key(&found.did, name).map(|key: PublicKey| key.to_did_key());
+    let (named, named_kem) = (key_of("atproto"), key_of("atproto_kem"));
+    let mut next = NextKeys { signing: None, kem: None, at: turn.now };
+    if named.as_ref() != Some(&own) {
+        if let Some(key) = &named {
+            next.signing = keys::find_waiting(turn, found, Use::Signing, key)?;
+        }
+        if next.signing.is_none() {
+            report.differs.push(difference("signing key", named.as_deref(), Some(&own)));
+        }
+    }
+    let own_kem = found.kem_key()?.map(|key: SecretKey| key.public().to_did_key());
+    if let Some(key) = &named_kem
+        && own_kem.as_ref() != Some(key)
+    {
+        next.kem = keys::find_waiting(turn, found, Use::Kem, key)?;
+        if next.kem.is_none() {
+            report.differs.push(difference("KEM key", Some(key), own_kem.as_deref()));
+        }
+    }
+    let present = found.account.handle.clone();
+    let mut handle = None;
+    match config.renamed(&present) {
+        Some(new) if document.handle() == Some(new.as_str()) && is_free(turn, found, &new, is_write)? => {
+            report.changes.push(difference("handle here", Some(&present), Some(&new)));
+            handle = Some(new);
+        }
+        Some(new) => report.differs.push(difference("handle", document.handle(), Some(&new))),
+        None if document.handle() != Some(present.as_str()) => report.differs.push(difference("handle", document.handle(), Some(&present))),
+        None => {}
+    }
+    if next.signing.is_some() {
+        report.changes.push(difference("signing key here", Some(&own), named.as_deref()));
+    }
+    let lives_here = home == Some(config.url.as_str()) && (named.as_ref() == Some(&own) || next.signing.is_some());
+    if !report.differs.is_empty() {
+        report.is = OWNERS;
+    }
+    if !lives_here || !is_write {
+        if lives_here && !report.changes.is_empty() {
+            report.is = WOULD_CHANGE;
+        }
+        if sending.is_some() && is_write {
+            let mut batch = batch();
+            expect_sending(turn, found, &mut batch);
+            directory::is_done(turn, found, &mut batch);
+            return Ok(Done { batch: Some(batch), ..unchanged(found, report)? });
+        }
+        return unchanged(found, report);
+    }
+    write(turn, found, Plan { change: Change::default(), report, handle, next }, true, round)
+}
+
+/// com.atproto.admin.updateAccountSigningKey. The key has to wait for the account: whoever wants it has reserved it with com.atproto.server.reserveSigningKey and the account's DID. With the key that the
+/// account has already this puts it into the directory again, if somebody has changed it there.
+pub fn set_signing_key(turn: &mut Turn) -> Result<Done, Stop> {
+    let (did, key) = (text_of(turn.input, "did").unwrap_or_default(), text_of(turn.input, "signingKey").unwrap_or_default());
+    if account::find(turn, &did)?.is_none() {
+        return Err(Fault::invalid("Account not found").into());
+    }
+    *turn.about = did.clone();
+    let writer = if did.starts_with("did:plc:") { Some(writer_for(turn, &did)?) } else { None };
+    hold(turn, &did)?;
+    settle_first(turn, &did, false)?;
+    let Some(found) = account::find(turn, &did)? else { return Err(Fault::invalid("Account not found").into()) };
+    let own = found.signing_key()?.public().to_did_key();
+    let next = if key == own { None } else { keys::find_waiting(turn, &found, Use::Signing, &key)? };
+    if key != own && next.is_none() {
+        let message = "This server doesn't have the secret of that key. com.atproto.server.reserveSigningKey with the account's DID gives one that it has";
+        return Err(Fault::invalid(message).into());
+    }
+    let next = NextKeys { signing: next, kem: None, at: turn.now };
+    let mut was_sent = false;
+    if let Some(writer) = writer {
+        let last = match last_of(turn, &did)? {
+            Ok((last, _)) => last,
+            Err(report) => return Err(Fault::invalid(&report.said.unwrap_or("The PLC directory can't say now what this DID is".to_string())).into()),
+        };
+        let config = &turn.server.config;
+        if last.has_ended() {
+            return Err(Fault::invalid("Did is tombstoned").into());
+        }
+        if !last.home().is_some_and(|home: &str| home == config.url || config.is_former_url(home)) {
+            return Err(Fault::invalid(&format!("This account's DID names another server, {}", last.home().unwrap_or("or none"))).into());
+        }
+        if last.method("atproto") != Some(key.as_str()) {
+            let change = Change { keys: vec![("atproto".to_string(), key.clone())], ..Change::default() };
+            let plan = Plan { change, report: Report::new(CHANGED), handle: None, next: next.clone() };
+            if let Err(report) = send(turn, &found, writer, &last, &plan, None)? {
+                return Err(Fault::invalid(&report.said.unwrap_or("Did is tombstoned".to_string())).into());
+            }
+            was_sent = true;
+        }
+    } else {
+        let is_named = match did::resolve(turn, &did, true)? {
+            Resolved::Found(document) => document.key(&did, "atproto").is_some_and(|named: PublicKey| named.to_did_key() == key),
+            Resolved::Failed(why) if did::may_pass(why) => return Err(Fault::internal(&format!("could not resolve {}: {}", did, why)).into()),
+            Resolved::Missing | Resolved::Ended | Resolved::Failed(_) => false,
+        };
+        if !is_named {
+            return Err(Fault::invalid("DID is not properly configured for signing key").into());
+        }
+    }
+    if !was_sent && next.signing.is_none() {
+        return Ok(Done::read(Response::new(200, Body::Empty)));
+    }
+    let done = write(turn, &found, Plan { change: Change::default(), report: Report::new(CHANGED), handle: None, next }, false, None)?;
+    Ok(Done { response: Response::new(200, Body::Empty), ..done })
+}

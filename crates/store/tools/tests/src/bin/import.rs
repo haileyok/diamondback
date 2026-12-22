@@ -38,6 +38,7 @@ fn main() {
     let later = ahead.clone();
     let mut options = Options::new();
     options.clock = Arc::new(move || now_ms() + later.load(Ordering::Relaxed));
+    options.steady = tests::forwards(options.clock.clone());
     let store = Arc::new(Store::open(Path::new(&arguments[1]), &options).unwrap());
     let mut seed = 7;
     let mut start = |count: usize, seed: &mut u64| {

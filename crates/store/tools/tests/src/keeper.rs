@@ -679,7 +679,7 @@ impl State for Account {
 #[test]
 fn generations() {
     let (mut bases, mut tops, mut wholes, mut stale) = (0, 0, 0, 0);
-    for seed in 0..60 {
+    for seed in crate::seeds(0, 60) {
         let mut random = crate::random(100 + seed);
         let keys = [3, 30, 400, 3000][seed as usize % 4];
         let disk = Memory::default();
@@ -731,7 +731,7 @@ fn generations() {
         }
     }
     println!("{wholes} whole tops, {bases} bases, {tops} tops that continue one, {stale} of them with something to forget");
-    assert!(wholes > 100 && bases > 100 && tops > 100 && stale > 50);
+    crate::enough!(wholes > 100 && bases > 100 && tops > 100 && stale > 50);
 }
 
 /// Something in an account is damaged. What is written of it as usual is right, or isn't written at all. What is written as it is says of each key that it
@@ -740,7 +740,7 @@ fn generations() {
 fn damage() {
     let (mut refused, mut fine, mut holed, mut lost) = (0, 0, 0, 0);
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-    for seed in 0..1500 {
+    for seed in crate::seeds(0, 1500) {
         let mut random = crate::random(7000 + seed);
         let keys = [3, 30, 400][seed as usize % 3];
         let disk = Memory::default();
@@ -835,7 +835,7 @@ fn damage() {
         }
     }
     println!("{kinds:?}: {refused} refused, {fine} not in the way, {holed} times keys were missing, {lost} blocks and values lost");
-    assert!(refused > 300 && fine > 200 && holed > 50);
+    crate::enough!(refused > 300 && fine > 200 && holed > 50);
 }
 
 /// A repo that passes the limit is given up, and one that just doesn't isn't.

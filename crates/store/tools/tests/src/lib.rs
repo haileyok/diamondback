@@ -45,6 +45,8 @@ mod readers;
 #[cfg(test)]
 mod review;
 #[cfg(test)]
+mod revs;
+#[cfg(test)]
 mod rows;
 #[cfg(test)]
 mod shared;
@@ -56,6 +58,8 @@ mod sum;
 mod tail;
 #[cfg(test)]
 mod tails;
+#[cfg(test)]
+mod waits;
 #[cfg(test)]
 mod world;
 
@@ -75,6 +79,85 @@ pub fn random(seed: u64) -> impl FnMut() -> u64 {
         state ^= state << 17;
         state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
+}
+
+/// The dice of a test: `count` seeds from `first` on, which are the same in each run, and then some that nobody has tried before, a quarter as many. If the test fails, it says which
+/// one it was. `STORE_SEED=n` has only this one, `STORE_RUNS=n` so many that are always the same, and `STORE_NEW=n` so many new ones.
+pub fn seeds(first: u64, count: u64) -> Dice<u64> {
+    Dice::new(numbers(first, count))
+}
+
+/// The same as a list.
+pub fn numbers(first: u64, count: u64) -> Vec<u64> {
+    let number = |name: &str| std::env::var(name).ok().map(|text| text.parse::<u64>().unwrap());
+    if let Some(seed) = number("STORE_SEED") {
+        return vec![seed];
+    }
+    // All tests of a run begin at the same one. It's above all that are written down somewhere.
+    static NEW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let new = *NEW.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        (1 << 32) + random(now.as_nanos() as u64 ^ std::process::id() as u64)() % (1 << 48)
+    });
+    let known = number("STORE_RUNS").unwrap_or(count);
+    (first..first + known).chain(new..new + number("STORE_NEW").unwrap_or(count.div_ceil(4))).collect()
+}
+
+/// Whether there are all of the seeds that a test always has. With fewer not everything happens that it is for.
+pub fn has_all_seeds() -> bool {
+    ["STORE_SEED", "STORE_RUNS"].iter().all(|name| std::env::var(name).is_err())
+}
+
+/// As `assert!`, for how much a test has seen in all its seeds together.
+#[macro_export]
+macro_rules! enough {
+    ($is:expr $(, $($text:tt)+)?) => {
+        assert!(!$crate::has_all_seeds() || $is $(, $($text)+)?)
+    };
+}
+
+/// Gives one after the other. If the test panics meanwhile, it says with which.
+pub struct Dice<T: std::fmt::Debug> {
+    left: std::vec::IntoIter<T>,
+    /// In words, as whoever has it may change it.
+    now: Option<String>,
+}
+
+impl<T: std::fmt::Debug> Dice<T> {
+    pub fn new(all: Vec<T>) -> Dice<T> {
+        Dice { left: all.into_iter(), now: None }
+    }
+}
+
+impl<T: std::fmt::Debug> Iterator for Dice<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let next = self.left.next();
+        self.now = next.as_ref().map(|next| format!("{next:?}"));
+        next
+    }
+}
+
+impl<T: std::fmt::Debug> Drop for Dice<T> {
+    fn drop(&mut self) {
+        if let Some(now) = &self.now
+            && std::thread::panicking()
+        {
+            eprintln!("It failed with the seed {now}: STORE_SEED=.. has it again");
+        }
+    }
+}
+
+/// For `Options::steady`, from a clock that a test moves: the time that has passed on it, however often it was set back. Whoever sets it back asks this one before it goes on.
+pub fn forwards(clock: store::log::Clock) -> store::log::Clock {
+    let seen = std::sync::Mutex::new((clock(), 0));
+    std::sync::Arc::new(move || {
+        let now = clock();
+        let mut seen = seen.lock().unwrap();
+        *seen = (now, seen.1 + now.saturating_sub(seen.0));
+        seen.1
+    })
 }
 
 /// Whether the store may take the same batch later: it is full, or the log's next file isn't there yet.

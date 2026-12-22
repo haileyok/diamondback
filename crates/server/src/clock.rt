@@ -1,6 +1,8 @@
 //! Time and chance.
 
 use std::os::linux;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use syntax::Datetime;
 
@@ -9,9 +11,152 @@ pub const MINUTE: u64 = 60 * SECOND;
 pub const HOUR: u64 = 60 * MINUTE;
 pub const DAY: u64 = 24 * HOUR;
 
-/// Milliseconds since 1970.
+/// Milliseconds since 1970. Whoever asks notices if somebody has set the clock, so nobody has seen the new time before that is known.
 pub fn now_ms() -> u64 {
-    now_micros() / 1000
+    let now = now_micros() / 1000;
+    NOTICED.look(now, steady_ms());
+    now
+}
+
+/// The same, but it only goes forward, and as fast as time does, whatever somebody sets the clock to. It goes by the clock of the first call. For all that waits, counts or is
+/// remembered while the process runs. Never for a row, a token or an answer: after a start, and elsewhere, only the clock's time means anything.
+pub fn steady_ms() -> u64 {
+    let (began, at) = began();
+    at + since_boot().saturating_sub(began)
+}
+
+/// What the machine's time and the clock's were at the first call.
+fn began() -> (u64, u64) {
+    static BEGAN: OnceLock<(u64, u64)> = OnceLock::new();
+    *BEGAN.get_or_init(|| {
+        let mut tries = 0;
+        loop {
+            let (before, at, after) = (since_boot(), now_micros() / 1000, since_boot());
+            tries += 1;
+            // Others may have had the processor in between.
+            if after - before <= 1 || tries == 100 {
+                return (before, at);
+            }
+        }
+    })
+}
+
+/// `CLOCK_BOOTTIME`, which is 7: it goes on while the machine sleeps, and `Instant` doesn't.
+fn since_boot() -> u64 {
+    let mut time = [0; 16];
+    linux::clock_gettime(7, &mut time);
+    let (mut seconds, mut nanoseconds) = ([0; 8], [0; 8]);
+    seconds.copy_from_slice(&time[..8]);
+    nanoseconds.copy_from_slice(&time[8..]);
+    u64::from_le_bytes(seconds) * SECOND + u64::from_le_bytes(nanoseconds) / 1_000_000
+}
+
+/// How far the clock has been set since the first look, forwards or, as a negative number, back.
+pub fn moved_ms() -> i64 {
+    now_ms() as i64 - steady_ms() as i64
+}
+
+/// What `steady_ms` is when the clock says `now`.
+pub fn steady_at(now: u64) -> u64 {
+    now.saturating_add_signed(-moved_ms())
+}
+
+static NOTICED: Noticed = Noticed::new();
+
+/// That somebody has set the clock.
+struct Noticed {
+    /// How far it was from `steady_ms` when it was noticed last.
+    moved: AtomicI64,
+    /// When that was, by `steady_ms`. 0: never.
+    at: AtomicU64,
+}
+
+impl Noticed {
+    const fn new() -> Noticed {
+        Noticed { moved: AtomicI64::new(0), at: AtomicU64::new(0) }
+    }
+
+    fn look(&self, now: u64, steady: u64) {
+        let moved = now as i64 - steady as i64;
+        if (moved - self.moved.load(Ordering::Acquire)).unsigned_abs() >= MINUTE {
+            // Whoever sees the new distance has to see this too.
+            self.at.store(steady, Ordering::Relaxed);
+            self.moved.store(moved, Ordering::Release);
+        }
+    }
+
+    /// When it was set last.
+    fn last(&self) -> Option<u64> {
+        self.moved.load(Ordering::Acquire);
+        Some(self.at.load(Ordering::Relaxed)).filter(|at| *at != 0)
+    }
+}
+
+/// Whether what a row has wait until `then` is due. Nothing of its kind ever waits for longer than `most`. So if `then` is further ahead, and not only by a minute, the clock was wrong when
+/// that was written, or is wrong now. **Only for what can be done once too often**, such as another try. What removes something or lets somebody in goes by `is_over`.
+pub fn has_come(then: u64, now: u64, most: u64) -> bool {
+    then <= now || then - now > most + MINUTE
+}
+
+/// Whether the time of something is over that lasted until `until`, and that never lasts for longer than `lasts`. Nobody knows which clock was wrong, the one that has written `until` or the one
+/// that says `now`. So in doubt it isn't: not for as long as `lasts` after somebody has set the clock, and if `until` is too far ahead, not before this process has seen it go on for so long by
+/// itself.
+pub fn is_over(until: u64, now: u64, lasts: u64) -> bool {
+    judge(until, now, lasts, Seen::at(now)) != Over::No
+}
+
+/// As `is_over`, for what is removed then and may be missed. Whoever stops the server to set the clock right has rows that seem older or younger than they are, and no process that has seen it.
+/// So nothing goes in the first hours after a start.
+pub fn may_go(until: u64, now: u64, lasts: u64) -> bool {
+    judge(until, now, lasts, Seen::at(now)) == Over::ForLong
+}
+
+/// Whether something has ended at `until` that may last for months, for whoever only tidies up. For a day after somebody has set the clock nobody knows.
+pub fn is_past(until: u64, now: u64) -> bool {
+    until <= now && Seen::at(now).since_set.is_none_or(|since| since >= DAY)
+}
+
+/// Whether something is still good until `until` that is never good for longer than `lasts`. In doubt it isn't.
+pub fn is_good(until: u64, now: u64, lasts: u64) -> bool {
+    now < until && until - now <= lasts + MINUTE
+}
+
+/// For how long this process has seen the clock go on.
+#[derive(Clone, Copy)]
+struct Seen {
+    since_start: u64,
+    /// None if nobody has set it since the start.
+    since_set: Option<u64>,
+}
+
+impl Seen {
+    fn at(now: u64) -> Seen {
+        let steady = steady_at(now);
+        Seen { since_start: steady.saturating_sub(began().1), since_set: NOTICED.last().map(|at| steady.saturating_sub(at)) }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Over {
+    No,
+    Yes,
+    /// And this process has been here for so long that no other has written it by another clock a moment ago.
+    ForLong,
+}
+
+/// A server may be started each night, so it needn't run for longer than this before it removes anything.
+const NIGHT: u64 = 6 * HOUR;
+
+fn judge(until: u64, now: u64, lasts: u64, seen: Seen) -> Over {
+    let has_seen = |time: u64| seen.since_set.is_none_or(|since| since >= time);
+    if until <= now {
+        return match has_seen(lasts) {
+            false => Over::No,
+            true if seen.since_start >= lasts.min(NIGHT) => Over::ForLong,
+            true => Over::Yes,
+        };
+    }
+    if until - now > lasts.saturating_add(MINUTE) && has_seen(lasts) && seen.since_start >= lasts { Over::ForLong } else { Over::No }
 }
 
 pub fn now_micros() -> u64 {
@@ -127,6 +272,85 @@ pub fn random(count: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It is a time like the clock's, so a limit's end can be said by the clock.
+    #[test]
+    fn what_passes_is_counted_from_the_clock() {
+        let (before, first) = (now_ms(), steady_ms());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (after, second) = (now_ms(), steady_ms());
+        assert!(second >= first + 20 && second - first <= after - before + 5, "{first} {second}");
+        assert!(first.abs_diff(before) < DAY);
+    }
+
+    #[test]
+    fn what_was_written_by_a_wrong_clock_is_due() {
+        for (then, is_due) in [(0, true), (999, true), (1000, true), (1001, false), (1000 + HOUR, false), (1000 + HOUR + MINUTE, false), (1001 + HOUR + MINUTE, true), (1000 + 365 * DAY, true)] {
+            assert_eq!(has_come(then, 1000, HOUR), is_due, "{then}");
+        }
+    }
+
+    /// `lasts` is an hour, and the clock says 100 hours.
+    #[test]
+    fn what_has_an_end_is_over_only_without_a_doubt() {
+        let now = 100 * HOUR;
+        let seen = |since_start: u64, since_set: Option<u64>| Seen { since_start, since_set };
+        let (long, short) = (seen(HOUR, None), seen(HOUR - 1, None));
+        for (what, until, seen, over) in [
+            ("a moment before its end", now + 1, long, Over::No),
+            ("as long as it can last", now + HOUR + MINUTE, long, Over::No),
+            ("at its end", now, long, Over::ForLong),
+            ("at its end, right after a start", now, short, Over::Yes),
+            ("long after it", HOUR, long, Over::ForLong),
+            ("at its end, but somebody has just set the clock", now, seen(50 * HOUR, Some(HOUR - 1)), Over::No),
+            ("long after it, but somebody has just set the clock", HOUR, seen(50 * HOUR, Some(0)), Over::No),
+            ("at its end, and the clock was set long ago", now, seen(50 * HOUR, Some(HOUR)), Over::ForLong),
+            // Either it was written by a clock that was ahead, or the clock is behind now.
+            ("too far ahead, right after a start", now + HOUR + MINUTE + 1, short, Over::No),
+            ("too far ahead, and the clock was just set", now + 50 * HOUR, seen(50 * HOUR, Some(HOUR - 1)), Over::No),
+            ("too far ahead, and that for as long as it lasts", now + 50 * HOUR, long, Over::ForLong),
+            ("too far ahead, and that for as long as it lasts since the clock was set", now + 50 * HOUR, seen(50 * HOUR, Some(HOUR)), Over::ForLong),
+        ] {
+            assert_eq!(judge(until, now, HOUR, seen), over, "{what}");
+        }
+        // Whoever lasts for days goes after a night.
+        assert_eq!(judge(now, now, 72 * HOUR, seen(6 * HOUR, None)), Over::ForLong);
+        assert_eq!(judge(now, now, 72 * HOUR, seen(6 * HOUR - 1, None)), Over::Yes);
+        assert_eq!(judge(now, now, 72 * HOUR, seen(200 * HOUR, Some(71 * HOUR))), Over::No);
+        assert_eq!(judge(u64::MAX, now, 72 * HOUR, seen(71 * HOUR, None)), Over::No);
+    }
+
+    /// Of this process, whose clock nobody sets.
+    #[test]
+    fn what_this_process_has_seen() {
+        let now = now_ms();
+        assert!(is_over(now, now, HOUR) && !may_go(now, now, HOUR) && is_past(now, now) && !is_past(now + 1, now));
+        assert!(!is_over(now + 2 * HOUR, now, HOUR) && !may_go(now + 2 * HOUR, now, HOUR));
+        // An hour later. Before the first look there may have been another test.
+        let later = now + HOUR;
+        assert!(may_go(later, later, HOUR) && is_over(later + 2 * HOUR, later, HOUR) && !is_over(later + 1, later, HOUR));
+        assert_eq!([0, 1, HOUR + MINUTE, HOUR + MINUTE + 1].map(|left| is_good(now + left, now, HOUR)), [false, true, true, false]);
+        assert!(!is_good(now - 1, now, HOUR));
+    }
+
+    #[test]
+    fn whoever_sets_the_clock_is_noticed() {
+        let noticed = Noticed::new();
+        assert_eq!(noticed.last(), None);
+        for (now, steady, last) in [
+            (1000 * HOUR, 1000 * HOUR, None),
+            // Less than a minute counts as nothing, but not again and again.
+            (1001 * HOUR + 40 * SECOND, 1001 * HOUR, None),
+            (1002 * HOUR + 61 * SECOND, 1002 * HOUR, Some(1002 * HOUR)),
+            (1003 * HOUR + 61 * SECOND, 1003 * HOUR, Some(1002 * HOUR)),
+            (900 * HOUR, 1004 * HOUR, Some(1004 * HOUR)),
+            (901 * HOUR, 1005 * HOUR, Some(1004 * HOUR)),
+            (1006 * HOUR, 1006 * HOUR, Some(1006 * HOUR)),
+        ] {
+            noticed.look(now, steady);
+            assert_eq!(noticed.last(), last, "{now}");
+        }
+    }
 
     #[test]
     fn a_year_is_over_on_the_birthday() {

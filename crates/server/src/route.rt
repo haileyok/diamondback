@@ -4,10 +4,11 @@ use crate::auth::Auth;
 use crate::clock::{DAY, HOUR, MINUTE};
 use crate::fault::Fault;
 use crate::oauth::{authorize, exchange, list, par};
+use crate::spaces::{self, credentials, hosts, manage, preparing, records};
 use crate::tokens::Scope;
 use crate::turn::{Done, Stop, Turn};
-use crate::{address, admin, after, apps, appview, blob, deletion, directory, identity, import, invites, keys, mail, moving, prefs, proxy, read, resets};
-use crate::{service, session, signup, status, subject, sync, write};
+use crate::{address, admin, after, apps, appview, blob, deletion, directory, identities, identity, import, invites, keys, mail, moving, operator, prefs, proxy, read, resets};
+use crate::{rounds, service, session, signup, status, subject, sync, write};
 
 pub type Handler = fn(&mut Turn) -> Result<Done, Stop>;
 
@@ -30,7 +31,8 @@ pub enum Body {
     /// Anything, up to the limit for uploads.
     Any,
     /// A repository as a file, which one thread for all of them looks at.
-    Car { most: usize },
+    /// `longest`: what is longer than `most` comes into a file, up to this.
+    Car { most: usize, longest: u64, mime: &'static str },
 }
 
 /// By whose rules a body is read and an error is written.
@@ -42,6 +44,14 @@ pub enum Kind {
     Endpoint,
     /// OAuth's, for a person's browser. Every answer is a page, or sends the browser on.
     Page,
+    /// The operator's own, which no lexicon knows (operator.rt). JSON goes in and comes out, and the errors are XRPC's.
+    Operator,
+}
+
+impl Kind {
+    pub fn is_oauths(self) -> bool {
+        matches!(self, Kind::Endpoint | Kind::Page)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +74,8 @@ pub enum Limit {
     /// Shared by the methods that write records. `None`: it depends on the body. Large records cost more, and so do those whose place in the
     /// tree takes much.
     Write { points: Option<u32> },
+    /// So many of those points for each item of this list in the body.
+    Each { points: u32, list: &'static str },
     /// The same points, for a method that writes something else: so many for the first 20 KB, and one more for each 20 KB beyond them.
     /// `most`: how many requests an hour, whatever they write.
     Sized { points: u32, most: Option<u32> },
@@ -76,7 +88,7 @@ impl Limit {
 }
 
 pub struct Route {
-    /// Of one of OAuth's, its path.
+    /// Of one of OAuth's or of the operator's, its path.
     pub nsid: &'static str,
     pub kind: Kind,
     pub verb: Verb,
@@ -103,14 +115,24 @@ pub const MANY: usize = 1 << 18;
 
 const SMALL: Body = Body::Json { most: 150 * 1024, items: FEW, is_record: None };
 const LIST: Body = Body::Json { most: 150 * 1024, items: LISTED, is_record: None };
-/// The depth that records may have, and how deep a record is in the body.
-const RECORD: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(128 + 1) };
-const RECORDS: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(128 + 3) };
+/// The depth that records may have, as in the reference (MAX_CBOR_NESTED_LEVELS), and how deep a record is in the body.
+const RECORD: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(256 + 1) };
+const RECORDS: Body = Body::Json { most: 1_000_000, items: MANY, is_record: Some(256 + 3) };
 
 const ACCESS: Auth = Auth::Access { extra: None };
 const SYNC: Auth = Auth::AccessOrAdmin { extra: None };
 /// An account that is taken down may still fetch what it has.
 const LEAVING: Auth = Auth::AccessOrAdmin { extra: Some(Scope::Takendown) };
+
+/// A repository in a space, or a space's state.
+const ARCHIVE: Body = Body::Car { most: import::MOST, longest: import::MOST_FILE, mime: spaces::sync::STAR };
+const STATE: Body = Body::Car { most: spaces::moving::MOST_STATE, longest: spaces::moving::MOST_STATE as u64, mime: spaces::sync::STAR };
+
+/// The account's own password or an app, whatever state the account is in.
+const FULL: Auth = Auth::Owner { extra: None, is_checked: false };
+/// Whoever may read a repository in a space.
+const READER: Auth = Auth::Reader { extra: None };
+const LEAVING_READER: Auth = Auth::Reader { extra: Some(Scope::Takendown) };
 
 const fn get(nsid: &'static str, auth: Auth, handler: Handler) -> Route {
     Route { nsid, kind: Kind::Method, verb: Verb::Get, auth, body: Body::None, limit: Limit::None, floor_ms: 0, is_secret: false, is_loose: false, handler }
@@ -152,6 +174,16 @@ pub static OAUTH: [Route; 8] = [
     Route { kind: Kind::Page, floor_ms: SIGN_IN_MS, ..secret(post(list::PATH, Auth::None, FORM, Limit::SignIn, list::show)) },
     Route { kind: Kind::Page, ..secret(post(list::END, Auth::None, FORM, Limit::Client { most: 300, window: FIVE_MINUTES }, list::end)) },
 ];
+/// The operator's own, by their paths, for whoever asks `operator::route_for`. All of them take the operator's password.
+pub static OPERATOR: [Route; 6] = [
+    Route { kind: Kind::Operator, ..secret(get(operator::ALL, Auth::Admin, operator::list)) },
+    Route { kind: Kind::Operator, ..secret(get("/operator/identities", Auth::Admin, rounds::show)) },
+    Route { kind: Kind::Operator, ..secret(post("/operator/identities", Auth::Admin, SMALL, Limit::None, rounds::begin)) },
+    Route { kind: Kind::Operator, ..secret(post("/operator/identities/go-on", Auth::Admin, SMALL, Limit::None, rounds::go_on)) },
+    Route { kind: Kind::Operator, ..secret(post("/operator/identities/stop", Auth::Admin, SMALL, Limit::None, rounds::stop)) },
+    Route { kind: Kind::Operator, ..secret(post("/operator/identity", Auth::Admin, SMALL, Limit::None, identities::one)) },
+];
+
 /// What a page of ours sends.
 const FORM: Body = Body::Json { most: 16 * 1024, items: FEW, is_record: None };
 
@@ -159,7 +191,7 @@ const FIVE_MINUTES: u64 = 5 * MINUTE;
 /// No answer to a password goes out sooner than this.
 const SIGN_IN_MS: u64 = 350;
 
-pub static ROUTES: [Route; 78] = [
+pub static ROUTES: [Route; 115] = [
     get(after::PROFILE, ACCESS, after::get_profile),
     loose(get(after::PROFILES, ACCESS, after::get_profiles)),
     get(prefs::GET, Auth::AccessOrModerator { extra: Some(Scope::Takendown) }, prefs::get),
@@ -185,6 +217,7 @@ pub static ROUTES: [Route; 78] = [
     post("com.atproto.admin.updateAccountEmail", Auth::Admin, SMALL, Limit::None, address::set),
     post("com.atproto.admin.updateAccountHandle", Auth::Admin, SMALL, Limit::None, directory::set_handle),
     post("com.atproto.admin.updateAccountPassword", Auth::Admin, SMALL, Limit::None, resets::set),
+    post("com.atproto.admin.updateAccountSigningKey", Auth::Admin, SMALL, Limit::None, identities::set_signing_key),
     post("com.atproto.admin.updateSubjectStatus", Auth::Moderator, SMALL, Limit::None, subject::update),
     get("com.atproto.identity.getRecommendedDidCredentials", ACCESS, identity::recommended_credentials),
     // An account that is taken down may still leave, here and in the next but one.
@@ -195,7 +228,10 @@ pub static ROUTES: [Route; 78] = [
         Limit::Mail,
         directory::request_signature,
     ),
+    post("com.atproto.identity.refreshIdentity", ACCESS, SMALL, Limit::Account { most: 50, window: DAY }, identity::refresh_identity),
+    get("com.atproto.identity.resolveDid", Auth::None, identity::resolve_did),
     get("com.atproto.identity.resolveHandle", Auth::None, identity::resolve_handle),
+    get("com.atproto.identity.resolveIdentity", Auth::None, identity::resolve_identity),
     secret(post(
         "com.atproto.identity.signPlcOperation",
         Auth::Owner { extra: Some(Scope::Takendown), is_checked: false },
@@ -205,6 +241,9 @@ pub static ROUTES: [Route; 78] = [
     )),
     post("com.atproto.identity.submitPlcOperation", ACCESS, SMALL, Limit::None, directory::submit),
     post("com.atproto.identity.updateHandle", ACCESS, SMALL, Limit::Handle, directory::update_handle),
+    get("com.atproto.memberspace.listMembers", FULL, manage::list_members),
+    post("com.atproto.memberspace.putMembers", Auth::Writer, SMALL, Limit::Each { points: 2, list: "members" }, manage::put_members),
+    post("com.atproto.memberspace.removeMembers", Auth::Writer, SMALL, Limit::Each { points: 1, list: "dids" }, manage::remove_members),
     // Whoever is taken down may object.
     post("com.atproto.moderation.createReport", Auth::Access { extra: Some(Scope::Takendown) }, SMALL, Limit::None, proxy::report),
     post("com.atproto.repo.applyWrites", ACCESS, RECORDS, Limit::Write { points: None }, write::apply_writes),
@@ -215,7 +254,7 @@ pub static ROUTES: [Route; 78] = [
     post(
         "com.atproto.repo.importRepo",
         Auth::Owner { extra: None, is_checked: true },
-        Body::Car { most: import::MOST },
+        Body::Car { most: import::MOST, longest: import::MOST_FILE, mime: "application/vnd.ipld.car" },
         Limit::Sized { points: 1, most: Some(20) },
         import::import_repo,
     ),
@@ -312,6 +351,32 @@ pub static ROUTES: [Route; 78] = [
     ),
     post("com.atproto.server.revokeAppPassword", ACCESS, SMALL, Limit::None, apps::revoke),
     post("com.atproto.server.updateEmail", Auth::Owner { extra: None, is_checked: true }, SMALL, Limit::None, address::update),
+    post("com.atproto.space.applyWrites", Auth::Writer, RECORDS, Limit::Write { points: None }, records::apply_writes),
+    secret(post("com.atproto.space.authorizeSpaceSync", Auth::None, SMALL, Limit::None, credentials::authorize)),
+    post("com.atproto.space.clearRecords", Auth::Writer, SMALL, Limit::Write { points: Some(1) }, records::clear_records),
+    post("com.atproto.space.createRecord", Auth::Writer, RECORD, Limit::Write { points: Some(3) }, records::create_record),
+    post("com.atproto.space.createSpace", Auth::Writer, SMALL, Limit::None, manage::create_space),
+    post("com.atproto.space.deleteRecord", Auth::Writer, SMALL, Limit::Write { points: Some(1) }, records::delete_record),
+    post("com.atproto.space.deleteSpace", Auth::Writer, SMALL, Limit::None, manage::delete_space),
+    get("com.atproto.space.exportSpaceMeta", Auth::Owner { extra: Some(Scope::Takendown), is_checked: false }, spaces::moving::export_meta),
+    get("com.atproto.space.getBlob", LEAVING_READER, records::get_blob),
+    secret(get("com.atproto.space.getDelegationToken", Auth::Writer, credentials::get_delegation_token)),
+    get("com.atproto.space.getLatestCommit", READER, spaces::sync::get_latest_commit),
+    get("com.atproto.space.getRecord", READER, records::get_record),
+    get("com.atproto.space.getRepo", LEAVING_READER, spaces::sync::get_repo),
+    get("com.atproto.space.getSpace", FULL, manage::get_space),
+    post("com.atproto.space.importRepo", Auth::Owner { extra: None, is_checked: true }, ARCHIVE, Limit::Sized { points: 1, most: None }, spaces::moving::import_repo),
+    post("com.atproto.space.importSpaceMeta", Auth::Owner { extra: None, is_checked: true }, STATE, Limit::Sized { points: 1, most: None }, spaces::moving::import_meta),
+    get("com.atproto.space.listBlobs", LEAVING_READER, records::list_blobs),
+    get("com.atproto.space.listRecords", READER, records::list_records),
+    get("com.atproto.space.listRepoOps", READER, spaces::sync::list_repo_ops),
+    get("com.atproto.space.listSpaces", Auth::Owner { extra: Some(Scope::Takendown), is_checked: false }, manage::list_spaces),
+    get("com.atproto.space.listWriters", Auth::Credential, manage::list_writers),
+    post("com.atproto.space.notifyCredentialsRevoked", Auth::Server, SMALL, Limit::Account { most: 1500, window: HOUR }, credentials::notify_revoked),
+    post("com.atproto.space.notifyRepoUpdate", Auth::Server, SMALL, Limit::Account { most: 1500, window: HOUR }, hosts::notify_update),
+    post("com.atproto.space.putRecord", Auth::Writer, RECORD, Limit::Write { points: Some(2) }, records::put_record),
+    post("com.atproto.space.removeWriter", Auth::Writer, SMALL, Limit::Write { points: Some(1) }, manage::remove_writer),
+    post("com.atproto.space.updateSpace", Auth::Writer, SMALL, Limit::None, manage::update_space),
     get("com.atproto.sync.getBlob", LEAVING, blob::get),
     get("com.atproto.sync.getBlocks", SYNC, sync::get_blocks),
     get("com.atproto.sync.getCheckout", SYNC, sync::get_checkout),
@@ -326,6 +391,11 @@ pub static ROUTES: [Route; 78] = [
         limit: Limit::Account { most: 100, window: FIVE_MINUTES },
         ..get("com.atproto.temp.checkSignupQueue", Auth::Access { extra: Some(Scope::SignupQueued) }, signup::check_queue)
     },
+    // For the operator, with or without spaces on.
+    post("internal.pds.checkSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::check),
+    post("internal.pds.completeSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::complete),
+    post("internal.pds.prepareSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::prepare),
+    post("internal.pds.recountSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::recount),
 ];
 
 /// For every other name that isn't ours.
@@ -340,6 +410,12 @@ pub static MISSING: Route = Route { verb: Verb::Either, body: Body::Unread, ..ge
 const KEPT: [&str; 2] = ["com.atproto.", "internal.pds."];
 /// Of that, what others are asked for.
 const LABELS: &str = "com.atproto.label.";
+
+/// Whether a method is about spaces, which a setting turns on (`Config::has_spaces`).
+pub fn is_of_spaces(nsid: &str) -> bool {
+    let name = nsid.to_ascii_lowercase();
+    ["com.atproto.space.", "com.atproto.memberspace."].iter().any(|start| name.starts_with(start))
+}
 
 /// Whether a method that we don't have goes to nobody else.
 fn is_kept(nsid: &str) -> bool {
@@ -372,7 +448,7 @@ mod tests {
     #[test]
     fn who_may_send_many_values() {
         let mut many = Vec::new();
-        for route in ROUTES.iter().chain(&OAUTH) {
+        for route in ROUTES.iter().chain(&OAUTH).chain(&OPERATOR) {
             let Body::Json { items, .. } = route.body else { continue };
             if items > FEW {
                 let is_operators = matches!(route.auth, Auth::Admin | Auth::Moderator);
@@ -380,6 +456,17 @@ mod tests {
                 many.push(route.nsid.rsplit('.').next().unwrap());
             }
         }
-        assert_eq!(many, ["putPreferences", "disableInviteCodes", "applyWrites", "createRecord", "putRecord", "createInviteCodes"]);
+        // The records in spaces come last.
+        assert_eq!(many, ["putPreferences", "disableInviteCodes", "applyWrites", "createRecord", "putRecord", "createInviteCodes", "applyWrites", "createRecord", "putRecord"]);
+    }
+
+    /// The path is all that keeps strangers from these at the tunnel, and the password all that does here.
+    #[test]
+    fn the_operators_own_are_the_operators() {
+        for route in &OPERATOR {
+            assert!(route.kind == Kind::Operator && matches!(route.auth, Auth::Admin) && route.is_secret, "{}", route.nsid);
+            assert!(route.nsid == operator::ALL || route.nsid.starts_with("/operator/"), "{}", route.nsid);
+            assert_eq!(OPERATOR.iter().filter(|other| other.nsid == route.nsid && other.verb == route.verb).count(), 1, "{}", route.nsid);
+        }
     }
 }

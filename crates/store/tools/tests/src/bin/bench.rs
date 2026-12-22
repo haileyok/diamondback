@@ -73,6 +73,7 @@ fn main() {
     options.mark_ms = 1000;
     options.report = Arc::new(|text| println!("the store says: {text}"));
     options.clock = Arc::new(move || now_ms() + there.load(Ordering::Relaxed));
+    options.steady = tests::forwards(options.clock.clone());
     let store = Store::open(folder, &options).unwrap();
     let mut seed = 7;
     let mut rev = 1 << 32;

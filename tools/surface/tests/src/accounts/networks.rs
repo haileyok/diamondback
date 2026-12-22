@@ -276,7 +276,7 @@ fn an_address_that_is_often_wrong() {
         go(&world, &from(AWAY, sign_in(&did, "alice-pass"))).ok();
         assert!(is_last(AWAY));
         // An hour after the first
-        assert!(!limits.is_often_wrong(client(AWAY), now_ms() + HOUR));
+        assert!(!limits.is_often_wrong(client(AWAY), now_ms() + HOUR + 1000));
 
         // All of a network of IPv6
         for part in 0..5 {

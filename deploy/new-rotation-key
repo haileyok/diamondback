@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Gives the server another rotation key. That is the one that signs for all DIDs of accounts here, so afterwards each of them has to name the new one: docs/PUBLIC.md, section 11, "Another rotation
+# key". The one before stays with it, as a DID that doesn't name the new one yet is changed with that. This sends nothing to the directory.
+#
+#   deploy/new-rotation-key FILE       FILE gets a copy of the secrets with the new key, as deploy/backup-secrets makes it, before anything else has that key: whoever loses it can never change these DIDs
+#                                      again. If this is cut off, the same command with the same file goes on
+#   deploy/new-rotation-key --done [KINDS]     the keys from before go, once no DID here names one any more: the server looks at all of them. KINDS, as differs,locked: accounts of which it says that
+#                                      don't matter (docs/SURFACE.md, "The operator's own requests", has the words). Then a new copy with deploy/backup-secrets
+#
+# A quick tunnel's instance (with `$(deploy/quick env)` before the command) starts its server anew by itself, which takes some seconds. For any other: deploy/stop, then deploy/start --public.
+. "$(dirname "$0")/common.sh"
+[[ -f $STATE/tag ]] || die "there is no instance in $STATE"
+TAG=$(cat "$STATE/tag")
+load_settings
+usage="usage: deploy/new-rotation-key FILE | --done [KINDS]"
+[[ $# == 1 && -n $1 || $# == 2 && $1 == --done ]] || die "$usage"
+docker volume inspect "$NAME-secrets" >/dev/null 2>&1 || die "$NAME has no secrets yet: deploy/start makes them"
+[[ ! -e $STATE/name || ! -e $STATE/over ]] || die "it is over: deploy/quick again comes first"
+[[ ! -e $STATE/update ]] || die "an update is under way: deploy/quick state"
+tool() { # switches of the mount, tool, file
+	docker run --rm -i "${walls[@]}" --network none --user 10001:10001 --mount "type=volume,src=$NAME-secrets,dst=/secrets$1" --entrypoint /tools "$IMAGES-tools:$TAG" "$2" "/secrets/$3"
+}
+key='[0-9a-f]{64}'
+present() { tool ,readonly show rotation-key </dev/null; }
+# Its settings change by this, so it isn't enough to start the same container again.
+again() {
+	if [[ -e $STATE/name ]]; then "$here/quick" mend >/dev/null; else say "now deploy/stop, and deploy/start --public: until then the server goes on with what it had"; fi
+}
+
+if [[ $1 == --done ]]; then
+	[[ -e $STATE/keys-before ]] || die "there is no key from before"
+	running "$NAME-server" || die "the server doesn't run, and only it can say whether a DID still names an old key"
+	said=$(ask -admin /secrets/admin-password POST http://127.0.0.1:2583/operator/identities '{"pause":0}' | tail -1) || true
+	[[ $(jq -r '.round.state // .error' <<<"$said") =~ ^(runs|over)$ ]] || die "the server doesn't look: ${said:0:300}"
+	for _ in $(seq 1800); do
+		said=$(ask -admin /secrets/admin-password GET "http://127.0.0.1:2583/operator/identities?limit=1" | tail -1) || true
+		[[ $(jq -r .round.state <<<"$said") == runs ]] || break
+		sleep 2
+	done
+	[[ $(jq -r .round.state <<<"$said") == over ]] || die "the server hasn't looked at all of them: ${said:0:300}"
+	# A DID that lives elsewhere, that has ended or that the directory doesn't know, and a did:web, wants no key of ours. Whatever else isn't right may still name an old one.
+	left=$(jq -r --arg despite "right,elsewhere,ended,unknown,its owner's,${2:-}" '($despite | split(",")) as $fine | .round.counts | to_entries[] | select(.value > 0 and (.key | IN($fine[]) | not)) | "\(.value) \(.key)"' <<<"$said" | paste -sd,)
+	[[ -z $left ]] || die "some DIDs may still name an old key ($left): deploy/ask --admin GET /operator/identities says which. Nothing is changed"
+	rm -f "$STATE/keys-before"
+	tool "" drop rotation-keys-before </dev/null
+	again
+	say "the server has no key from before any more. The copies of the secrets have it still: deploy/backup-secrets makes a new one"
+	exit
+fi
+
+file=$(realpath -m -- "$1") now=$(present)
+[[ $now =~ ^$key$ ]] || die "nobody can read the rotation key of $NAME"
+before=
+[[ ! -e $STATE/keys-before ]] || before=$(tool ,readonly show rotation-keys-before </dev/null)
+if [[ ! -e $file ]]; then
+	[[ -z ${QUICK_BUILD:-} || $file != "$(realpath "$QUICK_BUILD")"/* ]] || die "$file is in the folder of this build, which goes away one day, and that copy has to stay"
+	# The usual copy, with another key in it. Whoever has that file has all accounts, so nobody else may read it for a moment either.
+	(
+		umask 077
+		"$here/backup-secrets" "$file.usual" >/dev/null || exit 1
+		new=$(head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n')
+		# As a number it is below the order of the curve then.
+		new=$((16#${new:0:1} & 7))${new:1}
+		[[ $new =~ ^$key$ ]] || exit 1
+		{
+			echo "rotation-key $new"
+			grep -vE '^rotation-key(s-before)? ' "$file.usual"
+			echo "rotation-keys-before $now${before:+,$before}"
+		} >"$file.next"
+		sync "$file.next"
+		rm -f "$file.usual"
+		mv "$file.next" "$file"
+	) || die "$file can't be written"
+fi
+new=$(sed -nE "s/^rotation-key ($key)$/\1/p" "$file") old=$(sed -nE "s/^rotation-keys-before ($key(,$key)*)$/\1/p" "$file")
+[[ -n $new && -n $old && ($new == "$now" || ,$old, == *",$now,"*) ]] || die "$file isn't from this command, or not for this server"
+[[ $new != "$now" || ! -e $STATE/keys-before ]] || say "the server has that key already"
+echo "$old" | tool "" put rotation-keys-before
+# Whether this server knows the setting at all, before it needs it.
+(KEYS_BEFORE=yes && check_plc && server_settings) || die "this server can't be told of a key from before. Its rotation key is as it was: an update comes first"
+touch "$STATE/keys-before"
+echo "$new" | tool "" put rotation-key
+[[ $(present) == "$new" ]] || die "the new key isn't there. The same command again"
+# Whichever server has started before this moment doesn't know it.
+sleep 1
+touch "$STATE/keys-before"
+[[ ! -e $STATE/plc ]] || { echo "$file" >"$STATE/plc.next" && mv "$STATE/plc.next" "$STATE/plc"; }
+again
+say "the new key is $(tool ,readonly public rotation-key </dev/null)"
+say "whoever signs up gets it. The DIDs that are there name the old one, until the server is told to change that: docs/PUBLIC.md, section 11, \"The same accounts at another address\", from step 2 on"

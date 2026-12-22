@@ -477,14 +477,14 @@ fn no_method_takes_what_a_revoked_one_left() {
     // The methods that take a session, also those that are the owner's alone, and one that goes on to another server
     let mut methods = vec![(Verb::Get, "app.bsky.feed.getLikes", false)];
     for route in &server::ROUTES {
-        let is_owners = matches!(route.auth, Auth::Owner { .. });
+        let is_owners = matches!(route.auth, Auth::Owner { .. } | Auth::Writer | Auth::Reader { .. });
         if is_owners || matches!(route.auth, Auth::Access { .. } | Auth::AccessOrAdmin { .. } | Auth::AccessOrModerator { .. } | Auth::AccessOrService) {
             methods.push((if route.verb == Verb::Get { Verb::Get } else { Verb::Post }, route.nsid, is_owners));
         }
     }
     assert!(methods.iter().filter(|method| !method.2).count() > 20 && methods.iter().filter(|method| method.2).count() > 8, "{methods:?}");
     let blob = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    let query = format!("actor={did}&actors={did}&uri=at://{did}/a.b.c/x&feed=at://{did}/a.b.c/x&did={did}&repo={did}&collection=a.b.c&rkey=x&cid={blob}&cids={blob}&aud={did}&lxm=com.example.a");
+    let query = format!("space=at:space/{did}/a.b.c/x&actor={did}&actors={did}&uri=at://{did}/a.b.c/x&feed=at://{did}/a.b.c/x&did={did}&repo={did}&collection=a.b.c&rkey=x&cid={blob}&cids={blob}&aud={did}&lxm=com.example.a");
     let ask = |method: (Verb, &str, bool), token: &str| {
         let ask = if method.0 == Verb::Get { Ask::get(method.1, &query) } else { Ask::post(method.1, "{}") };
         world.ask(&ask.bearer(token))
@@ -499,6 +499,8 @@ fn no_method_takes_what_a_revoked_one_left() {
         for method in &methods {
             for session in sessions {
                 let reply = ask(*method, session);
+                // Whatever it did, the account is as before.
+                change(&world, &did, |account| account.deactivated = None);
                 if method.2 && *session != owner {
                     lacks_scope(&reply);
                 } else {

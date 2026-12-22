@@ -15,6 +15,7 @@ tools/rig/visitors.py                            # whom that build takes a visit
 RIG=.. tools/rig/ends.py term                    # what clients see of a SIGTERM, a failed sync, a full disk, a disk that it may not ask, or a panic, and what is there after the next start
 RIG=.. tools/rig/ends.py log                     # a standard error that is full, gone, closed or that nobody reads, with a SIGTERM or a planted panic at the end
 RIG=.. tools/rig/busy.py                         # a day of the busiest honest uses, and how far each is from the first limit that would say no
+RIG=.. tools/rig/set_clock.py                    # somebody sets the clock back or forwards: whom a limit still holds, whose revs are from tomorrow, and what the log says
 RIG=.. tools/rig/fill.py                         # how much of the disk one account takes in an hour and in a day, if it writes all that the limits allow
 RIG=.. tools/rig/ends.py size                    # a file that may not grow any more (`ulimit -f`), for a blob and for the log, with the signal ignored and not
 RIG=.. tools/rig/ends.py lives                   # a host that lost its data and begins anew under its name: what consumers hear that still have a cursor from before

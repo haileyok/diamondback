@@ -1,0 +1,222 @@
+//! How a repo's host says to one syncer that a commit or a record is what the account has: with a MAC, whose key only these two have. A
+//! signature would show it to everybody, also to those who get hold of the answer and shouldn't have it.
+//!
+//! The MAC is an HTTP message signature with `hmac-sha256`. The syncer asks for it with `Accept-Signature`, where `keyid` is its public key
+//! for this request, and `tag` says what for. The answer has a header that says which commit or record it is, and the MAC covers that.
+
+use crate::commit::Commit;
+use crate::fields::{self, Bare, Dictionary, Item, Member, is_text, member, param, write_text};
+use crate::kem::Shared;
+use crate::refused::Refused;
+use crate::signature::{Wanted, base, find, padded, signature_headers, tagged};
+use cbor::Cid;
+use json::decode_base64;
+use syntax::is_did;
+
+const CODE: &str = "InvalidSpaceMac";
+const ALGORITHM: &str = "hmac-sha256";
+/// The label under which we ask.
+const LABEL: &str = "mac";
+
+/// What a MAC is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Commit,
+    Record,
+}
+
+impl Profile {
+    /// Its tag, which is also the name of the header that the MAC covers.
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Commit => "atproto-space-commit",
+            Profile::Record => "atproto-space-record",
+        }
+    }
+
+    /// The covered header, as a structured field (`sf`), and the list of only that.
+    fn component(self) -> &'static str {
+        match self {
+            Profile::Commit => "\"atproto-space-commit\";sf",
+            Profile::Record => "\"atproto-space-record\";sf",
+        }
+    }
+
+    fn covered(self) -> &'static str {
+        match self {
+            Profile::Commit => "(\"atproto-space-commit\";sf)",
+            Profile::Record => "(\"atproto-space-record\";sf)",
+        }
+    }
+}
+
+// ---- The host
+
+/// What a syncer asked for.
+#[derive(Clone, Drop)]
+pub struct MacRequest {
+    label: String,
+    share: String,
+    /// The parameters of the MAC as they were asked for. It gets the same.
+    params: String,
+}
+
+impl MacRequest {
+    /// The syncer's public key for this request, for `decapsulate`. It is a DID, and perhaps no key.
+    pub fn share(&self) -> &str {
+        self.share.as_str()
+    }
+}
+
+/// The MAC that an `Accept-Signature` header asks for, if it asks for one with this profile. `Err` if we can't make what it asks for.
+pub fn parse_mac_request(accept_signature: Option<&str>, profile: Profile) -> Result<Option<MacRequest>, Refused> {
+    let refused = |parts: &[&str]| Err(Refused::of(CODE, parts));
+    let Some(header) = accept_signature else { return Ok(None) };
+    let Some(members) = fields::read(header) else { return refused(&["malformed Accept-Signature header"]) };
+    let Ok(found) = tagged(&members, profile.name()) else {
+        return refused(&["more than one MAC requested with tag \"", profile.name(), "\""]);
+    };
+    let Some(found) = found else { return Ok(None) };
+    if found.covered().as_str() != profile.covered() {
+        return refused(&["MAC must cover exactly ", profile.covered()]);
+    }
+    // A share is for one request, so times and a nonce would add nothing, and we make none.
+    let mut at = 0;
+    while at < found.params.len() {
+        let name = found.params[at].0.as_str();
+        if name != "keyid" && name != "tag" && name != "alg" {
+            return refused(&["unsupported MAC parameter: ", name]);
+        }
+        at += 1;
+    }
+    if let Some(algorithm) = param(found.params, "alg") {
+        if !is_text(Some(algorithm), ALGORITHM) {
+            return refused(&["MAC algorithm must be ", ALGORITHM]);
+        }
+    }
+    match param(found.params, "keyid") {
+        Some(Bare::Text(share)) if is_did(share.as_bytes()) => {
+            Ok(Some(MacRequest { label: String::from(found.label), share: share.clone(), params: found.text() }))
+        }
+        _ => refused(&["missing or malformed keyid"]),
+    }
+}
+
+/// The headers that say which commit an answer has: `atproto-space-commit`, `signature-input` and `signature`.
+pub fn commit_headers(commit: &Commit, request: &MacRequest, secret: &Shared) -> [(&'static str, String); 3] {
+    headers(Profile::Commit, commit_text(commit), request, secret)
+}
+
+/// The headers that say which record an answer has, by its URI: `atproto-space-record`, `signature-input` and `signature`.
+pub fn record_headers(uri: &str, cid: &Cid, request: &MacRequest, secret: &Shared) -> [(&'static str, String); 3] {
+    headers(Profile::Record, record_text(uri, cid), request, secret)
+}
+
+fn headers(profile: Profile, covered: String, request: &MacRequest, secret: &Shared) -> [(&'static str, String); 3] {
+    let base = base(&[(profile.component(), covered.as_str())], request.params.as_str());
+    let (input, signature) = signature_headers(request.label.as_str(), request.params.as_str(), &secret.mac(base.as_bytes()));
+    [(profile.name(), covered), ("signature-input", input), ("signature", signature)]
+}
+
+/// The commit as a dictionary.
+fn commit_text(commit: &Commit) -> String {
+    let mut text = String::from("ver=1, repo=");
+    write_text(commit.repo.as_str(), &mut text);
+    text.push_str(", space=");
+    write_text(commit.space.as_str(), &mut text);
+    text.push_str(", rev=");
+    write_text(commit.rev.to_text().as_str(), &mut text);
+    text.push_str(", data=:");
+    text.push_str(padded(&commit.data).as_str());
+    text.push(':');
+    text
+}
+
+fn record_text(uri: &str, cid: &Cid) -> String {
+    let mut text = String::from("uri=");
+    write_text(uri, &mut text);
+    text.push_str(", cid=");
+    write_text(cid.to_text().as_str(), &mut text);
+    text
+}
+
+// ---- The syncer
+
+/// The `Accept-Signature` header that asks for a MAC. `share` comes from `encapsulate`, which is called anew for each request.
+pub fn write_mac_request(profile: Profile, share: &str) -> String {
+    let mut text = String::from(LABEL);
+    text.push('=');
+    text.push_str(profile.covered());
+    text.push_str(";keyid=");
+    write_text(share, &mut text);
+    text.push_str(";tag=");
+    write_text(profile.name(), &mut text);
+    text
+}
+
+/// The headers of an answer that count here, as they came: the covered one, `Signature-Input` and `Signature`.
+#[derive(Clone, Copy)]
+pub struct MacAnswer<'a> {
+    pub covered: Option<&'a str>,
+    pub input: Option<&'a str>,
+    pub signature: Option<&'a str>,
+}
+
+/// Whether the host has made this answer for the share that was sent, and says that the commit is this one.
+pub fn check_commit_mac(commit: &Commit, answer: &MacAnswer, share: &str, secret: &Shared) -> Result<(), Refused> {
+    let fields = check(Profile::Commit, answer, share, secret)?;
+    let text = |name: &str, wanted: &str| is_text(bare(&fields, name), wanted);
+    let is_one = matches!(bare(&fields, "ver"), Some(Bare::Integer(1)));
+    let is_data = match bare(&fields, "data") {
+        Some(Bare::Bytes(base64)) => match decode_base64(base64.as_bytes()) {
+            Some(data) => data.as_slice() == &commit.data,
+            None => false,
+        },
+        _ => false,
+    };
+    if !is_one
+        || !text("repo", commit.repo.as_str())
+        || !text("space", commit.space.as_str())
+        || !text("rev", commit.rev.to_text().as_str())
+        || !is_data
+    {
+        return Err(Refused::new(CODE, "commit does not match its MAC"));
+    }
+    Ok(())
+}
+
+/// The same for a record. Whether the answer's value has this CID is for the caller to see.
+pub fn check_record_mac(uri: &str, cid: &Cid, answer: &MacAnswer, share: &str, secret: &Shared) -> Result<(), Refused> {
+    let fields = check(Profile::Record, answer, share, secret)?;
+    if !is_text(bare(&fields, "uri"), uri) || !is_text(bare(&fields, "cid"), cid.to_text().as_str()) {
+        return Err(Refused::new(CODE, "record does not match its MAC"));
+    }
+    Ok(())
+}
+
+fn check(profile: Profile, answer: &MacAnswer, share: &str, secret: &Shared) -> Result<Dictionary, Refused> {
+    let wanted = Wanted { code: CODE, tag: profile.name(), covered: profile.covered(), algorithm: ALGORITHM, key: share };
+    let (params, mac) = find(answer.input, answer.signature, &wanted)?;
+    let Some(covered) = answer.covered else {
+        return Err(Refused::of(CODE, &["missing or malformed ", profile.name(), " header"]));
+    };
+    let Some(fields) = fields::read(covered) else {
+        return Err(Refused::of(CODE, &["malformed ", profile.name(), " header"]));
+    };
+    // With `sf`, what counts of the header is what it says, in its one form.
+    let mut covered = String::new();
+    fields::write(&fields, &mut covered);
+    let base = base(&[(profile.component(), covered.as_str())], params.as_str());
+    if !secret.is_mac(base.as_bytes(), mac.as_slice()) {
+        return Err(Refused::new(CODE, "MAC does not match"));
+    }
+    Ok(fields)
+}
+
+/// The value of a member that is no list, whatever its parameters are.
+fn bare<'a>(fields: &'a Dictionary, name: &str) -> Option<&'a Bare> {
+    match member(fields, name)? {
+        Member::One(Item { value, .. }) => Some(value),
+        Member::Several { .. } => None,
+    }
+}

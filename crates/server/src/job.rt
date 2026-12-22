@@ -21,9 +21,10 @@ use crate::pay::{self, Payer, Unwritten};
 use crate::plc::{Genesis, Publication, Writer};
 use crate::proxy::Passage;
 use crate::refusals::Why;
-use crate::route::{Body as Takes, Kind, Route};
+use crate::route::{Body as Takes, Route};
 use crate::rows::{self, Account};
 use crate::shares::OPERATOR;
+use crate::spaces::After;
 use crate::staged;
 use crate::turn::{Done, Facts, Failure, Fetched, Hashed, Hashing, Need, Question, Server, Stop, Turn};
 use crate::weight::Weight;
@@ -41,6 +42,9 @@ use store::{Batch, Reads, SubmitError, Ticket, Version};
 
 /// More needs than any method has. The most is createAccount's five.
 const MOST_NEEDS: u32 = 8;
+/// But for authorizeSpaceSync, which nobody's password is hashed for. It has eleven, if each document of an app has to be waited for before this job can ask: the DID that delegates, twice if its
+/// key is new, the app, its keys and those once more, the app that manages the space and what it says, and the syncer's own word.
+const MOST_NEEDS_SYNC: u32 = 12;
 /// An app may name ten permission sets, and each is up to four questions (oauth/sets.rt).
 const MOST_NEEDS_OAUTH: u32 = 48;
 /// How often others may come first before we give up, on an event loop or for an import.
@@ -168,6 +172,7 @@ pub struct Job {
     unneeded: Vec<(u32, Cid)>,
     gone: Option<u32>,
     ended: Option<u32>,
+    spaces: After,
 }
 
 impl Job {
@@ -205,6 +210,7 @@ impl Job {
             unneeded: Vec::new(),
             gone: None,
             ended: None,
+            spaces: After::nothing(),
         }
     }
 
@@ -254,16 +260,17 @@ impl Job {
 
     /// Puts the body into a file while it comes in, or into memory if it is no longer than one that comes at once. `Err`: `give_up` has the answer.
     pub fn receive(&mut self, server: &Server) -> Result<(), Fault> {
-        let Sent::Coming(body) = std::mem::replace(&mut self.asked.body, Sent::TooLong) else { return Err(import::too_long()) };
+        let longest = if let Takes::Car { longest, .. } = self.asked.route.body { longest } else { import::MOST_FILE };
+        let Sent::Coming(body) = std::mem::replace(&mut self.asked.body, Sent::TooLong) else { return Err(import::too_long(longest)) };
         let length = self.asked.head.content_length();
         if let Some(length) = length {
             self.pay_for(server, length)?;
         }
         let Some(place) = &self.arriving else { return Err(Fault::internal("a body without a place")) };
-        let (holds, grant, mut looked, mut came) = (&self.holds, self.grant.as_deref(), clock::now_ms(), 0);
+        let (holds, grant, mut looked, mut came) = (&self.holds, self.grant.as_deref(), clock::steady_ms(), 0);
         let each = |length: u64| {
             came = length;
-            let now = clock::now_ms();
+            let now = clock::steady_ms();
             let has_place = place.goes_on(length, now);
             if now >= looked + LOOK || !has_place {
                 looked = now;
@@ -275,7 +282,7 @@ impl Job {
             }
             if has_place { Ok(()) } else { Err(Unarrived::Slow) }
         };
-        let arrived = Arrived::receive(&server.files, body, length, import::MOST_FILE, each);
+        let arrived = Arrived::receive(&server.files, body, length, longest, each);
         let place = self.arriving.as_ref();
         if arrived.is_ok() {
             place.iter().for_each(|place: &&Arriving| { place.has_come(); });
@@ -290,7 +297,7 @@ impl Job {
         let arrived = match arrived {
             Ok(arrived) => arrived,
             Err(Unarrived::Cut) => return Err(Fault::invalid("the body ended too early, or came too slowly")),
-            Err(Unarrived::TooLong) => return Err(import::too_long()),
+            Err(Unarrived::TooLong) => return Err(import::too_long(longest)),
             Err(Unarrived::Full) => {
                 server.refusals.add(Why::Room);
                 return Err(Fault::busy());
@@ -327,6 +334,11 @@ impl Job {
         let paid = pay::charge(server, self.asked.route, counted, &[], &weight);
         counted.has_come();
         paid
+    }
+
+    /// When the answer may go out at the soonest, if the method has said so.
+    pub fn not_before(&self) -> Option<Instant> {
+        self.facts.not_before
     }
 
     /// Whether it has a place for its body, of which there are few. Then it isn't refused another one.
@@ -368,13 +380,16 @@ impl Job {
         for (account, cid) in std::mem::take(&mut self.unneeded) {
             server.files.remove(server, account, &cid);
         }
+        if !self.spaces.is_nothing() {
+            server.courier.tell(std::mem::replace(&mut self.spaces, After::nothing()));
+        }
         if let Some(account) = self.ended.take() {
             staged::clear(server, account, &|ticket: Ticket| server.wait_for_disk(ticket));
         }
     }
 
     pub fn needs_cleaning(&self) -> bool {
-        !self.unneeded.is_empty() || self.gone.is_some() || self.ended.is_some()
+        !self.unneeded.is_empty() || self.gone.is_some() || self.ended.is_some() || !self.spaces.is_nothing()
     }
 
     pub fn run(&mut self, server: &Server, reads: Reads) -> Step {
@@ -402,13 +417,13 @@ impl Job {
         loop {
             match self.once(server, reads) {
                 Ok(Done { response, batch: None, .. }) => return self.end_unwritten(server, response),
-                Ok(Done { mut response, batch: Some(batch), unneeded, gone, ended }) => match self.submit(server, batch, None) {
+                Ok(Done { mut response, batch: Some(batch), unneeded, gone, ended, spaces }) => match self.submit(server, batch, None) {
                     Ok(ticket) => {
                         // From here on the rows say what is taken, and a use of a code that is spent doesn't count twice.
                         self.holds.clear();
                         self.facts.large = None;
                         self.unneeded.extend(unneeded);
-                        (self.gone, self.ended) = (gone, ended);
+                        (self.gone, self.ended, self.spaces) = (gone, ended, spaces);
                         self.add_headers(&mut response);
                         return Step::Commit(ticket, response);
                     }
@@ -450,7 +465,7 @@ impl Job {
                     return Step::Again;
                 }
                 Err(Stop::Behind(time)) => {
-                    let now = clock::now_ms();
+                    let now = clock::steady_ms();
                     if now > *self.behind.get_or_insert(now) + MOST_BEHIND {
                         server.refusals.add(Why::Arrivals);
                         return self.fail(server, Fault::busy());
@@ -466,7 +481,11 @@ impl Job {
                 }
                 Err(Stop::Need(need)) => {
                     self.needs += 1;
-                    let most = if self.asked.route.kind == Kind::Method { MOST_NEEDS } else { MOST_NEEDS_OAUTH };
+                    let most = match self.asked.route {
+                        route if route.kind.is_oauths() => MOST_NEEDS_OAUTH,
+                        route if route.nsid == "com.atproto.space.authorizeSpaceSync" => MOST_NEEDS_SYNC,
+                        _ => MOST_NEEDS,
+                    };
                     if self.needs > most {
                         self.gave_up(server, most);
                         return self.fail(server, Fault::busy());
@@ -482,7 +501,7 @@ impl Job {
                             self.keeping = Some((account, cid, server.files.pin(account, &cid)));
                             Step::Keep
                         }
-                        Need::Receive(account, epoch) => match server.arrivals.take(self.asked.client, account, epoch, clock::now_ms()) {
+                        Need::Receive(account, epoch) => match server.arrivals.take(self.asked.client, account, epoch, clock::steady_ms()) {
                             Some(place) => {
                                 self.arriving = Some(place);
                                 Step::Receive
@@ -490,6 +509,21 @@ impl Job {
                             None => {
                                 server.refusals.add(Why::Arrivals);
                                 return self.fail(server, Fault::busy());
+                            }
+                        },
+                        Need::Note(batch, question) => match self.submit(server, *batch, None) {
+                            Ok(ticket) => {
+                                self.facts.has_noted = true;
+                                Step::Publish(ticket, question)
+                            }
+                            Err(Unwritten::Unpaid(fault)) => return self.fail(server, fault),
+                            // Then it asks for the same again, and that is no other need.
+                            Err(Unwritten::Store(error)) => {
+                                self.needs -= 1;
+                                match self.not_written(server, error, reads) {
+                                    Some(step) => step,
+                                    None => continue,
+                                }
                             }
                         },
                         Need::Publish(genesis, question) => match orphans::note(server, &genesis) {
@@ -521,7 +555,7 @@ impl Job {
         if let Some(note) = &self.note {
             note.keep(&mut batch);
         }
-        let now = clock::now_ms();
+        let now = clock::steady_ms();
         let way = |account: u32| format!("way/{}", account).into_bytes();
         // An account may have come for the DID since the token was looked at, and then the token is one of the account from before. The next run looks again.
         if self.is_of_nobody {
@@ -565,7 +599,7 @@ impl Job {
     /// No request should get here, so the log says for which account one did. Whoever causes it can do that all the time, so it says that once a day.
     fn gave_up(&self, server: &Server, most: u32) {
         let (nsid, about) = (self.asked.route.nsid, if self.about.is_empty() { "nobody that we know" } else { &self.about });
-        if server.limits.is_first(&format!("{} gave up for {}", nsid, about), clock::now_ms()) {
+        if server.limits.is_first(&format!("{} gave up for {}", nsid, about), clock::steady_ms()) {
             say!("{}: gave up after {} needs, for {}", nsid, most, about);
         }
     }
@@ -645,6 +679,10 @@ impl Job {
             // `orphans::sweep` ends the DID.
             return Step::Answer(response);
         }
+        if std::mem::replace(&mut self.facts.can_miss, false) {
+            self.facts.has_missed = true;
+            return Step::Again;
+        }
         self.sending = None;
         self.keeping = None;
         if let Some((_, taken)) = self.facts.own.take() {
@@ -673,7 +711,7 @@ impl Job {
         let response = match self.facts.theirs.take() {
             // It is better than an error, even if something is missing.
             Some(theirs) => theirs.as_it_is(),
-            None if self.asked.route.kind != Kind::Method => oauth::refusal(server, self.asked.route, &fault),
+            None if self.asked.route.kind.is_oauths() => oauth::refusal(server, self.asked.route, &fault),
             None => fault.response(),
         };
         self.end(server, response)
@@ -719,6 +757,13 @@ impl Job {
         }
         if let Some(nonce) = &self.facts.nonce {
             oauth::add_nonce(response, nonce);
+        }
+        if let Some(names) = self.facts.signs {
+            answer::add_vary(response, "Accept-Signature");
+            for name in names {
+                // For an app in a browser, which sees only what is named here.
+                response.headers.add("Access-Control-Expose-Headers", name);
+            }
         }
         if let Some(counted) = &self.counted {
             counted.add_headers(response);
@@ -766,6 +811,7 @@ impl Job {
             client: self.asked.client,
             root,
             now: clock::now_ms(),
+            steady: clock::steady_ms(),
             is_coming: false,
             file: None,
             is_over: false,

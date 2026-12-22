@@ -9,6 +9,7 @@ use crate::handle::has_slur;
 use crate::links::{self, BlobRef};
 use crate::obj::{Obj, flag_of, text_of};
 use crate::rows::{self, Blob};
+use crate::spaces;
 use crate::staged;
 use crate::turn::{self, Done, Stop, Turn};
 use crate::weight::weigh;
@@ -22,25 +23,25 @@ use store::{Batch, Head, Reads, View};
 use syntax::{Did, Tid};
 
 /// The most writes in one commit, with the deletes that a createRecord adds.
-const MOST_WRITES: usize = 200;
+pub(crate) const MOST_WRITES: usize = 200;
 /// Of old records that a commit replaces, an event loop reads so many bytes. Over that, the work moves to another thread.
-const MOST_ON_LOOP: usize = 4 << 20;
+pub(crate) const MOST_ON_LOOP: usize = 4 << 20;
 /// What a batch takes of the store for a row, beside its key and its value.
 pub const ROW: usize = 20;
 
 /// What the rows about what records point at may take of a batch. No 200 writes get near this.
-const MOST_ROWS: usize = 32_000_000;
+pub(crate) const MOST_ROWS: usize = 32_000_000;
 
 /// A write that was checked, all but for what the repository says to it.
 pub struct Ready {
-    action: Action,
+    pub(crate) action: Action,
     /// `<collection>/<rkey>`
-    key: String,
+    pub(crate) key: String,
     /// Empty for a delete.
-    record: Vec<u8>,
+    pub(crate) record: Vec<u8>,
     /// What the answer says of the record's lexicon. Nothing if nobody was to look, or for a delete.
-    status: Option<&'static str>,
-    blobs: Vec<BlobRef>,
+    pub(crate) status: Option<&'static str>,
+    pub(crate) blobs: Vec<BlobRef>,
     /// What it is about, if it is a like, repost, follow or block.
     subject: Option<String>,
 }
@@ -58,6 +59,11 @@ struct Committed {
 impl Ready {
     pub fn delete(key: String) -> Ready {
         Ready { action: Action::Delete, key, record: Vec::new(), status: None, blobs: Vec::new(), subject: None }
+    }
+
+    /// A record that we write ourselves, in CBOR. It names no blob.
+    pub fn plain(action: Action, key: String, record: Vec<u8>) -> Ready {
+        Ready { action, key, record, status: None, blobs: Vec::new(), subject: None }
     }
 
     /// Of a record that is in an imported repository already. Its blobs may come later, and nobody looks whether they are as it says.
@@ -89,7 +95,7 @@ const REV: usize = 13;
 
 impl Committed {
     fn done(self, answer: Obj) -> Done {
-        Done { response: answer.response(), batch: Some(self.batch), unneeded: self.unneeded, gone: None, ended: None }
+        Done { unneeded: self.unneeded, ..Done::write(answer.response(), self.batch) }
     }
 }
 
@@ -121,7 +127,7 @@ fn ask(turn: &Turn, action: Action, item: &Json) -> Result<(), Fault> {
 }
 
 /// `<collection>/<rkey>`, as `item` names them. `item` is the body, or one of its writes.
-fn key_of(item: &Json, spare: Option<Tid>) -> String {
+pub(crate) fn key_of(item: &Json, spare: Option<Tid>) -> String {
     let rkey = match (text_of(item, "rkey"), spare) {
         (Some(rkey), _) => rkey,
         (None, Some(spare)) => spare.to_text(),
@@ -136,7 +142,7 @@ fn uri(found: &Found, key: &str) -> String {
 
 /// A create or an update. `spare` is the key for a record that comes without one, and `at` is where the record is in the body,
 /// for messages.
-fn prepare(turn: &Turn, action: Action, item: &Json, record: &Json, spare: Option<Tid>, at: &str) -> Result<Ready, Stop> {
+pub(crate) fn prepare(turn: &Turn, action: Action, item: &Json, record: &Json, spare: Option<Tid>, at: &str) -> Result<Ready, Stop> {
     let collection = text_of(item, "collection").unwrap_or_default();
     let typed;
     let record = match text_of(record, "$type") {
@@ -284,7 +290,7 @@ fn commit(turn: &Turn, found: &Found, head: &Head, writes: &mut [Ready]) -> Resu
 
 /// The rows of all blobs that the writes name, by key. Each blob has to be there, and a new one has to be as every record that
 /// names it says.
-fn find_blobs(found: &Found, writes: &[Ready], batch: &mut Batch) -> Result<BTreeMap<Vec<u8>, Blob>, Stop> {
+pub(crate) fn find_blobs(found: &Found, writes: &[Ready], batch: &mut Batch) -> Result<BTreeMap<Vec<u8>, Blob>, Stop> {
     let mut known: BTreeMap<Vec<u8>, Blob> = BTreeMap::new();
     for write in writes {
         for blob in &write.blobs {
@@ -454,11 +460,13 @@ pub fn point(
 
     let mut taken: Vec<(Cid, Blob)> = Vec::new();
     for (key, cid) in &named {
-        if let Some(blob) = blobs.get(key)
-            && blob.is_temporary
-        {
+        let Some(blob) = blobs.get(key) else { continue };
+        if blob.is_temporary {
             batch.meta.push((number, key.clone(), Some(blob.named().write())));
             taken.push((*cid, blob.clone()));
+        } else if spaces::blobs::is_named(view, cid)? {
+            // A record in a space may give up the same blob at this moment. That one doesn't see this one's commit, but this row.
+            batch.meta.push((number, key.clone(), Some(blob.write())));
         }
     }
     let mut unneeded = Vec::new();
@@ -480,6 +488,11 @@ pub fn point(
         // With one more than go, there is one that stays among them if there is any.
         let uses = view.scan_meta(&rows::blob_uses(cid), None, count + 1)?;
         if uses.iter().all(|row| lost.contains(&row.0)) {
+            // A record in a space may name it too. Then that one gives it up, or whoever removes what is left of its repository (spaces/ended.rs).
+            if let Some(key) = spaces::blobs::name_of(view, cid)? {
+                batch.expect.push((number, key, view.version()));
+                continue;
+            }
             // A record that an import brought may name one that was uploaded at the same time and still counts as waiting for its record.
             if let Some(blob) = &blob
                 && blob.is_temporary
@@ -555,7 +568,7 @@ fn older(found: &Found, write: &Ready) -> Result<Vec<Ready>, Stop> {
     Ok(links.iter().map(|row| Ready::delete(key_of(&row.0))).collect())
 }
 
-fn too_many() -> Fault {
+pub(crate) fn too_many() -> Fault {
     Fault::invalid(&format!("Too many writes. Max: {}", MOST_WRITES))
 }
 

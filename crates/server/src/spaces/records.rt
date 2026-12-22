@@ -1,0 +1,376 @@
+//! Records and blobs in spaces. The order of the checks is the reference's.
+
+use crate::account::Found;
+use crate::auth::Who;
+use crate::blob;
+use crate::fault::Fault;
+use crate::obj::{Obj, flag_param, number_param, raw_response, text_of, text_param, texts};
+use crate::rows as keys;
+use crate::spaces::authority::empty;
+use crate::spaces::manage::{PUBLISHED, collections, malformed_cursor, not_ours};
+use crate::spaces::repo::{self, Edit, LARGEST};
+use crate::spaces::rows::{Record, Space};
+use crate::spaces::sync::Asked;
+use crate::spaces::{self, ask, blobs, named, reads, unreadable};
+use crate::turn::{Done, Stop, Turn};
+use crate::write::{MOST_WRITES, Ready, key_of, prepare, too_many};
+use ::repo::Action;
+use cbor::{Cid, Codec};
+use json::Json;
+use oauth::{Need, SpaceAction};
+use say::say;
+use space::{Profile, SpaceRef};
+use std::collections::BTreeSet;
+use store::Reads;
+use syntax::{Did, is_at_uri};
+
+/// The records in a page of listRecords have at most so many bytes, unless it is a single one.
+pub const MOST_IN_PAGE: usize = 1 << 20;
+/// What names one blob for listBlobs, at most, that an event loop reads.
+const MANY_BLOBS: usize = 100;
+
+/// The space and the account of a write. Everybody writes in their own repository.
+fn writer(turn: &Turn) -> Result<(SpaceRef, Found), Stop> {
+    let space = named(turn)?;
+    if text_of(turn.input, "repo").as_deref() != turn.who.did() {
+        return Err(Fault::new(403, "Forbidden", "repo must match authenticated user").into());
+    }
+    Ok((space, spaces::mine(turn)?))
+}
+
+fn action_in(action: Action, collection: &str) -> SpaceAction<'_> {
+    match action {
+        Action::Create => SpaceAction::Create(collection),
+        Action::Update => SpaceAction::Update(collection),
+        Action::Delete => SpaceAction::Delete(collection),
+    }
+}
+
+/// Refuses what is too large for a space.
+fn fits(ready: Ready) -> Result<Ready, Stop> {
+    if ready.record.len() > LARGEST {
+        return Err(Fault::invalid(&format!("Record too large: {} bytes, max {}", ready.record.len(), LARGEST)).into());
+    }
+    Ok(ready)
+}
+
+/// The URI of one of the account's records in the space.
+fn uri(found: &Found, space: &SpaceRef, path: &str) -> Result<String, Stop> {
+    match Did::parse(&found.did) {
+        Some(did) => Ok(space.record(&did, path)),
+        None => Err(Fault::internal("a DID that isn't one").into()),
+    }
+}
+
+/// `{uri, cid, validationStatus}`
+fn shown(found: &Found, space: &SpaceRef, ready: &Ready) -> Result<Obj, Stop> {
+    let cid = Cid::of(Codec::DagCbor, &ready.record);
+    Ok(Obj::new().text("uri", &uri(found, space, &ready.key)?).text("cid", &cid.to_text()).maybe("validationStatus", ready.status))
+}
+
+fn collection_of(item: &Json) -> String {
+    text_of(item, "collection").unwrap_or_default()
+}
+
+/// Does the writes, and tells the space's authority.
+fn commit(turn: &Turn, mut edit: Edit, mut writes: Vec<Ready>, answer: Obj) -> Result<Done, Stop> {
+    let made = edit.write(turn, &mut writes)?;
+    edit.tell(turn, made, None)?;
+    Ok(edit.done(answer.response()))
+}
+
+/// com.atproto.space.createRecord
+pub fn create_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (space, found) = writer(turn)?;
+    let collection = collection_of(turn.input);
+    not_ours(&collection)?;
+    ask(turn, &space, SpaceAction::Create(&collection))?;
+    let spare = turn.draw_tid("the record's key");
+    let record = turn.input.get("record").unwrap_or(&Json::Null);
+    let ready = fits(prepare(turn, Action::Create, turn.input, record, Some(spare), "$.record")?)?;
+    let answer = shown(&found, &space, &ready)?;
+    commit(turn, Edit::begin(&found, space)?, vec![ready], answer)
+}
+
+/// com.atproto.space.putRecord
+pub fn put_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (space, found) = writer(turn)?;
+    let collection = collection_of(turn.input);
+    not_ours(&collection)?;
+    let edit = Edit::begin(&found, space.clone())?;
+    let is_there = match edit.row.as_ref().and_then(|row: &Space| row.data) {
+        Some(data) => repo::record(&found.view, data, &key_of(turn.input, None))?.is_some(),
+        None => false,
+    };
+    // Only what it turns out to be, so that an app that may only change records doesn't have to be allowed to make some.
+    let action = if is_there { Action::Update } else { Action::Create };
+    if ask(turn, &space, SpaceAction::Create(&collection)).is_err() && ask(turn, &space, SpaceAction::Update(&collection)).is_err() {
+        // Nor does one that may do neither hear which it would have been.
+        let need = Need::Space { space: spaces::target(&space), action: SpaceAction::Create(&collection) };
+        return Err(Fault::new(403, "ScopeMissingError", &format!("Missing required scope \"{}&action=update\"", need.scope())).into());
+    }
+    ask(turn, &space, action_in(action, &collection))?;
+    let record = turn.input.get("record").unwrap_or(&Json::Null);
+    let ready = fits(prepare(turn, action, turn.input, record, None, "$.record")?)?;
+    let answer = shown(&found, &space, &ready)?;
+    commit(turn, edit, vec![ready], answer)
+}
+
+/// com.atproto.space.deleteRecord
+pub fn delete_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let (space, found) = writer(turn)?;
+    let collection = collection_of(turn.input);
+    not_ours(&collection)?;
+    ask(turn, &space, SpaceAction::Delete(&collection))?;
+    let edit = Edit::begin(&found, space)?;
+    let key = key_of(turn.input, None);
+    let is_there = match edit.row.as_ref().and_then(|row: &Space| row.data) {
+        Some(data) => repo::record(&found.view, data, &key)?.is_some(),
+        None => false,
+    };
+    if !is_there {
+        return Ok(Done::read(empty()));
+    }
+    commit(turn, edit, vec![Ready::delete(key)], Obj::new())
+}
+
+const WRITES: &str = "com.atproto.space.applyWrites#";
+
+/// com.atproto.space.applyWrites
+pub fn apply_writes(turn: &mut Turn) -> Result<Done, Stop> {
+    let (space, found) = writer(turn)?;
+    let Some(Json::Array(items)) = turn.input.get("writes") else { return Err(Fault::internal("applyWrites without writes").into()) };
+    if items.len() > MOST_WRITES {
+        return Err(too_many().into());
+    }
+    let spares = turn.draw_tids("the records' keys", items.len());
+    let mut writes = Vec::with_capacity(items.len());
+    for (i, (item, spare)) in items.iter().zip(spares).enumerate() {
+        let kind = text_of(item, "$type").unwrap_or_default();
+        let action = match kind.strip_prefix(WRITES) {
+            Some("create") => Action::Create,
+            Some("update") => Action::Update,
+            Some("delete") => {
+                writes.push(Ready::delete(key_of(item, None)));
+                continue;
+            }
+            _ => return Err(Fault::invalid(&format!("Action not supported: {}", kind)).into()),
+        };
+        let record = item.get("value").unwrap_or(&Json::Null);
+        writes.push(fits(prepare(turn, action, item, record, Some(spare), &format!("$.writes[{}].value", i))?)?);
+    }
+    let mut results = Vec::with_capacity(writes.len());
+    for ready in &writes {
+        let collection = ready.key.split('/').next().unwrap_or("");
+        not_ours(collection)?;
+        ask(turn, &space, action_in(ready.action, collection))?;
+        results.push(match ready.action {
+            Action::Create => shown(&found, &space, ready)?.text("$type", "com.atproto.space.applyWrites#createResult").done(),
+            Action::Update => shown(&found, &space, ready)?.text("$type", "com.atproto.space.applyWrites#updateResult").done(),
+            Action::Delete => Obj::new().text("$type", "com.atproto.space.applyWrites#deleteResult").done(),
+        });
+    }
+    if writes.is_empty() {
+        // Nothing is written, and so there is nothing that an app has to be allowed.
+        turn.who.has_no_need();
+    }
+    commit(turn, Edit::begin(&found, space)?, writes, Obj::new().put("results", Json::Array(results)))
+}
+
+/// com.atproto.space.clearRecords
+pub fn clear_records(turn: &mut Turn) -> Result<Done, Stop> {
+    let (space, found) = writer(turn)?;
+    if let Who::App(app) = &turn.who {
+        // Before anything is said of what is there
+        app.ask_for_deletes(spaces::target(&space))?;
+    }
+    let mut edit = Edit::begin(&found, space.clone())?;
+    let Some(data) = edit.row.as_ref().and_then(|row: &Space| row.data) else {
+        turn.who.has_no_need();
+        return Ok(Done::read(empty()));
+    };
+    // In the authority's own repository these are the server's copy of the space's rows, and no records of the account. So they stay, and that takes no permission.
+    let keep: &[&str] = if space.did() == found.did { &PUBLISHED } else { &[] };
+    if turn.who.is_app() {
+        turn.who.has_no_need();
+        for collection in collections(turn, &found.view, data)? {
+            if !keep.contains(&collection.as_str()) {
+                ask(turn, &space, SpaceAction::Delete(&collection))?;
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    for collection in keep {
+        let start = keys::space_record_key(data, format!("{}/", collection).as_bytes());
+        for (key, row) in found.view.scan_meta(&start, None, usize::MAX)? {
+            let path = String::from_utf8_lossy(&key[start.len() - collection.len() - 1..]).into_owned();
+            kept.push((path, Record::read(row).ok_or_else(|| unreadable("a record in a space"))?));
+        }
+    }
+    let made = edit.clear(turn, kept)?;
+    edit.tell(turn, made, None)?;
+    Ok(edit.done(empty()))
+}
+
+// ---- Reading
+
+fn repo_param<'a>(turn: &Turn<'a>) -> &'a str {
+    let params: &'a [(String, Json)] = turn.params;
+    text_param(params, "repo").unwrap_or("")
+}
+
+/// com.atproto.space.getRecord
+pub fn get_record(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let asked = Asked::read(turn, &found, Profile::Record)?;
+    let path = format!("{}/{}", text_param(turn.params, "collection").unwrap_or(""), text_param(turn.params, "rkey").unwrap_or(""));
+    let uri = uri(&found, &space, &path)?;
+    let record = match spaces::find(&found.view, space.as_str())? {
+        Some(Space { data: Some(data), .. }) => repo::record(&found.view, data, &path)?,
+        _ => None,
+    };
+    let Some(record) = record else {
+        return Err(Fault::named("RecordNotFound", &format!("Could not locate record: {}", uri)).into());
+    };
+    let mut out = Vec::with_capacity(record.bytes.len() * 2 + 512);
+    out.extend_from_slice(b"{\"uri\":");
+    json::write_text(uri.as_bytes(), &mut out);
+    out.extend_from_slice(b",\"cid\":\"");
+    record.cid.write_text(&mut out);
+    out.extend_from_slice(b"\",\"value\":");
+    value(&record, &mut out)?;
+    out.push(b'}');
+    let mut response = raw_response(out);
+    asked.sign_record(&uri, &record.cid, &mut response);
+    Ok(Done::read(response))
+}
+
+/// A record as JSON
+pub fn value(record: &Record, out: &mut Vec<u8>) -> Result<(), Stop> {
+    match json::cbor_to_json(&record.bytes, out) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(unreadable("a record in a space").into()),
+    }
+}
+
+/// com.atproto.space.listRecords. The last one comes first.
+pub fn list_records(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let repo = repo_param(turn);
+    let found = reads(turn, &space, repo)?;
+    let collection = text_param(turn.params, "collection");
+    let start = collection.map_or(String::new(), |collection: &str| format!("{}/", collection));
+    let has_values = flag_param(turn.params, "excludeValues") != Some(true);
+    let most = number_param(turn.params, "limit").unwrap_or(50) as usize;
+    let all = format!("{}/{}/", space.as_str(), repo);
+    let mut after = None;
+    let mut is_empty = false;
+    if let Some(cursor) = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty()) {
+        if !is_at_uri(cursor.as_bytes()) {
+            return Err(malformed_cursor().into());
+        }
+        // It may be the URI of anything. What counts is where it is in the order.
+        match cursor.strip_prefix(&all) {
+            Some(path) => after = Some(path.to_string()),
+            None => is_empty = cursor < all.as_str(),
+        }
+    }
+    let mut out = Vec::new();
+    let (mut count, mut last) = (0, None);
+    if let Some(Space { data: Some(data), .. }) = spaces::find(&found.view, space.as_str())?
+        && !is_empty
+    {
+        let prefix = keys::space_record_key(data, start.as_bytes());
+        let after = after.map(|path: String| keys::space_record_key(data, path.as_bytes()));
+        let (rows, is_full) = found.view.scan_rows(&prefix, after.as_deref(), most, MOST_IN_PAGE, true)?;
+        let head = keys::space_rows('r', data).len();
+        for (key, row) in rows {
+            let path = String::from_utf8_lossy(&key[head..]).into_owned();
+            let record = Record::read(row).ok_or_else(|| unreadable("a record in a space"))?;
+            let (collection, rkey) = path.split_once('/').unwrap_or((&path, ""));
+            out.extend_from_slice(if count > 0 { b",{\"collection\":" } else { b"{\"collection\":" });
+            json::write_text(collection.as_bytes(), &mut out);
+            out.extend_from_slice(b",\"rkey\":");
+            json::write_text(rkey.as_bytes(), &mut out);
+            out.extend_from_slice(b",\"cid\":\"");
+            record.cid.write_text(&mut out);
+            out.push(b'"');
+            if has_values {
+                out.extend_from_slice(b",\"value\":");
+                value(&record, &mut out)?;
+            }
+            out.push(b'}');
+            count += 1;
+            last = Some(path);
+        }
+        if !is_full {
+            last = None;
+        }
+    }
+    let mut answer = b"{".to_vec();
+    if let Some(path) = last {
+        answer.extend_from_slice(b"\"cursor\":");
+        json::write_text(format!("{}{}", all, path).as_bytes(), &mut answer);
+        answer.push(b',');
+    }
+    answer.extend_from_slice(b"\"records\":[");
+    answer.extend_from_slice(&out);
+    answer.extend_from_slice(b"]}");
+    Ok(Done::read(raw_response(answer)))
+}
+
+/// com.atproto.space.listBlobs
+pub fn list_blobs(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let most = number_param(turn.params, "limit").unwrap_or(500) as usize;
+    let mut cids: BTreeSet<String> = BTreeSet::new();
+    let mut last = None;
+    if let Some(Space { data: Some(data), .. }) = spaces::find(&found.view, space.as_str())? {
+        let start = keys::space_rows('b', data);
+        let mut after = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty()).map(|cursor: &str| after_blob(data, cursor));
+        while cids.len() < most {
+            if cids.len() >= MANY_BLOBS && turn.reads == Reads::Cached {
+                return Err(Stop::Cold);
+            }
+            let Some((key, _)) = found.view.scan_meta(&start, after.as_deref(), 1)?.pop() else { break };
+            let name = &key[start.len()..];
+            let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+            let cid = String::from_utf8_lossy(&name[..end]).into_owned();
+            // On to the next one, however many records name this.
+            after = Some(after_blob(data, &cid));
+            last = Some(cid.clone());
+            cids.insert(cid);
+        }
+    }
+    let cursor = if cids.len() < most { None } else { last };
+    let cids: Vec<String> = cids.into_iter().collect();
+    Ok(Done::read(Obj::new().put("cids", texts(&cids)).maybe("cursor", cursor.as_deref()).response()))
+}
+
+/// Behind all records that name this blob
+fn after_blob(data: u32, cid: &str) -> Vec<u8> {
+    let mut key = keys::space_blob_use_key(data, cid, b"");
+    key.pop();
+    key.push(1);
+    key
+}
+
+/// com.atproto.space.getBlob
+pub fn get_blob(turn: &mut Turn) -> Result<Done, Stop> {
+    let space = named(turn)?;
+    let found = reads(turn, &space, repo_param(turn))?;
+    let gone = || Fault::named("BlobNotFound", "Blob not found");
+    let name = text_param(turn.params, "cid").unwrap_or("");
+    let Some(Space { data: Some(data), .. }) = spaces::find(&found.view, space.as_str())? else { return Err(gone().into()) };
+    // Whether there is one that no record here names is nobody's business.
+    let cid = match Cid::from_text(name) {
+        Some(cid) if blobs::is_in(&found.view, data, &cid.to_text())? => cid,
+        _ => return Err(gone().into()),
+    };
+    if blob::row_of(&found.view, &cid)?.is_none() && turn.server.limits.is_first(&format!("no blob for a space {}", found.did), turn.steady) {
+        say!("account {} has a record in a space that names a file which isn't here. It didn't come after an import, or an older version of this program has removed it", found.number);
+    }
+    blob::send(turn, &found, &cid, gone())
+}

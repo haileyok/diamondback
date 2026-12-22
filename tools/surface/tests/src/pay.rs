@@ -4,9 +4,9 @@ use crate::accounts::directory;
 use crate::accounts::mails::{confirm, mailed, mails, request_reset, reset, rest, someone, update};
 use crate::accounts::proxy::{self, services};
 use crate::accounts::sessions::{app_password, go, refresh, sign_in};
-use crate::accounts::steps::{Act, change, fetched, rows, walk};
+use crate::accounts::steps::{Act, alone, change, fetched, rows, walk};
 use crate::moving::{CAR, Elsewhere, IMPORT, notes};
-use crate::oauth::list;
+use crate::oauth::{list, methods};
 use crate::oauth::pushes::{APP, nonce, publish};
 use crate::oauth::tokens::Caller;
 use crate::points::Meter;
@@ -368,10 +368,10 @@ fn the_point_is_there_before_others_are_asked() {
     meter.spent();
     let walked = walk(world, &ask(1), |_, _| Act::Go);
     assert_eq!((walked.reply.status, walked.posts().len(), meter.spent()), (200, 1, 1), "{}", walked.reply.text());
-    // The operation was refused, and nothing was written.
+    // The operation was refused. That it goes out was written before, so it isn't free.
     let refused = walk(world, &ask(2), |_, stop| if stop.is_post() { Act::Answer(fetched(400, "{}")) } else { Act::Go });
     assert!(refused.reply.status >= 400);
-    assert_eq!(meter.spent(), 0);
+    assert_eq!(meter.spent(), 1);
     meter.spend(1);
     let walked = walk(world, &ask(3), |_, stop| {
         assert!(!stop.is_post(), "the directory gets an operation");
@@ -457,7 +457,7 @@ fn two_at_once_with_one_point() {
     meter.spend(2);
     let before = submits(world);
     let (mut other, server) = (Ask::post(DEACTIVATE, r#"{"deleteAfter":"2030-01-01T00:00:00.000Z"}"#).bearer(&home.token).job(), world.server.clone());
-    world.server.store.standin_meanwhile(Box::new(move || match other.run(&server, Reads::Wait) {
+    world.server.store.standin_meanwhile(Box::new(move || match alone(&server, &mut other) {
         Step::Answer(response) => assert_eq!(response.status, 429),
         _ => panic!("both have it"),
     }));
@@ -580,6 +580,39 @@ fn whatever_writes_has_somebody_who_pays() {
     writer.asks(Ask::upload(IMPORT, CAR, &Elsewhere::with(&did, &notes(0..3)).file()).bearer(&token));
     writer.asks(Ask::post("app.bsky.actor.putPreferences", r#"{"preferences":[{"$type":"app.bsky.a"}]}"#).bearer(&token));
 
+    // In spaces
+    let policy = r#"{"$type":"com.atproto.memberspace.policy","publicRead":true,"publicWrite":true}"#;
+    let space = writer.asks(post("space.createSpace", &format!(r#"{{"spaceType":"com.example.forum","policy":{policy}}}"#))).at("space");
+    for (method, rest) in [
+        ("applyWrites", format!(r#""writes":[{}]"#, create(NOTE, "a", "{}").replace("com.atproto.repo.", "com.atproto.space."))),
+        ("createRecord", format!(r#""collection":"{NOTE}","rkey":"b","record":{{}}"#)),
+        ("putRecord", format!(r#""collection":"{NOTE}","rkey":"b","record":{{"x":1}}"#)),
+        ("deleteRecord", format!(r#""collection":"{NOTE}","rkey":"b""#)),
+        ("clearRecords", r#""x":1"#.to_string()),
+        ("removeWriter", r#""x":1"#.to_string()),
+    ] {
+        writer.asks(post(&format!("space.{method}"), &format!(r#"{{"space":"{space}","repo":"{did}",{rest}}}"#)));
+    }
+    writer.asks(post("memberspace.putMembers", &format!(r#"{{"space":"{space}","members":[{{"did":"did:web:a.zz","read":true,"write":true}}]}}"#)));
+    writer.asks(post("memberspace.removeMembers", &format!(r#"{{"space":"{space}","dids":["did:web:a.zz"]}}"#)));
+    writer.asks(post("space.updateSpace", &format!(r#"{{"space":"{space}","policy":{policy}}}"#)));
+    writer.world.net.lock().unwrap().syncers.push("https://syncer.zz".into());
+    let holder = crate::spaces::any_key(curve::Curve::P256).public().to_did_key();
+    writer.asks(Ask::post("com.atproto.space.authorizeSpaceSync", &format!(r#"{{"space":"{space}","credentialKey":"{holder}","notify":{{"endpoint":"https://syncer.zz","token":"t"}}}}"#)));
+    // From elsewhere, by service tokens
+    let stranger = crate::accounts::steps::Stranger::new(&writer.world, "dora");
+    let name = "com.atproto.space.notifyRepoUpdate";
+    let body = format!(r#"{{"space":"{space}","repo":"{}","repoRev":"3kaaaaaaaaa2a","data":{{"$bytes":"{}"}}}}"#, stranger.did, "A".repeat(43));
+    writer.asks(Ask::post(name, &body).bearer(&stranger.token_for(&did, name)));
+    let name = "com.atproto.space.notifyCredentialsRevoked";
+    let theirs = format!("at:space/{}/com.example.forum/x", stranger.did);
+    writer.asks(post("space.createRecord", &format!(r#"{{"space":"{theirs}","repo":"{did}","collection":"{NOTE}","record":{{}}}}"#)));
+    writer.asks(Ask::post(name, &format!(r#"{{"space":"{theirs}","credentials":["an id"]}}"#)).bearer(&stranger.token_for(&did, name)));
+    writer.asks(post("space.deleteSpace", &format!(r#"{{"space":"{space}"}}"#)));
+    for (name, file) in [("importSpaceMeta", methods::meta_file(&did)), ("importRepo", methods::repo_file(&did))] {
+        writer.asks(Ask::upload(&format!("com.atproto.space.{name}"), methods::ARCHIVE, &file).bearer(&token));
+    }
+
     writer.asks(poke("server.requestEmailConfirmation"));
     let code = mailed(&writer.world, "email confirmation");
     writer.asks(confirm(&token, "alice@example.com", &code));
@@ -630,6 +663,8 @@ fn whatever_writes_has_somebody_who_pays() {
     writer.sees(REVOKE, 200, |world| app(world, &|caller| caller.gives_back(&renewed.at("refresh_token"))));
 
     writer.asks(refresh(&made.at("refreshJwt")));
+    let known = Ask::post("com.atproto.identity.refreshIdentity", &format!(r#"{{"identifier":"{did}"}}"#));
+    writer.asks(known.bearer(&made.at("accessJwt")));
     writer.asks(request_reset("alice@example.org"));
     let code = mailed(&writer.world, "password reset");
     writer.asks(reset(&code, "another-pass"));

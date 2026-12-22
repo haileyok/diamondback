@@ -1,6 +1,7 @@
 //! What an app may do, in words for the person who is asked.
 
 use crate::scope::{Part, Scope};
+use crate::space::{Spaces, tidy};
 
 /// A line of the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,18 +22,31 @@ pub enum Reach {
     Narrow,
 }
 
+/// Whose spaces these may be, for whoever reads it.
+pub struct Names<'a> {
+    /// The reader's own DID, if anybody knows it. Their spaces are called theirs, also if the app has written that DID where others write `self`.
+    pub own: Option<&'a str>,
+    /// Those of the DIDs that have an account at this server, and their handles. If nobody knows who the reader is, it may be any of these.
+    pub here: &'a [(String, String)],
+}
+
 /// All that these scopes allow. What goes farthest comes first, however long the list is that an app hides it in. What is allowed for several
 /// things alike is one line that names them all.
-pub fn powers(scope: &str) -> Vec<Power> {
+pub fn powers(scope: &str, names: &Names) -> Vec<Power> {
     let mut scopes: Vec<Scope> = Vec::new();
-    for scope in scope.split(' ').filter_map(Scope::read) {
+    for mut scope in scope.split(' ').filter_map(Scope::read) {
+        if let Scope::Space(spaces) = &mut scope
+            && Some(spaces.authority.as_str()) == names.own
+        {
+            spaces.authority = "self".to_string();
+        }
         if !scopes.iter_mut().any(|one| join(one, &scope)) {
             scopes.push(scope);
         }
     }
     let mut powers = Vec::new();
     for scope in &scopes {
-        for (reach, text) in in_words(scope) {
+        for (reach, text) in in_words(scope, names) {
             let power = Power { reach, text };
             if !powers.contains(&power) {
                 powers.push(power);
@@ -45,6 +59,9 @@ pub fn powers(scope: &str) -> Vec<Power> {
 
 /// Adds what `other` names to `one`, if both allow the same for what they name. What is for all of a kind stays alone.
 fn join(one: &mut Scope, other: &Scope) -> bool {
+    if let (Scope::Space(one), Scope::Space(other)) = (&mut *one, other) {
+        return join_spaces(one, other);
+    }
     let (names, more) = match (one, other) {
         (Scope::Repo { collections, creates, updates, deletes }, Scope::Repo { collections: more, creates: c, updates: u, deletes: d })
             if (*creates, *updates, *deletes) == (*c, *u, *d) =>
@@ -66,7 +83,25 @@ fn join(one: &mut Scope, other: &Scope) -> bool {
     true
 }
 
-fn in_words(scope: &Scope) -> Vec<(Reach, String)> {
+/// What it reads, and what it does with the spaces themselves, doesn't go by the collections. So this is exact if both may write alike.
+fn join_spaces(one: &mut Spaces, other: &Spaces) -> bool {
+    let is_alike = (&one.kind, &one.authority, &one.key) == (&other.kind, &other.authority, &other.key) && verbs(one) == verbs(other);
+    if is_alike {
+        for (all, more) in [(&mut one.actions, &other.actions), (&mut one.manages, &other.manages)] {
+            all.extend(more);
+        }
+        one.collections.extend(other.collections.iter().cloned());
+        tidy(&mut one.collections);
+    }
+    is_alike
+}
+
+/// Whether it creates, updates and deletes.
+fn verbs(spaces: &Spaces) -> (bool, bool, bool) {
+    (spaces.does("create"), spaces.does("update"), spaces.does("delete"))
+}
+
+fn in_words(scope: &Scope, names: &Names) -> Vec<(Reach, String)> {
     let plain = |text: &str| vec![(Reach::Narrow, text.to_string())];
     let wide = |text: &str| vec![(Reach::Wide, text.to_string())];
     let grave = |text: &str| vec![(Reach::Grave, text.to_string())];
@@ -79,17 +114,10 @@ fn in_words(scope: &Scope) -> Vec<(Reach, String)> {
             (Reach::Wide, "Read and change your settings, and use other services as you, but not your Bluesky chats".to_string()),
         ],
         Scope::Chat => wide("Read your Bluesky chats, and write in them as you"),
+        Scope::Space(spaces) => in_spaces(spaces, names),
         Scope::Repo { collections, creates, updates, deletes } => {
             // The verbs come first, as there may be a hundred names behind them.
-            let verbs = match (*creates, *updates, *deletes) {
-                (true, true, true) => "Create, change and delete",
-                (true, true, false) => "Create and change",
-                (true, false, true) => "Create and delete",
-                (false, true, true) => "Change and delete",
-                (true, false, false) => "Create",
-                (false, true, false) => "Change",
-                (false, false, _) => "Delete",
-            };
+            let verbs = say((*creates, *updates, *deletes));
             // What is written over is gone as well.
             let loses = *updates || *deletes;
             if has_all(collections) {
@@ -119,11 +147,93 @@ fn in_words(scope: &Scope) -> Vec<(Reach, String)> {
     }
 }
 
+/// What an app may do that creates, updates and deletes, or some of that.
+fn say(verbs: (bool, bool, bool)) -> &'static str {
+    match verbs {
+        (true, true, true) => "Create, change and delete",
+        (true, true, false) => "Create and change",
+        (true, false, true) => "Create and delete",
+        (false, true, true) => "Change and delete",
+        (true, false, false) => "Create",
+        (false, true, false) => "Change",
+        (false, false, _) => "Delete",
+    }
+}
+
+/// A line for each kind of thing. As at the reference, whatever is for every space there is gets marked, and what is for all spaces of a type, or for all of one's own, is no small thing.
+fn in_spaces(spaces: &Spaces, names: &Names) -> Vec<(Reach, String)> {
+    let (is_any, is_own) = (spaces.authority == "*", spaces.authority == "self");
+    let at_least = |reach: Reach| match () {
+        _ if is_any && spaces.kind == "*" => Reach::Grave,
+        _ if is_any || is_own || names.here.iter().any(|(did, _)| *did == spaces.authority) => reach.min(Reach::Wide),
+        _ => reach,
+    };
+    let kind = if spaces.kind == "*" { String::new() } else { format!(" of the type {}", spaces.kind) };
+    let which = if spaces.key == "*" { kind } else { format!("{} with the key {}", kind, spaces.key) };
+    let own = format!("your own spaces{}", which);
+    let place = match spaces.authority.as_str() {
+        "*" => format!("all spaces{} that you can use, whoever they belong to", which),
+        "self" => own.clone(),
+        did => match names.here.iter().find(|(one, _)| one == did) {
+            Some((_, handle)) => format!("the spaces of {} ({}){}", handle, did, which),
+            None => format!("the spaces of {}{}", did, which),
+        },
+    };
+    let mut lines = Vec::new();
+    if spaces.does("read") {
+        lines.push((at_least(Reach::Narrow), format!("Read everything in {}", place)));
+    } else if spaces.does("read_self") {
+        lines.push((at_least(Reach::Narrow), format!("Read what you have written in {}", place)));
+    }
+    if spaces.may_write() {
+        let verbs = verbs(spaces);
+        let loses = verbs.1 || verbs.2;
+        let is_every = has_all(&spaces.collections);
+        let kinds = if is_every { "of every kind".to_string() } else { format!("of these kinds: {}", spaces.collections.join(", ")) };
+        let reach = match () {
+            _ if !loses => Reach::Narrow,
+            // As with everything that somebody has published.
+            _ if is_every && spaces.kind == "*" && spaces.key == "*" => Reach::Grave,
+            _ => Reach::Loses,
+        };
+        lines.push((at_least(reach), format!("{} records in {}, {}", say(verbs), place, kinds)));
+    }
+    // Nobody can do these with a space of somebody else.
+    let theirs = if is_any { &own } else { &place };
+    for manage in &spaces.manages {
+        lines.push(match *manage {
+            "create" => (at_least(Reach::Wide), format!("Make new spaces{} in your name", which)),
+            "update" => (at_least(Reach::Wide), format!("Change the settings and the members of {}, and so let in anybody", theirs)),
+            _ => (Reach::Grave, format!("Delete {}, with all that anybody has written there", theirs)),
+        });
+    }
+    lines
+}
+
 /// An app can write anything as a type, and we take it, as the reference does. But nothing in it may look like a sentence of ours: a space of
 /// another kind, or a mark that turns what follows round.
 fn visible(text: &str) -> String {
     let shown = text.bytes().map(|byte| if byte.is_ascii_graphic() { (byte as char).to_string() } else { format!("%{:02X}", byte) });
     shown.collect::<Vec<String>>().concat()
+}
+
+/// The DIDs whose spaces these scopes name, each once.
+pub fn authorities_in(scope: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for scope in scope.split(' ').filter_map(Scope::read) {
+        if let Scope::Space(spaces) = scope
+            && spaces.authority.starts_with("did:")
+            && !all.contains(&spaces.authority)
+        {
+            all.push(spaces.authority);
+        }
+    }
+    all
+}
+
+/// Whether any of these is about spaces, so that somebody has to be told what those are.
+pub fn has_spaces(scope: &str) -> bool {
+    scope.split(' ').any(|one| matches!(Scope::read(one), Some(Scope::Space(_))))
 }
 
 fn has_all(names: &[String]) -> bool {

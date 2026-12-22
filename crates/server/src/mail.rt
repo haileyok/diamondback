@@ -2,7 +2,7 @@
 //! `DESIGN.md` says why nobody guesses one.
 
 use crate::account::{self, Found};
-use crate::clock::{HOUR, MINUTE, SECOND};
+use crate::clock::{self, HOUR, MINUTE, SECOND};
 use crate::fault::Fault;
 use crate::limits;
 use crate::markup;
@@ -76,13 +76,13 @@ pub fn check(turn: &Turn, found: &Found, purpose: &str, code: &str) -> Result<()
     };
     let Some(mailed) = mailed else { return Err(wrong().into()) };
     let is_right = mailed.digest == digest_for(turn, found, purpose, code);
-    if !turn.server.limits.may_learn(&mailed.digest, is_right, LIFE, turn.now) {
+    if !turn.server.limits.may_learn(&mailed.digest, is_right, LIFE, turn.steady) {
         return Err(too_old().into());
     }
     if !is_right {
         return Err(wrong().into());
     }
-    if turn.now >= mailed.created + AGE {
+    if is_over(&mailed, turn.now) {
         return Err(too_old().into());
     }
     end_pause(turn, found, purpose);
@@ -93,6 +93,11 @@ pub fn check(turn: &Turn, found: &Found, purpose: &str, code: &str) -> Result<()
 pub fn spend(found: &Found, purpose: &str, batch: &mut Batch) {
     batch.expect.push((found.number, rows::mailed_key(purpose), found.version()));
     batch.meta.push((found.number, rows::mailed_key(purpose), None));
+}
+
+/// Also if it is from the future: then the clock was wrong when it went out, or is wrong now.
+fn is_over(mailed: &Mailed, now: u64) -> bool {
+    !clock::is_good(mailed.created + AGE, now, AGE)
 }
 
 fn wrong() -> Fault {
@@ -135,10 +140,10 @@ fn known(turn: &mut Turn, found: &Found, purpose: &str) -> Result<Known, Stop> {
             continue;
         }
         // One that was guessed at too often is good for nothing.
-        if turn.now >= mailed.created + AGE || !turn.server.limits.may_learn(&mailed.digest, true, LIFE, turn.now) {
+        if is_over(&mailed, turn.now) || !turn.server.limits.may_learn(&mailed.digest, true, LIFE, turn.steady) {
             continue;
         }
-        if turn.now < mailed.created + PAUSE {
+        if clock::is_good(mailed.created + PAUSE, turn.now, PAUSE) {
             return Ok(Known::UnderWay);
         }
         if let Some(seed) = mailed.seed
@@ -165,7 +170,7 @@ fn paused(found: &Found, purpose: &str) -> Vec<String> {
 /// Only one mail for the same purpose goes to an address in two minutes.
 fn begin_pause(turn: &mut Turn, found: &Found, purpose: &str) -> Result<(), Fault> {
     let job = turn.draw("a mail", 8).iter().fold(0, |number, byte| number << 8 | *byte as u64);
-    if turn.server.pauses.lock().unwrap().begin(&paused(found, purpose), job, turn.now) {
+    if turn.server.pauses.lock().unwrap().begin(&paused(found, purpose), job, turn.steady) {
         return Ok(());
     }
     Err(Fault::new(429, "RateLimitExceeded", "A mail went to this address a moment ago. Wait two minutes before you ask for another"))
@@ -184,7 +189,7 @@ pub const RESET: &str = "reset";
 /// should lose the code that they are about to type because a stranger did.
 fn keep_reset(turn: &Turn, found: &Found, code: &str, batch: &mut Batch) -> Result<(), Stop> {
     for (key, row) in found.view.scan_meta(rows::MAILED_RESETS, None, ALL)? {
-        if Mailed::read(&row).is_none_or(|mailed| turn.now >= mailed.created + AGE) {
+        if Mailed::read(&row).is_none_or(|mailed| clock::is_over(mailed.created + AGE, turn.now, AGE)) {
             forget_one(found, key, batch);
         }
     }
@@ -210,7 +215,7 @@ pub fn check_reset(turn: &Turn, code: &str) -> Result<Found, Stop> {
     };
     match mailed {
         Some(mailed) if mailed.digest == digest_for(turn, &found, RESET, code) => {
-            if turn.now >= mailed.created + AGE {
+            if is_over(&mailed, turn.now) {
                 return Err(too_old().into());
             }
             end_pause(turn, &found, RESET);
@@ -316,7 +321,7 @@ pub fn warning(server: &Server, account: &Account, handle: &str, address: &str, 
 
 /// Whether a mail for this may go to the address now. It has a pause of its own, so other mails don't keep a warning from going out.
 pub fn may_warn(server: &Server, address: &str, job: u64, now: u64) -> bool {
-    server.pauses.lock().unwrap().begin(&[format!("warning {}", address)], job, now)
+    server.pauses.lock().unwrap().begin(&[format!("warning {}", address)], job, clock::steady_at(now))
 }
 
 // ---- Sending
@@ -389,7 +394,7 @@ pub fn send_message(turn: &mut Turn) -> Result<Done, Stop> {
     }
     let is_sent = turn.server.config.mail_from.is_some();
     if is_sent {
-        let (limits, now) = (&turn.server.limits, turn.now);
+        let (limits, now) = (&turn.server.limits, turn.steady);
         if turn.drawn("a message", || vec![limits.may_mail("message", found.number, 0, now) as u8]) != [1] {
             return Err(limits::exceeded().into());
         }

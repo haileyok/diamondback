@@ -611,14 +611,13 @@ fn how_large_that_may_be() {
 #[test]
 fn nothing_was_written_in_the_future() {
     let late = Late::new();
-    let ahead = Tid::from_parts((now_ms() + 3_600_000) * 1000, 0).unwrap();
+    let ahead = Tid::from_parts((now_ms() + 50_000) * 1000, 0).unwrap();
     assert!(late.site.world.server.tids.lock().unwrap().pass(ahead));
     late.post("3kaaaaaaaab2a", r#""text":"new""#);
     assert!(late.now() > ahead.to_text());
     let reply = late.ask(TIMELINE, 200, &feed(&[]));
     let at = reply.at("feed/0/post/indexedAt");
-    let next_hour = late.site.world.server.tids.lock().unwrap().next(0).micros() / 1000;
-    assert!(at.as_str() < server_time(next_hour).as_str(), "{at}");
+    assert!(at.as_str() < server_time(ahead.micros() / 1000).as_str(), "{at}");
     assert!(reply.headers.get("atproto-upstream-lag").unwrap().parse::<u64>().unwrap() < 60_000);
 }
 

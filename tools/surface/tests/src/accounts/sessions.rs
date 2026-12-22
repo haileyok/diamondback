@@ -518,7 +518,9 @@ fn what_an_access_token_from_before_does() {
         let extra = match route.auth {
             Auth::Access { extra } | Auth::Owner { extra, .. } | Auth::AccessOrAdmin { extra } | Auth::AccessOrModerator { extra } => extra,
             Auth::AccessOrService => None,
-            Auth::None | Auth::Refresh { .. } | Auth::Admin | Auth::Moderator | Auth::ServiceOrNobody => continue,
+            Auth::Reader { extra } => extra,
+            Auth::Writer => None,
+            Auth::None | Auth::Refresh { .. } | Auth::Admin | Auth::Ours | Auth::Moderator | Auth::ServiceOrNobody | Auth::Credential | Auth::Server | Auth::Courier => continue,
         };
         methods.push((if route.verb == Verb::Get { Verb::Get } else { Verb::Post }, route.nsid, extra));
     }
@@ -526,7 +528,7 @@ fn what_an_access_token_from_before_does() {
     // The parameters are looked at first, so they have to be right for all of them.
     let blob = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     let query = format!(
-        "actor={did}&actors={did}&uri=at://{did}/a.b.c/x&feed=at://{did}/a.b.c/x&did={did}&repo={did}&collection=a.b.c&rkey=x&cid={blob}&cids={blob}&aud={did}\
+        "space=at:space/{did}/a.b.c/x&actor={did}&actors={did}&uri=at://{did}/a.b.c/x&feed=at://{did}/a.b.c/x&did={did}&repo={did}&collection=a.b.c&rkey=x&cid={blob}&cids={blob}&aud={did}\
          &lxm=com.atproto.server.createAccount"
     );
     let ask = |method: &(Verb, &str, Option<Scope>), token: &str| {

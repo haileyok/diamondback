@@ -995,15 +995,17 @@ fn a_note_that_is_out_of_date_ends_nothing() {
     let world = World::new();
     let alice = Owner::new(&world, "alice");
     let cid = cid_of(b"hello");
+    let before = now_ms();
     alice.upload(&world, "text/plain", b"hello").ok();
     let mut batch = batch();
-    let old = now_ms() - 7 * HOUR;
+    let old = before - HOUR;
     batch.meta.push((0, format!("b/{old:016x}/{}/{}", alice.number, cid.to_text()).into_bytes(), Some(Vec::new())));
     // Of an account that there isn't, and one that isn't a note
     batch.meta.push((0, format!("b/{old:016x}/999/{}", cid.to_text()).into_bytes(), Some(Vec::new())));
     batch.meta.push((0, b"b/0/x".to_vec(), Some(Vec::new())));
     world.server.store.submit(batch).unwrap();
-    server::sweep_staged(&world.server, now_ms(), &|_| panic!("nothing is deleted"));
+    // For the notes the time is over, and for the row it nearly is.
+    server::sweep_staged(&world.server, before + 6 * HOUR - 1, &|_| panic!("nothing is deleted"));
     assert_eq!(staged(&world, &alice), (1, 5, 2));
     assert!(alice.file(&world, &cid).exists());
 }

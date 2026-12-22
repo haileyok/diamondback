@@ -12,7 +12,7 @@ use crate::large::STRIDE_COSTS;
 use crate::limits::{self, Counted, Purse};
 use crate::oauth::exchange::{REVOKE, TOKEN};
 use crate::oauth::list;
-use crate::route::{Limit, Route};
+use crate::route::{Limit, Route, is_of_spaces};
 use crate::rows::Session;
 use crate::turn::{Server, Stop, Turn};
 use crate::weight::{Weight, weigh};
@@ -23,6 +23,9 @@ use store::{Batch, SubmitError, Ticket};
 /// The reference's, for whoever writes records.
 static WRITING: Purse = Purse { name: "write", hour: 5000, day: 35_000 };
 
+/// What it writes in spaces is apart from that, as in the reference.
+static SPACES: Purse = Purse { name: "space", hour: 5000, day: 35_000 };
+
 /// An account that moves here writes all that it ever wrote, and has to be able to write afterwards. A million records of the usual kind are some 25,000 points, and
 /// looking at their file 1,000 more. So one of that size comes in one go, and once more on the same day. Only while the account isn't active (`Payer::of_import`).
 static MOVING: Purse = Purse { name: "move", hour: 30_000, day: 60_000 };
@@ -30,7 +33,7 @@ static MOVING: Purse = Purse { name: "move", hour: 30_000, day: 60_000 };
 /// Methods that have points of their own, by OAuth's paths too. An account that has used up those for writing has to be able to sign in, to stay so, and to
 /// throw somebody out. Each has its own, and all but those of resetPassword begin anew with a new password. So nobody who has an old one, or only a session
 /// or an app password, can use up what the owner needs to get the account back (tests/src/rescue.rs).
-pub static APART: [Purse; 21] = [
+pub static APART: [Purse; 24] = [
     // `Payer::of_password`. Programs that sign in for each run, from another address each time: one that runs every minute takes 60 an hour, and 1,440 a day.
     Purse { name: "com.atproto.server.createSession", hour: 200, day: 2000 },
     // The page on which somebody lets an app in.
@@ -68,6 +71,12 @@ pub static APART: [Purse; 21] = [
     owners("com.atproto.identity.signPlcOperation"),
     owners("com.atproto.identity.updateHandle"),
     owners("com.atproto.server.activateAccount"),
+    // `spaces::hosts::notify_update`: each account elsewhere, and twenty times as much for all that write in the spaces of one here.
+    Purse { name: "com.atproto.space.notifyRepoUpdate", hour: 1500, day: 10_000 },
+    Purse { name: "com.atproto.space.notifyCredentialsRevoked", hour: 1500, day: 10_000 },
+    // What syncers write at an authority, for each of its spaces and each account that they read for, or each address of a stranger's. Each comes back every ten minutes. All that the
+    // policy names have ten times as much, and all strangers (`spaces::hosts::payer_for_syncers`).
+    Purse { name: "com.atproto.space.authorizeSpaceSync", hour: 2000, day: 20_000 },
 ];
 
 const fn owners(name: &'static str) -> Purse {
@@ -139,7 +148,7 @@ impl Payer {
     /// Whoever is signed in to the account since it had this `epoch`.
     pub fn of_user(route: &Route, account: u32, epoch: u64) -> Payer {
         let name = by_password(account, epoch);
-        if purse(route).name == WRITING.name { Payer::one_of(name, format!("{} all", account), PASSWORDS) } else { Payer::named(name) }
+        if [WRITING.name, SPACES.name].contains(&purse(route).name) { Payer::one_of(name, format!("{} all", account), PASSWORDS) } else { Payer::named(name) }
     }
 
     /// Whoever sends a repository. An account that is active has moved in already, and pays with what it writes with.
@@ -193,7 +202,7 @@ impl Payer {
     }
 }
 
-const IMPORT: &str = "com.atproto.repo.importRepo";
+const IMPORTS: [&str; 3] = ["com.atproto.repo.importRepo", "com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"];
 
 /// The points that a method costs.
 fn purse(route: &Route) -> &'static Purse {
@@ -201,7 +210,8 @@ fn purse(route: &Route) -> &'static Purse {
 }
 
 fn named(name: &str) -> &'static Purse {
-    APART.iter().find(|purse| purse.name == name).unwrap_or(&WRITING)
+    let usual = if is_of_spaces(name) { &SPACES } else { &WRITING };
+    APART.iter().find(|purse| purse.name == name).unwrap_or(usual)
 }
 
 /// The points that a request costs.
@@ -211,7 +221,7 @@ pub fn purse_of(payer: Option<&Payer>, route: &Route) -> &'static Purse {
 
 /// The operator's and the moderators' methods cost nobody anything. Whoever may use them can do worse than to fill the disk.
 fn is_free(route: &Route) -> bool {
-    matches!(route.auth, Auth::Admin | Auth::Moderator)
+    matches!(route.auth, Auth::Admin | Auth::Moderator | Auth::Courier | Auth::Ours)
 }
 
 /// Whose points a request costs, if that is known before it is looked at: those of the account that is signed in. A new account under the same DID has another
@@ -228,12 +238,11 @@ pub fn asker(turn: &Turn, route: &Route) -> Result<Option<Payer>, Stop> {
     };
     // Whatever an app sends that may write nothing, the handler refuses it. So it pays that by itself, or it could keep its person from writing.
     if let Who::App(app) = &turn.who
-        && matches!(route.limit, Limit::Write { .. })
-        && !app.may_write()
+        && (if is_of_spaces(route.nsid) { !app.may_change_spaces() } else { matches!(route.limit, Limit::Write { .. }) && !app.may_write() })
     {
         return Ok(Some(Payer::of_grant(number, epoch, &app.grant)));
     }
-    if route.nsid == IMPORT {
+    if IMPORTS.contains(&route.nsid) {
         // What the account is when the request begins counts to its end.
         let is_active = account::find(turn, did)?.is_some_and(|found: Found| found.account.status().is_none());
         return Ok(Some(Payer::of_import(route, number, epoch, is_active)));

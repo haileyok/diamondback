@@ -1,12 +1,12 @@
 // Command egress is the server's way out, conformance/egress/proxy, on a unix
 // socket instead of a loopback port: relay is at its other end.
 //
-//	egress [-plc-writes] [-only RULE].. SOCKET
+//	egress [-plc-writes [-writes N]] [-only RULE].. SOCKET
 //
 // Without -plc-writes, the real PLC directory gets only GET and HEAD: whatever
 // the server does, or somebody in its place, no account appears there or changes.
 // With it there has to be a rule that says what, -only 'POST https://plc.directory/did:plc:*',
-// and by such a rule, whichever directory it names, 20 requests go out in an hour.
+// and by such a rule, whichever directory it names, 20 requests go out in an hour, or N.
 // The log has the DID of each, and what became of it.
 // A host with a rule for all of /xrpc/, an AppView, gets 1,500 questions in five minutes and 600 for one
 // account, and a relay is asked to come 10 times in an hour (proxy/paces.go). The log says each five minutes how many there were.
@@ -43,6 +43,7 @@ func main() {
 	log.SetFlags(0)
 	log.SetPrefix("egress: ")
 	writes := flag.Bool("plc-writes", false, "let the server write to plc.directory")
+	most := flag.Int("writes", 20, "how many such writes go out in an hour")
 	var only []proxy.Rule
 	flag.Func("only", "let this out and nothing else, but for what other -only allow", func(text string) error {
 		rule, err := proxy.ParseRule(text)
@@ -52,15 +53,15 @@ func main() {
 	flag.Parse()
 	// Of the container's 2 GB (deploy/common.sh, egress_run). The kernel's buffers for as many answers as may wait take the most of the rest.
 	debug.SetMemoryLimit(1200 << 20)
-	if flag.NArg() != 1 {
-		log.Fatal("usage: egress [-plc-writes] [-only RULE].. SOCKET")
+	if flag.NArg() != 1 || *most < 1 {
+		log.Fatal("usage: egress [-plc-writes [-writes N]] [-only RULE].. SOCKET")
 	}
 	const directory = "plc.directory"
 	if *writes && !slices.ContainsFunc(only, proxy.Rule.IsForDIDs) {
 		log.Fatalf("-plc-writes wants a rule that says what may be written: -only 'POST https://%s/did:plc:*'", directory)
 	}
 	path := flag.Arg(0)
-	config := proxy.Config{Log: log.Default(), ReadOnly: []string{directory}, Only: only, NoCrawl: true}
+	config := proxy.Config{Log: log.Default(), ReadOnly: []string{directory}, Only: only, NoCrawl: true, Writes: *most}
 	for _, rule := range only {
 		log.Printf("lets out %s %s%s", strings.Join(rule.Methods, ","), rule.Host, rule.Path)
 	}

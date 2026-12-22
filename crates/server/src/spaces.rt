@@ -1,0 +1,155 @@
+//! Permissioned spaces: places for records that only some may read. DESIGN.md, "Spaces", has the whole of it, and crates/space the arithmetic, the tokens and the files.
+
+pub mod authority;
+pub mod blobs;
+pub mod courier;
+pub mod credentials;
+pub mod ended;
+pub mod hosts;
+pub mod manage;
+pub mod moving;
+pub mod policy;
+pub mod preparing;
+pub mod records;
+pub mod repo;
+pub mod rows;
+pub mod sync;
+
+use crate::account::{self, Found};
+use crate::auth::Who;
+use crate::fault::Fault;
+use crate::obj::{text_of, text_param};
+use crate::rows as keys;
+use crate::spaces::rows::Space;
+use crate::turn::{Stop, Turn};
+use http::Head;
+use json::Json;
+use oauth::{Need, SpaceAction, SpaceTarget};
+use space::SpaceRef;
+use std::sync::Arc;
+use store::View;
+
+/// What a batch leaves to do for others, once it is on disk.
+pub struct After {
+    /// What syncers are to hear. If that fails they find out by themselves.
+    pub news: Vec<News>,
+    /// There are rows about messages that are due now.
+    pub wakes: bool,
+    /// The account has rows of spaces below a number that counts no more.
+    pub ended: Option<u32>,
+}
+
+/// A change of a space's writers, for one syncer.
+#[derive(Clone)]
+pub struct News {
+    /// The authority's number.
+    pub authority: u32,
+    pub endpoint: String,
+    pub token: String,
+    /// The space's name, and the update as JSON.
+    pub space: Arc<String>,
+    pub update: Arc<Json>,
+}
+
+impl After {
+    pub fn nothing() -> After {
+        After { news: Vec::new(), wakes: false, ended: None }
+    }
+
+    pub fn is_nothing(&self) -> bool {
+        self.news.is_empty() && !self.wakes && self.ended.is_none()
+    }
+}
+
+/// The space that a request names, in its parameters or in its body.
+pub fn named(turn: &Turn) -> Result<SpaceRef, Stop> {
+    let name = match text_param(turn.params, "space") {
+        Some(name) => name.to_string(),
+        None => text_of(turn.input, "space").unwrap_or_default(),
+    };
+    parse(&name)
+}
+
+pub fn parse(name: &str) -> Result<SpaceRef, Stop> {
+    // The lexicon has looked at it already.
+    SpaceRef::parse(name).ok_or_else(|| Fault::named("InvalidSpaceUri", &format!("Not a space uri: {}", name)).into())
+}
+
+/// Refuses an app that wasn't allowed this in the space.
+pub fn ask(turn: &Turn, space: &SpaceRef, action: SpaceAction) -> Result<(), Fault> {
+    turn.who.ask(&Need::Space { space: target(space), action })
+}
+
+pub fn target(space: &SpaceRef) -> SpaceTarget<'_> {
+    SpaceTarget { kind: space.kind(), authority: space.did(), key: space.key() }
+}
+
+/// The account whose space it is, which has to be the one that asks.
+pub fn owner(turn: &Turn, space: &SpaceRef, action: SpaceAction) -> Result<Found, Stop> {
+    ask(turn, space, action)?;
+    if turn.who.did() != Some(space.did()) {
+        return Err(Fault::named("NotAuthorized", "Not the space authority").into());
+    }
+    mine(turn)
+}
+
+/// The account that asks. Where it may be in any state, `auth` hasn't looked whether it is still there.
+pub fn mine(turn: &Turn) -> Result<Found, Stop> {
+    account::find(turn, turn.who.did().unwrap_or(""))?.ok_or_else(|| Fault::named("NotFound", "Repo not found").into())
+}
+
+/// Somebody's repository in a space, for whoever may read it: the account itself, the operator, or whoever has a credential for the space, which only its authority gives out.
+pub fn reads(turn: &Turn, space: &SpaceRef, repo: &str) -> Result<Found, Stop> {
+    match &turn.who {
+        Who::Admin => {}
+        Who::Credential { .. } => is_for(turn, space, repo)?,
+        who => {
+            // What one hears of an account that isn't here. Who has a repository in a space is nobody else's business.
+            if who.did() != Some(repo) {
+                return Err(Fault::named("RepoNotFound", &format!("Could not find repo for DID: {}", repo)).into());
+            }
+            ask(turn, space, SpaceAction::ReadSelf)?;
+        }
+    }
+    account::available(turn, repo)
+}
+
+/// Refuses a credential that isn't for this space, or that was sent to somebody else's repository than this one.
+pub fn is_for(turn: &Turn, space: &SpaceRef, repo: &str) -> Result<(), Fault> {
+    match &turn.who {
+        Who::Credential { audience, .. } if audience != repo => Err(Fault::denied("BadSpaceAudience", "space audience does not match the request")),
+        Who::Credential { space: known, .. } if known == space.as_str() => Ok(()),
+        _ => Err(Fault::named("InvalidCredential", "Credential is not scoped to this space")),
+    }
+}
+
+/// What the account has of this space. Its authority may have deleted it.
+pub fn find(view: &View, space: &str) -> Result<Option<Space>, Stop> {
+    let key = keys::space_key(space);
+    let Some(row) = view.meta(&key)? else { return Ok(None) };
+    match Space::read(&key, &row) {
+        Some(found) => Ok(Some(found)),
+        None => Err(unreadable("a space").into()),
+    }
+}
+
+/// A row that isn't what it should be, which is our fault. It doesn't say which one.
+pub fn unreadable(what: &str) -> Fault {
+    Fault::internal(&format!("the row of {} can't be read", what))
+}
+
+pub fn not_found() -> Fault {
+    Fault::named("SpaceNotFound", "Space not found")
+}
+
+/// A header, or all of them if it came several times.
+pub fn joined(head: &Head, name: &str) -> Option<String> {
+    let mut all: Vec<String> = Vec::new();
+    for index in 0..head.headers.len() {
+        let (known, value) = head.headers.at(index);
+        if known.eq_ignore_ascii_case(name.as_bytes()) {
+            all.push(String::from_utf8_lossy(value).into_owned());
+        }
+    }
+    if all.is_empty() { None } else { Some(all.join(", ")) }
+}

@@ -191,7 +191,7 @@ fn par_stores_nothing() {
                 Step::Fetch(question) => {
                     let page = world.net.lock().unwrap().pages.get(&question.url).cloned();
                     let answer = page.unwrap_or(Err(Failure::NoSuchName));
-                    let answer = answer.map(|(status, body)| server::Fetched { status, mime: "application/json".into(), body: body.into(), at: 0 });
+                    let answer = answer.map(|(status, body)| server::Fetched { status, mime: "application/json".into(), etag: String::new(), body: body.into(), at: 0 });
                     job.fetched(question, answer);
                 }
                 _ => panic!("it does something else"),

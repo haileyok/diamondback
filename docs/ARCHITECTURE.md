@@ -33,6 +33,7 @@ Each depends only on those above it.
 | `curve` | secp256k1 and P-256: field and scalar arithmetic, ECDSA sign (RFC 6979, low-S) and verify, did:key | arithmetic equals that of the integers mod p; verify accepts what sign makes |
 | `password` | scrypt, in the reference's stored format | equals RFC 7914 |
 | `token` | JWTs: HS256 sessions, ES256K/ES256 service auth | a token that verifies was signed with that key, for that audience and time |
+| `space` | what permissioned spaces need below the server: set hashes and commits of repos, MACs under a shared secret, delegation tokens and credentials, signed requests, STAR archives | the set hash doesn't depend on the order; an archive that is taken as whole has exactly its commit's records |
 | `gzip` | gzip for answers; gunzip and inflate with a limit for bodies | gunzip of gzip gives the bytes back, and the limit holds |
 | `store` | the log-structured storage engine | recovery finds every group that was synced, whole and in order, and at most one more (`Opens` in specs/Opening.antt; crates/store/DESIGN.md, "The crash model", has what it assumes of the disk) |
 | `repo` | commits: apply writes, sign, blocks and CAR slices for the firehose | a commit's root is the MST of the records after the writes |
@@ -81,4 +82,4 @@ The scripts and the other documents speak of these two. `tools/surface/methods.t
 - **M1** an account can be created, sign in, write and read records; `getRepo` and the firehose verify with an independent implementation. Reached.
 - **M2** conformance over the non-OAuth endpoints, with every difference explained: accounts that move, mail, identity, administration. Reached.
 
-OAuth came after these, and is whole. Spaces and TLS aren't written.
+OAuth came after these, and then spaces. Both are whole, and off unless a setting turns them on. TLS isn't written.

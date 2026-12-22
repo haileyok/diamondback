@@ -1,0 +1,397 @@
+//! An account's repository in a space: its records, the hash of their set, and the log of what was done. DESIGN.md, "A write, as one batch".
+
+use crate::account::{self, Found};
+use crate::clock::DAY;
+use crate::fault::Fault;
+use crate::links;
+use crate::rows as keys;
+use crate::spaces::authority::Host;
+use crate::spaces::blobs::{self, Use, too_much};
+use crate::spaces::policy::{Access, Verdict};
+use crate::spaces::rows::{All, Op, Record, Repo, Space, Tries, Unheard};
+use crate::spaces::{self, After, unreadable};
+use crate::turn::{self, Done, Stop, Turn};
+use crate::weight::weigh;
+use crate::write::{self, MOST_ON_LOOP, MOST_ROWS, Ready, weigh_meta};
+use cbor::{Cid, Codec};
+use http::Response;
+use repo::Action;
+use space::{SetHash, SpaceRef};
+use std::collections::BTreeMap;
+use store::{Batch, Reads, View};
+use syntax::Tid;
+
+/// The largest record that a space takes, in CBOR.
+pub const LARGEST: usize = 1 << 20;
+/// How long the row of a deleted space says that. Syncers hear it for three days, and one that comes later finds it out when it asks for a credential.
+pub const GONE: u64 = 7 * DAY;
+/// The old records that a request replaces or deletes have so many bytes at the most. All of them are read.
+const MOST_OLD: usize = 32 << 20;
+/// How many operations a repository's log has at the most. The oldest go first.
+pub const MOST_OPS: u64 = 10_000;
+/// How many spaces an account may have something of.
+const MOST_SPACES: u64 = 10_000;
+/// With more writes than this at once the work isn't for an event loop.
+const MANY: usize = 300;
+
+/// What an account has of one space, while a request changes it.
+pub struct Edit<'a> {
+    pub found: &'a Found,
+    pub space: SpaceRef,
+    /// As it was, and as it will be.
+    before: Option<Space>,
+    pub row: Option<Space>,
+    all: Option<(All, All)>,
+    pub batch: Batch,
+    unneeded: Vec<(u32, Cid)>,
+    pub after: After,
+}
+
+/// A commit of a repository in a space.
+#[derive(Clone, Copy)]
+pub struct Made {
+    pub rev: Tid,
+    pub data: [u8; 32],
+}
+
+pub fn read(view: &View, data: u32) -> Result<Option<Repo>, Stop> {
+    match view.meta(&keys::space_repo_key(data))? {
+        Some(row) => Ok(Some(Repo::read(&row).ok_or_else(|| unreadable("a repository in a space"))?)),
+        None => Ok(None),
+    }
+}
+
+pub fn record(view: &View, data: u32, path: &str) -> Result<Option<Record>, Stop> {
+    match view.meta(&keys::space_record_key(data, path.as_bytes()))? {
+        Some(row) => Ok(Some(Record::read(row).ok_or_else(|| unreadable("a record in a space"))?)),
+        None => Ok(None),
+    }
+}
+
+/// The repository that an account has in a space, if it has written there.
+pub fn of(view: &View, space: &SpaceRef) -> Result<Option<(u32, Repo)>, Stop> {
+    let Some(Space { data: Some(data), .. }) = spaces::find(view, space.as_str())? else { return Ok(None) };
+    Ok(read(view, data)?.map(|repo: Repo| (data, repo)))
+}
+
+pub fn all(view: &View) -> Result<All, Stop> {
+    match view.meta(keys::SPACES_ALL)? {
+        Some(row) => All::read(&row).ok_or_else(|| unreadable("an account's spaces").into()),
+        None => Ok(All::none()),
+    }
+}
+
+/// The next number, for a batch that isn't an `Edit`'s.
+pub fn take_number(found: &Found, batch: &mut Batch) -> Result<u32, Stop> {
+    let known = all(&found.view)?;
+    let next = known.next.checked_add(1).ok_or_else(|| Fault::internal("an account has used up the numbers for spaces"))?;
+    batch.expect.push((found.number, keys::SPACES_ALL.to_vec(), found.version()));
+    batch.meta.push((found.number, keys::SPACES_ALL.to_vec(), Some(All { next, ..known.clone() }.write())));
+    Ok(known.next)
+}
+
+impl<'a> Edit<'a> {
+    pub fn begin(found: &'a Found, space: SpaceRef) -> Result<Edit<'a>, Stop> {
+        let row = spaces::find(&found.view, space.as_str())?;
+        let mut batch = turn::batch();
+        batch.expect.push((found.number, keys::ACCOUNT.to_vec(), found.version()));
+        batch.expect.push((found.number, keys::space_key(space.as_str()), found.version()));
+        Ok(Edit { found, space, before: row.clone(), row, all: None, batch, unneeded: Vec::new(), after: After::nothing() })
+    }
+
+    /// A number that nothing here has had.
+    pub fn number(&mut self) -> Result<u32, Stop> {
+        let (before, mut now) = self.all()?;
+        let number = now.next;
+        now.next = number.checked_add(1).ok_or_else(|| Fault::internal("an account has used up the numbers for spaces"))?;
+        self.all = Some((before, now));
+        Ok(number)
+    }
+
+    fn all(&mut self) -> Result<(All, All), Stop> {
+        match &self.all {
+            Some(all) => Ok(all.clone()),
+            None => {
+                let all = all(&self.found.view)?;
+                Ok((all.clone(), all))
+            }
+        }
+    }
+
+    fn count(&mut self, more: u64) -> Result<(), Stop> {
+        let (before, mut now) = self.all()?;
+        now.count += more;
+        if now.count > MOST_SPACES {
+            return Err(Fault::invalid(&format!("An account can have {} spaces here", MOST_SPACES)).into());
+        }
+        self.all = Some((before, now));
+        Ok(())
+    }
+
+    /// Makes the space's row, unless it is there. `true`: this account is its authority and makes the space, perhaps in the place of one that was deleted.
+    pub fn make(&mut self, turn: &Turn) -> Result<(), Stop> {
+        if self.row.as_ref().is_some_and(|row: &Space| row.deleted.is_none()) {
+            return Ok(());
+        }
+        let number = self.number()?;
+        if self.row.is_none() {
+            self.count(1)?;
+        }
+        // Credentials say in which second they were made, so those of the one that was deleted may be as young as this one's end.
+        let since = self.row.as_ref().map(|_| (turn.now / 1000 + 1) * 1000);
+        self.row = Some(Space { name: self.space.as_str().to_string(), number: Some(number), data: None, created: turn.now, deleted: None, since });
+        Ok(())
+    }
+
+    /// What was below these numbers counts for nothing from now on, and goes later.
+    pub fn end(&mut self, number: u32) {
+        let account = self.found.number;
+        let key = keys::space_ended_key(number);
+        self.batch.meta.push((0, keys::due_key(0, account, &key), Some(Vec::new())));
+        self.batch.meta.push((account, key, Some(Vec::new())));
+        self.after.ended = Some(account);
+    }
+
+    /// The space is gone. Its row stays for a while and says so.
+    pub fn delete(&mut self, now: u64) -> Result<(), Stop> {
+        let Some(row) = &self.row else { return Ok(()) };
+        let gone = Space { number: None, data: None, deleted: Some(now), ..row.clone() };
+        let numbers = [row.number, row.data];
+        self.row = Some(gone);
+        self.batch.meta.push((0, keys::due_key(now + GONE, self.found.number, &keys::space_key(self.space.as_str())), Some(Vec::new())));
+        for number in numbers.into_iter().flatten() {
+            self.end(number);
+        }
+        Ok(())
+    }
+
+    /// The number and the state of the repository that the writes are for, which may have to be made. A write to somebody else's space doesn't ask whether that is there. One of the
+    /// account's own has to be: a write makes none, and brings back none that was deleted.
+    fn open(&mut self, turn: &Turn) -> Result<(u32, Option<Repo>), Stop> {
+        if self.space.did() == self.found.did && self.row.as_ref().is_none_or(|row: &Space| row.deleted.is_some()) {
+            return Err(spaces::not_found().into());
+        }
+        self.make(turn)?;
+        if let Some(Space { data: Some(data), .. }) = &self.row {
+            let data = *data;
+            self.batch.expect.push((self.found.number, keys::space_repo_key(data), self.found.version()));
+            return Ok((data, read(&self.found.view, data)?));
+        }
+        let data = self.number()?;
+        if let Some(row) = &mut self.row {
+            row.data = Some(data);
+        }
+        Ok((data, None))
+    }
+
+    /// Does the writes, one after the other, as one commit. None if there are none. Their records are gone afterwards.
+    pub fn write(&mut self, turn: &Turn, writes: &mut [Ready]) -> Result<Option<Made>, Stop> {
+        if writes.is_empty() {
+            return Ok(None);
+        }
+        if writes.len() > MANY && turn.reads == Reads::Cached {
+            return Err(Stop::Cold);
+        }
+        let (data, known) = self.open(turn)?;
+        let (view, number) = (&self.found.view, self.found.number);
+        let mut state = match &known {
+            Some(repo) => repo.clone(),
+            None => Repo { rev: turn.server.next_tid(), hash: SetHash::empty(), records: 0, ops: 0 },
+        };
+        if let Some(repo) = &known {
+            state.rev = turn.server.next_rev(repo.rev)?;
+        }
+        // What was there before all of it, each with its blobs, and what is there after the writes so far: a record's CID, and which write has it.
+        let mut olds: BTreeMap<String, Option<(Cid, Vec<Cid>)>> = BTreeMap::new();
+        let mut news: BTreeMap<String, Option<(Cid, usize)>> = BTreeMap::new();
+        let mut ops = Vec::with_capacity(writes.len());
+        let mut size = 0;
+        for (i, write) in writes.iter().enumerate() {
+            let path = &write.key;
+            if !olds.contains_key(path) {
+                let old = if known.is_some() { record(view, data, path)? } else { None };
+                size += old.as_ref().map_or(0, |old: &Record| old.bytes.len());
+                if size > MOST_ON_LOOP && turn.reads == Reads::Cached {
+                    return Err(Stop::Cold);
+                }
+                if size > MOST_OLD {
+                    return Err(too_much().into());
+                }
+                olds.insert(path.clone(), old.map(|old: Record| (old.cid, links::distinct_blobs_in(&old.bytes))));
+            }
+            let prev = match news.get(path) {
+                Some(now) => now.as_ref().map(|now: &(Cid, usize)| now.0),
+                None => olds.get(path).and_then(|old| old.as_ref().map(|old: &(Cid, Vec<Cid>)| old.0)),
+            };
+            let cid = match (write.action, prev) {
+                (Action::Create, Some(_)) => return Err(Fault::named("RecordAlreadyExists", &format!("Record already exists: {}", path)).into()),
+                (Action::Update | Action::Delete, None) => return Err(Fault::named("RecordNotFound", &format!("Record not found: {}", path)).into()),
+                (Action::Delete, Some(_)) => None,
+                (Action::Create | Action::Update, _) => Some(Cid::of(Codec::DagCbor, &write.record)),
+            };
+            state.hash.change(path.as_bytes(), prev.as_ref(), cid.as_ref());
+            news.insert(path.clone(), cid.map(|cid: Cid| (cid, i)));
+            ops.push(Op { path: path.clone(), cid, prev });
+        }
+
+        let known_blobs = write::find_blobs(self.found, writes, &mut self.batch)?;
+        let (mut gone, mut come): (Vec<Use>, Vec<Use>) = (Vec::new(), Vec::new());
+        for (path, now) in &news {
+            let old = olds.get(path).and_then(|old| old.as_ref());
+            let mark = blobs::mark_of(path);
+            if let Some(old) = old {
+                gone.extend(old.1.iter().map(|cid: &Cid| (*cid, mark)));
+            }
+            let key = keys::space_record_key(data, path.as_bytes());
+            match now {
+                Some((cid, at)) => {
+                    let write = &mut writes[*at];
+                    let named = links::distinct(write.blobs.iter().map(|blob| blob.cid).collect());
+                    come.extend(named.into_iter().map(|cid: Cid| (cid, mark)));
+                    let row = Record { cid: *cid, rev: state.rev, bytes: std::mem::take(&mut write.record) }.write();
+                    self.batch.meta.push((number, key, Some(row)));
+                    state.records += old.is_none() as u64;
+                }
+                None if old.is_some() => {
+                    self.batch.meta.push((number, key, None));
+                    state.records = state.records.saturating_sub(1);
+                }
+                // One of the writes made it, and another one deleted it.
+                None => {}
+            }
+        }
+        let unneeded = blobs::change(turn, self.found, data, &gone, &come, &known_blobs, &mut self.batch)?;
+        self.unneeded.extend(unneeded);
+        log(view, number, data, &mut state, &ops, &mut self.batch)?;
+        self.batch.meta.push((number, keys::space_repo_key(data), Some(state.write())));
+        if weigh_meta(&self.batch.meta) > MOST_ROWS {
+            return Err(Stop::Late(too_much(), weigh(&self.batch)));
+        }
+        Ok(Some(Made { rev: state.rev, data: state.hash.digest() }))
+    }
+
+    /// Deletes all records but those of the collections in `keep`, and the log with them. None if there was nothing to delete.
+    pub fn clear(&mut self, turn: &Turn, kept: Vec<(String, Record)>) -> Result<Option<Made>, Stop> {
+        let Some(old) = self.row.as_ref().and_then(|row: &Space| row.data) else { return Ok(None) };
+        let Some(repo) = read(&self.found.view, old)? else { return Ok(None) };
+        if repo.records <= kept.len() as u64 {
+            return Ok(None);
+        }
+        self.batch.expect.push((self.found.number, keys::space_repo_key(old), self.found.version()));
+        let data = self.number()?;
+        let mut state = Repo { rev: turn.server.next_rev(repo.rev)?, hash: SetHash::empty(), records: kept.len() as u64, ops: 0 };
+        for (path, record) in &kept {
+            // The server writes these itself, and none of them names a blob.
+            state.hash.change(path.as_bytes(), None, Some(&record.cid));
+            self.batch.meta.push((self.found.number, keys::space_record_key(data, path.as_bytes()), Some(record.write())));
+        }
+        self.batch.meta.push((self.found.number, keys::space_repo_key(data), Some(state.write())));
+        if let Some(row) = &mut self.row {
+            row.data = Some(data);
+        }
+        self.end(old);
+        Ok(Some(Made { rev: state.rev, data: state.hash.digest() }))
+    }
+
+    /// Tells the space's authority of a commit: in this batch, if it is here and its rows say who may write, or soon. `host`: if this request changes the space too.
+    pub fn tell(&mut self, turn: &Turn, made: Option<Made>, host: Option<Host>) -> Result<(), Stop> {
+        let (authority, writer) = (self.space.did().to_string(), &self.found.did);
+        if let Some(mut host) = host {
+            if let Some(made) = made {
+                host.note(turn.server, &self.found.view, writer, made.rev, made.data)?;
+            }
+            return host.finish(&self.found.view, turn.now, &mut self.batch, &mut self.after);
+        }
+        let Some(made) = made else { return Ok(()) };
+        if authority == *writer {
+            let host = Host::of(self.found, &self.space)?;
+            return self.tell(turn, Some(made), Some(host));
+        }
+        if let Some(other) = account::find(turn, &authority)? {
+            // Whatever state that account is in: its list is right when it comes back.
+            let mut has_to_ask = false;
+            if let Some(mut host) = Host::open(&other, &self.space)? {
+                match host.policy.judge(&other.view, host.number, &authority, Some(writer), Access::Write)? {
+                    Verdict::Yes => {
+                        host.note(turn.server, &other.view, writer, made.rev, made.data)?;
+                        host.finish(&other.view, turn.now, &mut self.batch, &mut self.after)?;
+                    }
+                    // Its server doesn't take notice of the write, and that is all.
+                    Verdict::No => {}
+                    Verdict::Ask(_) => has_to_ask = true,
+                }
+            }
+            // An account that is off may have moved away. Then it is its new server that has to hear.
+            if !has_to_ask && other.account.status().is_none() {
+                return self.forget_unheard();
+            }
+        }
+        let Some(Space { number: Some(number), .. }) = &self.row else { return Ok(()) };
+        let key = keys::space_unheard_key(*number);
+        self.forget_unheard()?;
+        let tries = Tries { count: 0, due: turn.now, ends: turn.now + DAY };
+        let unheard = Unheard { space: self.space.as_str().to_string(), rev: made.rev, data: made.data, tries };
+        self.batch.meta.push((0, keys::due_key(tries.due, self.found.number, &key), Some(Vec::new())));
+        self.batch.meta.push((self.found.number, key, Some(unheard.write())));
+        self.after.wakes = true;
+        Ok(())
+    }
+
+    /// Whatever its host hadn't heard yet, there is something newer now.
+    fn forget_unheard(&mut self) -> Result<(), Stop> {
+        let Some(Space { number: Some(number), .. }) = &self.before else { return Ok(()) };
+        let key = keys::space_unheard_key(*number);
+        if let Some(row) = self.found.view.meta(&key)? {
+            self.batch.expect.push((self.found.number, key.clone(), self.found.version()));
+            if let Some(known) = Unheard::read(&row) {
+                self.batch.meta.push((0, keys::due_key(known.tries.due, self.found.number, &key), None));
+            }
+            self.batch.meta.push((self.found.number, key, None));
+        }
+        Ok(())
+    }
+
+    pub fn unneeded(&mut self, blobs: Vec<(u32, Cid)>) {
+        self.unneeded.extend(blobs);
+    }
+
+    /// The end of the request. If nothing changed it writes nothing.
+    pub fn done(mut self, response: Response) -> Done {
+        let number = self.found.number;
+        if self.row != self.before
+            && let Some(row) = &self.row
+        {
+            self.batch.meta.push((number, keys::space_key(self.space.as_str()), Some(row.write())));
+        }
+        if let Some((before, now)) = &self.all
+            && before != now
+        {
+            self.batch.expect.push((number, keys::SPACES_ALL.to_vec(), self.found.version()));
+            self.batch.meta.push((number, keys::SPACES_ALL.to_vec(), Some(now.write())));
+        }
+        if self.batch.meta.is_empty() {
+            return Done::read(response);
+        }
+        Done { unneeded: self.unneeded, spaces: self.after, ..Done::write(response, self.batch) }
+    }
+}
+
+/// Puts what was done into the repository's log, behind what is there. So many of the oldest go as are over the limit.
+fn log(view: &View, number: u32, data: u32, state: &mut Repo, ops: &[Op], batch: &mut Batch) -> Result<(), Stop> {
+    let (rev, more) = (state.rev.to_text(), ops.len() as u64);
+    let is_kept = more <= MOST_OPS;
+    let excess = if is_kept { (state.ops + more).saturating_sub(MOST_OPS) } else { state.ops };
+    if excess > 0 {
+        let oldest = view.scan_meta(&keys::space_rows('o', data), None, excess as usize)?;
+        state.ops = state.ops.saturating_sub(oldest.len() as u64);
+        batch.meta.extend(oldest.into_iter().map(|(key, _)| (number, key, None)));
+    }
+    if is_kept {
+        // Whoever has an older rev than the first of these finds that something is missing, and fetches all of it.
+        for (index, op) in ops.iter().enumerate() {
+            batch.meta.push((number, keys::space_op_key(data, &rev, index as u32), Some(op.write())));
+        }
+        state.ops += more;
+    }
+    Ok(())
+}

@@ -11,7 +11,7 @@ Paths: `P/` is packages/pds/src, `A/` is `P/api/com/atproto`, `X/` is packages/x
 | | M1 | M2 | Later |
 |---|---|---|---|
 | XRPC methods (112) | 26 | 53 | 33 |
-| Other routes | `/`, `/robots.txt`, `/xrpc/_health`, `/.well-known/atproto-did` | everything else goes on to other servers | OAuth, `/account` and `/.well-known/oauth-*`, which are here with `DIAMONDBACK_OAUTH`. `/.well-known/change-password`, which isn't |
+| Other routes | `/`, `/robots.txt`, `/xrpc/_health`, `/.well-known/atproto-did` | everything else goes on to other servers | The methods of spaces are here with `DIAMONDBACK_SPACES`. OAuth, `/account` and `/.well-known/oauth-*`, which are here with `DIAMONDBACK_OAUTH`. `/.well-known/change-password`, which isn't |
 | Harness steps, by the endpoint they call (5,534) | 1,872 | 1,658 | 2,004 |
 | Harness scenarios, by the last milestone they need (336) | 102 (1,546 steps) | 115 (1,765) | 119 (2,223) |
 
@@ -144,8 +144,13 @@ gets no token for `chat.bsky.*` and createAccount, and has nothing passed on the
 
 **server.describeServer** (A/server/describeServer.ts). Auth: none. Out: `{did, availableUserDomains, inviteCodeRequired, links, contact, blobUploadLimit}`. No store.
 
+**identity.resolveDid**, **identity.resolveIdentity** (ours: the reference has their lexicons and not the methods, and answers 501). Auth: none; about a DID or a handle that isn't here, with `DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY`, access. In: did; identifier (a DID or a handle).
+Out: `{didDoc}`; `{did, handle, didDoc}`, where `handle` is the first one that the document names if that leads back to the DID, by DNS or its website, and `handle.invalid` if not. Errors: 400 `DidNotFound`, 400 `DidDeactivated`, 400 `HandleNotFound`, 400 "Unsupported DID method: X", 502 `UpstreamFailure` if nobody can say.
+
+**identity.refreshIdentity** (ours, as those). Auth: access; ours 50 a day for each account. In: identifier. Out: as resolveIdentity, with a document that is fetched now (for others' DIDs ten times a minute for each). About the account that asks it also sends #identity, with `handle.invalid` if the handle leads nowhere: so the network looks again once a record is back.
+
 **identity.resolveHandle** (A/identity/resolveHandle.ts). Auth: none. Out: `{did}`. Ours from the store. Otherwise under our own domain 400 `HandleNotFound` "Unable to
-resolve handle" (29); otherwise asks the AppView, or DNS and `/.well-known/atproto-did` if there is none, and any failure is 400 "Unable to resolve handle" (61).
+resolve handle" (29); for a name that nobody can have (`handle.invalid`, .local, .onion and so on) at once 400 "Unable to resolve handle"; otherwise asks the AppView, or DNS and `/.well-known/atproto-did` if there is none, and any failure is 400 "Unable to resolve handle" (61).
 
 ### Tokens for other servers
 
@@ -291,8 +296,8 @@ account's own password, also of an account that is taken down (`ACCESS_FULL` and
 | identity.updateHandle (A/identity/updateHandle.ts); resident; 10 in 5 minutes and 50 a day for each account | handle | nothing | below | the handle in the PLC directory, then here; #identity with the handle, also if it is the one that it was |
 | identity.requestPlcOperationSignature (A/identity/requestPlcOperationSignature.ts); leaver | | nothing | "account not found" (45); "account does not have an email address" (48) | mails a code and keeps it |
 | identity.signPlcOperation (A/identity/signPlcOperation.ts); leaver | token, rotationKeys, alsoKnownAs, verificationMethods, services | `{operation}` | "email confirmation token required to sign PLC operations" (43); code; "Did is tombstoned" (55) | asks the directory for the DID's last operation (`/<did>/log/last`), puts what came in the place of what that says, and signs it with the server's rotation key. Nothing is sent, and nothing is said against an operation without our rotation key: that is submitPlcOperation's to refuse, and the owner may send it to the directory without us |
-| identity.submitPlcOperation (A/identity/submitPlcOperation.ts); **access**, app passwords too | operation | nothing | below | sends it; #identity without a handle |
-| server.reserveSigningKey, reserveKemKey (A/server/reserveSigningKey.ts, reserveKemKey.ts); none | did | `{signingKey}`, `{kemKey}`: `did:key` of secp256k1 and P-256 | | makes a key and keeps it. The same `did` gets the same key again (P/actor-store/actor-store.ts:221-262) |
+| identity.submitPlcOperation (A/identity/submitPlcOperation.ts); **access**, app passwords too | operation | nothing | below | sends it; #identity without a handle. If it names a signing key or a KEM key that was reserved for this DID, the account has that from then on: a commit with it, and #sync |
+| server.reserveSigningKey, reserveKemKey (A/server/reserveSigningKey.ts, reserveKemKey.ts); none | did | `{signingKey}`, `{kemKey}`: `did:key` of secp256k1 and P-256 | | makes a key and keeps it. The same `did` gets the same key again (P/actor-store/actor-store.ts:221-262), until an account has it. For the DID of an account that is here it is the way to another key |
 | server.checkAccountStatus (A/server/checkAccountStatus.ts); **access** | | activated, validDid, repoCommit, repoRev, repoBlocks, indexedRecords, privateStateValues (always 0), expectedBlobs, importedBlobs | "Repo not found" | reads. `validDid` is what activateAccount looks at. `repoBlocks` are the blocks of the tree as it is, with records and commit; `expectedBlobs` those that records name, each once; `importedBlobs` those that are here |
 | repo.listMissingBlobs (A/repo/listMissingBlobs.ts); **access** | limit (500), cursor | `{cursor, blobs: [{cid, recordUri}]}` | the same | reads: blobs that a record names and that aren't here, in the order of their CIDs' texts, with one record each (P/actor-store/blob/reader.ts:146). `cursor` is the last CID, on the last page too |
 | repo.importRepo (A/repo/importRepo.ts); owner, `checkTakedown` | a CAR file | nothing | "Service is not accepting repo imports" (31), which ours never says; "expected one root" (41); "invalid MST: node referenced more than once: X" (65); "Could not parse record at 'X'" (90) | the repository is then the one of the file: what isn't in it is deleted. The commit's signature isn't looked at, nor whether the blobs are here |
@@ -304,6 +309,60 @@ of the last operation, or comes first if there is none (`createAtprotoUpdateOp` 
 submitPlcOperation, in this order (A/identity/submitPlcOperation.ts:19-81): "Invalid operation", for whatever `plc.def.operation` doesn't take: its schema is strict, so a member that it doesn't know is one too many; "Rotation keys do not include
 server's rotation key"; "Incorrect type on atproto_pds service"; "Incorrect endpoint on atproto_pds service"; "Incorrect signing key"; `IncorrectKemKey` "Operation would remove the KEM key" if the document has the account's and the operation has
 none, or "Incorrect KEM key" for another one; "Incorrect handle in alsoKnownAs", for an account that isn't taken down, if its handle isn't the first name; and what the directory says to the operation, which looks at `prev` and at the signature.
+
+### Spaces
+
+Later. With `DIAMONDBACK_SPACES=true`; without it all of these but `internal.pds.*` are 501 `MethodNotImplemented`, whoever asks. crates/server/DESIGN.md, "Spaces", says how it works and what stays private. A space is named
+`at:space/<authority's DID>/<type>/<key>`. All answers have `Cache-Control: private`. Who may come, beside the names above:
+
+| Name | Accepts | Errors |
+|---|---|---|
+| **writer** | a session that began with the account's own password, or an app with a scope for this space. The account is here, active and not taken down. App passwords, privileged or not, get into no method of spaces | as access; 400 `InvalidToken` "Bad token scope"; for an app 403 `ScopeMissingError` |
+| **reader** | the same in any state, the admin, or a credential: `Authorization: Atproto-Space-Credential <JWT>` with `Atproto-Space-Audience: <the writer's DID>` and an RFC 9421 signature of both by the key that the credential names | for a credential 401 `BadJwt`, `JwtExpired`, `BadJwtIss`, `BadJwtSub`, `BadJwtSignature`, `BadSpaceSignature`, `BadSpaceAudience`, `CredentialRevoked`; 400 `InvalidCredential` "Credential is not scoped to this space". A repository that is there and one that isn't look the same to everybody else: `RepoNotFound` |
+| **server** | a service token of any account for this method. `aud` is looked at by the method | as service |
+
+getRecord, getLatestCommit, listRepoOps and getRepo come with a MAC, made with the writer's KEM key, if `Accept-Signature` asks for one: `Atproto-Space-Record` or `Atproto-Space-Commit`, `Signature-Input` and `Signature`. Whoever comes with a credential has to ask for it. Otherwise, and for a header that isn't right, 400 `InvalidSpaceMac`.
+
+| Method | In | Out | Errors | Store |
+|---|---|---|---|---|
+| space.createSpace; writer | spaceType, skey (a TID if there is none), policy | `{space}` | `SpaceAlreadyExists` "Space already exists"; `UnsupportedPolicy` "Unsupported policy: X"; "managingApp must be a did#serviceId reference, got: X"; ours: "The names of allowedApps can have 32768 bytes here, all together", "An account can have 10000 spaces here" | the space, and a record of its policy if that is to be published |
+| space.updateSpace; writer, the authority | space, policy | nothing | `SpaceNotFound` "Space not found"; `NotAuthorized` "Not the space authority"; as createSpace | the policy. Another kind of policy ends the list of members |
+| space.deleteSpace; writer, the authority | space | nothing, also if it was deleted before | `SpaceNotFound` | all of it goes, and the authority's own records there. What others wrote is theirs and stays. Each syncer hears it |
+| space.getSpace; **owner**, the authority | space | `{space, policy}` | `SpaceNotFound`, `NotAuthorized` | reads |
+| space.listSpaces; owner, or who is taken down | spaceDid, spaceType, limit 1-100 (50), cursor | `{spaces, cursor}`: each with `space`, the account's own `repoRev` and `data` if it has written there, and as the authority `spaceRev` | "Malformed cursor" | reads |
+| memberspace.putMembers; writer, the authority | space, members (up to 100: did, read, write) | nothing | `PolicyMismatch` "Space is not governed by the memberspace policy"; ours: "A space can have 20000 members here", "A DID can have 300 bytes here" | the members, a record for each if they are published. Who may no longer write leaves the list of writers |
+| memberspace.removeMembers; writer, the authority | space, dids (up to 100) | nothing, also for those that aren't members | `PolicyMismatch` | the same |
+| memberspace.listMembers; owner, the authority | space, limit 1-1,000 (100), cursor | `{members, cursor}` | `PolicyMismatch`, "Malformed cursor" | reads |
+| space.createRecord, putRecord, deleteRecord, applyWrites; writer | as repo.*, with `space` and without the swaps. `repo` has to be the asker's DID | `{uri, cid, validationStatus}`, for deleteRecord nothing, for applyWrites `{results}` | 403 `Forbidden` "repo must match authenticated user"; `RecordAlreadyExists`, `RecordNotFound`; "Record too large: X bytes, max 1048576"; those of repo.* about records and blobs; for one's own space `SpaceNotFound` | the records, the log of operations, the set hash. The space's authority hears of it |
+| space.clearRecords; writer | space, repo | nothing | as those | all of the account's records there, but for those that the server writes itself |
+| space.removeWriter; writer, the authority | space, repo | nothing | `SpaceNotFound` | takes them off the list, until they write again and may |
+| space.getRecord; reader | space, repo, collection, rkey | `{uri, cid, value}` | `RecordNotFound` "Could not locate record: X" | reads |
+| space.listRecords; reader | space, repo, collection, limit 1-1,000 (50), cursor, excludeValues | `{records, cursor}`, the last key first. Ours: no more than 1 MB of them | "Malformed cursor" | reads |
+| space.listBlobs; reader, or who is taken down | space, repo, limit 1-1,000 (500), cursor | `{cids, cursor}` | | reads |
+| space.getBlob; reader, or who is taken down | space, repo, cid | the file | `BlobNotFound` "Blob not found", also for one that no record there names | reads |
+| space.getLatestCommit; reader | space, repo | `{commit}`: repo, space, rev, data | `RepoNotFound` "Could not find repo for space: X" | reads |
+| space.listRepoOps; reader | space, repo, since, limit 1-1,000 (100), cursor, excludeValues | `{ops, commit, cursor}` | as before; "Malformed cursor" | reads. The log has 10,000 at the most |
+| space.getRepo; reader, or who is taken down | space, repo | a STAR file, streamed | `RepoNotFound` | reads |
+| space.listWriters; **a credential** | space, limit 1-1,000 (100), cursor | `{repos, cursor}`: each writer's repo, repoRev, data and spaceRev, or that they were removed, in the order in which it happened. `cursor` is a rev of the space and there also at the end | `SpaceNotFound` | reads |
+| space.getDelegationToken; writer | space | `{token}`: the account's word for 60 seconds that somebody asks in its name | | nothing |
+| space.authorizeSpaceSync; none | space, credentialKey (P-256), delegationToken, clientAttestation, notify (endpoint, token) | `{credential, spaceRev}`: for ten minutes | `SpaceNotFound` for whoever may not read; `SpaceDeleted` "Space has been deleted"; `AppNotAuthorized`; `InvalidDelegationToken`, `InvalidClientAttestation`; `RegistrationNotConfirmed` "Notify endpoint did not confirm the registration"; "credentialKey must be a P-256 did:key" | with `notify` who hears of writes from now on. Asks the endpoint whether it wants to |
+| space.notifyRepoUpdate; server | space, repo, repoRev, data | nothing | 403 `Forbidden` "Notification iss does not match the repo", "Notification aud does not match the space authority", "Repo is not authorized to write to the space"; `FutureRev`; "data is not a SHA-256 digest"; ours: "Too many accounts write to this space" | the writer, with their newest rev. All syncers hear it |
+| space.notifyCredentialsRevoked; server | space, credentials (up to 100 of their `jti`) | nothing | 403 `Forbidden` "Revocation issuer is not the space authority", "Revocation audience does not match a repo hosted here" | these credentials count for nothing any more here |
+| space.exportSpaceMeta; owner, the authority, or who is taken down | space | a STAR file: the policy, the members and the writers | `SpaceNotFound`, `NotAuthorized` | reads |
+| space.importSpaceMeta; owner, who isn't taken down | a STAR file, up to 12 MB | nothing | `InvalidSpaceMeta`; `NotAuthorized`; ours: "A space can have 20000 members and 50000 writers here", 413 `PayloadTooLarge` | makes the space, or takes the place of what was there but for records and syncers |
+| space.importRepo; owner, who isn't taken down | a STAR file, up to 900 MB | nothing | `InvalidRepoFile`; `RepoMismatch`; `SpaceNotFound`, if it is the account's own space and isn't here; ours: 413 `PayloadTooLarge` for more than the account has points for | takes the place of the account's whole repository there |
+
+This server asks others `managedspace.checkAccess`, and tells them `space.confirmRegistration`, `space.notifySpaceUpdate` and `space.notifyRepoUpdate`. It has none of these four but the last.
+
+**internal.pds.\***, for the operator, with or without the setting. In the reference they belong to a program that goes through accounts from before there were spaces and has the PLC directory know their KEM keys. Here each account has had that key since its sign-up, and the
+operator's own requests tell the directory (`"do": "publish"`, below).
+
+| Method | In | Out | Errors | Store |
+|---|---|---|---|---|
+| prepareSpacesMigration; **admin** alone | did | `{kemKey, signingKey}` | `NotFound` "Repo not found" | makes a KEM key if there is none |
+| completeSpacesMigration; **admin** alone | did | nothing | `KemKeyNotPublished` "KEM key not published" if the DID's document doesn't name it | #identity |
+| checkSpacesMigration; **admin** alone | did | `{did, storeMigrated, kemKey, kemPublished, unpublishableReason, recordedKemKeyState}`. `storeMigrated` is always true: all that there is of an account is in one form | `NotFound` | notes what the document said |
+| recountSpacesMigration; **admin** alone | fix | `{stored, recounted, fixed}`: how many accounts there are, and what the two methods before have last seen of each. It is counted each time, so both are the same, and `fixed` is false | | reads |
 
 ### What the operator sees and does
 
@@ -324,6 +383,7 @@ as above, and nobody else gets anything: `deploy/`'s edge answers 404 to all of 
 | admin.sendEmail (A/admin/sendEmail.ts); moderator | recipientDid, content (HTML), subject ("Message via your PDS"), senderDid and comment (nobody reads these two) | `{"sent": true}` | "Recipient not found"; "account does not have an email address" | nothing. The mail goes out before the answer |
 | admin.updateAccountEmail (A/admin/updateAccountEmail.ts); **admin** alone | account (a DID or a handle), email | nothing | "Account does not exist: X" | the address, in small letters and not confirmed, and all codes are gone. In any state |
 | admin.updateAccountHandle (A/admin/updateAccountHandle.ts); **admin** alone | did, handle | nothing | "Account not found", also for one that is taken down; the rest as updateHandle, but reserved names and insults are welcome | as updateHandle |
+| admin.updateAccountSigningKey (the reference has its lexicon and not the method); **admin** alone | did, signingKey | nothing | "Account not found"; "This server doesn't have the secret of that key. .."; "This account's DID names another server, X"; for a did:web "DID is not properly configured for signing key"; what the directory says | the key has to be one that reserveSigningKey gave for this DID. It goes into the PLC directory, then into the account, with a commit that it signs; #identity, #sync. With the key that the account has already it is only put into the directory again, if that has another one |
 | admin.updateAccountPassword (A/admin/updateAccountPassword.ts); **admin** alone | did, password | nothing | "Invalid password length." (over 256) | the password; ends all sessions. The address stays as it is. In any state |
 
 ### Other routes
@@ -334,6 +394,36 @@ as above, and nobody else gets anything: `deploy/`'s edge answers 404 to all of 
 | GET /robots.txt | "# Hello!..., User-agent: *, Allow: /" | P/basic-routes.ts:33 |
 | GET /xrpc/_health | `{"version": ...}`. The reference answers 503 when its database does; when our store fails, the process ends | P/basic-routes.ts:40 |
 | GET /.well-known/atproto-did | the DID of the account whose handle is the Host, as text; 404 "User not found" | P/well-known.ts:8 |
+
+### The operator's own requests
+
+These are ours, and no lexicon has them. Each takes the operator's password, as com.atproto.admin does (HTTP Basic, `admin:PASSWORD`), and no token. JSON goes in and comes out, and the errors are XRPC's. A member or a
+parameter that isn't known is a 400, so nobody is misunderstood because of a slip. `deploy/`'s tunnel answers 404 to all of `/operator` from outside; whoever has another proxy in front should do the same.
+
+| Request | In | Out |
+|---|---|---|
+| GET /operator | | `{"requests": [{"method", "path"}]}`: all of these |
+| POST /operator/identity | `did` (or a handle), `do`, `send`, `recoveryKey`, `anyway` | what is, or would be, done about this account's DID, below. Without `"send": true` nothing is sent and nothing changes. `recoveryKey`, a `did:key` whose secret the owner keeps, gets the first place among the keys that can change the DID: for owners on a server that sends no mail, who can't have that signed themselves |
+| POST /operator/identities | `do`, `send`, `pause` (milliseconds after each account, 500), `anyway` | begins a round through all accounts, and answers at once, as the next. 409 `RoundUnderWay` if there is one. Besides it has `addressesBefore`: `{address, answers}` for each of `DIAMONDBACK_HOSTNAMES_BEFORE`, by what com.atproto.server.describeServer says there. `answers` is `this server`, `another server` (it goes by the old name itself), `something else`, `nobody` or `not known` |
+| GET /operator/identities | `is`, `limit` (100, at most 500), `cursor` | `{server, before, alsoRanAs, round: {do, send, state, began, ended, why, again, accounts, seen, minutesLeft, counts}, found, cursor}`: how far the last round is, how long it still takes at most (with `DIAMONDBACK_PLC_OPERATIONS_AN_HOUR`, if that is set, in mind), and what it has found at each account that isn't right. `state` is runs, waits (for the directory: `why`, `again`), stands (until `go-on`) or over. `is` picks those of one kind |
+| POST /operator/identities/stop, /operator/identities/go-on | | the same without `found`. 409 `NoRound` |
+
+With `send`, both answer 409 `ServerStillThere` if `another server` is at an address from which accounts would be moved: these data may be a copy of its data. And nothing is sent if the directory's answer for a DID has no `ETag` with the CID of its last operation, as the directory may not look at `If-Match` then: 409 `DirectoryWithoutIfMatch`, or the round `stands`. `"anyway": true` goes on all the same.
+
+`do` is `renew`, if nothing is said: what follows from another `DIAMONDBACK_HOSTNAME` or `DIAMONDBACK_ROTATION_KEY`. `publish` does that, and puts the account's keys into the directory if that has others or none. `rekey` does that, and gives the account new ones.
+DESIGN.md, "Another address, and other keys", has what each means. About an account the answer is `{did, handle, is, changes, differs, home, said}`. `changes` and `differs` have `{what, from, to}`: what the DID says, and what it is to say. `is` is one of these:
+
+| `is` | |
+|---|---|
+| `right` | the DID says what this server says |
+| `would change`, `changed` | see `changes` |
+| `differs` | something in the DID isn't as it is here, see `differs`. With another signing key nothing is changed; `publish` puts ours back |
+| `elsewhere` | it lives at another server, `home`. Never touched |
+| `ended`, `unknown` | it was ended, or the directory doesn't have it |
+| `locked` | none of its rotation keys is ours, or its last operation has something in it that we don't know |
+| `its owner's` | a did:web whose document isn't right. `differs` has what its owner has to change |
+| `refused` | the directory's word, in `said` |
+| `overtaken`, `busy`, `too often` | somebody else has changed it at that moment or is at it, or the directory takes no more operations for this DID for now. A round tries it again |
 
 ## Where cocoon differs on purpose
 
@@ -381,6 +471,7 @@ The reference's or cocoon's side is here only where a client may want to know it
 | The same: what new posts quote | one getPosts for all quoted posts, and no more than three questions for feeds and lists. With more the AppView's answer goes on as it is, and so it does if more than 16 are being read, 4 for one client | one request of a client shouldn't be many of ours |
 | registerPush and unregisterPush for a service that the settings don't name | 400 "this server doesn't pass requests on to that service", unless `DIAMONDBACK_ANY_SERVICE=true` | as with `atproto-proxy` |
 | A request that goes on, and getServiceAuth, with a session from before its account was taken down | 401 `AccountTakedown`, also for what somebody who is taken down may still do: createReport, `tools.ozone.inbox.*`, and a token for createAccount elsewhere | a takedown counts from its first moment, also for what goes on to others. **To appeal or to leave, the app signs in again** with createSession and `allowTakendown: true`, as Bluesky's does, and that session can do both |
+| getServiceAuth for `com.atproto.space.*`, `com.atproto.memberspace.*` and `com.atproto.managedspace.*`, with any app password, and for an app with OAuth on | the same 400 as in the row about `com.atproto.admin.*` | with such a token a space's host hears from the account that it has written there, or that credentials don't count any more. Servers send that with the account's key. App passwords get into no space, and an app only by a permission that says so |
 | getServiceAuth without `lxm`, with an app password, privileged or not | 400 "insufficient access to request a service auth token for every method. lxm must name one" | a token can't say what it isn't good for, and there are methods that such a password gets no token for |
 | getServiceAuth for `com.atproto.admin.*`, with any app password | 400 "insufficient access to request a service auth token for the following method: X" | an app password isn't for what a moderator may do |
 | getServiceAuth for app.bsky.actor.getPreferences at this very server, with any app password, and for an app with OAuth on | the same 400. For any other `aud` there is a token | as in the row above |
@@ -411,6 +502,27 @@ The reference's or cocoon's side is here only where a client may want to know it
 | An authorization request of an app | isn't bound to the browser that opened it first | the reference sets a cookie for that. Without one somebody who sees the authorize URL in its five minutes can open it too, and sign in to an account **of their own**. OAUTH.md says what comes of it, under "Not answered" |
 | `/oauth/token` and `/oauth/revoke`, with OAuth on | a wrong verifier, key, app or redirect URI leaves a code good. `revoke` without a proof is 401. A new password ends what apps have. An app may ask for tokens 100 times an hour and 1,600 times a day, and all of an account's together three times as often, then 429 | whoever sets a new password expects that nobody else is in from then on. OAUTH.md, "Differences from the reference" |
 | Apps that sign (`private_key_jwt`), with OAuth on | with ES256 alone. A key that the app took out of its list gets no new token, and ends nothing; another of its keys ends the grant. An assertion that comes twice is `invalid_client` | every client has to have ES256 by the profile, and `invalid_grant` would have an app forget the person. OAUTH.md, "Clients that sign" |
+| Permissions for spaces (`space:..`), with OAuth on | an app may name 10 types of spaces and permission sets together that have to be looked up, and hears at `par` if one can't be had. The page shows a type by its name and never by its title, and an account that isn't here by its DID alone | each takes up to three questions to hosts that the app has chosen. A title is a stranger's text beside a password field. OAUTH.md, "Spaces" |
+| Client attestations and delegation tokens (com.atproto.space.authorizeSpaceSync) | refused if they were made before the server's start, with 5 seconds for clocks that differ: 400 `InvalidClientAttestation` or `InvalidDelegationToken` ".. is from before the last start of this server, which can't say whether it was used". The app's metadata have to name their own URL, which has to be https. They needn't be such that the app could sign in here | they are good once, and which ones came is in memory only. Whoever asks for a credential makes new ones for each try |
+| admin.getSubjectStatus for a record in a space | the operator's password gets its CID, and that it isn't taken down. The moderation service hears 400 `NotFound` "Subject not found" | nobody can take such a record down, and nothing in a space is the moderation service's business. The reference tells it the CID |
+| Spaces | off, unless `DIAMONDBACK_SPACES` says `true`: 501 `MethodNotImplemented`, as for a method that nobody here knows | with it this server asks others for keys and tells them of writes |
+| A write in a space whose authority lives elsewhere: when the answer goes out | at once. The space's host hears of it right after, and again and again for a day if it can't be reached | the reference answers after that. A client shouldn't wait for somebody else's server, and what has a row isn't lost |
+| A write in a space whose authority has moved from here to another server | the new server hears of it, as soon as the account here is off and its document names another one | a write should be known where the space is now |
+| importRepo into somebody else's space | that space's host hears the new rev | until the next write the host would have a rev that nobody can find any more |
+| space.notifyRepoUpdate for a space that doesn't exist, or was deleted | 403 `Forbidden` "Repo is not authorized to write to the space", as for one in which the DID may not write | the reference has `SpaceNotFound` for the first. Which spaces there are is nobody's business |
+| space.authorizeSpaceSync, if the app that manages a space gives no answer | 400 `SpaceNotFound`, as for whoever may not read. Each such answer goes out after 4 seconds, and the app has 3. Who is told of writes stays that | the reference has 502 `UpstreamFailure`. The reason is the one before |
+| What syncers are told of writes, if they can't keep up | of each space only the newest waits. It names the rev before it (`prevSpaceRev`), so a syncer sees that it has missed some, and asks for listWriters. 1,000 may wait for the spaces of one authority, and 10,000 for all | there has to be an end to it, and a busy space mustn't keep all others waiting |
+| `notify.endpoint` | only the server of it is kept, `https://` and a name in DNS, perhaps with a port, and up to 300 bytes. Another one is `RegistrationNotConfirmed` | the rest counts for nothing in the reference either |
+| Who may be told of writes | 200 for each space. When they are all taken a new one gets the place of one whose time is over, or else of somebody whom the policy doesn't name, from the server that has most, which is told that its time is over. If all are there for people whom the policy names, a stranger gets the credential and isn't told of writes. The lexicon has no word for that | each write is a request to each of them, and nobody should keep others out |
+| A credential for a space that was deleted and made again | 401 `CredentialRevoked` if it is older than the new one, where the authority lives here. Another server can't know | the new space may have other members |
+| A deleted space | says so for 7 days, and counts among the 10,000 that an account may have until then. After that it's as if it had never been | syncers are told for 3 days, and one that comes later asks for a credential and hears it then |
+| space.notifyCredentialsRevoked for an account that has nothing in the space | nothing, and nothing is kept | such a credential opens nothing there, and whoever has a DID could fill the room for all others |
+| Members and writers | a DID of a member or a writer may have 300 bytes. 20,000 members and 50,000 writers | did:web has 269 at the most. A change of the policy can write a record for each member at once |
+| `data` in notifyRepoUpdate and importSpaceMeta | has to be 32 bytes, a digest | the lexicon says only that it is bytes |
+| importSpaceMeta: what belongs to a policy, and a policy | up to 8 values, and 4,096 | a member has three. Each byte of a file could be a value of 32 bytes in memory |
+| space.importRepo: an app that may import into no space at all | 403 `ScopeMissingError` that names any space, before the file is read | a file can have 900 MB |
+| space.putRecord and clearRecords, for an app without a permission | the error names both `create` and `update`, or `collection=*`, whatever there is | otherwise it says whether there is such a record, or any |
+| importedBlobs in server.checkAccountStatus | without those that only records in spaces name | any app may ask for it. A tool that compares it with `expectedBlobs`, which never counts them, would wait for ever |
 | `/account`, with OAuth on | the apps that somebody has let in, with a button to end each. It takes the password each time | the reference has a page with devices, address, handle and deletion too. Those are XRPC methods here |
 | `/.well-known/oauth-authorization-server`, with OAuth on | names only what we have: ES256 for clients' proofs and assertions, no `form_post`, no request objects, no `create` prompt | every client has to have ES256 by the profile, and no client has to use the others |
 | A preflight for `/.well-known/oauth-authorization-server` and `/oauth/jwks` | 204, as everywhere | the reference says 200 for these alone. A browser takes either |
@@ -431,6 +543,11 @@ The reference's or cocoon's side is here only where a client may want to know it
 | Service tokens: how often that is | once for each request, 10 times a minute for each DID, 300 times a minute for all. After that the document that we have decides. A DID that we know nothing of is always asked for | plc.directory might block a server that asks too much |
 | createAccount: when others are asked | after everything that we can see for ourselves: the token's claims, the code, the form of all input, and what is taken here. So with several mistakes in one request the first in our order is told | nobody should have us ask others for a request that can't succeed |
 | Changes of a did:plc: updateHandle, requestPlcOperationSignature, signPlcOperation, submitPlcOperation | 400 "This server changes no DIDs in the PLC directory", unless `DIAMONDBACK_PLC_WRITES=true` | as with new DIDs: what goes there can't be taken back |
+| updateHandle, admin.updateAccountHandle for an account whose DID names another server | 400 "This account's DID names another server, X, so its handle is changed there" | the reference changes it in the directory. Whoever has moved away does that at the server where the account is now |
+| signPlcOperation: `rotationKeys` | has to have one to ten different keys of secp256k1 or P-256, or it is a 400 | the reference signs any list. With an empty one nobody could ever change the DID again, and the specification of did:plc wants each key once |
+| submitPlcOperation, activateAccount: another signing key or KEM key | the one that was reserved for this DID is taken, and the account has it from then on | the reference refuses all but the one that the account has, so there nobody but the operator can change it, with a script |
+| createAccount: a `did` that no account can have | 400 "An account can't have this DID: X. ..", before anybody is asked: other methods than plc and web, a did:web with a port (443 too) or a path, with capital letters, of a name that nobody can have, and the server's own | the specification of DIDs. Others couldn't find such an account, or would take it for another |
+| createAccount: `recoveryKey` that is the server's own | 400 "The recovery key is one that this server has. .." | no key may be in a DID twice |
 | requestPlcOperationSignature, signPlcOperation and submitPlcOperation for a did:web | 400 "X isn't in the PLC directory, so its owner changes its document" | the reference mails a code, and then the directory's words, that it doesn't have the DID, are the answer to the second |
 | Two changes of one account's identity at once | the second: 400 "Another request is changing the identity of this account" | in the reference both go to the directory, which refuses the one that comes later, since both follow on the same operation |
 | updateHandle to the handle that the directory has already | nothing is sent there. Our row and the event as ever | nothing would change there. This is what a client sends again when an answer was lost |
@@ -464,9 +581,12 @@ The reference's or cocoon's side is here only where a client may want to know it
 | deactivateAccount for an account that is deactivated, activateAccount for an active one | the answer is the same, and nobody hears of it | nothing changed. Whoever wants others to hear them again turns the account off and on, or asks the operator |
 | A request that fails with a 5xx | costs no points | the reference counts it |
 | Names that lead nowhere | a DID that nobody has a document for and a handle that leads to no DID aren't asked for again for a minute, unless the DID's document has to be a fresh one. The same goes for a DID whose document nobody could give us, as while the directory is away or refuses us, if there is none from the last 24 hours; whoever asks meanwhile gets the same error. A sign-up with a DID asks all the same, up to ten times a minute for each DID | anybody can name one |
-| did:web with a port | only 443, else as an unknown method | what stands at other ports isn't for strangers to have us ask |
+| did:web with a port | only 443, else as an unknown method. No account can have one | what stands at other ports isn't for strangers to have us ask |
+| DNS: several `_atproto` TXT records | the same DID in all of them is that DID. Different ones are none, and the handle's website isn't asked either | the handle's specification has it fail then. The reference takes two records for none, also if they say the same, and goes on to the website |
+| Handles below several of our domains | the longest counts | the reference takes the first of `availableUserDomains`, so with one of them below another nobody could have a name below the longer one |
 | Service tokens: an issuer that nobody can find | 401 "could not resolve iss did" for a method other than plc and web, a did:web with a path or without a document, whatever the reason, a DID that ended (410) and another DID's document, 401 "missing or bad key in did doc" for a key that is none | the reference throws and answers 500. Where the directory can't be reached both say 500 |
 | activateAccount: an account that isn't here, and a DID that the directory doesn't have | `AccountNotFound` "user not found" without a question to anybody; 400 "Could not resolve DID" for a DID that ended | the reference asks the directory first, so an account that isn't here gets the directory's 404 as "DID not registered: X", or a 500 if the DID ended |
+| deactivateAccount for an account whose DID names another server by now | it is turned off, and no #account says so. We ask for the DID's document first; without an answer, or a place to ask, the event goes out as ever. An operator's updateSubjectStatus always sends it | the new server has said a moment before that the account is active, and events of two servers reach others in no order. What a server says of an account that isn't there any more counts for nothing, so nobody misses it |
 | updateSubjectStatus: a URI with a handle in it, and a repository that isn't here | 400 "AtUri "X" does not have a DID hostname"; 400 `NotFound` "Repo not found" | the reference throws and answers 500 |
 | updateSubjectStatus with `takedown` and `deactivated`, if the second fails | nothing has changed | it is one request |
 | getRecommendedDidCredentials for an account that isn't here any more | 400 "Account not found" | the reference has no key file then, and answers 500 |
@@ -511,3 +631,17 @@ The reference's or cocoon's side is here only where a client may want to know it
 Keys that look like array indices come first and in the order of their numbers in the reference's JSON, at every level, as in any JavaScript object. There we do the same (`cbor_to_json`).
 
 `conformance/allow.yaml` has those of these differences that the harness sees, each with its reason.
+
+## What is read for spaces
+
+crates/space reads the tokens, headers and archives of permissioned spaces. [Its NOTES.md](../crates/space/NOTES.md) has all of its rules. These a client may meet:
+
+| What | We | Why |
+|---|---|---|
+| A delegation token or a client attestation that lasts more than an hour | refused as `BadJwt`, "token lasts too long" | each is good once, so we remember it for as long as it lasts. Ours last a minute |
+| Any token: base64url that isn't as we write it, a `crit`, more than 16 KB, more than 34 containers in each other | refused as `BadJwt` | as for all other tokens |
+| `Signature-Input`, `Signature` and `Accept-Signature` with more than 8,192 characters, or more than 64 members, items or parameters | as if they were broken | a request with a credential has one signature, and an answer one MAC |
+| An archive with a record that isn't canonical CBOR, or has a float | refused at that record | as `com.atproto.repo.importRepo` |
+| A space's archive with more than 4,096 values in its policy, or 8 in one part of its state or one writer | refused at that key | they are held in memory. The largest policy that we know has a list of apps, and the largest state three values |
+| Both kinds of archives: metadata with more than 1,024 values, or 32 containers in each other | refused at the start | they have a handful there |
+| Both kinds of archives: more than 64 KiB of metadata, 4 KiB in a key or 1 MiB in a value | refused before the bytes are read | the limits that the proposal names |

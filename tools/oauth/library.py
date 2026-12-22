@@ -72,7 +72,28 @@ GETS = [
     ["OAuthResponseError", "invalid_scope", 'Unable to resolve the permission set "com.example.authNone"'],
 ]
 # Once each, though the first one was changed: it isn't asked for again on the same day.
-SET_ASKED = {"_lexicon": 2, "getRecord com.example.authFull": 1, "getRecord com.example.authNone": 1}
+SET_ASKED = {"_lexicon": 3, "getRecord com.example.authFull": 1, "getRecord com.example.authNone": 1, "getRecord com.example.forum": 1}
+_THERE = "space:com.example.forum?authority=DID&skey=main"
+SPACES = {
+    "listed": [
+        "Read everything in your own spaces of the type com.example.forum",
+        "Create, change and delete records in your own spaces of the type com.example.forum, of these kinds: com.example.note",
+        "Make new spaces of the type com.example.forum in your name",
+        "See which account this is: its handle and its DID",
+    ],
+    "told": [
+        ["space.createSpace", 200],
+        ["space.createRecord", 200],
+        ["space.createRecord", 403, f'Missing required scope "{_THERE}&collection=com.example.letter&action=create"'],
+        ["repo.createRecord", 403, 'Missing required scope "repo:com.example.note?action=create"'],
+        ["space.listRecords", 200],
+        ["space.getDelegationToken", 200],
+        ["space.deleteSpace", 403, f'Missing required scope "{_THERE}&action=read_self&manage=delete"'],
+        ["space.listSpaces", 403, 'Missing required scope "space:*?authority=*&action=read_self"'],
+    ],
+    "records": 1,
+    "session": ["atproto space:com.example.forum?authority=DID&collection=com.example.note&manage=create", "https://pds.test/", "https://pds.test", False],
+}
 # A key that the list doesn't have ends nothing, or whoever has none could end what others have. One that is in it, and isn't the one that began, does.
 OTHER_KEYS = {
     "told": [
@@ -188,7 +209,7 @@ def enter_box():
 async def main(binary, modules, slow):
     world = Apps(MAILS, PAPERS)
     world.port = free_port()
-    server = Server(binary, SCRATCH, world.port, await world.start(), more={"DIAMONDBACK_OAUTH": "true"})
+    server = Server(binary, SCRATCH, world.port, await world.start(), more={"DIAMONDBACK_OAUTH": "true", "DIAMONDBACK_SPACES": "true"})
     if await server.start() is None:
         sys.exit(f"the server doesn't start: see {server.log}")
     try:
@@ -237,7 +258,8 @@ async def main(binary, modules, slow):
         ("other keys of an app: one that isn't in its list, the one that began the session, another of its list, and the first again", found["otherKeys"], OTHER_KEYS),
         ("a set of permissions by its name: what the page says", found["byName"]["listed"], BY_NAME),
         ("what the app gets for it: a record of the set, one of another domain, a token for its service, a refresh after the set was changed, a record of the new list, and a set that nobody has", found["byName"]["told"], GETS),
-        ("whom we asked for the two sets", {name: world.asked[name] for name in ("_lexicon", "getRecord com.example.authFull", "getRecord com.example.authNone")}, SET_ASKED),
+        ("spaces of a type: what the page says, what the app may do in one that it makes, in public and in all others, and what a refresh gives", found["inSpaces"], SPACES),
+        ("whom we asked for the two sets and the type", {name: world.asked[name] for name in SET_ASKED}, SET_ASKED),
         ("denied", answer("denied"), {
             "place": "https://app.example.com/callback", "names": ["iss", "state", "error", "error_description"], "seen": [],
             "told": ["OAuthCallbackError", "The user rejected the request", "mine"],

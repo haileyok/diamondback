@@ -1,8 +1,11 @@
 //! Permission sets (atproto.com/specs/permission): what an app gets for one word, `include:<set>`. A set is a lexicon, so whoever has the domain that its name
-//! starts with says what is in it, and may say something else tomorrow. That can't be more than writes and requests under the same domain.
+//! starts with says what is in it, and may say something else tomorrow. That can't be more than writes and requests under the same domain, and spaces of types under it.
+//!
+//! A type of spaces is a lexicon too, and lists the collections that are meant for it. An app that names none itself may write to those.
 
 use crate::need::value;
 use crate::scope::Scope;
+use crate::space::{Spaces, tidy};
 use cbor::Value;
 use std::sync::Arc;
 use syntax::is_nsid;
@@ -12,56 +15,99 @@ const MOST: usize = 1000;
 /// The longest text that what an app may do can become, once its sets are in it. We read it for each of the app's requests.
 pub const LONGEST_GRANTED: usize = 32 * 1024;
 
-/// What a set lists, as far as it counts.
+/// What a lexicon lists that an app has named, as far as it counts.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Set(Vec<Listed>);
+pub enum Set {
+    Permissions(Vec<Listed>),
+    /// It is a type of spaces, with these collections.
+    Type(Vec<String>),
+}
 
 /// The names are sorted, and each is there once.
 #[derive(Clone, Debug, PartialEq)]
-enum Listed {
+pub enum Listed {
     /// With what stands behind the names: nothing if everything may be done with these records.
     Repo { collections: Vec<String>, actions: Vec<&'static str> },
     /// `is_given`: for the service that the app names behind the set, and for nobody if it names none. Otherwise for any.
     Rpc { methods: Vec<String>, is_given: bool },
+    Space(Spaces),
 }
 
 impl Set {
-    /// The set of this name, from its lexicon's record. `None` if that isn't one. What we don't know in it, or what a set can't have, is left out, as the
+    /// The set or the type of this name, from its lexicon's record. `None` if that is neither. What we don't know in a set, or what one can't have, is left out, as the
     /// specification asks.
     pub fn read(id: &str, record: &Value) -> Option<Set> {
         let main = record.get("defs")?.get("main")?;
-        let is_set = matches!(record.get("lexicon"), Some(Value::Int(1))) && text(record, "id") == Some(id) && text(main, "type") == Some("permission-set");
-        let Some(Value::Array(permissions)) = main.get("permissions") else { return None };
-        if !is_set || !permissions.iter().all(is_permission) {
+        if !matches!(record.get("lexicon"), Some(Value::Int(1))) || text(record, "id") != Some(id) {
             return None;
         }
-        let listed: Vec<Listed> = permissions.iter().filter_map(|permission| read_one(id, permission)).collect();
-        let set = Set(listed);
+        let set = match text(main, "type")? {
+            "permission-set" => {
+                let Some(Value::Array(permissions)) = main.get("permissions") else { return None };
+                if !permissions.iter().all(is_permission) {
+                    return None;
+                }
+                Set::Permissions(permissions.iter().filter_map(|permission| read_one(id, permission)).collect())
+            }
+            "space" => {
+                let mut names: Vec<String> = texts(main.get("collections")?)?.into_iter().map(|name| name.to_string()).collect();
+                if !names.iter().all(|name| is_nsid(name.as_bytes())) {
+                    return None;
+                }
+                tidy(&mut names);
+                Set::Type(names)
+            }
+            _ => return None,
+        };
         if set.names() > MOST { None } else { Some(set) }
     }
 
-    fn names(&self) -> usize {
-        self.all_names().count()
+    pub fn is_type(&self) -> bool {
+        matches!(self, Set::Type(_))
     }
 
-    fn all_names(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().flat_map(|one| match one {
-            Listed::Repo { collections: names, .. } | Listed::Rpc { methods: names, .. } => names.iter(),
-        })
+    /// One that names no collection counts as one.
+    fn names(&self) -> usize {
+        match self {
+            Set::Permissions(all) => all.iter().map(|one| one.names().len().max(1)).sum(),
+            Set::Type(names) => names.len(),
+        }
     }
 
     /// About how many bytes of memory it takes. A permission has two lists of its own, so one with a single name takes more than the name.
     pub fn size(&self) -> usize {
-        self.0.len() * 200 + self.all_names().map(|name| name.len() + 48).sum::<usize>()
+        let size_of = |names: &[String]| names.iter().map(|name| name.len() + 48).sum::<usize>();
+        match self {
+            Set::Permissions(all) => all.iter().map(|one| one.size() + size_of(one.names())).sum(),
+            Set::Type(names) => size_of(names),
+        }
     }
 
     /// The scopes that an app gets for it, in the reference's spelling, which the app sees. `service`: the one that it named with the set.
     fn scopes(&self, service: Option<&str>) -> Vec<String> {
-        self.0.iter().filter_map(|one| one.scope(service)).collect()
+        match self {
+            Set::Permissions(all) => all.iter().filter_map(|one| one.scope(service)).collect(),
+            Set::Type(_) => Vec::new(),
+        }
     }
 }
 
 impl Listed {
+    fn names(&self) -> &[String] {
+        match self {
+            Listed::Repo { collections: names, .. } | Listed::Rpc { methods: names, .. } => names,
+            Listed::Space(spaces) => &spaces.collections,
+        }
+    }
+
+    /// Without its names.
+    fn size(&self) -> usize {
+        match self {
+            Listed::Repo { .. } | Listed::Rpc { .. } => 200,
+            Listed::Space(spaces) => 400 + spaces.kind.len() + spaces.authority.len() + spaces.key.len(),
+        }
+    }
+
     fn scope(&self, service: Option<&str>) -> Option<String> {
         let (kind, key, names, rest) = match self {
             Listed::Repo { collections, actions } => ("repo", "collection", collections, actions.iter().map(|action| format!("action={}", action)).collect()),
@@ -69,6 +115,7 @@ impl Listed {
                 let service = if *is_given { value(service?) } else { "*".to_string() };
                 ("rpc", "lxm", methods, vec![format!("aud={}", service)])
             }
+            Listed::Space(spaces) => return Some(spaces.text()),
         };
         let mut rest: Vec<String> = rest;
         // One name stands before the question mark. None of them has a character that would have to be escaped.
@@ -133,6 +180,19 @@ fn read_one(id: &str, permission: &Value) -> Option<Listed> {
             };
             Some(Listed::Rpc { methods: names(id, permission.get("lxm")?)?, is_given })
         }
+        // Only the type has to be the set's own. Whose spaces they are, and which records are in there, may be anything.
+        "space" if has_only(&["spaceType", "authority", "skey", "collection", "action", "manage"]) => {
+            let one = |key: &str, default: &str| match permission.get(key) {
+                Some(value) => if let Value::Text(text) = value { Some(text.clone()) } else { None },
+                None => Some(default.to_string()),
+            };
+            let many = |key: &str| match permission.get(key) {
+                Some(list) => texts(list).filter(|named| !named.is_empty()).map(|named| named.into_iter().map(|name| name.to_string()).collect::<Vec<String>>()),
+                None => Some(Vec::new()),
+            };
+            let kind = one("spaceType", "").filter(|kind| kind.starts_with(group_of(id)))?;
+            Spaces::of(kind, one("authority", "self")?, one("skey", "*")?, many("collection")?, &many("action")?, &many("manage")?).map(Listed::Space)
+        }
         _ => None,
     }
 }
@@ -142,10 +202,15 @@ fn texts(list: &Value) -> Option<Vec<&str>> {
     values.iter().map(|value| if let Value::Text(text) = value { Some(text.as_str()) } else { None }).collect()
 }
 
+/// What the names beside this one begin with, up to the dot.
+fn group_of(id: &str) -> &str {
+    &id[..id.rfind('.').map_or(0, |dot| dot + 1)]
+}
+
 /// `None` unless there are some, and all are under the same domain as the set, or deeper. `*` never is.
 fn names(id: &str, list: &Value) -> Option<Vec<String>> {
     let named = texts(list)?;
-    let group = &id[..=id.rfind('.')?];
+    let group = group_of(id);
     if named.is_empty() || !named.iter().all(|name| name.starts_with(group) && is_nsid(name.as_bytes())) {
         return None;
     }
@@ -176,21 +241,26 @@ pub fn expand(scope: &str, known: &[(String, Arc<Set>)]) -> Option<String> {
 /// The same for an app that has had `before` for these scopes. A set that isn't among `known`, or for which there is no room, gives what it gave before. That goes by each set, or an app could keep
 /// all that one owner has taken out of theirs by naming a set of its own as well, which it then takes away.
 pub fn renew(scope: &str, known: &[(String, Arc<Set>)], before: &str) -> String {
+    with_room(known, before, |known| put_in(scope, known, Some(before)))
+}
+
+/// Puts in what there is room for, one after the other.
+fn with_room(known: &[(String, Arc<Set>)], before: &str, put: impl Fn(&[(String, Arc<Set>)]) -> Option<String>) -> String {
     let mut fits: Vec<(String, Arc<Set>)> = Vec::new();
     for one in known {
         fits.push(one.clone());
-        if put_in(scope, &fits, Some(before)).is_none() {
+        if put(&fits).is_none() {
             fits.pop();
         }
     }
-    put_in(scope, &fits, Some(before)).unwrap_or_else(|| before.to_string())
+    put(&fits).unwrap_or_else(|| before.to_string())
 }
 
 fn put_in(scope: &str, known: &[(String, Arc<Set>)], before: Option<&str>) -> Option<String> {
     let (mut listed, mut others) = (Vec::new(), Vec::new());
     for one in scope.split(' ') {
         match Scope::read(one) {
-            Some(Scope::Include { set, service }) => match known.iter().find(|(name, _)| *name == set) {
+            Some(Scope::Include { set, service }) => match known.iter().find(|(name, found)| *name == set && !found.is_type()) {
                 Some((_, set)) => listed.append(&mut set.scopes(service.as_deref())),
                 None => {
                     for kept in before?.split(' ').filter(|kept| may_be_of(kept, &set)) {
@@ -204,7 +274,12 @@ fn put_in(scope: &str, known: &[(String, Arc<Set>)], before: Option<&str>) -> Op
         }
     }
     listed.append(&mut others);
-    let scope = listed.join(" ");
+    joined(&listed)
+}
+
+/// `None` if that is too long.
+fn joined(scopes: &[String]) -> Option<String> {
+    let scope = scopes.join(" ");
     if scope.len() > LONGEST_GRANTED { None } else { Some(scope) }
 }
 
@@ -213,8 +288,93 @@ fn may_be_of(scope: &str, set: &str) -> bool {
     let Some(end) = set.rfind('.') else { return false };
     match Scope::read(scope) {
         Some(Scope::Repo { collections: names, .. } | Scope::Rpc { methods: names, .. }) => names.iter().all(|name| name.starts_with(&set[..=end])),
+        Some(Scope::Space(spaces)) => spaces.kind.starts_with(&set[..=end]),
         _ => false,
     }
+}
+
+/// The same scopes without what is about spaces, for a server that has none. An app sees by that what it doesn't get.
+pub fn without_spaces(scope: &str) -> String {
+    let kept: Vec<&str> = scope.split(' ').filter(|one| !matches!(Scope::read(one), Some(Scope::Space(_)))).collect();
+    kept.join(" ")
+}
+
+/// The types of spaces, each once, that these scopes name without a collection, so that their own lexicon has to say which there are. That is after `expand`, as a set may have such a
+/// permission too.
+pub fn types_in(scope: &str) -> Vec<String> {
+    let mut types = Vec::new();
+    for scope in scope.split(' ').filter_map(Scope::read) {
+        if let Scope::Space(spaces) = scope
+            && spaces.names_none()
+            && !types.contains(&spaces.kind)
+        {
+            types.push(spaces.kind);
+        }
+    }
+    types
+}
+
+/// The same scopes with the collections that those types list. `None` if that is too long. `known` has all of `types_in`. One that lists none leaves a permission as it is: to write nothing.
+pub fn declare(scope: &str, known: &[(String, Arc<Set>)]) -> Option<String> {
+    put_types(scope, known, None)
+}
+
+/// The same for an app that has had `before` for these scopes, in which `belong_to` has put the account's DID already. It keeps what it had for a type that isn't among `known`, or for
+/// which there is no room.
+pub fn declare_again(scope: &str, known: &[(String, Arc<Set>)], before: &str) -> String {
+    let scope = with_room(known, before, |known| put_types(scope, known, Some(before)));
+    // What a set gave before may be what the app has asked for itself.
+    let mut once: Vec<&str> = Vec::new();
+    for one in scope.split(' ') {
+        if !once.contains(&one) {
+            once.push(one);
+        }
+    }
+    once.join(" ")
+}
+
+fn put_types(scope: &str, known: &[(String, Arc<Set>)], before: Option<&str>) -> Option<String> {
+    let mut all = Vec::new();
+    for one in scope.split(' ') {
+        let Some(Scope::Space(mut spaces)) = Scope::read(one).filter(|scope| matches!(scope, Scope::Space(spaces) if spaces.names_none())) else {
+            all.push(one.to_string());
+            continue;
+        };
+        let listed = known.iter().filter(|(name, _)| *name == spaces.kind).find_map(|(_, found)| if let Set::Type(names) = &**found { Some(names.clone()) } else { None });
+        spaces.collections = match listed {
+            Some(names) => names,
+            None => collections_in(before?, &spaces),
+        };
+        all.push(if spaces.collections.is_empty() { one.to_string() } else { spaces.text() });
+    }
+    joined(&all)
+}
+
+/// To which collections an app could write by a permission that was the same otherwise.
+fn collections_in(before: &str, spaces: &Spaces) -> Vec<String> {
+    let mut names = Vec::new();
+    for scope in before.split(' ').filter_map(Scope::read) {
+        if let Scope::Space(mut other) = scope {
+            let had = std::mem::take(&mut other.collections);
+            if other == *spaces {
+                names.extend(had);
+            }
+        }
+    }
+    tidy(&mut names);
+    names
+}
+
+/// The same scopes with the DID of whoever lets the app in, where they say `self`. Until then nothing is allowed by those (`Spaces::allow`).
+pub fn belong_to(scope: &str, did: &str) -> String {
+    let own = |one: &str| match Scope::read(one) {
+        Some(Scope::Space(mut spaces)) if spaces.authority == "self" => {
+            spaces.authority = did.to_string();
+            spaces.text()
+        }
+        _ => one.to_string(),
+    };
+    scope.split(' ').map(own).collect::<Vec<String>>().join(" ")
 }
 
 /// The domain of whoever may publish a lexicon: that of the names beside it, `example.com` for `com.example.authFull`.

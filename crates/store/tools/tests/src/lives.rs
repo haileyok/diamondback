@@ -37,6 +37,7 @@ impl Life {
         options.event_bytes = 5000;
         options.checkpoint_bytes = 200 << 10;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
+        options.steady = crate::forwards(options.clock.clone());
         options.report = Arc::new(move |text| told.lock().unwrap().push(text.to_string()));
         let engine = Engine::open_on(disk.clone(), &options).unwrap();
         Life { clock, reports, options, disk, engine }
@@ -51,7 +52,8 @@ impl Life {
     pub fn write(&self, random: &mut Random) -> Vec<u64> {
         let mut batch = Batch::empty();
         for _ in 0..1 + random.below(3) {
-            let length = SEQ + 8 + random.below(6000);
+            // Some byte is its own, so that a test can damage it.
+            let length = SEQ + 9 + random.below(6000);
             let mut bytes = random.bytes(length);
             bytes[SEQ - 1] = 0x1b;
             batch.events.push(Event { account: 0, bytes, seq_at: SEQ, time_ms: self.clock.load(Ordering::Relaxed) });
@@ -160,34 +162,35 @@ fn two_lives(seed: u64, first_ms: u64, starts: impl Fn(&mut Random, u64) -> u64,
 #[test]
 fn whoever_followed_the_first_life_gets_the_second() {
     let mut all = Outcome::default();
-    for seed in 0..600 {
-        let first_ms = 1_790_000_000_000 + seed;
+    for seed in crate::seeds(0, 600) {
+        let first_ms = 1_790_000_000_000 + seed % 1000;
         two_lives(seed, first_ms, |random, earliest| earliest + random.pick(&[0, 0, 1, 5000, 30 * HOUR]), &mut all);
         // A store of before began at 2^32, as one does whose clock is wrong.
-        two_lives(seed, 5000 + seed, |_, _| 1_790_000_000_000, &mut all);
+        two_lives(seed, 5000 + seed % 1000, |_, _| 1_790_000_000_000, &mut all);
     }
     println!("{} had all, {} were told of a gap, {} missed some without a word; {} refusals", all.whole, all.told, all.silent, all.refused);
-    assert!(all.silent == 0 && all.refused == 0 && all.unaware == 0 && all.whole > 900 && all.told > 20);
+    assert!(all.silent == 0 && all.refused == 0 && all.unaware == 0);
+    crate::enough!(all.whole > 900 && all.told > 20);
 }
 
 /// The same with a clock that is wrong in the second life. This is what `first_position` mends, and no store can notice it here.
 #[test]
 fn a_second_life_without_a_clock() {
     let mut all = Outcome::default();
-    for seed in 0..200 {
+    for seed in crate::seeds(0, 200) {
         two_lives(seed, 5000, |_, _| 5000, &mut all);
         two_lives(seed, 1_790_000_000_000, |_, _| 5000, &mut all);
     }
     println!("{} had all, {} were told of a gap, {} missed some without a word; {} refusals", all.whole, all.told, all.silent, all.refused);
-    assert!(all.silent > 50 && all.refused > 200);
+    crate::enough!(all.silent > 50 && all.refused > 200);
 }
 
 /// Where the log began, also for a store that starts again, and when the first files are gone.
 #[test]
 fn log_start_is_where_the_store_began() {
-    for seed in 0..100 {
+    for seed in crate::seeds(0, 100) {
         let mut random = Random::new(seed);
-        let now_ms = 1_790_000_000_000 + seed;
+        let now_ms = 1_790_000_000_000 + seed % 1000;
         let mut life = Life::on(Sim::new(seed), now_ms, None);
         let first = life.first();
         assert_eq!(life.engine.log_start(), Position(first));
@@ -255,7 +258,7 @@ fn where_a_store_begins() {
 /// where the log ends, so nobody may write there: what came later would be written over.
 #[test]
 fn a_clean_mark_from_an_older_copy() {
-    for seed in 0..50 {
+    for seed in crate::seeds(0, 50) {
         let mut random = Random::new(seed);
         let now_ms = 1_790_000_000_000;
         let mut life = Life::on(Sim::new(seed), now_ms, None);

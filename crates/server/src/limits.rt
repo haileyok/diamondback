@@ -1,8 +1,8 @@
 //! How much one client may ask for. Counts are in memory, in windows that start with their first request, as in the
 //! reference.
 
-use crate::auth;
-use crate::clock::{DAY, HOUR, MINUTE, now_ms};
+use crate::auth::{self, Auth};
+use crate::clock::{DAY, HOUR, MINUTE, now_ms, steady_ms};
 use crate::fault::Fault;
 use crate::lanes;
 use crate::obj;
@@ -150,17 +150,17 @@ impl Limits {
 
     /// Counts against every client's own limit. `Some` if it is over that.
     pub fn count_client(&self, client: IpAddr, route: &Route, head: &Head) -> Option<Counted> {
-        if !self.is_on || is_crawl(route, head) {
+        if !self.is_on || is_crawl(route, head) || matches!(route.auth, Auth::Ours) {
             return None;
         }
         let mut counted = Counted::new();
-        counted.add(self.add(&format!("all {}", client), 1, ALL, ALL_WINDOW, now_ms()));
+        counted.add(self.add(&format!("all {}", client), 1, ALL, ALL_WINDOW, steady_ms()));
         if counted.is_over { Some(counted) } else { None }
     }
 
     /// Whether `count_client` would say no to one more. Counts nothing.
     pub fn is_client_full(&self, client: IpAddr, route: &Route, head: &Head) -> bool {
-        self.is_on && !is_crawl(route, head) && self.add(&format!("all {}", client), 0, ALL, ALL_WINDOW, now_ms()).left == 0
+        self.is_on && !is_crawl(route, head) && self.add(&format!("all {}", client), 0, ALL, ALL_WINDOW, steady_ms()).left == 0
     }
 
     /// Counts one more question about a DID that a wrong token causes, or a sign-up soon after there was no document, and says whether it may be asked. This is there to
@@ -283,6 +283,11 @@ impl Limits {
         !self.add(name, 1, 1, DAY, now).is_over
     }
 
+    /// Counts so many of something that has a limit of its own, whoever asks for it.
+    pub fn may_count(&self, name: &str, count: u32, most: u32, window: u64, now: u64) -> bool {
+        !self.is_on || !self.add(name, count, most, window, now).is_over
+    }
+
     /// Counts one more address that an account gets without a code, each of which causes a mail to the one before: as many as other mails.
     pub fn may_readdress(&self, account: u32, epoch: u64, now: u64) -> bool {
         self.may_mail("address", account, epoch, now)
@@ -299,7 +304,7 @@ impl Limits {
         if !self.is_on {
             return counted;
         }
-        let now = now_ms();
+        let now = steady_ms();
         counted.price = price(route.limit, turn.input);
         counted.came = came(route.limit, turn.input, turn.bytes);
         counted.paid = counted.came;
@@ -322,7 +327,7 @@ impl Limits {
         }
         let mut counted = Counted::new();
         for share in pay::purse_of(Some(asker), route).shares(asker, 1) {
-            let mut standing = self.add(&share.name, 0, share.most, share.window, now_ms());
+            let mut standing = self.add(&share.name, 0, share.most, share.window, steady_ms());
             standing.is_over = standing.left == 0;
             counted.add(standing);
         }
@@ -335,7 +340,7 @@ impl Limits {
         let mut counted = Counted { asker: Some(asker.clone()), price: price(route.limit, &Json::Null), ..Counted::new() };
         if self.is_on && !matches!(counted.price, Price::IfAny) {
             counted.paid = over(parsed, COVERED);
-            self.take_all(&mut counted, pay::purse_of(Some(asker), route).shares(asker, over(parsed, COVERED)), now_ms());
+            self.take_all(&mut counted, pay::purse_of(Some(asker), route).shares(asker, over(parsed, COVERED)), steady_ms());
         }
         counted
     }
@@ -353,13 +358,13 @@ impl Limits {
         counted.worked += points;
         counted.paid += points;
         let shares = purse.shares(&asker, points).into_iter().map(|share: Share| Share { returns: false, ..share }).collect();
-        self.take_all(counted, shares, now_ms())
+        self.take_all(counted, shares, steady_ms())
     }
 
     /// Whether whoever asks has the points for so much, which stay theirs for now.
     pub fn can_pay(&self, counted: &Counted, purse: &Purse, weight: &Weight) -> bool {
         let Some(asker) = counted.asker.as_ref().filter(|_| self.is_on) else { return true };
-        let (new, now) = (counted.cost_of(weight).saturating_sub(counted.paid), now_ms());
+        let (new, now) = (counted.cost_of(weight).saturating_sub(counted.paid), steady_ms());
         purse.shares(asker, new).iter().all(|share| self.add(&share.name, 0, share.most, share.window, now).left >= new)
     }
 
@@ -385,7 +390,7 @@ impl Limits {
             Some(asker) => vec![asker.clone()],
             None => owners.to_vec(),
         };
-        let now = now_ms();
+        let now = steady_ms();
         payers.iter().all(|payer| self.take_all(counted, purse.shares(payer, new), now))
     }
 
@@ -411,7 +416,7 @@ impl Limits {
         let route = route_for("com.atproto.repo.importRepo");
         let payer = Payer::of_import(route, account, 0, is_active);
         let all = pay::purse_of(Some(&payer), route).shares(&payer, 1).into_iter().filter(|share| share.window == HOUR).last();
-        let used = all.map(|share: Share| self.add(&share.name, 0, share.most, share.window, now_ms()));
+        let used = all.map(|share: Share| self.add(&share.name, 0, share.most, share.window, steady_ms()));
         used.map_or(0, |standing: Standing| standing.most - standing.left)
     }
 
@@ -562,7 +567,7 @@ fn shares(route: &Route, client: IpAddr, payer: &Payer, input: &Json) -> Vec<Sha
         payer.windows(most).map(|(whose, most)| Share { returns: true, ..Share::one(format!("{} {}", name, whose), most, window) }).collect()
     };
     match route.limit {
-        Limit::None | Limit::Write { .. } | Limit::Sized { most: None, .. } => Vec::new(),
+        Limit::None | Limit::Write { .. } | Limit::Each { .. } | Limit::Sized { most: None, .. } => Vec::new(),
         Limit::Client { most, window } => vec![Share::one(format!("{} {}", name, client), most, window)],
         Limit::SignIn => {
             // In small letters, as a handle is the same one however it is written.
@@ -605,6 +610,10 @@ fn came(limit: Limit, input: &Json, bytes: &[u8]) -> u32 {
     match limit {
         Limit::Write { points: Some(points) } => cost(points, input, "record"),
         Limit::Write { points: None } => points_of(input),
+        Limit::Each { points, list } => match input.get(list) {
+            Some(Json::Array(all)) => points * all.len() as u32,
+            _ => 0,
+        },
         Limit::Sized { points, .. } => {
             let mut text = Vec::new();
             if bytes.is_empty() {
@@ -647,8 +656,8 @@ fn points_of(input: &Json) -> u32 {
     let mut points = 0u32;
     for write in writes_of(input) {
         let least = match write.get("$type") {
-            Some(Json::Text(kind)) if kind == "com.atproto.repo.applyWrites#create" => 3,
-            Some(Json::Text(kind)) if kind == "com.atproto.repo.applyWrites#update" => 2,
+            Some(Json::Text(kind)) if kind.ends_with(".applyWrites#create") => 3,
+            Some(Json::Text(kind)) if kind.ends_with(".applyWrites#update") => 2,
             _ => DELETE,
         };
         points += cost(least, write, "value");
@@ -705,7 +714,9 @@ impl Counted {
         let Some(standing) = &self.nearest else { return };
         response.headers.set("RateLimit-Limit", &standing.most.to_string());
         response.headers.set("RateLimit-Remaining", &standing.left.to_string());
-        response.headers.set("RateLimit-Reset", &(standing.ends / 1000).to_string());
+        // Whoever reads that goes by the clock.
+        let ends = (standing.ends + now_ms()).saturating_sub(steady_ms());
+        response.headers.set("RateLimit-Reset", &(ends / 1000).to_string());
         response.headers.set("RateLimit-Policy", &format!("{};w={}", standing.most, standing.window / 1000));
         // A page in a browser only sees what is named here.
         let names = "RateLimit-Limit, RateLimit-Reset, RateLimit-Remaining, RateLimit-Policy";
@@ -981,14 +992,16 @@ mod tests {
         let mut anew = Vec::new();
         let mut twice = Vec::new();
         for route in &ROUTES {
-            if !matches!(route.limit, Limit::Account { .. } | Limit::Sized { .. } | Limit::Mail | Limit::MailIfAny | Limit::Handle | Limit::Write { .. }) {
+            let is_accounts = matches!(route.limit, Limit::Account { .. } | Limit::Sized { .. } | Limit::Mail | Limit::MailIfAny | Limit::Handle | Limit::Write { .. } | Limit::Each { .. });
+            // What other servers send has nothing to do with a password here.
+            if !is_accounts || matches!(route.auth, auth::Auth::Server) {
                 continue;
             }
             let limits = Limits::new(true);
             // How many get through of many more than there may be
             let passed = |account: u32, epoch: u64, now: u64| {
                 let payer = Payer::of_user(route, account, epoch);
-                (0..12_000).filter(|_| limits.take_all(&mut Counted::new(), windows(route, r#"{"writes":[{}]}"#, 1, &payer), now)).count()
+                (0..12_000).filter(|_| limits.take_all(&mut Counted::new(), windows(route, r#"{"writes":[{}],"members":[{}],"dids":[{}]}"#, 1, &payer), now)).count()
             };
             let of_first = passed(1, 0, 1000);
             assert!((5..12_000).contains(&of_first), "{}", route.nsid);
@@ -1028,6 +1041,9 @@ mod tests {
         // What stays on the disk, and two that only read
         let stored = [
             "app.bsky.actor.putPreferences",
+            "com.atproto.identity.refreshIdentity",
+            "com.atproto.memberspace.putMembers",
+            "com.atproto.memberspace.removeMembers",
             "com.atproto.repo.applyWrites",
             "com.atproto.repo.createRecord",
             "com.atproto.repo.deleteRecord",
@@ -1035,6 +1051,14 @@ mod tests {
             "com.atproto.repo.putRecord",
             "com.atproto.repo.uploadBlob",
             "com.atproto.server.getAccountInviteCodes",
+            "com.atproto.space.applyWrites",
+            "com.atproto.space.clearRecords",
+            "com.atproto.space.createRecord",
+            "com.atproto.space.deleteRecord",
+            "com.atproto.space.importRepo",
+            "com.atproto.space.importSpaceMeta",
+            "com.atproto.space.putRecord",
+            "com.atproto.space.removeWriter",
             "com.atproto.temp.checkSignupQueue",
         ];
         assert_eq!(twice, stored);

@@ -1,0 +1,172 @@
+//! Which blobs the records in spaces name. A blob has one row and one file, whoever names it, so each side looks whether the other one does.
+
+use crate::account::Found;
+use crate::blob;
+use crate::fault::Fault;
+use crate::rows::{self, Blob};
+use crate::staged;
+use crate::turn::{Stop, Turn};
+use crate::write::MOST_ROWS;
+use cbor::Cid;
+use hash::sha256;
+use std::collections::{BTreeMap, BTreeSet};
+use store::{Batch, View};
+
+/// Whether a repository in a space names it, or one that is about to be removed still does.
+pub fn is_named(view: &View, cid: &Cid) -> Result<bool, Stop> {
+    Ok(name_of(view, cid)?.is_some())
+}
+
+/// The first row that says so. Whoever leaves the blob to that repository expects the row: if the repository gives it up at the same moment, one of the two comes later and sees that.
+pub fn name_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
+    Ok(view.scan_meta(&rows::blob_in_spaces(&cid.to_text()), None, 1)?.pop().map(|row| row.0))
+}
+
+/// The first row that says so of a repository that counts.
+pub fn use_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
+    for (key, _) in view.scan_meta(&rows::blob_in_spaces(&cid.to_text()), None, usize::MAX)? {
+        if let Some(data) = rows::number_at_end(&key)
+            && view.meta(&rows::space_ended_key(data))?.is_none()
+        {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a record in this repository names it.
+pub fn is_in(view: &View, data: u32, cid: &str) -> Result<bool, Stop> {
+    Ok(!view.scan_meta(&rows::space_blob_use_key(data, cid, b""), None, 1)?.is_empty())
+}
+
+/// A record's path in the keys of these rows. Nobody can find two paths with the same one.
+pub type Mark = [u8; 16];
+
+pub fn mark_of(path: &str) -> Mark {
+    let mut mark = [0; 16];
+    mark.copy_from_slice(&sha256(path.as_bytes())[..16]);
+    mark
+}
+
+/// A blob and the record that names it
+pub type Use = (Cid, Mark);
+
+/// About what `change` puts into a batch for each place that names a blob: two or three keys that have its CID, and its own row.
+pub const USE: usize = 400;
+
+pub fn too_much() -> Fault {
+    Fault::new(413, "PayloadTooLarge", "Too much changes at once")
+}
+
+/// The rows of those blobs that are here, by key.
+pub fn present<'a>(found: &Found, cids: impl Iterator<Item = &'a Cid>, batch: &mut Batch) -> Result<BTreeMap<Vec<u8>, Blob>, Stop> {
+    let mut known: BTreeMap<Vec<u8>, Blob> = BTreeMap::new();
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for cid in cids {
+        let key = rows::blob_key(cid);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        // One may be uploaded right now.
+        batch.expect.push((found.number, key.clone(), found.version()));
+        if let Some(row) = blob::row_of(&found.view, cid)? {
+            known.insert(key, row);
+        }
+    }
+    Ok(known)
+}
+
+/// Records of the repository `data` give up `gone` and name `come`. `blobs` has the rows of those that they name, as far as they are here, and `batch` expects them already. Gives the
+/// blobs that nobody names any more, whose files go.
+pub fn change(turn: &Turn, found: &Found, data: u32, gone: &[Use], come: &[Use], blobs: &BTreeMap<Vec<u8>, Blob>, batch: &mut Batch) -> Result<Vec<(u32, Cid)>, Stop> {
+    // An imported record may name ten thousand blobs that never came, and each takes some KB here while the batch is made.
+    if (gone.len() + come.len()) * USE > MOST_ROWS {
+        return Err(too_much().into());
+    }
+    let (view, number) = (&found.view, found.number);
+    // Those that are replaced by the same. If nothing goes nobody asks.
+    let come_back: &[Use] = if gone.is_empty() { &[] } else { come };
+    let kept: BTreeSet<Vec<u8>> = come_back.iter().map(|(cid, mark)| rows::space_blob_use_key(data, &cid.to_text(), mark)).collect();
+    let mut taken: Vec<(Cid, Blob)> = Vec::new();
+    let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (cid, mark) in come {
+        batch.meta.push((number, rows::space_blob_use_key(data, &cid.to_text(), mark), Some(Vec::new())));
+        let key = rows::blob_key(cid);
+        if !named.insert(key.clone()) {
+            continue;
+        }
+        let place = rows::blob_in_space_key(&cid.to_text(), data);
+        let is_new = view.meta(&place)?.is_none();
+        if is_new {
+            batch.meta.push((number, place, Some(Vec::new())));
+        }
+        match blobs.get(&key) {
+            Some(blob) if blob.is_temporary => {
+                batch.meta.push((number, key, Some(blob.named().write())));
+                taken.push((*cid, blob.clone()));
+            }
+            // Whoever gives it up at this moment, in public or in another space, sees this row and no other.
+            Some(blob) if is_new => batch.meta.push((number, key, Some(blob.write()))),
+            _ => {}
+        }
+    }
+
+    let mut lost: BTreeMap<Vec<u8>, (Cid, BTreeSet<Vec<u8>>)> = BTreeMap::new();
+    for (cid, mark) in gone {
+        let key = rows::space_blob_use_key(data, &cid.to_text(), mark);
+        if kept.contains(&key) {
+            continue;
+        }
+        let uses = &mut lost.entry(rows::blob_key(cid)).or_insert_with(|| (*cid, BTreeSet::new())).1;
+        if uses.insert(key.clone()) {
+            batch.meta.push((number, key, None));
+        }
+    }
+    let mut left: Vec<Cid> = Vec::new();
+    for (key, (cid, uses)) in &lost {
+        if named.contains(key) {
+            continue;
+        }
+        let there = view.scan_meta(&rows::space_blob_use_key(data, &cid.to_text(), b""), None, uses.len() + 1)?;
+        if there.iter().all(|(key, _)| uses.contains(key)) {
+            left.push(*cid);
+        }
+    }
+    let (freed, unneeded) = give_up(view, number, data, &left, &mut taken, batch)?;
+    staged::take(turn, found, &taken, &[], freed, batch)?;
+    Ok(unneeded)
+}
+
+/// The repository `data` names none of these any more. Gives the bytes that this frees, and the blobs that nobody names now.
+pub fn give_up(view: &View, number: u32, data: u32, cids: &[Cid], taken: &mut Vec<(Cid, Blob)>, batch: &mut Batch) -> Result<(u64, Vec<(u32, Cid)>), Stop> {
+    let (mut freed, mut unneeded) = (0u64, Vec::new());
+    for cid in cids {
+        let place = rows::blob_in_space_key(&cid.to_text(), data);
+        batch.meta.push((number, place.clone(), None));
+        let others = view.scan_meta(&rows::blob_in_spaces(&cid.to_text()), None, 2)?;
+        // Also a record that names it from this moment on writes this row again.
+        batch.expect.push((number, rows::blob_key(cid), view.version()));
+        let other = match blob::use_of(view, cid)? {
+            Some(key) => Some(key),
+            None => others.into_iter().map(|row| row.0).find(|key: &Vec<u8>| *key != place),
+        };
+        if let Some(key) = other {
+            batch.expect.push((number, key, view.version()));
+            continue;
+        }
+        let Some(blob) = blob::row_of(view, cid)? else { continue };
+        if blob.is_gone {
+            continue;
+        }
+        if blob.is_temporary {
+            // An import has named it before it came.
+            taken.push((*cid, blob.clone()));
+        }
+        if blob.is_counted() {
+            freed = freed.saturating_add(blob.size);
+        }
+        batch.meta.push((number, rows::blob_key(cid), blob.without_file().map(|blob: Blob| blob.write())));
+        unneeded.push((number, *cid));
+    }
+    Ok((freed, unneeded))
+}

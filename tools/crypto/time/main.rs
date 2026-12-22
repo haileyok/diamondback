@@ -59,6 +59,8 @@ fn main() {
             black_box(sign_with_nonce(curve, black_box(&key), &digest, black_box(&number)));
             mark("end\n");
         }
+        // Whom a secret is shared with is no secret, so it is the same each time.
+        let other = SecretKey::from_bytes(curve, &some("other")).unwrap().public();
         for (i, secret) in numbers.iter().enumerate() {
             number = *secret;
             mark(&format!("begin {name} parse a secret key\n"));
@@ -71,6 +73,9 @@ fn main() {
             mark("end\n");
             mark(&format!("begin {name} public key of a secret\n"));
             black_box(black_box(&key).public());
+            mark("end\n");
+            mark(&format!("begin {name} share with a key\n"));
+            black_box(black_box(&key).shared_x(black_box(&other)));
             mark("end\n");
         }
     }

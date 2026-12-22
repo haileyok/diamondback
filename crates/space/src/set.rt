@@ -1,0 +1,205 @@
+//! The set hash, LtHash (eprint.iacr.org/2019/227): 1024 numbers of 16 bits. An element adds 1024 numbers of its own, which BLAKE3
+//! makes of it, and taking the element away subtracts them. So the sum says which elements are there, and nothing of how they came.
+
+use crate::blake3::{Node, output, root};
+use cbor::Cid;
+use hash::sha256;
+use std::marker::Model;
+use std::simd::{ToBytes, u8x32, u16x16, u32x8};
+
+ghost { from Rattle.cbor.specs use cid_data };
+
+/// How many bytes the state has that gets stored.
+pub const STATE: usize = 2048;
+
+/// A quarter of the lanes.
+type Part = [u16x16; 16];
+
+/// The hash of a set of elements. If two sets have the same, whoever made them has broken LtHash.
+///
+/// It doesn't know its elements. So adding one twice, or removing one that isn't there, is no error here, and the hash is then that of
+/// no set: the caller has to know what is in it.
+#[derive(Clone, Drop)]
+pub struct SetHash {
+    parts: [Part; 4],
+}
+
+/// Clauses see all lanes in one list.
+impl Model for SetHash {
+    ghost Value = { List ℕ };
+    ghost SetHash = { λ parts. specs.set.all_lanes parts };
+}
+
+/// Two hashes are the same if they have the same state.
+impl PartialEq for SetHash {
+    fn eq(&self, other: &SetHash) -> bool {
+        self.state() == other.state()
+    }
+}
+
+impl SetHash {
+    pub fn empty() -> SetHash
+        ensures { result ≡ specs.set.empty }
+    {
+        SetHash { parts: [[u16x16::splat(0); 16]; 4] }
+    }
+
+    /// `None` if it isn't `STATE` bytes. All others are some state.
+    pub fn from_state(state: &[u8]) -> Option<SetHash> {
+        if state.len() != STATE {
+            return None;
+        }
+        let mut parts = [[u16x16::splat(0); 16]; 4];
+        let mut part = 0;
+        while part < 4 {
+            let mut at = 0;
+            while at < 16 {
+                let start = 512 * part + 32 * at;
+                parts[part][at] = u16x16::from_le_bytes(u8x32::from_slice(&state[start..start + 32]));
+                at += 1;
+            }
+            part += 1;
+        }
+        Some(SetHash { parts })
+    }
+
+    /// Each lane as two bytes, the lower one first.
+    pub fn state(&self) -> [u8; STATE]
+        ensures { result ≡ specs.set.bytes_of self.now }
+    {
+        let mut bytes = Vec::with_capacity(STATE);
+        'parts: for part in &self.parts {
+            'vectors: for lanes in part {
+                bytes.extend_from_slice(&lanes.to_le_bytes().to_array());
+            }
+        }
+        match <[u8; STATE]>::try_from(bytes.as_slice()) {
+            Ok(state) => state,
+            // There are 4 parts of 16 vectors of 32 bytes.
+            Err(_) => unreachable!(),
+        }
+    }
+
+    pub fn add(&mut self, element: &[u8])
+        ensures { self.new ≡ specs.set.add self.old element.now }
+    {
+        self.combine(&expansion(element));
+    }
+
+    pub fn remove(&mut self, element: &[u8])
+        ensures { self.new ≡ specs.set.remove self.old element.now }
+    {
+        let ([a, b, c, d], [e, f, g, h]) = (&self.parts, &expansion(element).parts);
+        self.parts = [minus(a, e), minus(b, f), minus(c, g), minus(d, h)];
+    }
+
+    /// Adds all elements of a set that has none of these.
+    pub fn combine(&mut self, other: &SetHash)
+        ensures { self.new ≡ specs.set.plus self.old other.now }
+    {
+        let ([a, b, c, d], [e, f, g, h]) = (&self.parts, &other.parts);
+        self.parts = [plus(a, e), plus(b, f), plus(c, g), plus(d, h)];
+    }
+
+    /// The record at this path, "collection/rkey", was `old` and is `new` now. `None` stands for no record.
+    pub fn change(&mut self, path: &[u8], old: Option<&Cid>, new: Option<&Cid>)
+        ensures { self.new ≡ specs.set.change self.old path.now (specs.set.given (λ it. cid_data it.now) old) (specs.set.given (λ it. cid_data it.now) new) }
+    {
+        if let Some(cid) = old {
+            self.remove(element(path, cid).as_slice());
+        }
+        if let Some(cid) = new {
+            self.add(element(path, cid).as_slice());
+        }
+    }
+
+    /// What a commit says of the set.
+    pub fn digest(&self) -> [u8; 32]
+        ensures { result ≡ specs.set.digest self.now }
+    {
+        sha256(&self.state())
+    }
+
+    /// Whether this is the hash of the empty set.
+    pub fn is_empty(&self) -> bool {
+        *self == SetHash::empty()
+    }
+}
+
+/// What a record is in the set of its repo: "collection/rkey/cid".
+pub fn element(path: &[u8], cid: &Cid) -> Vec<u8>
+    ensures { result ≡ specs.set.element path.now (cid_data cid.now) }
+{
+    let mut element = Vec::with_capacity(path.len() + 60);
+    element.extend_from_slice(path);
+    element.push(b'/');
+    cid.write_text(&mut element);
+    element
+}
+
+/// The lanes that an element adds, as if they were a hash.
+fn expansion(element: &[u8]) -> SetHash
+    ensures { result ≡ specs.set.expansion element.now }
+{
+    let root = root(element);
+    SetHash { parts: [part_of(&root, 0), part_of(&root, 1), part_of(&root, 2), part_of(&root, 3)] }
+}
+
+/// The lanes of eight pieces of the output.
+fn part_of(root: &Node, part: u32) -> Part
+    requires { part < 4 }
+    ensures { specs.blake3.flat result ≡ specs.set.halves (specs.blake3.pieces 8 root.now (8 * part)) }
+{
+    let [
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        a8, a9, aa, ab, ac, ad, ae, af,
+    ] = output(root, part);
+    [
+        halves(a0), halves(a1), halves(a2), halves(a3), halves(a4), halves(a5), halves(a6), halves(a7),
+        halves(a8), halves(a9), halves(aa), halves(ab), halves(ac), halves(ad), halves(ae), halves(af),
+    ]
+}
+
+/// Each word as two lanes, the lower half first.
+#[inline(always)]
+fn halves(words: u32x8) -> u16x16
+    ensures { result ≡ specs.set.halves words }
+{
+    u16x16::from_le_bytes(words.to_le_bytes())
+}
+
+#[inline(always)]
+fn plus(one: &Part, other: &Part) -> Part
+    ensures { specs.blake3.flat result ≡ specs.set.plus (specs.blake3.flat one.now) (specs.blake3.flat other.now) }
+{
+    let &[
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        a8, a9, aa, ab, ac, ad, ae, af,
+    ] = one;
+    let &[
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, ba, bb, bc, bd, be, bf,
+    ] = other;
+    [
+        a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4, a5 + b5, a6 + b6, a7 + b7,
+        a8 + b8, a9 + b9, aa + ba, ab + bb, ac + bc, ad + bd, ae + be, af + bf,
+    ]
+}
+
+#[inline(always)]
+fn minus(one: &Part, other: &Part) -> Part
+    ensures { specs.blake3.flat result ≡ specs.set.minus (specs.blake3.flat one.now) (specs.blake3.flat other.now) }
+{
+    let &[
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        a8, a9, aa, ab, ac, ad, ae, af,
+    ] = one;
+    let &[
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, ba, bb, bc, bd, be, bf,
+    ] = other;
+    [
+        a0 - b0, a1 - b1, a2 - b2, a3 - b3, a4 - b4, a5 - b5, a6 - b6, a7 - b7,
+        a8 - b8, a9 - b9, aa - ba, ab - bb, ac - bc, ad - bd, ae - be, af - bf,
+    ]
+}

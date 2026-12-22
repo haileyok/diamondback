@@ -42,6 +42,7 @@ fn main() {
     let mut options = Options::new();
     options.mark_ms = 1000;
     options.clock = Arc::new(move || now_ms() + there.load(Ordering::Relaxed));
+    options.steady = tests::forwards(options.clock.clone());
     let start = Store::open(Path::new(&arguments[1]), &options).unwrap();
     let mut seed = 7;
     let mut all: Vec<Vec<Account>> = (0..writers).map(|_| Vec::new()).collect();

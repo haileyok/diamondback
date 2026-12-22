@@ -1,0 +1,242 @@
+//! HTTP message signatures (RFC 9421), as spaces use them: which one is meant, what it covers, and the text that is signed.
+//!
+//! A message may have several. Their labels mean nothing (section 7.2.5), so the `tag` says which one is ours, and it has to cover what we
+//! expect, in our order, and nothing else. What else its parameters say, such as `created`, is signed with it and not looked at.
+
+use crate::fields::{self, Bare, Dictionary, Item, Member, Params, is_text, member, param, write_list};
+use crate::refused::Refused;
+use curve::{Curve, PublicKey, SecretKey};
+use encoding::base64_encode;
+use hash::sha256;
+use json::decode_base64;
+
+const CODE: &str = "BadSpaceSignature";
+const TAG: &str = "atproto-space-credential";
+const ALGORITHM: &str = "ecdsa-p256-sha256";
+const AUTHORIZATION: &str = "authorization";
+const AUDIENCE: &str = "atproto-space-audience";
+/// The label under which we sign.
+const LABEL: &str = "sig";
+
+/// What the signature of a request with a space credential covers, as RFC 9421 lists it.
+const COVERED: &str = "(\"authorization\" \"atproto-space-audience\")";
+
+/// A member of `Signature-Input` or `Accept-Signature`: what a signature covers, and its parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct Tagged<'a> {
+    pub(crate) label: &'a str,
+    items: &'a Vec<Item>,
+    pub(crate) params: &'a Params,
+}
+
+impl<'a> Tagged<'a> {
+    /// The covered components, without the parameters of the whole.
+    pub(crate) fn covered(&self) -> String {
+        let mut text = String::new();
+        write_list(self.items, &Vec::new(), &mut text);
+        text
+    }
+
+    /// All of it in its one form, which is what gets signed.
+    pub(crate) fn text(&self) -> String {
+        let mut text = String::new();
+        write_list(self.items, self.params, &mut text);
+        text
+    }
+}
+
+/// The only member that has this tag. `Err` if there are several, as nobody can say then which one is meant.
+pub(crate) fn tagged<'a>(members: &'a Dictionary, tag: &str) -> Result<Option<Tagged<'a>>, ()> {
+    let mut found = None;
+    let mut at = 0;
+    while at < members.len() {
+        if let Member::Several { items, params } = &members[at].1 {
+            if is_text(param(params, "tag"), tag) {
+                if found.is_some() {
+                    return Err(());
+                }
+                found = Some(Tagged { label: members[at].0.as_str(), items, params });
+            }
+        }
+        at += 1;
+    }
+    Ok(found)
+}
+
+/// What a signature has to be.
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted<'a> {
+    /// For errors.
+    pub(crate) code: &'static str,
+    pub(crate) tag: &'a str,
+    pub(crate) covered: &'a str,
+    /// The algorithm and the key that `alg` and `keyid` have to name, if they are there.
+    pub(crate) algorithm: &'a str,
+    pub(crate) key: &'a str,
+}
+
+/// The parameters of the signature that is wanted, as they were signed, and its bytes.
+pub(crate) fn find(input: Option<&str>, signature: Option<&str>, wanted: &Wanted) -> Result<(String, Vec<u8>), Refused> {
+    let refused = |parts: &[&str]| Refused::of(wanted.code, parts);
+    let malformed = "missing or malformed signature headers";
+    let (Some(input), Some(signature)) = (input, signature) else { return Err(refused(&[malformed])) };
+    let (Some(inputs), Some(signatures)) = (fields::read(input), fields::read(signature)) else {
+        return Err(refused(&[malformed]));
+    };
+    let Ok(found) = tagged(&inputs, wanted.tag) else {
+        return Err(refused(&["more than one signature with tag \"", wanted.tag, "\""]));
+    };
+    let bytes = match &found {
+        Some(it) => bytes_of(member(&signatures, it.label)),
+        None => None,
+    };
+    let (Some(found), Some(bytes)) = (found, bytes) else {
+        return Err(refused(&["missing or malformed signature with tag \"", wanted.tag, "\""]));
+    };
+    if found.covered().as_str() != wanted.covered {
+        return Err(refused(&["signature must cover exactly ", wanted.covered, ", in order"]));
+    }
+    let named = |name: &str, value: &str| match param(found.params, name) {
+        Some(it) => is_text(Some(it), value),
+        None => true,
+    };
+    if !named("alg", wanted.algorithm) {
+        return Err(refused(&["signature algorithm must be ", wanted.algorithm]));
+    }
+    if !named("keyid", wanted.key) {
+        return Err(refused(&["signature keyid does not match the expected key"]));
+    }
+    Ok((found.text(), bytes))
+}
+
+/// The bytes of a signature, which has no parameters of its own.
+fn bytes_of(member: Option<&Member>) -> Option<Vec<u8>> {
+    match member? {
+        Member::One(Item { value: Bare::Bytes(base64), params }) if params.is_empty() => decode_base64(base64.as_bytes()),
+        _ => None,
+    }
+}
+
+/// The signature base (section 2.5): a line for each covered component, whose names are written as in the list, and then the list with its
+/// parameters. The values have no line breaks (`is_line`), so nobody can put a line of their own between these.
+pub(crate) fn base(components: &[(&str, &str)], params: &str) -> String {
+    let mut text = String::new();
+    'components: for (name, value) in components {
+        text.push_str(name);
+        text.push_str(": ");
+        text.push_str(value);
+        text.push('\n');
+    }
+    text.push_str("\"@signature-params\": ");
+    text.push_str(params);
+    text
+}
+
+/// Whether this has no line break and no other control character but tabs.
+fn is_line(text: &str) -> bool {
+    'bytes: for c in text.as_bytes() {
+        if *c < b' ' && *c != b'\t' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Base64 with its padding, as structured fields write it.
+pub(crate) fn padded(bytes: &[u8]) -> String {
+    let mut text = base64_encode(bytes);
+    'padding: while text.len() % 4 != 0 {
+        text.push('=');
+    }
+    text
+}
+
+// ---- Requests with a space credential
+
+/// The headers of a request that count here, as they came. If `Signature-Input` or `Signature` came several times, then joined with ", ".
+#[derive(Clone, Copy)]
+pub struct UseHeaders<'a> {
+    /// `Authorization`, all of it: `Atproto-Space-Credential` and the credential.
+    pub authorization: Option<&'a str>,
+    /// `Atproto-Space-Audience`: a DID.
+    pub audience: Option<&'a str>,
+    /// `Signature-Input`.
+    pub input: Option<&'a str>,
+    /// `Signature`.
+    pub signature: Option<&'a str>,
+}
+
+/// Whether the holder of a space credential, who is known by a key (`cnf.kid` in the credential), has made this request for the audience
+/// that it names. The caller has checked the credential, and compares the audience.
+pub fn check_use(headers: &UseHeaders, holder: &str) -> Result<(), Refused> {
+    let missing = |name| Refused::of(CODE, &["missing or malformed \"", name, "\" field"]);
+    let authorization = value_of(headers.authorization).ok_or_else(|| missing(AUTHORIZATION))?;
+    let audience = value_of(headers.audience).ok_or_else(|| missing(AUDIENCE))?;
+    let wanted = Wanted { code: CODE, tag: TAG, covered: COVERED, algorithm: ALGORITHM, key: holder };
+    let (params, signature) = find(headers.input, headers.signature, &wanted)?;
+    let Some(key) = p256_key(holder) else {
+        return Err(Refused::new(CODE, "signature key must be a P-256 did:key"));
+    };
+    let base = use_base(authorization, audience, params.as_str());
+    // Either s is right here, as in the reference. DER isn't, so the length counts.
+    if signature.len() != 64 || !key.verify_malleable(&sha256(base.as_bytes()), signature.as_slice()) {
+        return Err(Refused::new(CODE, "invalid HTTP message signature"));
+    }
+    Ok(())
+}
+
+/// A header's value without the blanks around it, if there is any.
+fn value_of(header: Option<&str>) -> Option<&str> {
+    let value = header?;
+    if value.is_empty() || !is_line(value) { None } else { Some(value.trim_ascii()) }
+}
+
+fn use_base(authorization: &str, audience: &str, params: &str) -> String {
+    base(&[("\"authorization\"", authorization), ("\"atproto-space-audience\"", audience)], params)
+}
+
+/// The headers of a request with a space credential, as its holder makes them: `authorization`, `atproto-space-audience`, `signature-input`
+/// and `signature`. `None` if the key isn't on P-256, or if one of the values is none for a header.
+///
+/// Like `SecretKey::sign`, this isn't total: nobody can prove that the search for a nonce ends.
+#[partial]
+pub fn sign_use(key: &SecretKey, authorization: &str, audience: &str) -> Option<[(&'static str, String); 4]> {
+    let Curve::P256 = key.curve() else { return None };
+    let (authorization, audience) = (value_of(Some(authorization))?, value_of(Some(audience))?);
+    let mut params = String::from(COVERED);
+    params.push_str(";tag=");
+    fields::write_text(TAG, &mut params);
+    let signature = key.sign(&sha256(use_base(authorization, audience, params.as_str()).as_bytes()));
+    let (input, signature) = signature_headers(LABEL, params.as_str(), &signature);
+    Some([
+        (AUTHORIZATION, String::from(authorization)),
+        (AUDIENCE, String::from(audience)),
+        ("signature-input", input),
+        ("signature", signature),
+    ])
+}
+
+/// `Signature-Input` and `Signature` with a single signature.
+pub(crate) fn signature_headers(label: &str, params: &str, signature: &[u8]) -> (String, String) {
+    let mut input = String::from(label);
+    input.push('=');
+    input.push_str(params);
+    let mut value = String::from(label);
+    value.push_str("=:");
+    value.push_str(padded(signature).as_str());
+    value.push(':');
+    (input, value)
+}
+
+fn p256_key(text: &str) -> Option<PublicKey> {
+    let key = PublicKey::from_did_key(text)?;
+    match key.curve() {
+        Curve::P256 => Some(key),
+        Curve::K256 => None,
+    }
+}
+
+/// Whether this is a P-256 key as a did:key, the only kind that a space credential can be for.
+pub fn is_p256_key(text: &str) -> bool {
+    p256_key(text).is_some()
+}

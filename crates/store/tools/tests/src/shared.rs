@@ -56,7 +56,7 @@ fn sees_the_same(shown: &Shown, then: &Map, moment: u64, random: &mut Random) {
 #[test]
 fn an_end_sees_its_moment() {
     let mut checked = 0;
-    for seed in 1..=40 {
+    for seed in crate::seeds(1, 40) {
         let mut random: Random = Box::new(crate::random(seed));
         // A start has the maps from the checkpoint, so they needn't be empty when the first end is made.
         let mut plain = Map::new();
@@ -82,7 +82,7 @@ fn an_end_sees_its_moment() {
             }
         }
     }
-    assert!(checked > 5_000, "{checked}");
+    crate::enough!(checked > 5_000, "{checked}");
 }
 
 /// The same with readers in other threads, while the writer goes on.

@@ -242,6 +242,7 @@ entry for it is older. If a new top has taken over the entries that would tell, 
 
 `NotYet` means that the segment has no room and its successor isn't there yet: after a start the housekeeper makes it first of all, and after that whenever the last one was taken. That is 64 MB of zeros and a sync, or twice that
 after a kill, when the start has used up the spare one: 0.13 s in the median here, and 1.8 s with a disk that takes half a second for a sync. Nothing has changed then, so whoever submits asks again (`Job::not_written` in the server does, for 5 s).
+It also wakes the housekeeper, so nobody asks in vain because he sleeps.
 
 `Full` means that the disk hasn't taken the successor at the last try (`Queue::is_refused`, until one works), or that over 40 MB wait for the disk (more than the largest batch, so that one alone turns nobody away), or that the tail has twice its limit. The last 1 MB
 of a segment is kept for batches that only delete, so an account can still be deleted on a full disk, and for `files` batches, which are what frees the log.
@@ -408,6 +409,10 @@ The store does this, and a model of it has to do the same (`tools/rig/store` doe
     commit, but not that the key had this CID before, as that may be on disk only. To give exactly the reference's blocks, each key would need a second `rev` in every table, and records under several keys a history. An extra block does no harm: the receiver has it already.
     A node's `rev` is that of the last commit that brought it, so a node that was removed and came back has the new one.
     The last commit's own block is given only if its `rev` is above `since`: `export(since)` with the repo's newest `rev`, or a later one, gives nothing at all.
+
+    **A record may have the bytes of a node**, also of one of its own repo's tree, and both have the same CID. A batch keeps such a block once. If the first commit of a batch writes the record, and the second one takes it away so that the
+    node comes back, the block at that place has two revs. For a walk the node's counts (`View::rev_as_node`). With the record's, which is older, the walk would believe that nothing beneath the node is newer, and leave
+    out what came with the second commit. The housekeeper takes the rev for the account's file from the same search. In two batches the block has two places, and the later one has the later rev.
 
 ## The index in memory
 
@@ -580,6 +585,18 @@ stand for 100,000. (Nice 19 on a busy machine, so the housekeeper waited for a C
 
 What comes beyond that goes into the tail, up to twice its limit, and then `submit` says `Full`. Nothing is lost, and the tail shrinks again as soon as less comes. With the usual limit, 550,000 creates beyond the pace fit in before the first `Full`. A server
 with 100,000 accounts has about one create a second, so this is a matter of imports and attacks. If it's ever too little: the work splits by account, so a second thread would do, or a higher limit.
+
+### Which clock
+
+The owner's clock (`Options::clock`) may be wrong and be set back or forwards at any time. It's for the times that are written and that a later start reads: when a segment was begun, an event happened, a checkpoint was written, a record was removed.
+`policy.rt` compares those, and takes one that is ahead of now for one that says nothing.
+
+**Events that are gone don't come back**, so they don't go because the clock is ahead for a moment (`Ages` in housekeeper.rt). If the housekeeper sees that it was set forwards by a minute or more, their age goes on by the time from before, for as long as events are kept. After that nobody is short of
+anything. Without it a single look at a clock that was 25 hours ahead forgot all events, and every consumer that came back had a gap (`events_outlast_a_clock_that_is_ahead_for_a_moment`, waits.rs). A start by such a clock can't be told from one after a long rest.
+
+**Whatever waits inside the process goes by `Options::steady` instead**, the milliseconds since the store was opened, which nobody can set: when to try again what the disk didn't take (the next segment, files, a checkpoint), when to look at a damaged account or a lost
+event again, and when the mark is due. Before that they went by the owner's clock too, and the housekeeper kept the time until which he waited after the next segment couldn't be made, also when a later attempt had worked. If the clock was then set back to just those
+five seconds, he waited once more, though nothing was wrong, and whoever needed the segment heard `NotYet` for so long.
 
 ### Removing a segment
 
@@ -1249,6 +1266,8 @@ Next would come: a new base and top have what every key had at their position.
 | `old_events`, `readers` | events that a start brings back, and readers that are behind: each has every event that it can have, once, or is told of a gap |
 | `files`, `node`, `batch`, `tail`, `sum`, `limits` | the formats, damaged bytes, many equal digest prefixes, the largest groups |
 | `lives` | a host that lost its data and starts anew, and relays that still have a cursor from before; files from two times |
+| `revs` | records with the bytes of a node of the same tree that come and go, with one batch, several, files, a start or a checkpoint between any two commits: every block, and what came after each rev |
+| `waits` | a clock that is set while the housekeeper waits, or after he has waited; who needs the log's next file wakes him |
 | `lost` | events that can't be read any more: who hears of it and when, a disk that is away, slow or full or that comes and goes, damage that goes away again, and more than there is room for |
 | `shared`, `tails` | a reader's end gives what a copy of the map gives that was made then, whatever is written since, also by another thread; all maps of an account beside the plain ones that it had before, with new files, checkpoints and views in any order |
 | `heads` | several commits of one account in one batch, each of which has to follow the one before it, and wrong ones that a batch may not have |
@@ -1260,6 +1279,10 @@ Next would come: a new base and top have what every key had at their position.
 | `busy.py`, with both compilers | what a record and an export cost several threads that read one account, and what if somebody writes to it all the time |
 | `bin/hose`, `bin/submit` | what a commit costs with 100 consumers that wait for it, and one that is behind and catches up; what `submit` costs whoever calls it |
 | `bin/crowd` | how long `submit` waits while consumers ask from before many events that nobody gets |
+
+**Each run throws new dice.** Every test with random histories has the seeds that it always has, and a quarter as many that nobody has tried before (`seeds` in `tools/tests/src/lib.rs`). If one fails it says with which, and `STORE_SEED=n` has that one again. `STORE_NEW=n` tries
+more of them, and `STORE_RUNS=n` more or fewer of the known ones. With threads a seed doesn't decide everything, so there it may take several tries. Known seeds alone are known histories: the two faults that this found in the store, a wait that went by the clock and a node with the rev of a record, had
+been there all the time. Of 13,600 new seeds of `crashes` 18 failed then: 13 by the first one, 3 by the second, and 2 by mistakes of the tests. Since then the random batches go back to earlier states more often, and one seed in eight finds the second one if it is planted again.
 
 The tests were tried with faults planted in the code, more than 100 of them, and new tests written for those that nobody noticed. What is left unnoticed is harmless, as far as reading tells: a second guard behind another one, a bound that may be one off, or work that is
 done twice. The last one was an export that doesn't check the sums of nodes that it reads together from the log, since a whole export compares each node with the records' keys and CIDs too. A fault that makes a test go on for ever has to fail it, so every loop over

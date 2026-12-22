@@ -25,7 +25,7 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | cbor | pass | 286 | **proved**, 34 of 35. The other one prints an error for a log (`Debug`), has no contract, and is only shown to be safe |
 | car | pass | 75 | **proved**, 8 of 9, and the ninth is a `Debug` too |
 | hash | pass | 235 | **proved**, all 41: SHA-256, SHA-1, HMAC, PBKDF2 and the keyed tag |
-| curve | pass | 406 | **not proved.** 125 of 157 pass their trial. 14 have no contract. Of the other 18 it is shown that they don't overflow or leave their arrays, but not that what they return is right: the inverses, the formulas for adding points, and multiplying one. [curve/DESIGN.md](../crates/curve/DESIGN.md) has the list, and what each one takes |
+| curve | pass | 406 | **not proved.** 129 of 164 pass their trial. 16 have no contract. Of the other 19 it is shown that they don't overflow or leave their arrays, but not that what they return is right: the inverses, the formulas for adding points, and multiplying one. [curve/DESIGN.md](../crates/curve/DESIGN.md) has the list, and what each one takes |
 | password | pass | 141 | **proved**, all 18 |
 | syntax | pass | 351 | **proved**, all 93 |
 | token | pass | 166 | **proved**, 28 of 31. What `milliseconds` and `expires` return isn't said, nor `Debug` |
@@ -34,7 +34,8 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | json | pass | 1,544 | **proved**, all 102: 97 have a contract and 2 go by their trait's. 3 that write error messages have none, and are only shown to be safe and to end |
 | lexicon | pass, against the reference's own answers to 1,319 records, 12,084 queries and 4,822 bodies | 463 | **proved**, all 94: 81 have a contract, and 13 in `load.rt` have none. What is left open: whether a schema is what its document says |
 | http_wire | pass | 951 | **proved**, all 56. What the contracts leave open: why a head is refused, and whether at once or only at the limit |
-| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,468 | **proved**, but that says less here than for the others: 340 of its 702 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
+| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,468 | **proved**, but that says less here than for the others: 340 of its 703 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
+| space | pass | 371 | **proved**, but that says less here than for most others: 69 of its 190 functions have a contract and do what it says, those of the set hash, and of archives in general and of a repo's. The other 121, among them all of tokens, MACs and signed requests, have none. They are shown to be safe and to end, whatever a stranger sends |
 | gzip | pass | 124 | **not proved.** 14 of 114 passed a trial |
 | http | pass, also against real sockets | - | no contracts |
 | oauth, server | pass | - | no contracts |
@@ -44,19 +45,22 @@ This table is about what the code does. That the whole program can't read or wri
 
 ## What works
 
-- **79 of the reference's 112 methods** (`tools/surface/counts.py`): all 26 of M1 and all 53 of M2 ([ARCHITECTURE.md](ARCHITECTURE.md), "Milestones"). Of the 33 for later, 29 are `com.atproto.space.*` and `com.atproto.memberspace.*`, and four are
-  `internal.pds.*`. [SURFACE.md](SURFACE.md) has them one by one, and where we differ from the reference on purpose.
-- **OAuth is whole**, also for apps that sign with a key of their own, with permission sets, and with a page where people see which apps have access and end it. It's off unless `DIAMONDBACK_OAUTH` says otherwise.
+- **All 112 methods of the reference** (`tools/surface/counts.py`): the 26 of M1, the 53 of M2 ([ARCHITECTURE.md](ARCHITECTURE.md), "Milestones") and 33 that came later: 29 for spaces and the four of `internal.pds.*`. [SURFACE.md](SURFACE.md) has them one by one, and where we differ from the reference on purpose.
+- **Spaces**: records that only some may read, in all three kinds of policy, with syncers that are told of writes, credentials, and files with which a space and a repository of a million records moves. It's off unless `DIAMONDBACK_SPACES` says otherwise. [server/DESIGN.md](../crates/server/DESIGN.md), "Spaces", says what is private and what each stranger can have us do.
+  All of that is tested, and none of it proved. It has never been used with a server that isn't a stand-in or the reference.
+- **OAuth is whole**, also for apps that sign with a key of their own, with permission sets, with permissions for spaces where those are on, and with a page where people see which apps have access and end it. It's off unless `DIAMONDBACK_OAUTH` says otherwise.
 - **An account of any size can move here in parts**: a million records, 326 MB, took 24 s and 551 MB of memory. One file holds about 1.1 million records at most.
+- **A server can move to another name**, and get another rotation key, with all its accounts: the operator has their DIDs say so, one after the other, and looks first at what would be done. Accounts can get other signing keys. An owner can have a recovery key.
+  [PUBLIC.md](PUBLIC.md), section 11, says how, and [server/DESIGN.md](../crates/server/DESIGN.md), "Another address, and other keys", what can go wrong on the way and what is done about it.
 - **It has been used with Bluesky's relay and AppView.** They understood what it sent. That says nothing about load or about days.
 
-What isn't there: backups, TLS, any system but Linux on x86-64, and the 33 methods above.
+What isn't there: backups, TLS, and any system but Linux on x86-64.
 
 ## What is proved
 
 All proved functions end, and none reads or writes outside its memory or overflows, as long as a caller keeps their `requires`. A contract says only what it says. Whether it is the right one is for people and for the tests to judge.
 
-**What the proofs rest on** is the contracts of the crates below. curve isn't proved, and token and repo take it at its word. So "a token that verifies was signed" and "the commit is signed" aren't proved from the ground up. The hashes are.
+**What the proofs rest on** is the contracts of the crates below. curve isn't proved, and token, repo and space take it at its word. So "a token that verifies was signed" and "the commit is signed" aren't proved from the ground up. The hashes are.
 So password rests on nothing of ours that is unproved: `verify_password` says yes exactly when the specs of that crate do (`Accepts`: scrypt with the reference's parameters, spelled out there).
 
 ### What others can be sure of who listen to us
@@ -102,6 +106,19 @@ relay that checks an event as `Accepts` says accepts every true one, and no fals
 - **lexicon:** for a schema that has been read, whether a record, a query or a body follows it, and with which words it doesn't, is what the specs say, written down from the reference. That the schema is what its document says isn't in it.
 
 The specs of json and lexicon are to be read without their `Lemmas`.
+
+### Permissioned spaces
+
+`crates/space` is what they need below the server. Its `specs/Promises.antt` has eleven claims, to be read, all of them proved in `Lemmas/` and joined to the program's own functions by their contracts:
+
+- **The set hash of a repo's records says which there are, and nothing of how they came.** Records in any order have one hash, `remove` undoes `add`, and the hashes of two sets add up to that of both. What the code computes is
+  what the specs say: BLAKE3 with 2,048 bytes of output, eight blocks at a time in vectors, 1,024 lanes, the state's bytes and the digest. The specs' BLAKE3 has seven vectors of its own, some from the reference's library.
+- **An archive that we take as whole is whole.** When the reader of a repo's archive says that this is the end, the bytes that came were an archive with exactly the records that it gave, in the order of their paths and each path once,
+  and the commit in it has the digest of their set hash. So a record that was left out, added or changed on the way is always found, as long as nobody finds two sets with one digest.
+- **What is written is read as the same.** For any archive within the limits, cut into pieces of any size, the reader never says no, what it gives is what was written, in order, and at the end that is all of it.
+
+What that leaves open: which paths, records and commits the reader of a repo refuses (the last claim is about archives in general, not about what a repo's may have), the reader of a space's own archive, and everything about tokens, MACs and
+signatures. For those there are the vectors.
 
 ### HTTP
 
@@ -159,6 +176,7 @@ some for a harmless change too, and they were for a step of the proof. [WORKING.
 | lexicon | The tests notice 74 of 83, and the proof has the other nine. Of 19 in how a schema is read from its document the proofs let 17 through, and the tests notice all 19 |
 | http_wire | Each of 112 makes a contract false, and the tests notice all 112, five of them only by the contracts, which run on values with the ordinary tests |
 | http | There is no proof to ask. The tests notice all 33 in the five things above (`tools/tree-specs/planted/http.py`), and 60 of 61 in how places are given and taken (`tools/net/planted.py`). Four and seven of these got past them at first, and have tests since |
+| space | Of 208 the tests notice 206 (`tools/space/mutants.py`). Nobody can see the other two: one takes an input of 4 TB, and in the other a key on the wrong curve is refused one step later, with the same words |
 | store | Of 47 in the accounts, 46 make a contract false, and the last one, which refuses what is allowed, fails a test. The tests notice 46 as well. The one that they miss gives out a number that is one too low after a checkpoint, which does no harm as long as a checkpoint's own number is above all of its accounts' |
 | server | Of 41 in imports and the reserved keys the tests notice 40, and nobody can see the last one. Of 62 in imports in parts they notice 59, and three change nothing that a test could see. [server/DESIGN.md](../crates/server/DESIGN.md) and [OAUTH.md](../crates/server/OAUTH.md) have the rest |
 
@@ -171,10 +189,13 @@ program that Rattle's compiler makes with `--checked`. The harness isn't public 
 What still differs is on purpose: `conformance/allow.yaml` has each difference with its reason. [RESULTS.md](../conformance/RESULTS.md) has the names. M2's scenarios don't
 ask for 16 of the methods, so scripts compare those with the reference: `tools/surface/admin.py` and `tools/surface/apps.py`.
 
-**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 217 checks. `tools/surface/move.py` moves an account between two servers. `tools/surface/crawl.py` looks at how the
+**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 260 checks. `tools/surface/move.py` moves an account between two servers, with a space: 180 checks. `tools/surface/crawl.py` looks at how the
 server asks relays to crawl it: 29 checks. All pass with both builds.
 
-**OAuth** with clients that others wrote: `tools/oauth/library.py` with the reference's own client library, and `tools/oauth/browser.py` in a real browser. All 34 and 24 checks pass with both builds.
+**DIDs, handles and keys** against the PLC directory's own server, which refuses what the real one would: `tools/surface/dids.py`, 198 checks, with the server moved to another name, given another rotation key and killed 6 times on the way, and all accounts given
+other keys with two kills. `tools/surface/goat.py` does what an owner does, with the tool that people have for it: 41 checks. `deploy/check-connected --only again` moves an instance to another name with indigo's relay and an AppView behind it, which show what people write there after what they wrote before.
+
+**OAuth** with clients that others wrote: `tools/oauth/library.py` with the reference's own client library, and `tools/oauth/browser.py` in a real browser. All 35 and 24 checks pass with both builds.
 
 **Kills.** Nothing that had been called durable was lost:
 

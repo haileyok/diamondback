@@ -67,7 +67,10 @@ fn handles_of_others() {
         (records(&["v=spf1", "did=did:web:other.zz", "x did=y"]), None, Some(OTHER)),
         // The record is the last word, also if it isn't a DID.
         (records(&["did=nonsense"]), None, None),
-        (records(&["did=did:web:other.zz", "did=did:web:third.zz"]), Some(fetched(200, DID)), Some(DID)),
+        // Two that say the same are one. If they don't agree nobody knows, and the website isn't asked instead.
+        (records(&["did=did:web:other.zz", "did=did:web:other.zz"]), None, Some(OTHER)),
+        (records(&["did=did:web:other.zz", "did=did:web:third.zz"]), None, None),
+        (records(&["did=did:web:other.zz", "did=nonsense"]), None, None),
         (records(&["did="]), Some(fetched(200, DID)), Some(DID)),
         (none(), Some(fetched(200, DID)), Some(DID)),
         (none(), Some(fetched(200, &format!("\u{feff}  {DID} \r\nmore\n"))), Some(DID)),
@@ -77,7 +80,7 @@ fn handles_of_others() {
         (none(), Some(fetched(200, "")), None),
         (none(), Some(fetched(200, &format!("\n{DID}"))), None),
         (none(), Some(fetched(200, &"x".repeat(100_000))), None),
-        (none(), Some(Ok(Fetched { status: 200, mime: "application/json".to_string(), body: vec![0xff, 0xfe, 0], at: now_ms() })), None),
+        (none(), Some(Ok(Fetched { status: 200, mime: "application/json".to_string(), etag: String::new(), body: vec![0xff, 0xfe, 0], at: now_ms() })), None),
         (none(), Some(away()), None),
         (none(), Some(Err(Failure::NoSuchName)), None),
         (Err(Failure::NoSuchName), Some(fetched(200, DID)), Some(DID)),
@@ -147,6 +150,10 @@ fn where_there_is_an_appview_it_says_whose_a_handle_is() {
     let nobody = |handle: &str| walk(&world, &resolve(handle), |_, stop| panic!("{:?}", matches!(stop, Stop::Fetch(_)))).reply;
     assert_eq!(nobody("alice.pds.test").ok().at("did"), did);
     nobody("bob.pds.test").is(400, "HandleNotFound", "Unable to resolve handle");
+    // And of names that nobody can have there is nothing to know.
+    for handle in ["handle.invalid", "alice.onion", "alice.local"] {
+        nobody(handle).is(400, "InvalidRequest", "Unable to resolve handle");
+    }
 }
 
 #[test]
@@ -203,7 +210,7 @@ fn remember(world: &World, age: u64) -> Reply {
             let net = world.net.lock().unwrap();
             let (did, operations) = net.plc.iter().next().unwrap();
             let body = crate::world::document(did, operations.last().unwrap()).into_bytes();
-            Act::Answer(Ok(Fetched { status: 200, mime: "application/json".to_string(), body, at: now_ms() - age }))
+            Act::Answer(Ok(Fetched { status: 200, mime: "application/json".to_string(), etag: String::new(), body, at: now_ms() - age }))
         }
         _ => Act::Go,
     });
@@ -468,4 +475,169 @@ fn how_others_are_asked() {
     assert_eq!(asked[1], ("https://alice.example.zz/.well-known/atproto-did".into(), None, 5));
     assert!(asked[0].0.starts_with("http://egress/dns/txt?") && asked[0].2 == 0);
     assert!(asked.len() > 2 && asked[2..].iter().all(|one| *one == (stranger.url(), document.clone(), 0)), "{asked:?}");
+}
+
+// ---- resolveDid, resolveIdentity, refreshIdentity
+
+const DID: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn put_page(world: &World, url: &str, status: u16, body: &str) {
+    world.net.lock().unwrap().pages.insert(url.into(), Ok((status, body.to_string())));
+}
+
+fn put_records(world: &World, handle: &str, did: Option<&str>) {
+    let records = did.map_or(String::new(), |did| format!(r#""did={did}""#));
+    put_page(world, &format!("http://egress/dns/txt?name=_atproto.{handle}"), 200, &format!(r#"{{"records":[{records}]}}"#));
+}
+
+fn identity(identifier: &str) -> Ask {
+    Ask::get("com.atproto.identity.resolveIdentity", &format!("identifier={identifier}"))
+}
+
+fn did_document(did: &str) -> Ask {
+    Ask::get("com.atproto.identity.resolveDid", &format!("did={did}"))
+}
+
+fn go(world: &World, ask: &Ask) -> Reply {
+    walk(world, ask, |_, _| Act::Go).reply
+}
+
+/// Of an account that lives elsewhere, by its DID and by its handle: each has to lead to the other.
+#[test]
+fn an_identity_is_checked_both_ways() {
+    let theirs = |names: &str| format!(r#"{{"id":"{DID}","alsoKnownAs":[{names}]}}"#);
+    for (names, leads_to, handle) in [
+        (r#""at://alice.example.zz""#, Some(DID), "alice.example.zz"),
+        // The first that is a handle counts, in small letters.
+        (r#""https://alice.zz","at://Alice.Example.ZZ","at://second.zz""#, Some(DID), "alice.example.zz"),
+        (r#""at://alice.example.zz""#, Some("did:web:other.zz"), "handle.invalid"),
+        (r#""at://alice.example.zz""#, None, "handle.invalid"),
+        (r#""at://no handle""#, Some(DID), "handle.invalid"),
+        // Another handle leads to the DID than the one that it names, which leads nowhere.
+        (r#""at://second.zz""#, Some(DID), "handle.invalid"),
+        ("", Some(DID), "handle.invalid"),
+    ] {
+        let world = World::new();
+        put_page(&world, "https://plc.test/did%3Aplc%3Aaaaaaaaaaaaaaaaaaaaaaaaa", 200, &theirs(names));
+        put_records(&world, "alice.example.zz", leads_to);
+        let found = go(&world, &identity(DID)).ok();
+        assert_eq!((found.at("did"), found.at("handle"), found.at("didDoc/id")), (DID.into(), handle.into(), DID.into()), "{names}");
+        assert_eq!(go(&world, &did_document(DID)).ok().at("didDoc/id"), DID);
+        // By the handle
+        let found = go(&world, &identity("alice.example.zz"));
+        match leads_to {
+            Some(did) if did == DID => assert_eq!(found.ok().at("handle"), handle, "{names}"),
+            Some(_) => found.is(400, "DidNotFound", "Could not resolve DID: did:web:other.zz"),
+            None => found.is(400, "HandleNotFound", "Unable to resolve handle"),
+        }
+    }
+}
+
+#[test]
+fn why_there_is_no_identity() {
+    let world = World::new();
+    let url = "https://plc.test/did%3Aplc%3Aaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (answer, status, name, message) in [
+        (fetched(404, r#"{"message":"DID not registered: x"}"#), 400, "DidNotFound", format!("Could not resolve DID: {DID}")),
+        // Both ways in which the directory has said that one has ended
+        (fetched(404, r#"{"message":"DID not available: x"}"#), 400, "DidDeactivated", format!("The DID has ended: {DID}")),
+        (fetched(410, "{}"), 400, "DidDeactivated", format!("The DID has ended: {DID}")),
+        (fetched(500, ""), 502, "UpstreamFailure", "The DID directory can't answer".to_string()),
+        (Err(Failure::Unreachable), 502, "UpstreamFailure", "The DID directory can't be reached".to_string()),
+        (fetched(200, "{}"), 400, "InvalidRequest", format!("Poorly formatted DID Document: {DID}")),
+    ] {
+        for ask in [did_document(DID), identity(DID)] {
+            let world = World::new();
+            let walked = walk(&world, &ask, |_, _| Act::Answer(answer.clone()));
+            assert_eq!(walked.names(), ["GET plc.test"]);
+            walked.reply.is(status, name, &message);
+        }
+    }
+    assert!(world.net.lock().unwrap().asked.is_empty(), "{url}");
+    for did in ["did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme", "did:web:a.zz:path"] {
+        go(&world, &did_document(did)).is(400, "InvalidRequest", &format!("Unsupported DID method: {did}"));
+    }
+    // Nobody can have these, so nobody is asked.
+    for handle in ["handle.invalid", "a.local", "a.onion", "a.example"] {
+        let walked = walk(&world, &identity(handle), |_, stop| panic!("{stop:?}"));
+        walked.reply.is(400, "HandleNotFound", "Unable to resolve handle");
+        walk(&world, &resolve(handle), |_, stop| panic!("{stop:?}")).reply.is(400, "InvalidRequest", "Unable to resolve handle");
+    }
+    // One of ours that nobody has
+    walk(&world, &identity("nobody.pds.test"), |_, stop| panic!("{stop:?}")).reply.is(400, "HandleNotFound", "Unable to resolve handle");
+}
+
+/// Strangers may ask about whoever is here, also where nobody else is looked up for them.
+#[test]
+fn an_identity_for_a_stranger() {
+    let world = World::with(|config| config.lookups_accounts_only = true);
+    let alice = super::sessions::account(&world, "alice");
+    let (did, token) = (alice.at("did"), alice.at("accessJwt"));
+    for ask in [identity(&did), identity("ALICE.pds.test")] {
+        let found = go(&world, &ask).ok();
+        assert_eq!((found.at("did"), found.at("handle")), (did.clone(), "alice.pds.test".into()));
+    }
+    go(&world, &did_document(&did)).ok();
+    for (ask, name, message) in [
+        (identity(DID), "DidNotFound", "Unable to resolve DID"),
+        (did_document("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"), "DidNotFound", "Unable to resolve DID"),
+        (identity("alice.example.zz"), "HandleNotFound", "Unable to resolve handle"),
+    ] {
+        walk(&world, &ask, |_, stop| panic!("{stop:?}")).reply.is(400, name, message);
+        // Whoever is signed in has it looked up.
+        assert!(!walk(&world, &ask.bearer(&token), |_, _| Act::Go).stops.is_empty());
+    }
+}
+
+/// A handle of somebody's own whose record is gone, and is back again. The owner has the server look, and the network hears it.
+#[test]
+fn a_handle_that_is_lost_and_comes_back() {
+    let world = World::new();
+    let alice = super::sessions::account(&world, "alice");
+    let (did, token) = (alice.at("did"), alice.at("accessJwt"));
+    put_records(&world, "alice.example.zz", Some(&did));
+    go(&world, &Ask::post("com.atproto.identity.updateHandle", r#"{"handle":"alice.example.zz"}"#).bearer(&token)).ok();
+    let refresh = |identifier: &str| Ask::post("com.atproto.identity.refreshIdentity", &format!(r#"{{"identifier":"{identifier}"}}"#));
+    let from = world.events().len();
+    let news = || super::status::news(&world, &did, from);
+    for (leads_to, handle) in [(None, "handle.invalid"), (Some(DID), "handle.invalid"), (Some(did.as_str()), "alice.example.zz")] {
+        put_records(&world, "alice.example.zz", leads_to);
+        // Not a minute later: the owner has just changed the record, whatever somebody else has asked before.
+        let _ = go(&world, &identity("alice.example.zz"));
+        for identifier in [&did, "alice.example.zz"] {
+            assert_eq!(go(&world, &refresh(identifier).bearer(&token)).ok().at("handle"), handle);
+            assert_eq!(news().last().unwrap(), &format!("#identity {handle}"));
+        }
+        assert_eq!(go(&world, &identity(&did)).ok().at("handle"), handle);
+    }
+    // Here the handle is this account's all the time.
+    assert_eq!((news().len(), go(&world, &resolve("alice.example.zz")).ok().at("did")), (6, did.clone()));
+
+    // The document is a fresh one too. Somebody has just asked for the one from before.
+    let _ = go(&world, &identity(&did)).ok();
+    put_records(&world, "second.example.zz", Some(&did));
+    super::directory::put_last(&world, &did, super::directory::next(&world, &did, &[("alsoKnownAs", super::directory::texts(&["at://second.example.zz"]))]));
+    assert_eq!(go(&world, &refresh(&did).bearer(&token)).ok().at("handle"), "second.example.zz");
+    super::directory::put_last(&world, &did, super::directory::next(&world, &did, &[("alsoKnownAs", super::directory::texts(&["at://alice.example.zz"]))]));
+    assert_eq!(go(&world, &refresh(&did).bearer(&token)).ok().at("handle"), "alice.example.zz");
+
+    // Nobody without an account has anybody asked, and somebody else's makes no event.
+    go(&world, &refresh(&did)).is(401, "AuthMissing", "Authentication Required");
+    let bob = super::sessions::account(&world, "bob");
+    let count = world.events().len();
+    assert_eq!(go(&world, &refresh(&did).bearer(&bob.at("accessJwt"))).ok().at("handle"), "alice.example.zz");
+    assert_eq!(world.events().len(), count);
+    // The document is asked for ten times a minute, and what is known does after that.
+    let walks: Vec<usize> = (0..12).map(|_| walk(&world, &refresh(&did).bearer(&bob.at("accessJwt")), |_, _| Act::Go).names().iter().filter(|name| *name == "GET plc.test").count()).collect();
+    assert_eq!(walks, [[1; 9].to_vec(), vec![0; 3]].concat());
+}
+
+/// A handle that DNS has no room for: the name with `_atproto.` before it would be longer than any may be. Its website still says whose it is.
+#[test]
+fn a_handle_that_is_too_long_for_dns() {
+    let world = World::new();
+    let handle = format!("{0}.{0}.{0}.{1}.zz", "a".repeat(63), "b".repeat(58));
+    assert_eq!(handle.len(), 253);
+    let walked = walk(&world, &resolve(&handle), |at, _| Act::Answer(if at == 0 { fetched(502, "") } else { fetched(200, DID) }));
+    assert_eq!((walked.names(), walked.reply.ok().at("did")), (vec!["GET egress".to_string(), format!("GET {handle}")], DID.to_string()));
 }

@@ -7,7 +7,8 @@
     tools/rig/conform.py stop
 
 `run` starts a fresh pair with conformance/run.sh, keeps the log and the reports in conf/runs/NAME, and then reads them. SWITCHES are those of the
-model store, as `cold=0.2,conflict=0.05`. --set gives our server one more setting: the scenarios of OAuth need `--set DIAMONDBACK_OAUTH=true`.
+model store, as `cold=0.2,conflict=0.05`. --set gives our server one more setting: the scenarios of OAuth need `--set DIAMONDBACK_OAUTH=true`,
+and those of spaces, with the one named `oauth`, `--set DIAMONDBACK_SPACES=true`.
 
 Scenarios come out in three groups: those that pass, those that fail only because a handler is still a stub (it answers 501 to everything, which is read from
 crates/server's source) or because the harness has to call a method that we don't have to get there (to deactivate an account, say), and those with a real

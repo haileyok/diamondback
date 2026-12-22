@@ -68,7 +68,7 @@ impl Client {
 }
 
 fn wanted(now: u64) -> Wanted<'static> {
-    Wanted { method: "POST", url: URL, token: None, key: None, now }
+    Wanted { method: "POST", url: URL, token: None, key: None, now, passed: now }
 }
 
 /// What only our own rules refuse: ES256 is the only algorithm (OAUTH.md, "Differences from the reference"), and `crit` is never known (crates/token/NOTES.md).
@@ -92,6 +92,7 @@ fn proofs_as_the_reference_sees_them() {
             token: case.get("token").and_then(Json::text),
             key: None,
             now,
+            passed: now,
         };
         let ours = check_proof(text(case, "proof"), &wanted, &nonces);
         let says = case.get("says").unwrap();
@@ -125,7 +126,7 @@ fn reasons_are_the_references() {
     let Some(Json::Array(cases)) = vectors.get("cases") else { panic!("no cases") };
     let mut same = 0;
     for case in cases {
-        let wanted = Wanted { method: "POST", url: text(case, "url"), token: case.get("token").and_then(Json::text), key: None, now: NOW };
+        let wanted = Wanted { method: "POST", url: text(case, "url"), token: case.get("token").and_then(Json::text), key: None, now: NOW, passed: NOW };
         let (Err(Bad::Invalid(why) | Bad::Nonce(why)), Some(theirs)) =
             (check_proof(text(case, "proof"), &wanted, &nonces), case.get("says").and_then(|says| says.get("message")).and_then(Json::text))
         else {
@@ -183,10 +184,23 @@ fn examples_of_the_rfc() {
             1562262618,
         ),
     ] {
-        let wanted = Wanted { method, url, token, key: Some(KEY), now: at * 1000 };
+        let wanted = Wanted { method, url, token, key: Some(KEY), now: at * 1000, passed: at * 1000 };
         let says = check_proof(&format!("{HEADER}.{proof}"), &wanted, &nonces);
         assert_eq!(says, Err(Bad::Nonce("Authorization server requires nonce in DPoP proof")));
     }
+}
+
+/// Somebody has set the clock: the nonce goes by the other time, and `iat` by the clock.
+#[test]
+fn a_nonce_goes_by_the_time_that_passes() {
+    let nonces = Nonces::new(b"key");
+    let client = Client::new(0);
+    let proof = |now: u64, passed: u64, nonce: &str| check_proof(&client.proof("1", nonce), &Wanted { passed, ..wanted(now) }, &nonces).map(|proof| proof.minute * 60_000);
+    let passed = NOW / 60_000 * 60_000 + 3 * 3_600_000;
+    let nonce = nonces.next(passed);
+    assert_eq!(proof(NOW, passed, &nonce), Ok(passed + 60_000));
+    assert_eq!(proof(NOW, passed + 180_000, &nonce), Err(Bad::Nonce("DPoP \"nonce\" mismatch")));
+    assert!(matches!(proof(NOW + 86_400_000, passed, &nonce), Err(Bad::Invalid(_))));
 }
 
 /// A stolen token is no use without its key: whoever has it signs with another one.

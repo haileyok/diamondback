@@ -1,6 +1,6 @@
 //! Random batches for a store, and what comes of them: a `World` is the model's state after each batch, with all that is needed to make more.
 
-use crate::model::{Event, Expected, LONGEST_KEY, Owner, State, dag_cbor};
+use crate::model::{Event, Expected, LONGEST_KEY, Owner, State, dag_cbor, node_of};
 use crate::sim::{Random, Sim};
 use cbor::{Cid, Codec, Value};
 use mst::{Blocks, Tree};
@@ -119,12 +119,19 @@ impl World {
             }
             return (Cid { codec: Codec::DagCbor, digest }, bytes);
         }
-        if random.one_in(60)
+        if random.one_in(40)
             && let Some(head) = owner.head
         {
-            // A record that is a node of the same tree too.
-            let node = owner.blocks[&head.data.to_bytes()].bytes.to_vec();
-            return (head.data, node);
+            // A record that is a node of the same tree too, mostly the root.
+            let mut cid = head.data;
+            while random.one_in(3) {
+                let (_, below) = node_of(&owner.blocks[&cid.to_bytes()].bytes).expect("a node");
+                if below.is_empty() {
+                    break;
+                }
+                cid = *random.pick(&below);
+            }
+            return (cid, owner.blocks[&cid.to_bytes()].bytes.to_vec());
         }
         (dag_cbor(&bytes), bytes)
     }
@@ -138,8 +145,8 @@ impl World {
         }
     }
 
-    /// A commit on what `owner` has. The nodes that it changes are read from `blocks`.
-    fn commit(&mut self, account: u32, owner: &Owner, blocks: &impl Blocks, random: &mut Random) -> Commit {
+    /// A commit on what `owner` has. The nodes that it changes are read from `blocks`. `before`: what it had once, for a commit that brings that back.
+    fn commit(&mut self, account: u32, owner: &Owner, before: Option<&Owner>, blocks: &impl Blocks, random: &mut Random) -> Commit {
         let mut tree = owner.head.map_or_else(Tree::empty, |head| Tree::open(head.data));
         let count = match random.below(12) {
             0 => 0,
@@ -172,6 +179,12 @@ impl World {
         if random.one_in(40) {
             // Everything goes.
             changes = owner.records.keys().map(|key| (key.clone(), None)).collect();
+        }
+        if let Some(before) = before {
+            // So nodes come back that were gone, and those that were records meanwhile.
+            changes = owner.records.keys().filter(|key| !before.records.contains_key(*key)).map(|key| (key.clone(), None)).collect();
+            let others = before.records.iter().filter(|(key, stored)| owner.records.get(*key).is_none_or(|now| now.cid != stored.cid));
+            changes.extend(others.map(|(key, stored)| (key.clone(), Some((stored.cid, stored.bytes.to_vec())))));
         }
         for (key, record) in &changes {
             match record {
@@ -264,6 +277,11 @@ impl World {
         let seq_at = bytes.len();
         let length = 8 + if random.one_in(4) { random.below(3000) } else { random.below(60) };
         bytes.extend(random.bytes(length));
+        // It may be so short that another one is the same but for its position. Then nobody could say which of the two a consumer was given.
+        let is_same = |it: &Event| it.seq_at == seq_at && it.bytes.len() == bytes.len() && it.bytes[..seq_at] == bytes[..seq_at] && it.bytes[seq_at + 8..] == bytes[seq_at + 8..];
+        if self.events.iter().any(is_same) {
+            bytes.extend(random.bytes(16));
+        }
         store::Event { account, bytes, seq_at, time_ms }
     }
 
@@ -301,7 +319,7 @@ impl World {
             batch.meta.push(self.row(number, random));
             if random.one_in(2) {
                 let owner = Owner { did, ..Owner::default() };
-                let commit = self.commit(number, &owner, &&owner, random);
+                let commit = self.commit(number, &owner, None, &&owner, random);
                 batch.events.push(self.commit_event(&commit, time(random), random));
                 batch.commits.push(commit);
             }
@@ -320,18 +338,20 @@ impl World {
             // From the store, if it can be read: a disk that is dead or full says nothing.
             let blocks = view.blocks();
             let is_open = random.one_in(2) && owner.head.is_none_or(|head| blocks.get(&head.data).is_ok());
-            let commit = if is_open { self.commit(number, owner, &blocks, random) } else { self.commit(number, owner, &&**owner, random) };
+            let before = random.one_in(8).then(|| self.history[self.history.len().saturating_sub(1 + random.below(30))].owners.get(&number).cloned()).flatten();
+            let before = before.as_deref().filter(|before| before.did == owner.did);
+            let commit = if is_open { self.commit(number, owner, before, &blocks, random) } else { self.commit(number, owner, before, &&**owner, random) };
             if !random.one_in(5) {
                 batch.events.push(self.commit_event(&commit, time(random), random));
             }
-            batch.commits.push(commit.clone());
-            if random.one_in(6) {
-                // Another one on top of it, in the same batch.
+            batch.commits.push(commit);
+            while random.one_in(5) {
+                // Another one on top of those, in the same batch.
                 let mut one = Batch::empty();
-                one.commits.push(commit);
+                one.commits.extend(batch.commits.iter().filter(|commit| commit.account == number).cloned());
                 let next = state.after(&one);
-                let owner = &next.owners[&number];
-                let commit = self.commit(number, owner, &&**owner, random);
+                let (before, owner) = (random.one_in(3).then_some(&**owner), &next.owners[&number]);
+                let commit = self.commit(number, owner, before, &&**owner, random);
                 batch.events.push(self.commit_event(&commit, time(random), random));
                 batch.commits.push(commit);
             }

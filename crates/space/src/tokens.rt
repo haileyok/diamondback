@@ -1,0 +1,465 @@
+//! The three JWTs of spaces (RFC 7519), each good for a short time:
+//! - a **delegation token**, with which an account says to a space's host that some app asks for it. The account's host makes it.
+//! - a **client attestation**, with which an app says to that host who it is.
+//! - a **space credential**, with which that host says to all others that whoever has a certain key may read the space.
+//!
+//! What is known without a table or a network is checked here. Whose key it is, and whether a token was used before or revoked, is for the caller.
+
+use crate::names::{SpaceRef, host_audience};
+use crate::refused::Refused;
+use cbor::Limits;
+use curve::{PublicKey, SecretKey};
+use encoding::{base64url_decode, base64url_encode, hex_encode};
+use hash::sha256;
+use json::{Json, integer_text, number_text};
+use syntax::{Did, is_did};
+use token::{LONGEST, milliseconds};
+
+/// Nobody nests claims.
+const LIMITS: Limits = Limits { depth: 32, items: LONGEST };
+
+/// The key of an account that signs for it.
+const ACCOUNT_KEY: &str = "#atproto";
+
+/// How long a delegation token and an attestation are good that we make, and how long a credential, in seconds.
+const ONCE_LASTS: u64 = 60;
+const CREDENTIAL_LASTS: u64 = 600;
+/// The most that a credential may last. We hold the other two to it as well: they are good once, so whoever takes one has to remember it for as
+/// long as it lasts.
+const MOST: u64 = 3600;
+/// How far clocks may be apart, in seconds. For an attestation it is nothing, as in the reference.
+const SKEW: u64 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Delegation,
+    Credential,
+    Attestation,
+}
+
+impl TokenKind {
+    /// What the reference's messages call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            TokenKind::Delegation => "delegation",
+            TokenKind::Credential => "credential",
+            TokenKind::Attestation => "clientAttestation",
+        }
+    }
+
+    /// The header's `typ`, in exactly these letters.
+    pub fn typ(self) -> &'static str {
+        match self {
+            TokenKind::Delegation => "atproto-space-delegation+jwt",
+            TokenKind::Credential => "atproto-space-credential+jwt",
+            TokenKind::Attestation => "atproto-client-attestation+jwt",
+        }
+    }
+}
+
+// ---- Making them
+
+/// The account's word that an app asks for this space on its behalf, for the space's host.
+#[partial]
+pub fn write_delegation(key: &SecretKey, user: &Did, space: &SpaceRef, now: u64, id: &[u8; 16]) -> String {
+    let mut claims = Vec::with_capacity(6);
+    claims.push(text("iss", user.as_str()));
+    claims.push(text("sub", space.as_str()));
+    claims.push(text("aud", host_audience(space.did()).as_str()));
+    sign(key, TokenKind::Delegation, Some(ACCOUNT_KEY), claims, now, ONCE_LASTS, id)
+}
+
+/// The authority's word that the holder of a key may read this space. `key` is the authority's, and `holder` a did:key on P-256
+/// (`is_p256_key`).
+#[partial]
+pub fn write_credential(key: &SecretKey, space: &SpaceRef, holder: &str, now: u64, id: &[u8; 16]) -> String {
+    let mut bound = Vec::with_capacity(1);
+    bound.push(text("kid", holder));
+    let mut claims = Vec::with_capacity(6);
+    claims.push(text("iss", space.did()));
+    claims.push(text("sub", space.as_str()));
+    claims.push((String::from("cnf"), Json::Object(bound)));
+    sign(key, TokenKind::Credential, Some(ACCOUNT_KEY), claims, now, CREDENTIAL_LASTS, id)
+}
+
+/// An app's word that it is the client with this id, for one host. `name` is the key's `kid` among those that the client publishes. No server
+/// makes these: it is for tests, and for whoever writes an app.
+#[partial]
+pub fn write_attestation(key: &SecretKey, client: &str, audience: &str, name: Option<&str>, now: u64, id: &[u8; 16]) -> String {
+    let mut claims = Vec::with_capacity(6);
+    claims.push(text("iss", client));
+    claims.push(text("sub", client));
+    claims.push(text("aud", audience));
+    sign(key, TokenKind::Attestation, name, claims, now, ONCE_LASTS, id)
+}
+
+fn text(name: &str, value: &str) -> (String, Json) {
+    (String::from(name), Json::Text(String::from(value)))
+}
+
+fn number(name: &str, value: u64) -> (String, Json) {
+    // Seconds since 1970, of which 2^63 milliseconds have 2^53.3.
+    (String::from(name), Json::Number(integer_text((value % (1 << 62)) as i64)))
+}
+
+/// Like `SecretKey::sign`, this isn't total: nobody can prove that the search for a nonce ends.
+#[partial]
+fn sign(key: &SecretKey, kind: TokenKind, name: Option<&str>, claims: Vec<(String, Json)>, now: u64, lasts: u64, id: &[u8; 16]) -> String
+    requires { lasts ≤ 3600 }
+{
+    let mut header = Vec::with_capacity(3);
+    header.push(text("alg", key.curve().jwt_algorithm()));
+    header.push(text("typ", kind.typ()));
+    if let Some(name) = name {
+        header.push(text("kid", name));
+    }
+    let mut claims = claims;
+    let made = now / 1000;
+    claims.push(number("iat", made));
+    claims.push(number("exp", made + lasts));
+    claims.push(text("jti", hex_encode(id).as_str()));
+
+    let mut token = part_of(&Json::Object(header));
+    token.push('.');
+    token.push_str(part_of(&Json::Object(claims)).as_str());
+    let signature = key.sign(&sha256(token.as_bytes()));
+    token.push('.');
+    token.push_str(base64url_encode(&signature).as_str());
+    token
+}
+
+fn part_of(json: &Json) -> String {
+    let mut bytes = Vec::new();
+    json::write(json, &mut bytes);
+    base64url_encode(bytes.as_slice())
+}
+
+// ---- Reading them
+
+/// A token with all that its kind has to have. **Until `verify` says `Ok`, everything in it is only claimed.**
+#[derive(Clone, Drop)]
+pub struct SpaceToken {
+    kind: TokenKind,
+    algorithm: String,
+    key_name: Option<String>,
+    issuer: String,
+    subject: String,
+    /// The texts of `aud`, and whether it is a list of them.
+    audiences: Vec<String>,
+    is_list: bool,
+    id: String,
+    /// `cnf.kid`, or nothing.
+    holder: String,
+    /// `exp`, and for a credential `iat`, in milliseconds.
+    until: u64,
+    made: u64,
+    /// `nbf` of an attestation, or 0.
+    from: u64,
+    /// SHA-256 of what is signed.
+    digest: [u8; 32],
+    signature: Vec<u8>,
+}
+
+/// Reads a token of this kind, without a look at the clock or the signature.
+pub fn parse_token(kind: TokenKind, token: &str) -> Result<SpaceToken, Refused> {
+    let bad = |message: &str| Refused::new("BadJwt", message);
+    if token.len() > LONGEST {
+        return Err(bad("malformed token: too long"));
+    }
+    let three = "malformed token: expected 3 parts";
+    let Some((signed, signature)) = token.rsplit_once('.') else { return Err(bad(three)) };
+    let Some((header, claims)) = signed.split_once('.') else { return Err(bad(three)) };
+    if claims.contains('.') {
+        return Err(bad(three));
+    }
+    let header = read(header, "header")?;
+    let claims = read(claims, "payload")?;
+
+    if !is(header.get("typ"), kind.typ()) {
+        let got = shown(header.get("typ"));
+        return Err(Refused::of("BadJwtType", &["wrong token type: expected \"", kind.typ(), "\", got \"", got.as_str(), "\""]));
+    }
+    let algorithm = some_text(header.get("alg")).ok_or_else(|| bad("missing token \"alg\""))?;
+    let is_account = !matches!(kind, TokenKind::Attestation);
+    if is_account && !is(header.get("kid"), ACCOUNT_KEY) {
+        let got = shown(header.get("kid"));
+        return Err(Refused::of("BadJwt", &["wrong token \"kid\": expected \"", ACCOUNT_KEY, "\", got \"", got.as_str(), "\""]));
+    }
+    if let Some(Json::Surrogates(_)) = header.get("kid") {
+        return Err(bad("malformed token \"kid\""));
+    }
+    if header.get("crit").is_some() {
+        // Whoever doesn't know the extensions that it lists has to refuse the token (RFC 7515, section 4.1.11), and we know none.
+        return Err(bad("unsupported token \"crit\""));
+    }
+
+    let issuer = some_text(claims.get("iss")).ok_or_else(|| Refused::new("BadJwtIss", "missing token \"iss\""))?;
+    let subject = some_text(claims.get("sub")).ok_or_else(|| Refused::new("BadJwtSub", "missing token \"sub\""))?;
+    let until = time(claims.get("exp")).ok_or_else(|| bad("missing token \"exp\""))?;
+    let (audiences, is_list) = audiences_of(claims.get("aud"));
+    let is_nobodys = match claims.get("aud") {
+        None => true,
+        Some(aud) => is_false(aud),
+    };
+    if !matches!(kind, TokenKind::Credential) && is_nobodys {
+        return Err(Refused::new("BadJwtAudience", "missing token \"aud\""));
+    }
+    let mut holder = String::new();
+    if let TokenKind::Credential = kind {
+        let bound = claims.get("cnf").and_then(|cnf| cnf.get("kid")).and_then(|kid| kid.text());
+        match bound {
+            Some(kid) if is_did(kid.as_bytes()) => holder.push_str(kid),
+            _ => return Err(Refused::new("BadJwtCnf", "missing token \"cnf.kid\"")),
+        }
+    }
+    let Some(id) = some_text(claims.get("jti")) else {
+        return Err(Refused::of("BadJwt", &["a ", kind.name(), " token requires a \"jti\""]));
+    };
+    let (mut made, mut from) = (0, 0);
+    if let TokenKind::Credential = kind {
+        match time(claims.get("iat")) {
+            Some(start) if start < until && until - start <= MOST * 1000 => made = start,
+            _ => return Err(bad("invalid space credential lifetime")),
+        }
+    }
+    if let TokenKind::Attestation = kind {
+        if issuer != subject {
+            return Err(Refused::new("BadJwtIss", "client attestation \"iss\" and \"sub\" must both be the client_id"));
+        }
+        if let Some(claim) = claims.get("nbf") {
+            from = milliseconds(claim).ok_or_else(|| bad("invalid token \"nbf\""))?;
+        }
+        match claims.get("iat") {
+            None | Some(Json::Number(_)) => {}
+            _ => return Err(bad("invalid token \"iat\"")),
+        }
+    }
+    let Some(signature) = base64url_decode(signature) else { return Err(bad("could not parse token signature")) };
+    Ok(SpaceToken {
+        kind,
+        algorithm,
+        key_name: match header.get("kid") {
+            Some(Json::Text(name)) => Some(name.clone()),
+            _ => None,
+        },
+        issuer,
+        subject,
+        audiences,
+        is_list,
+        id,
+        holder,
+        until,
+        made,
+        from,
+        digest: sha256(signed.as_bytes()),
+        signature,
+    })
+}
+
+/// The JSON that a part has. The text has to be base64url exactly as we write it, as for all other tokens.
+fn read(part: &str, name: &str) -> Result<Json, Refused> {
+    let start = "could not parse token ";
+    let Some(bytes) = base64url_decode(part) else {
+        return Err(Refused::of("BadJwt", &[start, name, ": Invalid base64 string"]));
+    };
+    match json::parse(bytes.as_slice(), &LIMITS) {
+        Ok(json) => Ok(json),
+        Err(error) => Err(Refused::of("BadJwt", &[start, name, ": ", error.message(bytes.as_slice()).as_str()])),
+    }
+}
+
+fn is(member: Option<&Json>, wanted: &str) -> bool {
+    match member {
+        Some(Json::Text(text)) => text.as_str() == wanted,
+        _ => false,
+    }
+}
+
+/// A text that isn't empty.
+fn some_text(member: Option<&Json>) -> Option<String> {
+    match member {
+        Some(Json::Text(text)) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// A time in seconds, in milliseconds. A number that is infinite for JavaScript, such as `1e999`, isn't a time.
+fn time(claim: Option<&Json>) -> Option<u64> {
+    let Json::Number(text) = claim? else { return None };
+    let Ok(seconds) = text.as_str().parse::<f64>() else { return None };
+    if seconds.is_finite() { milliseconds(claim?) } else { None }
+}
+
+/// What JavaScript takes for false.
+fn is_false(json: &Json) -> bool {
+    match json {
+        Json::Null | Json::Bool(false) => true,
+        Json::Text(text) => text.is_empty(),
+        Json::Number(number) => json::integer(number.as_str()) == Some(0),
+        _ => false,
+    }
+}
+
+fn audiences_of(aud: Option<&Json>) -> (Vec<String>, bool) {
+    let mut all = Vec::new();
+    match aud {
+        Some(Json::Text(one)) => {
+            all.push(one.clone());
+            (all, false)
+        }
+        Some(Json::Array(several)) => {
+            'several: for one in several {
+                if let Json::Text(one) = one {
+                    all.push(one.clone());
+                }
+            }
+            (all, true)
+        }
+        _ => (all, false),
+    }
+}
+
+/// How JavaScript puts a member into a message.
+fn shown(member: Option<&Json>) -> String {
+    match member {
+        None => String::from("undefined"),
+        Some(Json::Null) => String::from("null"),
+        Some(Json::Bool(it)) => String::from(if *it { "true" } else { "false" }),
+        Some(Json::Number(number)) => number_text(number.as_str()),
+        Some(Json::Text(text)) => text.clone(),
+        Some(Json::Surrogates(_)) => String::from("\u{fffd}"),
+        Some(Json::Array(items)) => {
+            let mut all = String::new();
+            let mut at = 0;
+            while at < items.len() {
+                if at > 0 {
+                    all.push(',');
+                }
+                match &items[at] {
+                    Json::Text(text) => all.push_str(text.as_str()),
+                    Json::Number(number) => all.push_str(number_text(number.as_str()).as_str()),
+                    _ => {}
+                }
+                at += 1;
+            }
+            all
+        }
+        Some(Json::Object(_)) => String::from("[object Object]"),
+    }
+}
+
+impl SpaceToken {
+    /// `iss`: the account, the authority or the client. It may be any text that isn't empty, so look whether it is a DID.
+    pub fn issuer(&self) -> &str {
+        self.issuer.as_str()
+    }
+
+    /// `sub`: the space, or for an attestation the client again. It may be any text that isn't empty, so see what `SpaceRef::parse` says.
+    pub fn subject(&self) -> &str {
+        self.subject.as_str()
+    }
+
+    /// `jti`, which isn't empty. A delegation token and an attestation are good once: remember the issuer and this until `expires`, once
+    /// `verify` has said `Ok`. A credential is revoked by its space and this.
+    pub fn id(&self) -> &str {
+        self.id.as_str()
+    }
+
+    /// `cnf.kid` of a credential, the key of whom it is for. It is a DID and perhaps no key. Other tokens have an empty text.
+    pub fn holder(&self) -> &str {
+        self.holder.as_str()
+    }
+
+    /// The header's `kid`. In an attestation it names one of the client's keys, if it is there.
+    pub fn key_name(&self) -> Option<&str> {
+        match &self.key_name {
+            Some(name) => Some(name.as_str()),
+            None => None,
+        }
+    }
+
+    /// The time in milliseconds from which `check` refuses the token.
+    pub fn expires(&self) -> u64 {
+        // `check` goes by whole seconds, so a fraction at the end lasts until the next.
+        self.until.div_ceil(1000).saturating_add(self.skew()).saturating_mul(1000)
+    }
+
+    /// The time in milliseconds at which a credential says that it was made. 0 for one that doesn't say.
+    pub fn made(&self) -> u64 {
+        self.made
+    }
+
+    fn skew(&self) -> u64 {
+        match self.kind {
+            TokenKind::Attestation => 0,
+            _ => SKEW,
+        }
+    }
+
+    /// Whether the token is good at this time, in milliseconds since 1970, and if they are given, whether it is for this audience and about
+    /// this subject.
+    pub fn check(&self, now: u64, audience: Option<&str>, subject: Option<&str>) -> Result<(), Refused> {
+        let latest = (now / 1000 + SKEW).saturating_mul(1000);
+        if let TokenKind::Credential = self.kind {
+            if self.made > latest {
+                return Err(Refused::new("BadJwt", "space credential issued in the future"));
+            }
+        }
+        if self.expires() <= now / 1000 * 1000 {
+            return Err(Refused::new("JwtExpired", "token expired"));
+        }
+        if self.until > latest.saturating_add(MOST * 1000) {
+            return Err(Refused::new("BadJwt", "token lasts too long"));
+        }
+        if self.from > now / 1000 * 1000 {
+            return Err(Refused::new("BadJwt", "token is not good yet"));
+        }
+        if let Some(audience) = audience {
+            if !self.is_for(audience) {
+                return Err(Refused::new("BadJwtAudience", "token audience does not match this service"));
+            }
+        }
+        if let Some(subject) = subject {
+            if self.subject.as_str() != subject {
+                return Err(Refused::new("BadJwtSub", "token subject does not match the requested space"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only an attestation may name several audiences.
+    fn is_for(&self, audience: &str) -> bool {
+        if self.is_list && !matches!(self.kind, TokenKind::Attestation) {
+            return false;
+        }
+        'audiences: for one in &self.audiences {
+            if one.as_str() == audience {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this key signed the token, with the key's own algorithm. An account signs with the lower s. An app signs with some library, and
+    /// JOSE has no rule about s, so either is right in an attestation.
+    ///
+    /// After an error the key may just be old: look the issuer up afresh, once.
+    pub fn verify(&self, key: &PublicKey) -> Result<(), Refused> {
+        let algorithm = key.curve().jwt_algorithm();
+        if self.algorithm.as_str() != algorithm {
+            let parts = ["could not verify token signature: Expected key alg ", self.algorithm.as_str(), ", got ", algorithm];
+            return Err(Refused::of("BadJwtSignature", &parts));
+        }
+        let is_right = match <&[u8; 64]>::try_from(self.signature.as_slice()) {
+            Ok(signature) => match self.kind {
+                TokenKind::Attestation => key.verify_malleable(&self.digest, signature),
+                _ => key.verify(&self.digest, signature),
+            },
+            Err(_) => false,
+        };
+        if !is_right {
+            return Err(Refused::new("BadJwtSignature", "invalid token signature"));
+        }
+        Ok(())
+    }
+}

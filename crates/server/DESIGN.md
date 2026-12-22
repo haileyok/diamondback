@@ -59,7 +59,7 @@ pub fn get_latest_commit(turn: &mut Turn) -> Result<Done, Stop> {
 | Rows, records, blocks | `found.view.meta(..)?`, `.scan_meta(..)?`, `.record(..)?`, `.list(..)?`, `.block(..)?`: `?` passes on Cold. `turn.root` is owner 0's View. All keys and values of rows are in rows.rt |
 | Another View | Don't, unless it is another account's: everything from one `Found` is one state |
 | Random values, and TIDs | `turn.draw(name, count)`, `turn.draw_tid(name)`, `turn.draw_tids(name, count)`: the same in every run. The next rev is `turn.server.next_rev(head.rev)?`, and needn't be |
-| Time | `turn.now` in ms, `clock::iso`, `clock::datetime` |
+| Time | `turn.now` in ms, `clock::iso`, `clock::datetime`. For what waits, counts or is remembered in memory `turn.steady` ("Which clock") |
 | Slow things | `turn.hash`, `turn.check_password`, `turn.fetch(Question)?`, `turn.keep(..)`, `did::resolve`, `did::owner_of` |
 | Opening a file | when `turn.reads` is `Cached`, `return Err(Stop::Cold)`: then it runs again on the disk lane |
 | An error | `Fault::invalid(message)` (400 InvalidRequest), `Fault::named(name, message)` (400), `Fault::unauthorized`, `Fault::denied`, `Fault::internal(cause)`: the cause is logged, and the client gets a 500 that says nothing. `.into()` makes a `Stop` |
@@ -68,6 +68,9 @@ pub fn get_latest_commit(turn: &mut Turn) -> Result<Done, Stop> {
 | A name that must be ours alone meanwhile | `turn.hold(rows::handle_key(..))`: `false` means that somebody else is at it |
 | A blob whose `f/` row a batch removes, or leaves without a file for a takedown | `done.unneeded.push((account, cid))`: its file goes once the batch is durable |
 | A batch that ends a password: the account's (`epoch`), an app password or a grant of an app | `done.ended = Some(account)`: once it is durable, what that one has uploaded goes if no record names it |
+
+**The operator's own requests** are below `/operator/` (operator.rt), as no lexicon has them, in the table `OPERATOR` of route.rt with `Kind::Operator`. They run as any method does: admin's password, a body in JSON, XRPC's errors. No lexicon looks at what comes in, so each handler
+begins with `operator::only`, which refuses what it doesn't know. A proxy in front closes the one path, and with it all that is added later.
 
 Handlers don't look at `head` (but for proxy.rt, which passes it on), don't wait, don't start threads, and don't set headers that answer.rt sets (CORS, ETag, Vary, `Cache-Control: private`, rate limits). Nothing in one may panic on what a client sent: a panic ends
 the process, since Rattle has no unwinding. So no `unwrap` on input, and no index or slice that input decides.
@@ -255,6 +258,10 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `r/<name>` | as `h/` | which account a code for a new password is for. "Codes in mails" says what `name` is |
 | `b/<created>/<account>/<cid>` | empty | a note to look at this upload 6 hours after it came. `created` has 16 hex digits, so they are in that order |
 | `d/s/<sha256>`, `d/k/<sha256>` | curve (1 byte), secret (32 bytes) | a signing key and a KEM key that were reserved before there is an account. The hash is of the DID that it is for, or else of the key itself |
+| `k/a` | task, sends, pause, began, ended, stands, last, seen, right, others, by, url, away, next, tries | the operator's round through the DIDs of all accounts, the last one or the one under way: what it does, and how far it is ("Another address, and other keys") |
+| `k/r/<account>` | did, is, answer, round, next, tries | what that round has found at an account that isn't as it should be, or has changed. `account` has 8 hex digits, here and in the next |
+| `k/i/<account>` | did, at, operation, handle, epoch, moves | an operation for this account's DID went out, or was about to, and its own rows don't say so yet. `operation` is its CID |
+| `k/h` | names | the names under which this server has run with these data, the present one last |
 | `d/` | count | how many notes there are. Whoever adds one expects this row to be as they read it |
 | `d/t/<created>/<s or k>/<sha256>` | empty | a note for each, in the order in which they came. The oldest goes when there are 10,000. A key that was used leaves its note until then |
 
@@ -265,6 +272,7 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `a/` | handle, email, created, confirmed, deactivated, deleteAfter, takedown, noInvites, invite, epoch, factor, readdressed, before, undo, and one of due, runs, stands | the account. Times are milliseconds since 1970. `invite` is the code that it came with. It is missing if an older program has made the account, or has written the row since: then getAccountInfo has no `invitedBy`, but `uses` in getInviteCodes still has it. A takedown, its end and a new password add 1 to `epoch`, which ends all sessions. `factor`: signing in with the password takes a code from a mail too. The rest is there if the address changed without a code: when, the one from before, what its code is made from, and how far the 72 hours are |
 | `p/` | `salthex:hashhex` as text | the password |
 | `k/sign`, `k/kem` | curve (1 byte), secret (32 bytes) | the KEM key is only there because the genesis operation names it |
+| `k/next` | sign, kem, at | keys that take the place of those two once the DID's document has them |
 | `s/<jti>` | expires, app, mark, next, epoch, first | a refresh token. `app` is the name of the app password that the session began with, and `mark` tells that from a later one with the same name. `next` is set when it has been used. It counts only while the account has the same `epoch`. `first` is the name of the first token of this session, for what it has asked for ("What an account writes") |
 | `m/<purpose>` | digest, created, seed, first | a code that was mailed, such as the one for `delete`: when the last mail with it went out, what it is made from, with a secret that isn't here, and when the first went out. One for each purpose |
 | `m/reset/<name>` | digest, created | a code for a new password. An account may have several |
@@ -298,9 +306,57 @@ tests in rows.rs have the older readers and writers, word for word. This is all 
 | `m/<purpose>` | `seed`, `first` | It leaves them out, so the next mail has another code |
 | `a/` | `epoch` begins with a time if the owner brought the DID | It is a number there too |
 | `a/` | `invite` | It leaves that out when it writes the row. Then getAccountInfo has no `invitedBy` here, but `uses` in getInviteCodes still has it |
+| `k/a`, `k/h`, `k/i/`, `k/r/`, `k/next` | the rows | It doesn't know them, and leaves them. An operation that the directory has got and our rows know nothing of stays so until this program is back: `finish` takes it up at its start. Until then such an account has the old key or handle there, as it always had with that program |
+| `k/sign` | may be another key than at the sign-up | It reads it each time, so it signs with that |
 | `v/` | the rows | It writes none for the codes that it makes, so getAccountInviteCodes leaves those out here. disableInviteCodes finds them all the same |
 
 **In memory only**: DID documents (10,000, stale after an hour, dropped after a day), DIDs and handles that there was nothing for (10,000, for a minute: "What a stranger can have us ask"), rate limits, and holds.
+
+### Which clock
+
+Somebody may set the clock, back or forwards, or it was wrong when the machine started. **What the process waits for, counts or remembers goes by `clock::steady_ms`** (`turn.steady`), which goes on as time does and which nobody sets: limits, holds, pauses between mails, places for uploads,
+documents of DIDs and apps. By the clock, a limit of five minutes lasted for an hour and five minutes once a clock that was an hour ahead was set right. `RateLimit-Reset` is said by the clock, as clients read it by theirs. The store waits by the same time (`Options::steady`).
+
+Rows, tokens and events have the clock's time, since nothing else means anything after a start. So two things can be wrong when a row is looked at: the clock that has written it, or the one that says what time it is now. A row whose time is too far ahead may be from a clock that was a
+year ahead, or it is a minute old and the clock is behind now. Nobody can tell which. So it depends on what comes of it:
+
+- **What can be done once too often is done** (`clock::has_come`): another try, another mail.
+- **What removes something, or lets somebody in, waits** (`clock::is_over`, `may_go`). `now_ms` notices when somebody has set the clock by a minute or more. After that nothing of a kind is over until the process has seen the clock go on by itself for as long as that kind lasts, and the same holds for a
+  row that is too far ahead. For what somebody may still need, that also begins with the start, and takes six hours at most: whoever stops the server to set the clock right leaves rows that look older than they are.
+- **What only tidies up** (`clock::is_past`: sessions, grants and apps that ran out) leaves everything for a day after somebody has set the clock.
+- **What is good for minutes isn't** (`clock::is_good`): whoever has a code asks for another one.
+
+No row gets another time because of a doubt. It would be the time of a clock that nobody knows to be right.
+
+| Row | If the clock was a year ahead when it was written | If the clock is behind now, and the row is right |
+|---|---|---|
+| a next try: `g/`, `y/`, `k/a`, `k/r/`, `z/t/`, `z/y/` | due at once | tried once more than it should be |
+| what another server has to hear (`z/t/`, `z/y/`) | tried until the process has seen a day go by, or three, and four times at least | the same |
+| a sign-up's DID that has no account (`g/`) | its end goes out ten minutes after that was noticed | nothing, for ten minutes: the sign-up may be under way. One of an earlier process isn't, and goes on at once |
+| an operation that was sent (`k/i/`) | asked at once what became of it | the same. Whoever is still at it holds the DID, and that keeps others away |
+| an upload that no record names (`b/`) | stays until the process has seen six hours go by | stays. Its post can still come |
+| a credential that was revoked (`z/x/`) | the same, for an hour | stays. And as long as there is a row the credential is refused, whatever time the row says |
+| a writer who was removed, a space that was deleted (`z/w/`, `z/s/`) | the same, for three days and for seven | stays, and its syncers can still hear of it |
+| an import into a space (`z/g/`) | what is left of one that never ended goes after six hours | goes on |
+| a syncer's place (`z/n/`) | it hears that its time is over, and comes again | the same. While there is a doubt nobody takes its place without telling it |
+| a space that is in the place of a deleted one (`since`) | for an hour nobody gets a credential that is good, and then they do | credentials of the one before stay refused |
+| a change of the address (`Clock::Runs`) | the 72 hours begin when that was noticed | they go on. If a takedown comes meanwhile, they begin anew when it ends |
+| a code from a mail (`m/`), a sign-in that an app has begun (`o/q/`) | too old, and whoever has it begins anew | the same |
+| sessions, grants, apps (`s/`, `o/g/`, `o/a/`) | good for a year longer, until the account's epoch changes | nothing is removed |
+
+And if the clock is far *ahead* for a moment and the rows are right, nothing goes either, since that is noticed too. The store does the same with its events (crates/store/DESIGN.md, "Which clock"), and a consumer that comes back in such a moment gets those that it would have got (`Consumer::limit`).
+
+**One-time tokens** (`oauth/once.rt`, `oauth/used.rt`) are remembered for as long as they are good by the time that passes, also if the clock is ahead for a moment. The nonces of proofs go by that time alone. Tokens are refused if they are from before the start, and when that was is counted back from now, so a
+start by a wrong clock refuses nobody for longer.
+
+**Revs and keys:** `Tids` begins anew if the clock was set back by more than a minute. Else all accounts would have had revs from the future until the next start, and relays take no such commits. Whoever wrote while it was ahead goes on from the rev that they have, and isn't heard until the clock comes there
+(docs/PUBLIC.md, "If the clock was wrong"). The log says when the clock was set, and by how much.
+
+What this can't mend:
+
+- A clock that is far ahead when the server starts, or that stays ahead: what has an end is over then.
+- While the clock is behind, tokens that were over are good again, as at every server. One that is good once can then be used again if it was used in the time that the clock shows for the second time.
+- A server that is started more often than every three days, on data from a clock that was far ahead, keeps such rows until the clock comes there. They take some room, and nobody waits for them.
 
 ### Uniqueness, and holds
 
@@ -593,6 +649,12 @@ updateHandle, signPlcOperation and submitPlcOperation (directory.rt; the operati
 - **signPlcOperation signs what the reference would**, also an operation without our rotation key: with a code from their mail, an owner may leave us. Members that the lexicon calls unknown are looked at first (`Edits::read`).
 - **submitPlcOperation refuses** what would take our rotation key, the account's signing key or KEM key, this server or the handle out of the document. Whoever wants that sends the operation to the directory without us. An operation that
   names another account's DID can't exist, since an operation has no DID in it: it goes to the session's DID, whose last operation it has to follow and whose keys have to have signed it, and that is the directory's to check.
+  **Another signing key or KEM key is welcome if its secret waits here for this account** ("Another key for an account").
+- **A DID that lives elsewhere by now isn't renamed here.** Whoever has moved away may have left our rotation key in the DID, and has an account here that is turned off, and perhaps sessions that somebody has stolen. So updateHandle looks where the last operation
+  says that the account lives, and refuses if that isn't this server, under its present name or one from before.
+- **What an account asks for itself** (updateHandle, submitPlcOperation, and the operator's two methods of com.atproto.admin that change a DID) goes out with `If-Match` too, but also to a directory that may not look at it. What is at stake there: the last operation that we were told of is a few
+  milliseconds old. If somebody has changed the DID in that time, or the directory told us of an older one, with a key that stands behind ours in the list, ours would undo theirs, though the account itself has just asked for it. With submitPlcOperation the operation is the owner's own, and names the one before itself. With a directory that heeds the header none of this can happen.
+- **Nothing is signed that leaves nobody**: `rotationKeys` has to have one to ten different keys that are keys. With an empty list nobody could ever change the DID again.
 - **The code** (purpose `plc`) is as in "Codes in mails": once, 15 minutes, ten wrong guesses. It is used up in the batch that the signature goes out with, so of many requests that have it one gets a signature, and one that fails at the
   directory leaves it good. The directory is asked only after the code was right. The batch expects the account's row too, so a session that ends in that moment gets none.
 - **One change of an account's identity at a time**: the hold `plc/<did>`, from before the last operation is read until the answer. After every hold the rows are read again.
@@ -604,15 +666,71 @@ updateHandle, signPlcOperation and submitPlcOperation (directory.rt; the operati
 | the directory refuses (4xx), or can't be reached | nothing has changed here. The client gets its words, or a 500 |
 | it answers with 5xx, or not in time | it is asked for the last operation once more. If that is ours, by its CID, all goes on; else the client gets the first failure |
 | our row changed in between, for whatever reason | Conflict, and the job runs again. The answers that it has already are facts, so nothing is sent twice. If the handle is somebody else's by then: "Handle already taken", while the directory names it. Only an admin's method or a restart can bring that about, as the handle is held |
-| all sessions of the account end in between, by a new password, a takedown or its end | whoever asked is refused, and the change stops there: the directory has the new handle and we the old one. The document that we knew is forgotten (`Job::once`), so describeRepo says at once that the handle isn't right. updateHandle with the handle that the account has here sends an operation that puts it back |
-| the same with submitPlcOperation | the document has changed, nothing here has, and whoever asked is refused. **The #identity event is lost**, as `Job::submit` takes no batch for a session that has ended. The account's next event of that kind makes up for it: relays fetch the document whatever the reason was. updateHandle with the handle that the account has makes one, and sends nothing |
+| all sessions of the account end in between, by a new password, a takedown or its end | whoever asked is refused, and the change stops there: the directory has the new handle and we the old one. The document that we knew is forgotten (`Job::once`), so describeRepo says at once that the handle isn't right. Some minutes later `finish` finds the note, sees that the account's `epoch` is another one, takes nothing over, and has others look again by an #identity. updateHandle with the handle that the account has here sends an operation that puts it back |
+| the same with submitPlcOperation | the document has changed, nothing here has, and whoever asked is refused. The #identity comes with `finish` |
 | the process dies before the operation is out | nothing has changed anywhere |
-| it dies after that, before our batch is durable | the directory has the new handle and we the old one. The same request again finds it there, sends nothing, and changes the row. Until then the handle isn't valid for anybody who checks both ways. Nobody here repeats it by themselves: who asked was told of no success |
-| this, with submitPlcOperation | the document has changed, and nobody was told by an event. The operation can't be sent again (the directory refuses it), but updateHandle with the handle that the account has sends nothing and makes the event |
+| it dies after that, before our batch is durable | the directory has the new handle and we the old one. **What was sent is noted** (`k/i/`), on disk before it goes out. The next process asks the directory at its start, and brings our rows up to it, with the event (`identities::finish`). So does this one some minutes later if it was the store that had no room |
+| this, with submitPlcOperation | the same: the event goes out, and the account has the key that the operation gave it |
+| it dies before the operation is out, but after the note | the directory's last operation is another one, so the note goes and nothing else happens |
+| the next request about the same DID comes before `finish` | it does that itself, first of all (`identities::settle_first`). So there is never more than one operation of a DID that nobody knows about, and if the directory refuses the next one, no key and no handle of the one before is lost with it |
 
 updateHandle for any other DID (did:web) asks for its document afresh, and that has to have the handle already.
 
 `tools/surface/move.py` kills the process at those places, and at twelve moments of each of two imports.
+
+### Another address, and other keys
+
+identities.rt has what the operator can have changed at one account's DID, and rounds.rt goes through all accounts with it. The requests are in docs/SURFACE.md, "The operator's own requests", and what an operator does with them in docs/PUBLIC.md, section 11.
+
+**When the server gets another name** the DIDs of all accounts name one where nobody answers any more, or somebody else does. `DIAMONDBACK_HOSTNAMES_BEFORE` says which names were ours. With those
+
+- `renew` gives each did:plc whose last operation says that the account lives at such a name one operation with the present address in its place, and nothing else: but if the handle is below that name, and the document has it, the same below the present one comes into its
+  place too. `Config::renamed` has the rule. The other rows go with it in one batch: `a/`, `h/`, #identity, #account, #sync. A relay takes a server under another name for another server, so it hears all that it would of an account that has moved;
+- a session's token from before goes on, whose `aud` is the server's old DID (`Config::is_our_did`). Apps that sign in by OAuth know the server by its address, and have to be let in anew;
+- whoever asks for `/.well-known/atproto-did` below such a name still hears whose handle it is, as long as the name leads here and the account has it.
+
+**When the server gets another rotation key** `DIAMONDBACK_ROTATION_KEYS_BEFORE` has the ones from before. Whatever is to be signed, an operation of a DID that names one of those is signed with it (`Config::signer_for`), so nothing stops working. `renew` puts the present one into its place, at the same place in the list: whoever's key
+stood before ours still has more say than we do. Somebody who has the old key can't undo that: in the directory only a key that stands *before* the one that signed can.
+
+**Another key for an account** (keys.rt, `find_waiting` and `switch`). The secret has to be here first: from reserveSigningKey with the DID, or drawn by `rekey`. Then the document has to name the key, and only then our rows do. That is one place in the code, whoever begins it:
+
+| | How the document gets it | What has our rows follow |
+|---|---|---|
+| the owner of a did:plc | reserveSigningKey, signPlcOperation with it in `verificationMethods`, submitPlcOperation | submitPlcOperation. If they send it to the directory themselves, with a rotation key of their own: activateAccount, which looks at the document |
+| the owner of a did:web | reserveSigningKey, and their document | activateAccount |
+| the operator, for one account | com.atproto.admin.updateAccountSigningKey, with a key from reserveSigningKey | the same request |
+| the operator, for all | `rekey`: a new signing key and a new KEM key for each | the round |
+
+- **No secret can be lost.** Before the operation goes out both keys are in `k/next`, on disk. A key that was only reserved could go for want of room ("Keys that are reserved").
+- **A commit with the new key** is in the same batch, with the same records and a later rev, since nobody can check the old one with the document any more. #sync says so (after #identity), and the next #commit follows on it. The reference's `rotate-keys` does the same.
+- **Between the directory's answer and our batch** a write of the account still gets the old key, and whoever checks it with the document at that moment throws it away. The #sync that comes right after has them fetch what they lack. Each batch with a commit expects `k/sign` as it was read, so none is signed with the old key after the switch.
+- Tokens for other servers have the new key at once. Those that the account got for this very server before end with the old key.
+- An import that is written in parts goes on: `switch` tells its row of the new commit, or somebody could activate half of a repository.
+
+**What can't happen, and why:**
+
+| | |
+|---|---|
+| It changes a DID that has moved away | `plan` looks at the last operation's own `atproto_pds` before anything else. What isn't our address, now or by the setting, ends it there, for all tasks |
+| It changes one whose owner is just taking it away | if the signing key in it isn't ours and doesn't wait here, it is only listed. `publish`, which puts ours back, is for the operator who has looked |
+| It follows on something else than what it has seen | the operation names the CID over all of the last one, and the directory gets that in `If-Match` too. If somebody was faster, it looks again from the start |
+| It says something new that nobody wanted | `plc::Change` has the only four things that can be new. The rest is copied, and an operation with a member that we don't know isn't followed at all |
+| It is a mistake with the names that sends thousands | without `send` it only says what it would do, for each account. `alsoRanAs` in the answer has names that the server had and nobody has set |
+| A copy of the data is started under another name, and takes everybody away from the server that goes on | `identities::who_answers` asks at the old address. If a server there still calls itself by the old name nothing is sent, unless the operator says `anyway`. That can't see one that is off for the moment, so PUBLIC.md says it too |
+| The directory answers with an older last operation, as a copy of it would that is behind. **Then an operation of ours could undo what came after**: the directory takes one that forks the log if its key stands before the key of what it undoes, and an owner's own key may stand behind ours | `If-Match` has the operation that we know, and the directory refuses ours if it has a later one. This rests on the directory: one that doesn't look at that header would take it. So nothing goes out for the operator unless the directory's answer has an `ETag` with the CID of the last operation (`Last::is_named_by`), which the directory's own server has since it looks at `If-Match`. `tools/surface/dids.py` tries both with the real one's code |
+| A copy of the data puts keys into the directory that the real server doesn't have | a round with keys stands still in any other process than the one that began it, until the operator says `go-on`. `renew` goes on by itself, as it would do the same in every copy, and only under the name that it was for |
+
+**A round** does one account after the other, by the very handler of the single request, as a job without a client (`rounds::run`). So it has the same holds, notes and conflicts as anybody's request. How far it is is in `k/a`, written after each account. An account that was changed has its row `k/r/` in the
+batch of the change, so a round that goes on after a crash passes it by.
+While the directory doesn't answer, says 429 or 5xx, or the egress proxy lets no more writes out (20 in an hour in `deploy/`), no other account would fare better: all of it waits, for a minute, then two, up to an hour. The directory's own limit, ten operations in an hour for one DID, is that account's alone, and it is tried again an hour later. So is one that
+another request is at, a minute later. After ten tries it stays in the list as it is.
+
+**did:web.** Nobody here can change such a document. The round says what has to be in it, and once it is right, takes a handle or a key over and tells others.
+
+**An account whose DID somebody has changed elsewhere** isn't noticed by itself: nothing asks the directory without a reason. The owner sees it in checkAccountStatus, and the operator in a round without `send`, which finds all of them. Nothing is turned off for it: an account that has moved away without a word is of no use to
+anybody here, but relays take no events for it from us either, and the DID may come back.
+
+**An account that is deleted leaves its DID as it is**, as in the reference. Its end would be for good, and somebody who comes back, here or elsewhere, needs it. Only its owner's own rotation key can still change it then, or ours in the operator's hands. A DID ends by us only if no account ever came of it ("PLC operations").
 
 ### Keys that are reserved
 
@@ -621,7 +739,7 @@ the oldest. That is kinder than a refusal. With 84 addresses a stranger can push
 activateAccount says so if the document names the old ones. getRecommendedDidCredentials has the right ones, so that costs an operation and no account.
 
 A key that was reserved for a DID goes to the account that createAccount makes for that DID, and the batch that makes the account removes it: so no two accounts have one, also if two requests come at once. createAccount for a DID wants a token that the
-DID's own key signed, so a stranger who reserves a key for somebody's DID gives them a key that nobody knows, and gets nothing. **A key that was reserved without a DID goes to nobody**, also if the document names it. A document proves nothing about a public key: anybody can write somebody else's into theirs, and would have the secret behind it sign for them.
+DID's own key signed, so a stranger who reserves a key for somebody's DID gives them a key that nobody knows, and gets nothing. One that is reserved for the DID of an account that is here waits for it ("Another key for an account"). **A key that was reserved without a DID goes to nobody**, also if the document names it. A document proves nothing about a public key: anybody can write somebody else's into theirs, and would have the secret behind it sign for them.
 
 ## A createRecord, from bytes to answer
 
@@ -1021,6 +1139,10 @@ every batch that writes such a row where there is none writes the count too, and
 either, since a second check catches the same. All of this ran with stand-ins for the store and http. The kills between the parts of an import (move.py) run with the real store, and there nobody has planted anything.
 For imports in parts (moving/large.rs) it was 62 mistakes in large.rt and what belongs to it: 44 were noticed, and one more made the tests go on for ever. 14 of the other 17 are noticed by tests written since, and 3 change nothing that a test could see.
 
+**Who leaves goes without a word.** goat and the scripts turn the account on at the new server and off here right after that. Events of two servers reach whoever listens in no order, and nobody hears of the account's state again until it changes. So our "deactivated" must not come behind the
+new server's "active". Nobody needs it: what a server says of an account counts for nothing once the DID names another. `status::has_moved` asks for the DID's document first, and if that names another server the batch has no event. That question must not be what stops somebody from turning
+their account off: it takes 3 s at the most, and a job whose question finds no place goes on without the answer (`Facts::can_miss`). `tools/moves/run.py --only "at once"` moves accounts one after the other, with a directory that is some way off, and looks who is off afterwards.
+
 ## The way through to other servers
 
 Every method that isn't ours goes on to another server: to the AppView, or to whom the client names in `atproto-proxy`. A token goes along that the account's own key signed. **Whoever has that token is the account, for one method,
@@ -1241,6 +1363,196 @@ times before the first such client is gone: in a test there were some 1,030 such
 
 The answer to a POST doesn't wait for the disk here: nothing of ours was written for it, and what was read, a session and a key, is older than the session's token.
 
+## Spaces
+
+A space is a place for records that only some may read. One account is its authority: it made the space, and the space's name (`at:space/<authority's DID>/<type>/<key>`) has its DID. Everybody who writes there has a repository for that space at their own server, and
+the authority's server keeps the list of who has written what last. So an app that wants all of a space asks the authority who the writers are, and then each writer's server for their repository. The code is in `spaces/`; the arithmetic, the tokens and the files are in crates/space.
+
+**Two roles, one server.** An account here can be a writer in a space, its authority, or both. The rows of the two roles are apart, and a request that touches both sides writes both in one batch, if both accounts are here.
+
+### Off, on, and off again
+
+`DIAMONDBACK_SPACES` is off if nobody sets it, as with it other servers are asked and told things. Without it every method of com.atproto.space and com.atproto.memberspace is a 501, whoever asks, as a method that we don't have.
+
+**Whoever turns it off after spaces were used loses nothing.** The rows stay where they are, and nobody can read them, also not their account. Blobs that only a space names stay, as a public record that gives one up still looks whether a space names it. What other servers still have to hear waits, and its time runs on: a write that they didn't
+hear of within a day, and what a syncer didn't within three, they find out by asking (above, "The courier"). What was deleted a moment before goes, as the sweep looks after that with or without the setting. An account that is deleted takes its spaces along. Turned on again, everything is there as it was (tests/src/spaces/switched.rs).
+
+### What is private, and how it stays so
+
+Nothing of a space is in the account's public repository, in a commit or in an event: it is all in rows (`z/`), and rows are in no export of the store ("Base and top" there: "Not in the CAR, so that no export can touch them"). What reads such a row is in `spaces/`, and this is who gets it:
+
+| Who | What |
+|---|---|
+| the account itself, with its own password's session, or as an app with a scope for this space | its own repository there. As the authority also the policy, the members and the archive of these |
+| whoever has a space credential | the repositories of all writers in this one space, and the authority's list of writers. Never the members or the policy, unless the policy says that they are published |
+| the operator's password | what the account's own reads give, as with com.atproto.sync |
+| an app password, the moderation service, a session of another account, nobody | nothing. A repository that is there looks as one that isn't |
+
+- **com.atproto.repo and com.atproto.sync don't know spaces**: getRecord, listRecords, describeRepo, getRepo, getBlocks, listBlobs, getBlob, the firehose, and what is passed on to the AppView. A blob that only a record in a space names is BlobNotFound in sync.getBlob, and isn't in its list. If a public record names it too, it is public.
+- **Answers** have `Cache-Control: private` and `Vary: Authorization`, as every answer to somebody who is signed in. Those with a MAC vary by `Accept-Signature` as well.
+- **The log** has the numbers of accounts and never a DID, a space's name, a member, a record's key or a token: who writes where, and who reads what, is nobody's business there either.
+- **The account's status** (`checkAccountStatus`) doesn't count blobs that only records in spaces name, as any app may ask for it.
+- **An app that may do nothing in a space** hears the same whatever is in it. `putRecord` names both permissions that it could need, and `clearRecords` all collections, before either has looked.
+- **Whether there is such a space** nobody hears who may not get in: `SpaceNotFound` from authorizeSpaceSync, and `Forbidden` from notifyRepoUpdate, whichever it is. If an app of somebody else's manages the space, it is asked first, and that takes time. So each refusal of authorizeSpaceSync goes out after 4 seconds, and the app has 3 for its answer
+  (`Facts::not_before`). Only that a space was deleted is said to everybody for a week, as syncers have to hear it.
+- **The moderation service** hears nothing of what is in a space, with one exception that is meant: about a blob whose CID it names it hears whether the account has it, and can take it down, also if only a record in a space names it. Unlawful pictures that are known already have to be found and taken down wherever they are. Nobody finds out in this way which
+  space it is in, or which record.
+- **Other servers** hear of a write in a space only this: the space's host gets the writer's DID, the rev and the digest of the set hash. The syncers that the authority let in get the same. No record is ever sent by us.
+- **No swap file, no cache**: `rows.rs` of the store keeps small rows in memory that were read lately, as of all others.
+
+### Rows
+
+`<number>` has 8 hex digits, and `z/all` says which is next. A space has one number for what its authority keeps, and another one for the repository of the account in it (`data`). **A number is never used again**, and that is what makes large things small: to clear a repository, to delete a space or to
+put an imported repository in the place of the old one takes one small batch that names another number, or none. What lies below the old one counts for nothing from then on, and goes piece by piece (`z/g/`).
+
+**Owner = an account**
+
+| Key | Value | |
+|---|---|---|
+| `z/all` | next, count | the next number, and how many rows `z/s/` there are, with those of deleted spaces. Whoever makes a space expects this row as they read it |
+| `z/s/<space>` | number, data, created, deleted, since | a space in which the account has a repository, or whose authority it is. `<space>` is its name without `at:space/`, so they are in the order of listSpaces. A name of over 900 bytes is cut there, with its SHA-256 behind it, and stands in the row as `name`. `number` only for the authority. A space that its authority has deleted keeps this row for 7 days, with `deleted` and without numbers. `since`: there was one with this name before, and credentials that were made before this moment are for that one |
+| `z/p/<number>` | the policy, as its lexicon has it | with all defaults filled in |
+| `z/a/<number>` | rev, members, writers, receivers, changes | the space's rev, how many there are of each, and how often anything of it changed. Whoever changes the policy, the writers, the members or who hears of them expects this row and writes it |
+| `z/m/<number>/<did>` | read, write | a member. DIDs of over 900 bytes as above |
+| `z/w/<number>/<did>` | rev, data, at, removed | a writer, with the newest rev of their repository that we have heard of, the digest of its set hash, and the space's rev when that was. `removed`: when it was taken off the list. It stays for 72 hours after that, as syncers have to hear of it |
+| `z/c/<number>/<rev>` | the writer's DID, as text | the same in the order of the space's revs, as listWriters gives it. One row for each writer, at the last |
+| `z/n/<number>/<hash>` | endpoint, token, until, known, told | who wants to hear of writes. The hash is of the endpoint, which is only a server's `https://name`, and the token. `known`: it reads for an account that the policy names |
+| `z/h/<data>` | rev, hash, count, ops | the account's repository in the space: its rev, the state of the set hash (2,048 bytes), how many records, and how many rows `z/o/`. Every write expects this row, so there is one after the other |
+| `z/r/<data>/<collection>/<rkey>` | CID (36 bytes), rev (8), the record | a record. Not a map, as it has a record of up to 1 MiB in it |
+| `z/o/<data>/<rev>/<index>` | key, cid, prev | the log of operations, for listRepoOps |
+| `z/b/<data>/<cid>\0<mark>` | empty | a record names this blob. The mark is half of the SHA-256 of its path, as hex: a path can have 800 bytes, and a record can name ten thousand blobs |
+| `z/u/<cid>/<data>` | empty | a record in this repository names this blob. So whoever removes the last public record that names it finds out whether a space still does |
+| `z/t/<number of the space>` | rev, data, tries, due, ends | the space's host hasn't heard of the newest write yet. A space whose authority is elsewhere has a `number` for this too |
+| `z/y/<hash>` | space, endpoint, token, what, at, tries, due, ends | a syncer has to hear that the space was deleted, or that its time is over |
+| `z/g/<number>` | empty, or how many parts there are | nothing below this number counts any more, or not yet: an import is writing it |
+
+**Owner 0, the server**
+
+| Key | Value | |
+|---|---|---|
+| `z/d/<due>/<account>/<key>` | empty | a note to look at the row with this key of this account, at this time: `z/t/`, `z/y/`, `z/g/`, a removed `z/w/`, and the `z/s/` of a deleted space. For the server's own `z/x/` the account is 0 |
+| `z/x/<hash>` | until | a credential that its authority has revoked. The hash is of the space and the credential's `jti` |
+
+An older program knows none of these. It leaves them, and they go with their account. A blob that only a space names has no `x/` there: it doesn't go, since nothing looks at a permanent blob but the end of a record that names it. **But if a public record that names the same blob goes there, the file goes too**, and then the space's record names a blob that isn't here.
+
+### A write, as one batch
+
+createRecord, putRecord, deleteRecord, applyWrites, clearRecords, and the records that the server writes itself for a published policy:
+
+1. The writer's side: the records' rows, one operation for each write, the set hash with the new rev, and the rows of blobs. `z/s/` and `z/h/` are expected as they were read.
+2. If the space's authority is here, and its policy can be judged by rows: the writer's row, the space's new rev, and who has to hear that their time is over. The authority's `z/a/` and `z/p/` are expected.
+3. If the authority is elsewhere, or a managing app has to be asked: the row `z/t/` with its note. So nothing that was written is forgotten by a kill, and the courier (below) sends it as soon as the batch is on disk.
+
+The answer goes out when the batch is durable, and doesn't wait for another server, unlike the reference's, whose client waits up to 10 seconds for a host that doesn't answer.
+
+**The policy says who counts as a writer, and never who may write.** A member without write access can write into their own repository here, as in the reference: their own server doesn't know the members. The authority's server doesn't take them into the list then, so nobody asks for it.
+
+**The log of operations** has 10,000 at the most, and the oldest go first. Its lexicon allows that: a syncer whose last rev is further back gets the rest, finds that the set hash isn't the commit's, and fetches the whole repository. A batch with more than that empties the log.
+
+**Blobs** have one row `f/` as ever, whoever names them. Public records and spaces may name the same one, and each side has to see the other: a batch that takes the last name on its side away looks whether the other has one, and expects the row that says so, and a batch that adds the first one on its side writes `f/` again as it was. So of two at once the second gets a
+Conflict. That goes for two spaces as well. In the first version each side only expected `f/`, which neither wrote, and a blob that both gave up at the same moment stayed for good.
+
+A request names each blob once, however often its records do, and what the rows of blobs will take is weighed before they are made (`spaces::blobs::USE`): a megabyte of references would make a hundred of rows and maps. Over 32 MB it is a 413.
+
+### What goes piece by piece
+
+`spaces::ended::sweep` removes what is below the numbers in `z/g/`, some hundred rows with each batch, right after the batch that ended them, and at each start whatever a kill has left. Blobs that nobody else names go with it. The rows of deleted spaces go after a week, those of removed writers after three days.
+
+### A space and its repositories as files
+
+An account that moves takes both along: exportSpaceMeta and getRepo here, importSpaceMeta and importRepo there. All four are STAR files, which crates/space reads and writes as they come.
+
+**importSpaceMeta** takes the place of the policy, the members and the writers, and of nothing else. What comes is looked at piece by piece, and each becomes a row's worth of what we keep or ends the import, so no file makes us hold more than the largest space there can be. In the first version it held the values until the end, and a megabyte of zeros is
+32 of values. The file may have 12 MB: 20,000 members and 50,000 writers with DIDs of did:plc take 8, and all of it goes into one batch.
+
+**importRepo** takes the place of the account's repository there. A file of over 1 MB is read twice. The first time nothing is written: whether it is right is clear at its end, where the hash of all records has to be that of the commit, and what its rows will take is added up and paid for, as for com.atproto.repo.importRepo. The second time its records go below a new
+number, in parts of about 8 MB of rows, and before each part the import waits until the store has caught up (`large::wait_for_store`). The number has a row `z/g/` from the first part on, and the last batch takes that away and names the number in `z/s/`. Until then everybody reads the old repository. The records that the server writes itself for a
+published policy come from the rows here and never from the file.
+
+While an import is at work its number is in a list in memory (`Courier::place_of_import`). If the job ends for whatever reason, or the process, the number isn't there, and the sweep takes what there was of it within seconds. It marks `z/g/` first, which each part expects, so no import can go on into what is being removed.
+
+| Measured, with --checked and 3 GB | Time | Memory at the most |
+|---|---|---|
+| 264 MB, a million records | 10 s | 372 and 484 MB |
+| 98 MB, 1.3 million references to blobs, all of them to others, below paths of 800 bytes | 17 s | 548 MB |
+| 228 MB, three million of them, without rate limits. With them it is a 413 | 50 s | 876 MB |
+
+If the space is somebody else's, its host hears the new rev, once the account is in use here.
+
+### The courier
+
+One thread (`spaces/courier.rs`) sends what other servers have to hear, through the egress proxy like everything. Each message is a job of its own, as if somebody had asked for it (`Job`, with a route that no request reaches), so it runs again from the start after each answer, and a test supplies the answers from a table.
+
+| Message | To whom | If it fails |
+|---|---|---|
+| notifyRepoUpdate: this account wrote | the space's host, at the endpoint `#atproto_pds` of the authority's document, with a token that the writer's key signed | after 1, 2, 4 .. 60 minutes, for 24 hours. A newer write takes its place, with a day of its own. 4xx but for 408 and 429 ends it |
+| managedspace.checkAccess | the managing app, before a write or a credential counts | no answer is no refusal: the write is tried again, and who is told of writes stays that. But whoever asks for a credential hears what somebody hears who may not have one |
+| notifySpaceUpdate with a write or a removal | each syncer whose time isn't over | nothing. The next one shows them the gap, and listWriters has all |
+| notifySpaceUpdate: the space was deleted, or your time is over | the same | after 1 minute, 10, 1 hour, 6, 12, 12 .. for 72 hours |
+| confirmRegistration | an endpoint that wants to be told, before it gets a row | the request fails. 3,000 an hour for one server |
+
+**Whose turn it is.** 64 messages are under way at the most, 4 to one server, and 16 of one account, be they updates or have a row. 16 of the 64 places are for accounts that have none under way, so a few busy ones with slow syncers don't make all others wait. `due` passes by the messages that can't go now, 2,000 notes at a time, and goes on behind them the next time.
+To which server a message with a row goes turns out when its job asks; if that server has its four, the message stands by until one of them is through.
+
+Updates have no row and wait in memory, 1,000 of one authority and 10,000 of all, and one for each space and syncer: a newer one takes the place of the one that waits. It names the rev before it, so the syncer sees that it has missed something, and listWriters has it. Over the 1,000 the oldest are lost, which comes to the same.
+
+The courier asks through the egress proxy, as everything does. How often one host is asked for a file, or for a DID's document, is that proxy's business and that of did.rs.
+
+**Accounts that go.** What an account that is deleted still had to say goes with its rows, and the notes about them when their time comes. Its syncers hear from the `#account` event that there is nothing left. One that has moved away is turned off here, so its messages wait, and end after a day or three: the new server has imported its repositories by then and has told
+their hosts. An authority that has moved is the next paragraph (tests/src/spaces/notices.rs has all of these).
+
+While an authority is taken down or deactivated its syncers hear nothing, and what is owed to them waits. It may be in use at another server by then. So a write here is also told to the server that its document names, if that is another one, and the document is asked for anew for that: the one in memory is from
+before the move for up to an hour.
+
+### Who comes with what
+
+`Auth::Reader`: a session of the account's own password, an app, the operator, or a credential. `Auth::Credential`: only that. `Auth::Server`: a service token for any audience, which the handler checks. A credential takes, in this order: its shape, its signature by the key in the authority's document, the header `Atproto-Space-Audience`, the request's
+signature by the key that the credential names, that nobody has revoked it, and that it isn't from before the space was deleted and made again. The last is only known where the authority lives: another server that has a writer's repository takes such a credential until its ten minutes are over. The document is asked for again once if the signature isn't right, as for service tokens.
+
+A delegation, a credential and an attestation are signed with the same keys as service tokens, and are refused as such by their `typ`.
+
+Delegation tokens and client attestations are good once. Which ones came is in memory until they end, as with DPoP proofs. One that was made before the start of the process is refused, since nobody can say whether it was used, so only what was made in the last 5 seconds before that could be used again (OAUTH.md, "Spaces").
+
+### What an account may have
+
+| | Limit | Reason |
+|---|---|---|
+| writes | 5,000 points an hour and 35,000 a day, apart from those for public records, with 3 for a create, 2 for an update or a member, 1 for a delete, and more for much | the reference's, and what a batch weighs |
+| spaces | 10,000, with those that were deleted in the last 7 days | listSpaces and `z/s/` |
+| a policy's allowed apps | 32 KB of names | it is read for each credential and each write |
+| a DID of a member or a writer | 300 bytes | did:web has 269 at the most |
+| what an app may not do | is paid with the points of its grant, for all methods of spaces, and never with the person's | an app that somebody has only signed in with could keep them from writing |
+| members of a space | 20,000 | a change of `publishMembers` writes a record for each in one batch. 12 MB of the 32 that a batch may have |
+| writers of a space | 50,000 | with `publicWrite` anybody can be one, and DIDs cost nothing |
+| who hears of a space's writes | 200 | each write is a request to each of them. When all places are taken, a new one gets that of one whose time is over, or of a stranger, from the server that has most. That one is told that its time is over, and may come again. Syncers that read for somebody whom the policy names only make room for each other; a stranger gets the
+credential then and isn't told of writes |
+| operations in the log | 10,000 | above |
+| a record | 1 MiB as CBOR | the reference's |
+
+### What a stranger can have us do
+
+| | How much |
+|---|---|
+| ask for a credential (authorizeSpaceSync): a DID document for the delegation, a client's metadata and keys for the attestation | the places of strangers ("The lanes"), and what each app may cost (OAUTH.md). What it writes costs points of its own: 2,000 an hour for each account that is named and each address of a stranger, ten times that for all of them in one space, and strangers use up nothing of what members have |
+| have us send a request to an endpoint of theirs (confirmRegistration), which tells them nothing that they don't know. A public space is enough for that | the same places. The egress proxy goes to no private address |
+| write rows in the name of a DID that they have: notifyRepoUpdate, if the policy lets them in | 1,500 an hour and 10,000 a day for each DID, 20 times that for all writers of one authority, and one row for each writer |
+| revoke credentials of spaces that are theirs | 1,500 requests an hour and 10,000 credentials for each DID, 10,000 that are told to one account here, and 100,000 for all. Each is there for an hour. Only if that account has written in the space: otherwise the credential opens nothing, and nothing is kept |
+| learn whether an account has a repository in a space, or whether a space exists | no: RepoNotFound or SpaceNotFound, whichever it is, and `Forbidden` for a write |
+| keep others from a public space, or fill what waits for all | no: places, points, turns and what waits are shared as above (tests/src/spaces/review.rs and turns.rs) |
+
+### What a kill leaves behind
+
+| It dies | Then |
+|---|---|
+| before the batch is durable | nothing was written, and nobody was told anything |
+| after a write, before the space's host has heard of it | the row `z/t/`: it is sent at the next start |
+| after a write, before the syncers have heard of it | they don't hear of that one. The next update has a `prevSpaceRev` that they don't know |
+| between a deletion and the sweep, or in the sweep | `z/g/`: the next start goes on |
+| in the middle of an import | the repository from before, and `z/g/`: what there was of the new one goes at the next start |
+| between the deletion of an account and the end of its messages | their rows went with the account, and the notes go when their time comes |
+| while a write here is still to be told to an authority that is moving | the row `z/t/`: the courier asks for the document anew, and tells the server that it names |
+| while a message is under way | it goes out again. Whoever gets it twice sees the same rev |
+
 ## What the tests of accounts notice
 
 Each rule that this page has for accounts, sessions, codes, addresses, limits, lanes and the way through was broken once, in a copy, and the whole suite ran against each of these 811 versions. 54 of them were in files that imports go through.
@@ -1291,4 +1603,4 @@ changes of keys or submitPlcOperation, and never three at once.
 
 ## What isn't here yet
 
-OAuth is there, and off. OAUTH.md has its rows (`o/`), and what each method asks of an app. Spaces are not planned for in the rows, beyond leaving a letter free (`z/`). Mail goes through the egress proxy (mail.rt, conformance/README.md), which knows the mail server.
+OAuth is there, and off. OAUTH.md has its rows (`o/`), and what each method asks of an app. Mail goes through the egress proxy (mail.rt, conformance/README.md), which knows the mail server.

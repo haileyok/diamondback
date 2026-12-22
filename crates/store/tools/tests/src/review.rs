@@ -169,6 +169,7 @@ fn options(time: &Arc<AtomicU64>, has_house: bool) -> Options {
         meanwhile();
         time.load(Ordering::Relaxed)
     });
+    options.steady = crate::forwards(options.clock.clone());
     options.report = Arc::new(|_| {});
     options
 }
@@ -790,16 +791,11 @@ fn store_ticket(position: u64) -> store::Ticket {
 
 static COUNTS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
-fn runs() -> u64 {
-    std::env::var("RUNS").map_or(300, |runs| runs.parse().unwrap())
-}
-
 #[test]
 fn any_history_survives_crashes() {
-    let first: u64 = std::env::var("SEED").map_or(0, |seed| seed.parse().unwrap());
     let mut failed = BTreeMap::<String, (usize, u64)>::new();
     let mut steps = 0u64;
-    for seed in first..first + runs() {
+    for seed in crate::seeds(0, 300) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             INSIDE.with(|inside| *inside.borrow_mut() = None);
             let shared = Rc::new(RefCell::new(World::new(seed)));
@@ -1121,10 +1117,9 @@ fn wrong_answers(engine: &Engine<Sim>, model: &Model, failed: &mut usize) -> Vec
 /// With one changed bit anywhere, a store doesn't open, or each of its answers is right or an error, and the owner hears of it.
 #[test]
 fn a_changed_bit_gives_no_wrong_answer() {
-    let first: u64 = std::env::var("SEED").map_or(1_000_000, |seed| seed.parse().unwrap());
     let mut counts = BTreeMap::<String, u64>::new();
     let mut wrongs = vec![];
-    for seed in first..first + runs() / 3 {
+    for seed in crate::seeds(1_000_000, 100) {
         let mut world = World::new(seed);
         for _ in 0..60 + world.dice.below(60) {
             world.step();

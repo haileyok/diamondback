@@ -39,6 +39,6 @@ int clock_gettime(clockid_t clock, struct timespec *time) {
     static int (*real)(clockid_t, struct timespec *);
     if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
     int status = real(clock, time);
-    if (status == 0 && clock == CLOCK_REALTIME) time->tv_sec += number("CLOCK_AHEAD_S");
+    if (status == 0 && (clock == CLOCK_REALTIME || clock == CLOCK_BOOTTIME)) time->tv_sec += number("CLOCK_AHEAD_S");
     return status;
 }

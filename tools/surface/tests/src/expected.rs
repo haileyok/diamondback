@@ -10,9 +10,13 @@ use store::Taken;
 /// What may change meanwhile, and why nothing bad comes of that: the methods (none: all), when it is so (none: always), what the batch has read, and the reason. `0:` is a row of the
 /// server's own and not of an account's, `*` are all rows that begin so, and `=` is one that the batch writes too. That is often no more than `Found::write`, which looks whether the batch
 /// changes anything. When it is so: if the batch writes one of these rows, or with a `+` if it expects one, or with a `*` if somebody has looked for all that begin so. With a `!`: if it doesn't.
-const MAY_CHANGE: [(&str, &str, &str, &str); 42] = [
-    ("", "", "k/sign k/kem",
-        "Only a sign-up writes them, so nobody changes a key that an account has."),
+const MAY_CHANGE: &[(&str, &str, &str, &str)] = &[
+    ("com.atproto.admin.updateAccountSigningKey com.atproto.identity.submitPlcOperation com.atproto.server.activateAccount com.atproto.admin.updateSubjectStatus /operator/identity", "", "0:d/s 0:d/k",
+        "A key that was reserved for the account, if the document names it. One that is reserved right now can't be in the document already. And one that goes for want of room is in the account's own row by then, or in hand."),
+    ("/operator/identities /operator/identities/stop /operator/identities/go-on", "", "0:k/h",
+        "The names that this server has had, for the answer alone."),
+    ("com.atproto.repo.uploadBlob com.atproto.server.createAccount com.atproto.admin.updateSubjectStatus", "", "k/sign",
+        "Whether a token was signed with the key that only we have. If the account gets another one right after that, it was a good token still."),
     ("", "", "0:h",
         "Which account a name leads to. That account's own row says it too, and is expected if anything is written there. Whoever takes a name expects it."),
     ("com.atproto.server.createSession /oauth/authorize com.atproto.server.requestPasswordReset", "", "0:e",
@@ -85,6 +89,8 @@ const MAY_CHANGE: [(&str, &str, &str, &str); 42] = [
         "The oldest ones, which go. Whoever adds one changes the count, which is expected."),
     ("/oauth/authorize", "m/factor", "0:o/q",
         "If it mails a code, or uses one up and lets nobody in. Otherwise it is expected."),
+    ("/oauth/authorize", "m/factor", "a",
+        "Somebody else's: the handle that the page has for a DID whose spaces the app names. It is as old as the page. Whoever signs in has their own row expected."),
     ("/oauth/token", "", "0:o/q",
         "What was allowed. If it lets the app in, that is expected, and if the code was used before the grant goes."),
     ("/oauth/token", "", "o/g*",
@@ -95,6 +101,42 @@ const MAY_CHANGE: [(&str, &str, &str, &str); 42] = [
         "Those that no app came for in time, which go. Whoever lets in another one at this moment removes the same."),
     ("/oauth/token", "", "0:o/a =0:o/a",
         "For how long the app is in use here. Any of its people may move that at the same moment, and if the earlier end wins, strangers can make us forget its metadata sooner, until the next refresh."),
+    ("", "+z/a", "z/s z/p =z/p z/m =z/m z/m* z/w =z/w z/n =z/n z/n* z/c*",
+        "What the authority of a space keeps. Whoever changes any of it writes `z/a`, which is expected."),
+    ("com.atproto.space.createRecord com.atproto.space.putRecord com.atproto.space.deleteRecord com.atproto.space.applyWrites com.atproto.space.clearRecords com.atproto.space.importRepo", "", "a z/s z/p z/a z/m",
+        "Those of the space's authority, if it is somebody else. If its rows let the writer count, `z/a` is expected. If they don't, nothing is written there, and it's as if the write had come a moment earlier. The account's own row only says whether syncers hear of it now."),
+    ("com.atproto.memberspace.putMembers com.atproto.memberspace.removeMembers com.atproto.space.updateSpace", "+z/a", "z/r",
+        "Whether the space's rows are published in its authority's repository, by a record there. Nobody writes such a record but these methods, and they write `z/a`, which is expected."),
+    ("", "+z/h", "z/r =z/r z/r* z/o* =z/o z/b*",
+        "What is in a repository in a space. Every write there writes `z/h`, which is expected."),
+    ("com.atproto.space.authorizeSpaceSync com.atproto.space.notifyRepoUpdate com.atproto.space.notifyCredentialsRevoked", "", "a",
+        "Whether the account is here and in use, for somebody who has nothing to do with it. It's as if they had come a moment earlier."),
+    ("com.atproto.space.importRepo", "+z/g", "z/a",
+        "Whether the space is still there, before each part. The last part expects it."),
+    ("internal.pds.prepareSpacesMigration internal.pds.completeSpacesMigration internal.pds.checkSpacesMigration", "", "k/sign k/kem k/seen =k/seen",
+        "What the operator hears is as it was a moment before. If the account gets another key just then, the note is about the one from before, and counts for nothing."),
+    ("com.atproto.space.notifyCredentialsRevoked", "", "z/s",
+        "Whether the account has anything in the space. If not, a write there at this moment comes before anybody has heard of the revocation."),
+    ("com.atproto.space.importRepo", "", "z/g",
+        "How far this import is. Nobody writes the row but the import itself and the sweep, once its time is over, and each part expects the one of the part before."),
+    ("com.atproto.repo.uploadBlob", "", "z/g",
+        "Whether a repository in a space that names it still counts. If that ends meanwhile, it's as if the upload had come a moment earlier: the blob goes with the repository."),
+    ("", "+z/h", "z/t =z/t",
+        "What the space's host hasn't heard yet, if there is nothing. Only a write in this repository adds that, and if there is something it is expected."),
+    ("", "+z/t +z/y", "a",
+        "Whose message it is, and whether that account is in use. Its deletion takes the row, which is expected. If it is turned off meanwhile, it's as if that had come a moment later."),
+    ("", "+z/t", "z/s z/p z/a z/m",
+        "Those of a space whose authority is here. If they let the write count, `z/a` is expected. If not, it's as if this had come a moment earlier."),
+    ("", "+z/y", "z/s z/n",
+        "Whether it is still so. If it is, the next try looks again, or the syncer has heard it a moment before it changed. If it isn't, the space's row is expected."),
+    ("", "0:z/d", "0:z/d* =0:z/d",
+        "The notes about a message whose row is gone, which go. Whoever writes such a row again makes a note of its own."),
+    ("com.atproto.space.authorizeSpaceSync", "", "k/sign",
+        "The key that has signed the question to the managing app or the syncer. They have answered by then, whatever comes after."),
+    ("", "+z/t +z/y", "k/sign",
+        "The same for what a space's host or a syncer is told. If the account got another key just before that, they refuse it, and the next try has the new one."),
+    ("", "+f", "z/u z/u* =z/u x*",
+        "Whether somebody else names a blob, in public or in a space. Whoever is the first on their side to name it, or the last, writes `f`, which is expected."),
 ];
 
 /// How a row is called above.
@@ -103,7 +145,7 @@ fn kind(owner: u32, key: &[u8]) -> String {
     let mut parts = key.split('/');
     let first = parts.next().unwrap_or("");
     let kind = match first {
-        "d" | "k" | "m" | "o" => format!("{first}/{}", parts.next().unwrap_or("")),
+        "d" | "k" | "m" | "o" | "z" => format!("{first}/{}", parts.next().unwrap_or("")),
         _ => first.to_string(),
     };
     if owner == 0 { format!("0:{kind}") } else { kind }

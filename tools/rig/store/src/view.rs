@@ -98,6 +98,28 @@ impl View {
         let behind = under.filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after));
         Ok(behind.take(limit).map(|(key, value)| (key.clone(), value.clone())).collect())
     }
+
+    pub fn scan_rows(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize, bytes: usize, reverse: bool) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), ReadError> {
+        self.dice.read(self.reads)?;
+        let mut under: Vec<(Vec<u8>, Vec<u8>)> = self.owner.rows.iter().filter(|(key, _)| key.starts_with(prefix)).map(|(key, value)| (key.clone(), value.clone())).collect();
+        if reverse {
+            under.reverse();
+        }
+        under.retain(|(key, _)| after.is_none_or(|after| if reverse { key.as_slice() < after } else { key.as_slice() > after }));
+        let (mut rows, mut left) = (Vec::new(), bytes);
+        for row in under {
+            if rows.len() >= limit {
+                break;
+            }
+            left = left.saturating_sub(row.1.len());
+            rows.push(row);
+            if left == 0 {
+                return Ok((rows, true));
+            }
+        }
+        let is_full = rows.len() >= limit;
+        Ok((rows, is_full))
+    }
 }
 
 pub struct ViewBlocks<'a>(&'a View);

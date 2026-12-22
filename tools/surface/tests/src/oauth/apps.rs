@@ -4,7 +4,7 @@
 use encoding::{base64url_decode, base64url_encode};
 use hash::HmacKey;
 use json::Json;
-use oauth::{Action, Client, Html, Known, LIVES, LONGEST, LONGEST_SCOPE, MOST_NAMES, Mode, Need, Params, Part, Permissions, Request, Scope, Signs, is_same_redirect, powers, read_form};
+use oauth::{Action, Client, Html, Known, LIVES, LONGEST, LONGEST_SCOPE, MOST_NAMES, Mode, Names, Need, Params, Part, Permissions, Request, Scope, Signs, is_same_redirect, powers, read_form};
 
 fn vectors(name: &str) -> Vec<Vec<Json>> {
     let vectors = json::parse(include_bytes!("../../vectors/apps.json"), &cbor::Limits { depth: 32, items: 1 << 20 }).ok().unwrap();
@@ -58,6 +58,8 @@ fn meaning(text: &str) -> String {
         Scope::Include { set, service } => {
             format!("[\"include\",\"{set}\",{}]", service.map_or("null".into(), |service| format!("\"{service}\"")))
         }
+        // spaces.rs has these.
+        Scope::Space(spaces) => format!("[\"space\",\"{}\"]", spaces.text()),
     }
 }
 
@@ -518,7 +520,7 @@ fn text_in_a_page() {
 /// What a person is told for each kind of permission. Whoever adds a kind has to say it here, and whether it can lose somebody their account.
 #[test]
 fn powers_in_words() {
-    let said = |scope: &str| -> Vec<String> { powers(scope).into_iter().map(|power| format!("{}{}", ["! ", "* ", "- ", ""][power.reach as usize], power.text)).collect() };
+    let said = |scope: &str| -> Vec<String> { powers(scope, &Names { own: None, here: &[] }).into_iter().map(|power| format!("{}{}", ["! ", "* ", "- ", ""][power.reach as usize], power.text)).collect() };
     for (scope, words) in [
         ("atproto", "See which account this is: its handle and its DID"),
         ("transition:email", "See your email address"),
