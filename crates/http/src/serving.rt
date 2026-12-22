@@ -156,6 +156,11 @@ impl<H: Handler> Loop<H> {
         };
         // Here, so that it counts what `admit` has left in the head
         connection.lent = head.held();
+        let spills = matches!(admit, Admit::Either { .. });
+        let admit = match admit {
+            Admit::Either { max } => if matches!(framing, Framing::Length(length) if length > max as u64) { Admit::Stream } else { Admit::Body { max } },
+            admit => admit,
+        };
         let max = match admit {
             Admit::Answer(response) => return self.answer_early(connection, id, response, framing, waits, 0),
             Admit::Refuse { max, response } => return self.answer_early(connection, id, response, framing, waits, max as u64),
@@ -173,7 +178,7 @@ impl<H: Handler> Loop<H> {
                 }
                 max
             }
-            Admit::Stream => 0,
+            Admit::Stream | Admit::Either { .. } => 0,
         };
         if waits {
             connection.output.push(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
@@ -182,7 +187,7 @@ impl<H: Handler> Loop<H> {
         if let Admit::Stream = admit {
             let pipe = Pipe::new(Waker::connection(self.mailbox.clone(), id), true);
             let body = RequestBody::Stream(Incoming::new(pipe.clone()));
-            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Pipe(pipe, false) }));
+            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Pipe(pipe, false), spills: false }));
             self.hand_over(connection, id, Request { head, body });
         } else {
             let room = match framing {
@@ -190,10 +195,25 @@ impl<H: Handler> Loop<H> {
                 _ => 0,
             };
             connection.head = Some(Box::new(head));
-            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Gather(Vec::with_capacity(room), max) }));
+            connection.incoming = Some(Box::new(Taking { reader, to: Goal::Gather(Vec::with_capacity(room), max), spills }));
             connection.stage = Stage::Body;
         }
         if self.progress(connection, id) { Step::Again } else { Step::Close }
+    }
+
+    /// More has come of a body in chunks than was to be gathered. The handler gets that and the rest as it comes. At least the last chunk is still to come, so there is something that goes on once there is
+    /// room again.
+    pub fn spill(&mut self, connection: &mut Connection, id: Id) -> Step {
+        let (Some(head), Some(taking)) = (connection.head.take(), &mut connection.incoming) else {
+            return Step::Close;
+        };
+        let pipe = Pipe::new(Waker::connection(self.mailbox.clone(), id), true);
+        taking.spills = false;
+        if let Goal::Gather(bytes, _) = mem::replace(&mut taking.to, Goal::Pipe(pipe.clone(), true)) {
+            pipe.begin(bytes);
+        }
+        self.hand_over(connection, id, Request { head: *head, body: RequestBody::Stream(Incoming::new(pipe)) });
+        Step::Again
     }
 
     fn hand_over(&mut self, connection: &mut Connection, id: Id, request: Request) {
@@ -223,7 +243,7 @@ impl<H: Handler> Loop<H> {
         if is_short {
             if framing != Framing::Empty {
                 let to = Goal::Nowhere(UNWANTED);
-                connection.incoming = Some(Box::new(Taking { reader: BodyReader::new(framing), to }));
+                connection.incoming = Some(Box::new(Taking { reader: BodyReader::new(framing), to, spills: false }));
             }
         } else {
             connection.keeps_alive = false;

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""What an older program makes of accounts whose import a newer one began and didn't end, and what the newer one makes of them after that.
+"""What becomes of accounts whose import an older program began and didn't end.
 
     tools/rig/halves.py OLD NEW
 
-The newer one is killed in the middle of an import into each of eight accounts: six get a large repository and had none, and two have 130,000 records and get 9,000 that would fit
-into one batch alone, so that it had only removed some. Then the older one runs on the data, and each account is treated in another way. Then the newer one runs again. It says what each
+OLD is one that brought a large repository in parts, and left a part of the way if it was killed (up to the commit "Take records of 256 levels as the reference does"). It is killed in
+the middle of an import into each of seven accounts: five get a large repository and had none, and two have 130,000 records and get 9,000 that would fit into one batch alone, so that it had
+only removed some. Then NEW runs on the data, and each account is treated in another way. Then the older one again, as if an operator went back, and at last NEW once more. It says what each
 answers, and WRONG if an account isn't what it was left as, if an export isn't a whole repository or checkAccountStatus counts something else, or if somebody can't get out of it.
 Each account also has uploads that no record names yet, by its own password and by an app password, and each program takes one more. What is written names one of them.
-An older one that knows of such imports has to refuse to activate them, as the newer one does. upgrade.py with --movers has such accounts too, among all else, but there nobody activates
-one with the older program.
+Both have to refuse to activate such an account. upgrade.py with --movers has such accounts too, among all else, but there nobody activates one with the other program.
 """
 
 import argparse
@@ -24,9 +24,9 @@ from movers import IMPORT, KNOWS, NOTE, is_between, knows, shapes  # noqa: E402
 from wire import NoAnswer  # noqa: E402
 
 ACTIVATE, DEACTIVATE = "com.atproto.server.activateAccount", "com.atproto.server.deactivateAccount"
-# What becomes of each while the older program runs, and whether it had a large repository before.
+# What becomes of each while the newer program runs, and whether it had a large repository before.
 WAYS = [
-    ("left alone", False), ("activated", False), ("activated and written to", False), ("a small file", False), ("the same file", False), ("deleted", False),
+    ("left alone", False), ("activated", False), ("a small file", False), ("the same file", False), ("deleted", False),
     ("activated", True), ("the same file", True),
 ]  # fmt: skip
 
@@ -164,29 +164,25 @@ async def is_answered(half, what, answer, *wanted):
     return answer
 
 
-async def older(site, half):
+async def treated(site, half):
     if half.way.startswith("activated"):
-        answer = await is_answered(half, "activateAccount", half.turn(ACTIVATE), 400 if site.old_knows else 200)
-        if site.old_knows:
-            # As the newer one does. So this account is as it was.
-            half.way = f"not {half.way}"
-            if KNOWS.decode() not in answer.error:
-                site.wrong(f"{half.name}: that isn't why")
-        elif half.way.endswith("written to"):
-            await is_answered(half, "createRecord", half.write(), 200)
+        answer = await is_answered(half, "activateAccount", half.turn(ACTIVATE), 400)
+        # So this account is as it was.
+        half.way = f"not {half.way}"
+        if KNOWS.decode() not in answer.error:
+            site.wrong(f"{half.name}: that isn't why")
     elif half.way.endswith("file"):
-        await is_answered(half, "importRepo", half.send(half.small if half.way == "a small file" else half.new), 200, 413, 501)
+        await is_answered(half, "importRepo", half.send(half.small if half.way == "a small file" else half.new), 200)
     elif half.way == "deleted":
         await is_answered(half, "requestAccountDelete", half.ask("com.atproto.server.requestAccountDelete"), 200)
         body = {"did": half.account.did, "password": half.account.password, "token": site.world.mails[half.account.email]}
         await is_answered(half, "deleteAccount", half.ask("com.atproto.server.deleteAccount", body), 200)
 
 
-async def newer(half):
+async def ended(half):
     """It ends with an account that is active, and has all of a file and what was written since."""
     is_half = half.records not in (half.new.records, half.small.records)
-    is_written = half.way == "activated and written to"
-    answer = await is_answered(half, "activateAccount", half.turn(ACTIVATE), *((400,) if is_half and not is_written else (200,)))
+    answer = await is_answered(half, "activateAccount", half.turn(ACTIVATE), 400 if is_half else 200)
     if answer.status == 400 and KNOWS.decode() not in answer.error:
         half.site.wrong(f"{half.name}: that isn't why")
     if half.is_active and answer.status == 400:
@@ -206,9 +202,10 @@ async def main():
     parser.add_argument("old")
     parser.add_argument("new")
     args = parser.parse_args()
-    site = Site("halves", args.new)
-    site.old_knows = knows(args.old)
-    print(f"{args.old} {'knows' if site.old_knows else 'knows nothing'} of imports that have not come to their end")
+    for binary in (args.old, args.new):
+        if not knows(binary):
+            sys.exit(f"{binary} knows nothing of imports that haven't come to their end")
+    site = Site("halves", args.old)
     await site.begin(len(WAYS))
     kinds = {shape.name: shape for shape in shapes(random.Random("halves"))}
     halves = [Half(site, account, way, was_large, kinds) for account, (way, was_large) in zip(site.accounts, WAYS)]
@@ -216,8 +213,8 @@ async def main():
         for half in halves:
             await half.begin()
             await half.uploads()
-        print(f"{args.new} was killed in each import. They have {[len(half.records) for half in halves]} records")
-        for binary in (args.old, args.new):
+        print(f"{args.old} was killed in each import. They have {[len(half.records) for half in halves]} records")
+        for binary, act in ((args.new, lambda half: treated(site, half)), (args.old, ended), (args.new, None)):
             await stop(site)
             site.server.binary = binary
             await site.start()
@@ -226,7 +223,12 @@ async def main():
                 print(f"  {half.name}")
                 await half.look()
                 await half.uploads()
-                await (older(site, half) if binary == args.old else newer(half))
+                if act is None:
+                    # All of them are whole by now, whoever made them so, and take what comes.
+                    await is_answered(half, "createRecord", half.write(), 200)
+                    await is_answered(half, "importRepo", half.send(half.small), 200)
+                else:
+                    await act(half)
                 if half.way == "deleted":
                     halves.remove(half)
                 else:

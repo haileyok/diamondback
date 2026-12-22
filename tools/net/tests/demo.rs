@@ -212,6 +212,7 @@ impl Handler for Demo {
         }
         match head.path.as_str() {
             "/upload" | "/through" | "/drop" | "/hold-body" | "/hold-upload" | "/noted-stream" => Admit::Stream,
+            "/either" => Admit::Either { max: number(head, "max", 100_000) },
             "/refuse" => Admit::Answer(Response::text(401, "no")),
             _ => Admit::Body { max: number(head, "max", 100_000) },
         }
@@ -294,7 +295,11 @@ impl Handler for Demo {
                 let source = Hesitant { waits: number(&head, "waits", 0), each, last: number(&head, "last", 0), may_go_on: Arc::new(AtomicUsize::new(0)), waker: None };
                 reply.answer(Response::new(200, Body::Stream(Box::new(source))));
             }
-            ("/upload", RequestBody::Stream(mut body)) => {
+            ("/either", RequestBody::Bytes(bytes)) => {
+                let sum = bytes.iter().fold(0u64, |sum, &it| sum.wrapping_mul(31).wrapping_add(it as u64));
+                reply.answer(Response::text(200, &format!("at once: {} {sum}", bytes.len())));
+            }
+            ("/upload" | "/either", RequestBody::Stream(mut body)) => {
                 let (streamed, failed) = (self.streamed.clone(), self.failed_reads.clone());
                 let pause = number(&head, "ms", 0) as u64;
                 let late = number(&head, "late", 0) as u64;

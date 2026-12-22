@@ -25,6 +25,9 @@ import paths  # noqa: E402
 
 # Each name below it leads to this machine, and there is no way to where it really is. It isn't one of those that are kept for tests (.test, .example), as both servers refuse them elsewhere.
 DOMAIN = "network.dev"
+# These two have the names of the real ones, and plc.directory too. So a tool that treats them in a way of their own does so here, and what a page has to say of them can stay as it is.
+# They lead to stand-ins on this machine like all other names, and Network looks first whether there is a way out.
+SOCIAL, HOSTS = "bsky.social", "us-east.host.bsky.network"
 INDIGO = pathlib.Path(os.environ.get("INDIGO") or paths.ROOT.parent / "indigo").resolve()
 # Set for whoever is in the box
 IN_BOX = "MOVES_BOX"
@@ -32,13 +35,17 @@ DIRECTORY, FOLLOWER, RELAY = 2582, 2584, 2470
 ADDRESS = "104.16.0.1"
 
 
+# It makes repositories of any size, and says what is in one.
+IMPORT_TOOL = pathlib.Path(os.environ.get("IMPORT_TOOL", paths.ROOT / "tools/import"))
+
+
 def build(work):
     """The programs that aren't ours to test."""
     env = os.environ | {"CGO_ENABLED": "0"}
     for name, folder, package, more in (("internet", HERE / "internet", ".", env), ("egress", paths.ROOT / "conformance", "./egress", env), ("relay", INDIGO, "./cmd/relay", os.environ | {"GOFLAGS": "-mod=readonly"})):
         subprocess.run([*paths.GENTLY, "go", "build", "-p", "4", "-trimpath", "-o", work / name, package], cwd=folder, env=more, check=True)
-    # It makes repositories of any size, and says what is in one.
-    subprocess.run([*paths.GENTLY, "go", "build", "-o", work / "import", "."], cwd=os.environ.get("IMPORT_TOOL", paths.ROOT / "tools/import"), env=env, check=True)
+    if IMPORT_TOOL.exists():
+        subprocess.run([*paths.GENTLY, "go", "build", "-o", work / "import", "."], cwd=IMPORT_TOOL, env=env, check=True)
 
 
 def resolvers():
@@ -117,7 +124,7 @@ class Site:
 
 class Network:
     def __init__(self, folder, work):
-        self.folder, self.work, self.programs, self.ports = folder, work, {}, iter(range(3000, 3100))
+        self.folder, self.work, self.programs, self.ports = folder, work, {}, iter(range(3000, 3900))
         links = subprocess.run(["ip", "-o", "link"], stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
         if [one.split(": ")[1] for one in links] != ["lo"]:
             sys.exit("this network leads somewhere")
@@ -180,6 +187,10 @@ class Network:
         program.send_signal(how)
         return program.wait(60)
 
+    def bury(self):
+        """Forgets the programs that have ended."""
+        self.programs = {name: program for name, program in self.programs.items() if program.poll() is None}
+
     def stop(self):
         for program in self.programs.values():
             program.kill()
@@ -189,13 +200,13 @@ class Network:
     def site(self, name):
         return Site(self, f"{name}.{DOMAIN}")
 
-    def set_far(self, host, ms):
-        """How many milliseconds a request to this name is on its way."""
-        self.set_places({name: f"{str(to).partition(' far=')[0]} far={ms}" for name, to in self.places.items() if name.lstrip(".") == f"{host}.{DOMAIN}"})
+    def set_way(self, host, **how):
+        """What it is like to ask this name: far, in milliseconds, rate, in bytes a second, cap and patience (internet/main.go)."""
+        self.set_places({name: " ".join([str(to).split()[0], *(f"{what}={value}" for what, value in how.items())]) for name, to in self.places.items() if name.lstrip(".") == f"{host}.{DOMAIN}"})
 
     def others(self):
         """The directory, the relay, and who follows it."""
-        self.set_places({f"plc.{DOMAIN}": DIRECTORY, f"relay.{DOMAIN}": RELAY, f"view.{DOMAIN}": FOLLOWER, f"mod.{DOMAIN}": FOLLOWER})
+        self.set_places({f"plc.{DOMAIN}": DIRECTORY, "plc.directory": DIRECTORY, f"relay.{DOMAIN}": RELAY, f"view.{DOMAIN}": FOLLOWER, f"mod.{DOMAIN}": FOLLOWER})
         self.run("others", ["node", HERE / "others.mjs", paths.REFERENCE.resolve(), DOMAIN], self.trusts | {"LARGE": str(self.folder / "large")})
         (self.folder / "relay").mkdir()
         self.run("relay", [self.work / "relay", "serve"], self.trusts | {
@@ -226,7 +237,7 @@ class Network:
             mail = email.message_from_bytes(file.read_bytes(), policy=email.policy.default)
             if mail["to"].addresses[0].addr_spec.lower() == address.lower():
                 body = mail.get_body(("plain", "html"))
-                found.append({"number": int(file.name), "subject": mail["subject"], "text": body.get_content()})
+                found.append({"number": int(file.name), "subject": mail["subject"], "text": body.get_content(), "from": mail["from"].addresses[0].addr_spec})
         return found
 
     def code(self, address, words, before=0):
@@ -245,10 +256,11 @@ class Network:
 
 
 class Server(Site):
-    """A PDS. `kind` is ours or theirs."""
+    """A PDS. `kind` is ours or theirs. `told` is the address that people have for it, and `names` what handles end with that it gives out."""
 
-    def __init__(self, network, name, kind, binary=None, proxy="", more=None):
-        super().__init__(network, f"{name}.{DOMAIN}")
+    def __init__(self, network, name, kind, binary=None, proxy="", more=None, host=None):
+        super().__init__(network, host or f"{name}.{DOMAIN}")
+        self.told, self.names = self.url, self.host
         self.name, self.kind, self.port, self.data = name, kind, next(network.ports), network.folder / name
         self.data.mkdir()
         self.password, self.rotation = secrets.token_hex(16), f"{secrets.randbits(250) + 1:064x}"
@@ -261,6 +273,9 @@ class Server(Site):
     def start(self):
         network, url = self.network, f"https://{self.host}"
         if self.kind == "ours":
+            if f"{self.name}-egress" in network.programs:
+                # Of its last life
+                network.end(f"{self.name}-egress")
             egress = next(network.ports)
             network.run(f"{self.name}-egress", [network.work / "egress", "-listen", f"127.0.0.1:{egress}"], network.trusts | {"EGRESS_SMTP_URL": "smtp://127.0.0.1:25"})
             settings = {
@@ -279,7 +294,7 @@ class Server(Site):
             }  # fmt: skip
             (self.data / "data").mkdir(exist_ok=True)
             (self.data / "blobs").mkdir(exist_ok=True)
-            env = network.trusts | {f"PDS_{name}": str(value) for name, value in (settings | self.more).items()} | {"LOG_ENABLED": "true", "LOG_LEVEL": "info", "NODE_ENV": "production"}
+            env = network.trusts | {name if name == "NODE_OPTIONS" else f"PDS_{name}": str(value) for name, value in (settings | self.more).items()} | {"LOG_ENABLED": "true", "LOG_LEVEL": "info", "NODE_ENV": "production"}
             network.run(self.name, ["node", paths.REFERENCE.resolve() / "services/pds/index.ts"], env)
         network.wait(lambda: self.ask("GET", "/xrpc/_health").status == 200, url)
 
@@ -288,7 +303,10 @@ class Server(Site):
 
     def most_memory(self):
         """In MB, since it was started."""
-        status = pathlib.Path(f"/proc/{self.network.programs[self.name].pid}/status").read_text()
+        program = self.network.programs.get(self.name)
+        if not program or program.poll() is not None:
+            return 0
+        status = pathlib.Path(f"/proc/{program.pid}/status").read_text()
         return int(status.partition("VmHWM:")[2].split()[0]) >> 10
 
     def invite(self):
@@ -299,9 +317,56 @@ class Server(Site):
 
     def again(self, how=signal.SIGKILL):
         self.network.end(self.name, how)
-        if self.kind == "ours":
-            self.network.end(f"{self.name}-egress")
         self.start()
+
+
+class Entryway(Site):
+    """bsky.social: one name before several PDSs (entryway.mjs). `behind` has these."""
+
+    did = f"did:web:{SOCIAL}"
+
+    def __init__(self, network, names=("morel", "enoki")):
+        super().__init__(network, SOCIAL)
+        self.port, self.data = next(network.ports), network.folder / "entryway"
+        self.data.mkdir()
+        self.keys = {"JWT_KEY": f"{secrets.randbits(250) + 1:064x}", "PLC_KEY": f"{secrets.randbits(250) + 1:064x}"}
+        self.public = json.loads(subprocess.run(self.command("public"), env=os.environ | self.keys, stdout=subprocess.PIPE, check=True).stdout)
+        network.set_places({SOCIAL: self.port, f".{SOCIAL}": self.port})
+        self.behind = [Behind(network, name, self) for name in names]
+        self.start()
+
+    def command(self, *more):
+        return ["node", HERE / "entryway.mjs", paths.REFERENCE.resolve(), *more]
+
+    def start(self):
+        shards = [{"url": one.url, "did": f"did:web:{one.host}", "admin": one.password} for one in self.behind]
+        settings = {
+            "PORT": self.port, "HOSTNAME": SOCIAL, "SERVICE_HANDLE_DOMAINS": f".{SOCIAL}", "ADMIN_PASSWORD": "unused", "JWT_SECRET": "unused" * 5, "DPOP_SECRET": self.keys["JWT_KEY"][::-1],
+            "PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX": self.keys["PLC_KEY"], "DATA_DIRECTORY": self.data, "BLOBSTORE_DISK_LOCATION": self.data / "blobs", "DID_PLC_URL": f"https://plc.{DOMAIN}", "INVITE_REQUIRED": "false",
+            "EMAIL_SMTP_URL": "smtp://127.0.0.1:25", "EMAIL_FROM_ADDRESS": "noreply@bsky.app",
+        }  # fmt: skip
+        env = self.network.trusts | self.keys | {f"PDS_{name}": str(value) for name, value in settings.items()} | {"NODE_ENV": "production"}
+        self.network.run("entryway", self.command(json.dumps(shards)), env)
+        self.network.wait(lambda: self.ask("GET", "/xrpc/_health").status == 200, self.url)
+
+
+class Behind(Server):
+    """A PDS behind the entryway. People know only the address of that."""
+
+    def __init__(self, network, name, entryway):
+        self.entryway = entryway
+        more = {
+            "ENTRYWAY_URL": entryway.url, "ENTRYWAY_DID": entryway.did, "ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX": entryway.public["jwt"], "ENTRYWAY_PLC_ROTATION_KEY": entryway.public["plc"],
+            "SERVICE_HANDLE_DOMAINS": f".{SOCIAL}", "BLOB_UPLOAD_LIMIT": 52_428_800,
+        }  # fmt: skip
+        super().__init__(network, name, "theirs", more=more, host=f"{name}.{HOSTS}")
+        self.told, self.names = entryway.url, SOCIAL
+
+    def xrpc(self, nsid, *more, **query):
+        return (self.entryway if nsid == "com.atproto.server.createAccount" else super()).xrpc(nsid, *more, **query)
+
+    def did(self):
+        return self.entryway.did
 
 
 @functools.cache

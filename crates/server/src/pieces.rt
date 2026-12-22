@@ -1,0 +1,668 @@
+//! A repository whose file comes in several requests. So a proxy that lets only so many bytes through in one, as Cloudflare's tunnel does, keeps no account from moving here, and a line that breaks
+//! off costs what was under way and not all that came before.
+//!
+//! That goes by the IETF's draft "Resumable Uploads for HTTP" (draft-ietf-httpbis-resumable-upload-16, interop version 11). importRepo with `Upload-Complete: ?0` makes an upload, whose place is in
+//! `Location`: `/imports/<id>`. `PATCH` there adds the next piece, `HEAD` says how much is here, and `DELETE` ends it. The last piece says `Upload-Complete: ?1`, and then the file is imported as if it had come at
+//! once, and the answer is importRepo's. Every other importRepo is as it always was. `DESIGN.md`, "A file that comes in pieces", has the rest.
+//!
+//! - The row `i/u` of the account says which upload it has: one at most. How much has come says the file itself, which is in the account's folder among its blobs.
+//! - `c/u/<end>/<account>` among the server's own is a note to look when its time is over.
+
+use crate::account::{self, Found};
+use crate::clock::{self, DAY, MINUTE, SECOND};
+use crate::fault::Fault;
+use crate::import;
+use crate::obj::Obj;
+use crate::pay::{self, Free};
+use crate::rows::{self, Pieces};
+use crate::files::Files;
+use crate::turn::{Append, Done, Need, Part, Server, Stop, Turn, batch};
+use encoding::base32_encode;
+use http::{Body, Head, Method, Response};
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use store::{Batch, Reads, Store, View};
+
+/// Where the uploads are.
+pub const PATH: &str = "/imports/";
+/// The type of a piece.
+pub const MIME: &str = "application/partial-upload";
+/// So long an upload waits for more, and so long it takes at the most in all. Its file has room that others could have, so nobody keeps one for ever by adding a byte now and then. The slowest line that keeps its place
+/// while others wait brings 10 GB in half a day.
+const WAITS: u64 = 6 * 60 * MINUTE;
+const LASTS: u64 = 3 * DAY;
+/// And so long what came of it is there for whoever asks.
+const KNOWN: u64 = DAY;
+/// What a client should send at once at the most. A tunnel or a proxy in front of us may take no more than 100 MB, and doesn't say so before all of that has come. One that sends more is welcome if nothing
+/// stops it.
+const PIECE: u64 = 90_000_000;
+/// The draft's version, as its appendix B wants it.
+const VERSION: &str = "11";
+/// How long somebody waits until the request before theirs has let go of the file.
+const PATIENCE: u64 = 5 * SECOND;
+
+// ---- The headers of the draft
+
+/// A boolean of RFC 9651, and nothing if it is anything else. Parameters behind it mean nothing here.
+fn flag_in(head: &Head, name: &str) -> Option<bool> {
+    match head.headers.get(name)?.split(';').next().unwrap_or("").trim() {
+        "?1" => Some(true),
+        "?0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The same for a number of bytes.
+fn number_in(head: &Head, name: &str) -> Option<u64> {
+    let text = head.headers.get(name)?.split(';').next().unwrap_or("").trim();
+    // RFC 9651 has no longer ones.
+    if text.is_empty() || text.len() > 15 || !text.bytes().all(|byte| byte.is_ascii_digit()) { None } else { text.parse::<u64>().ok() }
+}
+
+/// Whether an importRepo wants to send its file in pieces, of which its body is the first.
+pub fn is_first(head: &Head) -> bool {
+    flag_in(head, "upload-complete") == Some(false)
+}
+
+/// The upload in a path, or none if it can't be one.
+pub fn id_in(path: &str) -> Option<&str> {
+    let id = path.strip_prefix(PATH)?;
+    if id.len() == 26 && id.bytes().all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte)) { Some(id) } else { None }
+}
+
+fn says(response: &mut Response, name: &str, value: &str) {
+    response.headers.set(name, value);
+    // A page in a browser only sees what is named here.
+    response.headers.add("Access-Control-Expose-Headers", name);
+}
+
+/// What an account may send: how much in all, how much at once, and for how long.
+fn limits(server: &Server, is_active: bool, left: Option<u64>) -> String {
+    let age = left.map_or(String::new(), |left: u64| format!(", max-age={}", left / SECOND));
+    format!("max-size={}, max-append-size={}{}", import::most_file(server, is_active), PIECE, age)
+}
+
+/// For whoever asks with OPTIONS whether importRepo takes pieces.
+pub fn limits_for_all(server: &Server) -> String {
+    limits(server, false, None)
+}
+
+/// Every answer about an upload that isn't the import's says so, whatever made it.
+pub fn mark(response: &mut Response) {
+    if response.headers.get("upload-complete").is_none() {
+        says(response, "Upload-Complete", "?0");
+    }
+    response.headers.set("Upload-Draft-Interop-Version", VERSION);
+}
+
+/// The state of an upload, as the draft wants it in most answers.
+fn describe(turn: &Turn, found: &Found, pieces: &Pieces, offset: Option<u64>, is_complete: bool, response: &mut Response) {
+    says(response, "Upload-Complete", if is_complete { "?1" } else { "?0" });
+    if let Some(offset) = offset {
+        says(response, "Upload-Offset", &offset.to_string());
+    }
+    if let Some(length) = pieces.length {
+        says(response, "Upload-Length", &length.to_string());
+    }
+    let is_active = found.account.status().is_none();
+    says(response, "Upload-Limit", &limits(turn.server, is_active, Some(pieces.ends.saturating_sub(turn.now))));
+    response.headers.set("Cache-Control", "no-store");
+}
+
+// ---- One request at a time
+
+/// Who has the files of uploads just now. The draft wants a new request to end the one before it, as whoever sends it has given that one up.
+#[derive(Clone)]
+pub struct Turns(Arc<(Mutex<BTreeMap<u32, Standing>>, Condvar)>);
+
+#[derive(Default)]
+struct Standing {
+    /// The number of the last request that wants it, and of the one that has it.
+    last: u64,
+    taken: Option<u64>,
+    /// How many wait for it
+    waiting: usize,
+    /// Its file is complete, and is being imported.
+    is_imported: bool,
+}
+
+/// This request has the file of this account's upload.
+pub struct Holding {
+    turns: Turns,
+    account: u32,
+    number: u64,
+}
+
+impl Turns {
+    pub fn new() -> Turns {
+        Turns(Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())))
+    }
+
+    /// Waits until whoever has it lets go, which they do as soon as they notice (`Holding::goes_on`). `None`: its file is being imported, or somebody else came later, or it took too long.
+    pub fn take(&self, account: u32) -> Option<Holding> {
+        self.take_within(account, Duration::from_millis(PATIENCE))
+    }
+
+    fn take_within(&self, account: u32, patience: Duration) -> Option<Holding> {
+        let until = Instant::now() + patience;
+        let mut all = self.0.0.lock().unwrap();
+        let number = {
+            let standing = all.entry(account).or_default();
+            if standing.is_imported {
+                return None;
+            }
+            standing.last += 1;
+            standing.waiting += 1;
+            standing.last
+        };
+        self.0.1.notify_all();
+        loop {
+            // It is there as long as somebody waits.
+            let Some(standing) = all.get_mut(&account) else { return None };
+            if standing.taken.is_none() && standing.last == number {
+                standing.taken = Some(number);
+                standing.waiting -= 1;
+                return Some(Holding { turns: self.clone(), account, number });
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if standing.last != number || standing.is_imported || left.is_zero() {
+                standing.waiting -= 1;
+                if standing.taken.is_none() && standing.waiting == 0 {
+                    all.remove(&account);
+                }
+                return None;
+            }
+            all = self.0.1.wait_timeout(all, left).unwrap().0;
+        }
+    }
+
+    pub fn is_imported(&self, account: u32) -> bool {
+        self.0.0.lock().unwrap().get(&account).is_some_and(|standing: &Standing| standing.is_imported)
+    }
+
+    /// Whether a request is at it, or waits for it.
+    fn is_taken(&self, account: u32) -> bool {
+        self.0.0.lock().unwrap().contains_key(&account)
+    }
+}
+
+impl Holding {
+    /// Whether nobody else has asked for it.
+    pub fn goes_on(&self) -> bool {
+        self.turns.0.0.lock().unwrap().get(&self.account).is_some_and(|standing: &Standing| standing.last == self.number)
+    }
+
+    /// From here on nobody else gets it until this is dropped.
+    pub fn is_imported(&self) {
+        if let Some(standing) = self.turns.0.0.lock().unwrap().get_mut(&self.account) {
+            standing.is_imported = true;
+        }
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let mut all = self.turns.0.0.lock().unwrap();
+        if let Some(standing) = all.get_mut(&self.account) {
+            (standing.taken, standing.is_imported) = (None, false);
+            if standing.waiting == 0 {
+                all.remove(&self.account);
+            }
+        }
+        self.turns.0.1.notify_all();
+    }
+}
+
+// ---- What a request finds and does
+
+/// What became of a piece (`Need::Append`).
+pub enum Appended {
+    /// It is here, and so much of the file.
+    Whole(u64),
+    /// The file has another length than the request says, and this is it.
+    Elsewhere(u64),
+    /// With this one the file is longer than its client has said, or than it may be. So it can't be right any more.
+    TooLong,
+    /// The request ended before the piece did, or gave way to another one. What came of it stays, and this is how much of the file is here.
+    Cut(u64),
+}
+
+/// Has the file for this job, which takes a thread that may wait.
+fn hold(turn: &mut Turn, account: u32) -> Result<(), Stop> {
+    if turn.facts.holding.is_some() {
+        return Ok(());
+    }
+    if turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    match turn.server.pieces.take(account) {
+        Some(holding) => {
+            turn.facts.holding = Some(holding);
+            Ok(())
+        }
+        None if turn.server.pieces.is_imported(account) => {
+            Err(Fault::new(503, "NotEnoughResources", "The file is being imported. Send an empty piece again to hear what came of it").into())
+        }
+        None => Err(Fault::busy().into()),
+    }
+}
+
+pub fn unknown() -> Fault {
+    Fault::new(404, "UploadNotFound", "There is no such upload. It may have ended, or the account got a new password")
+}
+
+fn read(view: &View) -> Result<Option<Pieces>, Stop> {
+    let Some(row) = view.meta(rows::PIECES)? else { return Ok(None) };
+    match Pieces::read(&row) {
+        Some(pieces) => Ok(Some(pieces)),
+        None => Err(Fault::internal("the row of an upload can't be read").into()),
+    }
+}
+
+/// The upload that the path names, if it is this account's, and began with the password that the account has. Its time isn't over while this request brings a piece, however long that takes.
+fn named(turn: &Turn) -> Result<(Found, Pieces), Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+    let id = id_in(crate::answer::path_of(turn.head)).unwrap_or("");
+    match read(&found.view)? {
+        Some(pieces) if pieces.id == id && pieces.epoch == epoch && (!clock::is_over(pieces.ends, turn.now, KNOWN) || turn.facts.appended.is_some()) => Ok((found, pieces)),
+        _ => Err(unknown().into()),
+    }
+}
+
+/// The batch that writes this upload down, or ends it. The account and the upload have to be as they were.
+fn write(found: &Found, before: Option<&Pieces>, after: Option<&Pieces>) -> Batch {
+    let mut batch = batch();
+    for row in [rows::ACCOUNT, rows::PIECES] {
+        batch.expect.push((found.number, row.to_vec(), found.version()));
+    }
+    change(found.number, before, after, &mut batch);
+    batch
+}
+
+fn change(account: u32, before: Option<&Pieces>, after: Option<&Pieces>, batch: &mut Batch) {
+    if let Some(before) = before
+        && after.is_none_or(|after: &Pieces| after.ends != before.ends)
+    {
+        batch.meta.push((0, rows::pieces_note(before.ends, account), None));
+    }
+    if let Some(after) = after {
+        batch.meta.push((0, rows::pieces_note(after.ends, account), Some(Vec::new())));
+    }
+    batch.meta.push((account, rows::PIECES.to_vec(), after.map(|after| after.write())));
+}
+
+/// How long the file of an upload may be. It waits here, so it counts with what the account has already: both together are what an account may have. A file that comes at once is gone in a moment, and doesn't.
+fn room_for(turn: &Turn, found: &Found) -> Result<u64, Stop> {
+    let is_active = found.account.status().is_none();
+    Ok(import::most_file(turn.server, is_active).min(turn.server.config.account_data.saturating_sub(found.view.size()?)))
+}
+
+/// The answer to one that is longer than that.
+fn too_long(turn: &Turn, found: &Found, length: Option<u64>) -> Fault {
+    let is_active = found.account.status().is_none();
+    let most = import::most_file(turn.server, is_active);
+    // Each account has some rows. Only if it has more than those is that worth a word.
+    let is_for_itself = length.map_or(room_for(turn, found).is_ok_and(|room: u64| room >= most - most / 100), |length: u64| length > most);
+    if is_for_itself {
+        return import::too_long(turn.server, is_active);
+    }
+    let message = format!("An account may have {} MB here, and a file that comes in pieces counts in that until it is imported, together with what the account has already. Send it in one request, or delete some of that first", turn.server.config.account_data / 1_000_000);
+    Fault::new(413, "PayloadTooLarge", &message)
+}
+
+/// What becomes of an upload when a file comes at once: whoever sends that has given it up. Its room is for the import then.
+pub fn give_up(turn: &Turn, found: &Found) -> Result<(), Stop> {
+    let Some(pieces) = read(&found.view)?.filter(|pieces: &Pieces| pieces.status.is_none()) else { return Ok(()) };
+    if turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let batch = write(found, Some(&pieces), None);
+    Err(Stop::Part(Box::new(Part { batch, unneeded: Vec::new(), uploads: vec![(found.number, pieces.id)], whole: 0 })))
+}
+
+/// Until when it waits, now that something has come.
+fn ends(turn: &Turn, began: u64) -> u64 {
+    (turn.now + WAITS).min(began + LASTS)
+}
+
+/// com.atproto.repo.importRepo with `Upload-Complete: ?0`: a new upload, and the first piece of it, which may be empty. One that the account had before ends.
+pub fn begin(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let length = number_in(turn.head, "upload-length");
+    let piece = turn.head.content_length().unwrap_or(0);
+    if length.is_some_and(|length: u64| length < piece) {
+        return Err(inconsistent().into());
+    }
+    let id = base32_encode(&turn.draw("an upload", 16));
+    let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+    let before = read(&found.view)?;
+    let offset = match &turn.facts.appended {
+        Some(Appended::Whole(offset)) => *offset,
+        Some(Appended::Cut(_)) => return Err(cut().into()),
+        Some(_) => return Err(if length.is_some() { inconsistent() } else { too_long(turn, &found, None) }.into()),
+        None => {
+            let most = room_for(turn, &found)?;
+            let known = length.unwrap_or(piece);
+            if known > most {
+                return Err(too_long(turn, &found, Some(known)).into());
+            }
+            // Whatever is still on its way to the one before ends here.
+            hold(turn, found.number)?;
+            let before = before.filter(|before: &Pieces| before.status.is_none()).map(|before: Pieces| before.id);
+            let append = Append { account: found.number, epoch, id, from: None, before, most: length.unwrap_or(most), length, is_last: false };
+            return Err(Stop::Need(Need::Append(Box::new(append))));
+        }
+    };
+    let pieces = Pieces { id, epoch, began: turn.now, length, ends: ends(turn, turn.now), status: None, answer: None };
+    let mut response = Response::new(201, Body::Empty);
+    says(&mut response, "Location", &format!("{}{}", PATH, pieces.id));
+    describe(turn, &found, &pieces, Some(offset), false, &mut response);
+    mark(&mut response);
+    let batch = write(&found, before.as_ref(), Some(&pieces));
+    let done = found.write(turn, response, batch)?;
+    Ok(Done { uploads: before.into_iter().map(|before| (found.number, before.id)).collect(), ..done })
+}
+
+/// `HEAD /imports/<id>`: how much is here.
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, pieces) = named(turn)?;
+    let mut response = Response::new(204, Body::Empty);
+    if pieces.status.is_some() || turn.server.pieces.is_imported(found.number) {
+        describe(turn, &found, &pieces, pieces.length, true, &mut response);
+        return Ok(Done::read(response));
+    }
+    if turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    // Whatever is still on its way of an earlier request ends here, or this would be too little in a moment.
+    let Some(_holding) = turn.server.pieces.take(found.number) else { return Err(Fault::busy().into()) };
+    let offset = match turn.server.files.upload_length(found.number, &pieces.id) {
+        Ok(offset) => offset,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(unknown().into()),
+        Err(error) => return Err(Fault::internal(&format!("an upload's file can't be read: {}", error)).into()),
+    };
+    describe(turn, &found, &pieces, Some(offset), false, &mut response);
+    Ok(Done::read(response))
+}
+
+/// `DELETE /imports/<id>`. A piece that is on its way ends with it, and so does the import, which finds at its end that the row isn't as it was.
+pub fn end(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, pieces) = named(turn)?;
+    if pieces.status.is_none() && !turn.server.pieces.is_imported(found.number) {
+        hold(turn, found.number)?;
+    }
+    let batch = write(&found, Some(&pieces), None);
+    let done = found.write(turn, Response::new(204, Body::Empty), batch)?;
+    Ok(Done { uploads: vec![(found.number, pieces.id)], ..done })
+}
+
+fn cut() -> Fault {
+    Fault::invalid("the body ended too early, or came too slowly")
+}
+
+fn inconsistent() -> Fault {
+    Fault::invalid("The upload has another length than was said")
+}
+
+/// `PATCH /imports/<id>`: the next piece. With the last one the answer is that of the import.
+pub fn append(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, pieces) = named(turn)?;
+    let (Some(from), Some(is_last)) = (number_in(turn.head, "upload-offset"), flag_in(turn.head, "upload-complete")) else {
+        return Err(Fault::invalid("A piece needs Upload-Offset and Upload-Complete").into());
+    };
+    if let Some(status) = pieces.status {
+        // The client may not have heard what came of it.
+        let is_question = is_last && Some(from) == pieces.length && turn.head.content_length() == Some(0);
+        return if is_question { Ok(Done::read(finished(turn, &found, &pieces, status))) } else { Err(Fault::new(409, "UploadComplete", "The upload is complete").into()) };
+    }
+    let length = number_in(turn.head, "upload-length");
+    if pieces.length.is_some() && length.is_some() && pieces.length != length {
+        return Err(inconsistent().into());
+    }
+    let length = pieces.length.or(length);
+    // Another request may have brought more without a word of the length, while this one had one.
+    if turn.facts.appended.is_some() && length.is_some_and(|length: u64| length < turn.server.files.uploaded(found.number)) {
+        return too_much(turn, found, pieces, length);
+    }
+    let offset = match &turn.facts.appended {
+        Some(Appended::Whole(offset)) => *offset,
+        Some(Appended::Elsewhere(offset)) => {
+            let mut response = mismatch(*offset, from);
+            describe(turn, &found, &pieces, Some(*offset), false, &mut response);
+            return Ok(Done::read(response));
+        }
+        Some(Appended::TooLong) => return too_much(turn, found, pieces, length),
+        Some(Appended::Cut(offset)) => {
+            if *offset <= from {
+                return Err(cut().into());
+            }
+            // Something came, so it waits as long again.
+            let next = Pieces { length, ends: ends(turn, pieces.began), ..pieces.clone() };
+            let batch = write(&found, Some(&pieces), Some(&next));
+            return found.write(turn, cut().response(), batch);
+        }
+        None => {
+            if length.is_some_and(|length: u64| length < from) {
+                return Err(inconsistent().into());
+            }
+            // The account may have been activated since, or have more. Then it can make room, and go on.
+            let most = room_for(turn, &found)?;
+            if length.is_some_and(|length: u64| length > most) {
+                return Err(too_long(turn, &found, length).into());
+            }
+            hold(turn, found.number)?;
+            let append = Append { account: found.number, epoch: pieces.epoch, id: pieces.id, from: Some(from), before: None, most: length.unwrap_or(most), length, is_last };
+            return Err(Stop::Need(Need::Append(Box::new(append))));
+        }
+    };
+    if is_last && length.is_some_and(|length: u64| length != offset) {
+        // It isn't complete, whatever this request says.
+        return Err(inconsistent().into());
+    }
+    // An empty piece doesn't make it wait longer, or its file could stay for ever.
+    let next = Pieces { length, ends: if offset > from { ends(turn, pieces.began) } else { pieces.ends }, ..pieces.clone() };
+    if is_last {
+        // The import may end with what passes, and then the file has to be there, however long this piece took.
+        if next.ends > pieces.ends + WAITS / 2 {
+            let batch = write(&found, Some(&pieces), Some(&next));
+            return Err(Stop::Part(Box::new(Part { batch, unneeded: Vec::new(), uploads: Vec::new(), whole: 0 })));
+        }
+        return finish(turn, &found, &pieces, offset);
+    }
+    let mut response = Response::new(204, Body::Empty);
+    describe(turn, &found, &next, Some(offset), false, &mut response);
+    let batch = write(&found, Some(&pieces), Some(&next));
+    found.write(turn, response, batch)
+}
+
+/// The file is longer than its client has said, or than it may be. As the draft wants it: no more of this one.
+fn too_much(turn: &mut Turn, found: Found, pieces: Pieces, length: Option<u64>) -> Result<Done, Stop> {
+    let fault = if length.is_some() { inconsistent() } else { too_long(turn, &found, None) };
+    let batch = write(&found, Some(&pieces), None);
+    let done = found.write(turn, fault.response(), batch)?;
+    Ok(Done { uploads: vec![(found.number, pieces.id)], ..done })
+}
+
+/// The file is here, and what comes now is importRepo's.
+fn finish(turn: &mut Turn, found: &Found, pieces: &Pieces, length: u64) -> Result<Done, Stop> {
+    let ends = turn.now + KNOWN;
+    let over = |status: u16, answer: Option<String>| Pieces { length: Some(length), ends, status: Some(status), answer, ..pieces.clone() };
+    match import::import_repo(turn) {
+        Ok(mut done) => {
+            let over = over(200, None);
+            let mut batch = done.batch.take().unwrap_or_else(batch);
+            batch.expect.push((found.number, rows::PIECES.to_vec(), found.version()));
+            change(found.number, Some(pieces), Some(&over), &mut batch);
+            describe(turn, found, &over, None, true, &mut done.response);
+            mark(&mut done.response);
+            Ok(Done { batch: Some(batch), uploads: vec![(found.number, pieces.id.clone())], ..done })
+        }
+        // Something is wrong with the file, or with the account. Whatever is too much just now may be better in a moment, and the file stays for that.
+        Err(Stop::Fault(fault)) if (400..500).contains(&fault.status) && fault.status != 429 => {
+            let response = fault.response();
+            let text = match &response.body {
+                Body::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => String::new(),
+            };
+            let over = over(fault.status, Some(text));
+            let batch = write(found, Some(pieces), Some(&over));
+            let answer = finished(turn, found, &over, fault.status);
+            let done = found.write(turn, answer, batch)?;
+            Ok(Done { uploads: vec![(found.number, pieces.id.clone())], ..done })
+        }
+        Err(stop) => Err(stop),
+    }
+}
+
+/// What the import has said, for whoever asks once more.
+fn finished(turn: &Turn, found: &Found, pieces: &Pieces, status: u16) -> Response {
+    let mut response = match &pieces.answer {
+        Some(answer) => {
+            let mut response = Response::new(status, Body::Bytes(answer.clone().into_bytes()));
+            response.headers.add("Content-Type", "application/json; charset=utf-8");
+            response
+        }
+        None => Response::new(status, Body::Empty),
+    };
+    describe(turn, found, pieces, None, true, &mut response);
+    mark(&mut response);
+    response
+}
+
+/// The draft's own answer to a piece that belongs somewhere else.
+fn mismatch(offset: u64, from: u64) -> Response {
+    let message = "The piece doesn't begin where the upload ends";
+    let answer = Obj::new()
+        .text("type", "https://iana.org/assignments/http-problem-types#mismatching-upload-offset")
+        .text("title", message)
+        .number("expected-offset", offset)
+        .number("provided-offset", from)
+        .text("error", "UploadOffsetMismatch")
+        .text("message", message);
+    let mut response = Response { status: 409, ..answer.response() };
+    response.headers.set("Content-Type", "application/problem+json");
+    response
+}
+
+// ---- What nobody came back for
+
+/// How many are ended in one batch.
+const PAGE: usize = 200;
+
+/// Ends the uploads whose time is over, and not before the server has been here for six hours, as with all that somebody may still need (clock.rt). `wait`: until a batch is on the disk.
+pub fn sweep(server: &Server, now: u64, wait: &dyn Fn(store::Ticket)) {
+    loop {
+        let Some(root) = server.store.view(0, Reads::Wait) else { return };
+        let Ok(notes) = root.scan_meta(rows::PIECES_NOTES, None, PAGE) else { return };
+        let due: Vec<(Vec<u8>, u64, u32)> = notes.into_iter().filter_map(|(key, _)| rows::pieces_of(&key).map(|(ends, account)| (key, ends, account))).filter(|note| clock::may_go(note.1, now, KNOWN)).collect();
+        if due.is_empty() {
+            return;
+        }
+        // If the store takes nothing, or somebody is at all of these, there is another time.
+        let mut goes_on = due.len() == PAGE;
+        let mut has_ended = false;
+        for (key, ends, account) in due {
+            // A piece that is on its way brings something, or its request ends.
+            if server.pieces.is_taken(account) {
+                continue;
+            }
+            let mut batch = batch();
+            batch.meta.push((0, key, None));
+            let view = server.store.view(account, Reads::Wait);
+            let pieces = view.as_ref().and_then(|view: &View| read(view).ok().flatten()).filter(|pieces: &Pieces| pieces.ends == ends);
+            if let (Some(view), Some(_)) = (&view, &pieces) {
+                batch.expect.push((account, rows::PIECES.to_vec(), view.version()));
+                batch.meta.push((account, rows::PIECES.to_vec(), None));
+            }
+            // A piece may just have come. Then there is another note.
+            let Ok(ticket) = pay::submit_free(server, Free::Sweep, batch) else { continue };
+            has_ended = true;
+            if let Some(pieces) = pieces {
+                wait(ticket);
+                server.files.remove_upload(account, &pieces.id);
+            }
+        }
+        goes_on = goes_on && has_ended;
+        if !goes_on {
+            return;
+        }
+    }
+}
+
+/// At a start: what waits here. All of it counts in what the account may have, and in what there is for uploads.
+pub fn find(store: &Store, files: &Files) {
+    let Some(root) = store.view(0, Reads::Wait) else { return };
+    let mut last = None;
+    loop {
+        let Ok(notes) = root.scan_meta(rows::PIECES_NOTES, last.as_deref(), PAGE) else { return };
+        for (key, _) in &notes {
+            if let Some((_, account)) = rows::pieces_of(key)
+                && let Some(view) = store.view(account, Reads::Wait)
+                && let Ok(Some(pieces)) = read(&view)
+                && pieces.status.is_none()
+            {
+                files.knows_upload(account, &pieces.id);
+            }
+        }
+        let is_all = notes.len() < PAGE;
+        last = notes.into_iter().last().map(|note| note.0);
+        if is_all {
+            return;
+        }
+    }
+}
+
+/// Whether this method has what is below a place of its own, for `drive`.
+pub fn is_known(method: Method) -> bool {
+    matches!(method, Method::Get | Method::Head | Method::Patch | Method::Delete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    /// A new request ends the one before it, which lets go as soon as it notices.
+    #[test]
+    fn the_last_one_gets_it() {
+        let turns = Turns::new();
+        let first = turns.take(1).unwrap();
+        assert!(first.goes_on() && turns.take(2).is_some());
+        let other = turns.clone();
+        let waits = thread::spawn(move || other.take(1).is_some_and(|second| second.goes_on()));
+        while first.goes_on() {
+            thread::yield_now();
+        }
+        drop(first);
+        assert!(waits.join().unwrap());
+        // Nobody ends an import like that.
+        let third = turns.take(1).unwrap();
+        third.is_imported();
+        assert!(turns.is_imported(1) && turns.take(1).is_none() && third.goes_on());
+        drop(third);
+        assert!(!turns.is_imported(1) && turns.0.0.lock().unwrap().is_empty());
+        assert!(turns.take(1).is_some());
+        // Of two that wait the one that came later gets it.
+        let first = turns.take(1).unwrap();
+        let waiting: Vec<_> = (0..2).map(|i| {
+            let other = turns.clone();
+            while i > 0 && turns.0.0.lock().unwrap()[&1].last < 2 {
+                thread::yield_now();
+            }
+            thread::spawn(move || other.take(1).is_some())
+        }).collect();
+        while turns.0.0.lock().unwrap()[&1].last < 3 {
+            thread::yield_now();
+        }
+        drop(first);
+        assert_eq!(waiting.into_iter().map(|one| one.join().unwrap()).collect::<Vec<bool>>(), [false, true]);
+        // Whoever has waited in vain leaves nothing behind, or the sweep would never come to this one.
+        let first = turns.take(1).unwrap();
+        assert!(turns.take_within(1, Duration::from_millis(1)).is_none() && turns.is_taken(1) && !first.goes_on());
+        drop(first);
+        assert!(!turns.is_taken(1) && turns.0.0.lock().unwrap().is_empty());
+    }
+}

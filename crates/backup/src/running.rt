@@ -1,0 +1,244 @@
+//! The backups of a server that runs: one for each place where there is to be one.
+
+use crate::common::{Common, Lack, Rows, Standing, Status};
+use crate::growth::Day;
+use crate::lane::Lane;
+use crate::lister::Lister;
+use crate::seal::Keys;
+use crate::sender::Senders;
+use crate::standing::{self, SIGN, Us};
+use crate::target::Target;
+use crate::when::SECOND;
+use say::say;
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use store::{Copier, Options, Position, Store};
+
+/// What an operator has said of backups.
+#[derive(Clone)]
+pub struct Settings {
+    pub targets: Vec<Target>,
+    pub key: [u8; 32],
+    /// So often a piece of the log goes out, if there is something.
+    pub every_ms: u64,
+    /// How long a point stays.
+    pub keep_ms: u64,
+    /// Whether old objects are removed.
+    pub deletes: bool,
+    /// How many bytes files and blobs may take in a second, or 0.
+    pub rate: u64,
+    /// The accounts for which nothing more is kept because something of them can't be read.
+    pub let_go: BTreeSet<u32>,
+}
+
+/// How many things are on their way at once, to each place.
+const SENDERS: usize = 4;
+
+/// How long a start waits to hear whether these data may go on.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What the store gets to know of the backups. It is there before the store is, and the backups come after it.
+struct Gate {
+    ways: Mutex<Vec<Way>>,
+}
+
+#[derive(Clone)]
+struct Way {
+    common: Arc<Common>,
+    senders: Arc<Senders>,
+}
+
+impl Copier for Gate {
+    fn begin(&self, paths: &[String]) {
+        for way in self.ways.lock().unwrap().iter() {
+            if matches!(way.common.status().standing, Standing::Life(_)) {
+                way.senders.begin(paths);
+            }
+        }
+    }
+
+    fn is_there(&self, paths: &[String]) -> bool {
+        self.ways.lock().unwrap().iter().all(|way| way.common.is_over() || way.common.is_away() || way.senders.are_there(paths))
+    }
+
+    fn deleted(&self, end: Position) {
+        for way in self.ways.lock().unwrap().iter() {
+            way.common.hurry.fetch_max(end.0, Ordering::AcqRel);
+            way.common.ring();
+        }
+    }
+}
+
+/// How one of the backups is doing, for whoever asks.
+pub struct Report {
+    pub to: String,
+    /// How far the log is on our disk.
+    pub durable: u64,
+    /// How long ago that was from before which all is safe, in milliseconds, and since when there have been only failures.
+    pub safe_for: Option<u64>,
+    pub failing_for: Option<u64>,
+    pub status: Status,
+    /// What can't be read here.
+    pub lacks: Vec<Lack>,
+    /// Some objects there that aren't ours.
+    pub strangers: BTreeSet<String>,
+    /// What has come in the last day. Its times are how long ago they were.
+    pub growth: Day,
+}
+
+pub struct Backup {
+    settings: Option<Settings>,
+    gate: Arc<Gate>,
+    /// How many lanes haven't come to their end.
+    lanes: Arc<AtomicUsize>,
+}
+
+impl Backup {
+    pub fn new(settings: Option<Settings>) -> Backup {
+        Backup { settings, gate: Arc::new(Gate { ways: Mutex::new(Vec::new()) }), lanes: Arc::new(AtomicUsize::new(0)) }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// What the store asks and tells.
+    pub fn copier(&self) -> Arc<dyn Copier> {
+        self.gate.clone()
+    }
+
+    /// Opens the store so that the backups hear of what they need.
+    pub fn open_store(&self, folder: &Path, options: Options) -> io::Result<Store> {
+        let mut options = options;
+        if self.settings.is_some() {
+            options.copier = Some(self.copier());
+        }
+        Store::open(folder, &options)
+    }
+
+    /// Begins. `secrets`: those that the server has beside its data, by their names. An error says why the server must not go on with these data.
+    pub fn start(&self, store: &Store, folder: &Path, host: &str, secrets: &[(&str, &[u8])], rows: &Rows) -> Result<(), String> {
+        let Some(settings) = &self.settings else { return Ok(()) };
+        let broken = |error: io::Error| format!("the backup can't begin: {}", error);
+        for target in &settings.targets {
+            let keys = Keys::new(&settings.key);
+            let marks = secrets.iter().map(|(name, secret)| (name.to_string(), keys.mark(name, secret).to_vec())).collect();
+            let common = Arc::new(Common::new(target.clone(), keys, host.to_string(), marks, rows.clone(), store.shipping(), settings.every_ms, settings.keep_ms, settings.deletes, settings.rate, settings.let_go.clone()));
+            let senders = Senders::start(common.clone(), SENDERS).map_err(broken)?;
+            let us = Us::new(folder).map_err(broken)?;
+            self.gate.ways.lock().unwrap().push(Way { common: common.clone(), senders: senders.clone() });
+            self.lanes.fetch_add(1, Ordering::AcqRel);
+            let lanes = self.lanes.clone();
+            let work = move || {
+                run(common, senders, us);
+                lanes.fetch_sub(1, Ordering::AcqRel);
+            };
+            thread::Builder::new().name("backup-log".to_string()).spawn(work).map_err(broken)?;
+        }
+        // To go on with older data can't be taken back, so nobody is served before it is clear, if that can be found out now.
+        let until = Instant::now() + PATIENCE;
+        for way in self.gate.ways.lock().unwrap().iter() {
+            let mut status = way.common.status.lock().unwrap();
+            loop {
+                match &status.standing {
+                    Standing::Life(_) => break,
+                    // Whoever may write to the bucket can keep the backup from going on, and never the server from starting: DESIGN.md, "When a server doesn't start".
+                    Standing::Refused(why) if way.common.is_older.load(Ordering::Acquire) => return Err(why.clone()),
+                    Standing::Refused(_) => break,
+                    Standing::Unknown => {}
+                }
+                let Some(left) = until.checked_duration_since(Instant::now()) else {
+                    drop(status);
+                    way.common.say("nobody knows yet whether these data may go on with it. The server starts all the same, and it is tried again and again");
+                    break;
+                };
+                status = way.common.changed.wait_timeout(status, left).unwrap().0;
+            }
+        }
+        Ok(())
+    }
+
+    /// For after the store was closed: what is on the disk goes out, for as long as this says at the most.
+    pub fn close(&self, most: Duration) {
+        let ways = self.gate.ways.lock().unwrap().clone();
+        for way in &ways {
+            way.common.close();
+        }
+        let until = Instant::now() + most;
+        while self.lanes.load(Ordering::Acquire) > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        for way in &ways {
+            let status = way.common.status();
+            if matches!(status.standing, Standing::Life(_)) && status.whole < way.common.shipping.durable() {
+                let is_out = !status.is_compared && status.shipped >= way.common.shipping.durable();
+                way.common.say(if is_out { "the log is there to its end. This server was stopped before it had looked whether all that it needs is, and does that when it starts again" } else { "not all is there. The rest goes out when this server starts again" });
+            }
+            way.common.end();
+        }
+    }
+
+    /// Where the backups go, how far the log is on our disk, and how each of them is doing.
+    pub fn status(&self) -> Vec<Report> {
+        let report = |way: &Way| {
+            let (common, status) = (&way.common, way.common.status());
+            let now = common.steady();
+            let since = |time: u64| now.saturating_sub(time);
+            // Both ends of it are whole milliseconds, and whoever is told must not hear of a moment that is a part of one too late.
+            let (safe, trouble) = (status.safe.map(|time| since(time).saturating_add(2)), status.trouble.as_ref().map(|(time, _)| since(*time)));
+            let growth = common.growth.lock().unwrap().last(now);
+            let growth = Day { from: since(growth.from), until: since(growth.until), ..growth };
+            Report { growth, to: common.target.text(), durable: common.shipping.durable(), safe_for: safe, failing_for: trouble, status, lacks: common.lacks(), strangers: common.strangers.lock().unwrap().clone() }
+        };
+        self.gate.ways.lock().unwrap().iter().map(report).collect()
+    }
+}
+
+fn run(common: Arc<Common>, senders: Arc<Senders>, us: Us) {
+    let us = Arc::new(us);
+    let (also, whose) = (common.clone(), us.clone());
+    begin("backup-watch", move || look_after(&also, &whose));
+    let Some(mut lane) = Lane::begin(common.clone(), senders.clone(), us) else { return };
+    let lister = Lister { common, senders, gap: lane.gap.clone() };
+    begin("backup-list", move || lister.run());
+    lane.run();
+}
+
+fn begin<F: FnOnce() + Send + 'static>(name: &str, work: F) {
+    if let Err(error) = thread::Builder::new().name(name.to_string()).spawn(work) {
+        say!("the backup can't start a thread: {}", error);
+    }
+}
+
+/// Gives the sign of life each minute, and tells the operator how it goes. All else may wait for the bucket for hours, and this thread doesn't.
+fn look_after(common: &Common, us: &Us) {
+    let mut hand = common.target.hand(&common.keys);
+    let (mut signed, mut signs, mut told) = (0, 0u64, 0);
+    while !common.is_closing() && !common.is_ended() {
+        common.nap(5 * SECOND);
+        common.watch();
+        let Standing::Life(life) = common.status().standing else { continue };
+        // Whoever restores goes by the last sign, so it says at once what can't be read here.
+        let changed = common.lacks_changed.load(Ordering::Acquire);
+        if common.steady().saturating_sub(signed) < SIGN && changed == told || common.is_closing() {
+            continue;
+        }
+        let is_over = common.signs.lock().unwrap();
+        if *is_over {
+            return;
+        }
+        let found = common.attempt(&mut hand, "can't give a sign", |hand| standing::sign(common, hand, us, life, false, signs % 5 == 0));
+        drop(is_over);
+        if let Some(found) = found {
+            (signed, signs, told) = (common.steady(), signs.wrapping_add(1), changed);
+            if let Some(why) = found {
+                common.refuse(&why);
+            }
+        }
+    }
+}

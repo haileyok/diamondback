@@ -8,6 +8,8 @@
     deploy/check-connected --only apps               not one of all of these: OAuth for any app, with some refused, and for a list (OAUTH_APPS). Without it `quick apps` lets none in
     deploy/check-connected --only writes             nor this: whoever has an invite code gets a DID in the directory, on an instance that isn't connected. Without it `quick plc --write` refuses
     deploy/check-connected --only again              nor this: an instance whose tunnel has ended comes back under another name, and its accounts' DIDs come after it
+    deploy/check-connected --only restored           nor this: such an instance backs itself up to a bucket at home. Then the machine is gone with all that was on it, and `quick open --restore` brings back the
+                                                     accounts under another name, and what they wrote. This one needs Python's botocore, for the bucket (tools/backup/bucket.py)
     deploy/check-connected --only joins              nor this: such an instance, open and with accounts, is connected to an AppView and a relay, and taken back. Without it `quick connect` refuses
 
 Nothing here can reach anybody. The egress proxy, the relay and the AppView run in networks with loopback and nothing else, where deploy/world stands for all others under names below
@@ -117,8 +119,8 @@ pid=$(docker inspect -f '{{{{.State.Pid}}}}' "$1")
 in=(nsenter --preserve-credentials -U -n -t "$pid")
 "${{in[@]}}" ip addr add 104.16.0.1/32 dev lo
 if [[ $2 == egress ]]; then
-	# The name server, the home's own address, and a private one.
-	for one in 1.1.1.1 198.17.0.7 10.0.0.1; do "${{in[@]}}" ip addr add $one/32 dev lo; done
+	# The name server, the home's own address, a private one, and that of a bucket at home.
+	for one in 1.1.1.1 198.17.0.7 10.0.0.1 192.168.77.7; do "${{in[@]}}" ip addr add $one/32 dev lo; done
 fi
 "${{in[@]}}" {work}/world gate {EDGE}/$2.sock </dev/null >{EDGE}/gate-$2.log 2>&1 &
 echo $! >>{EDGE}/pids
@@ -1854,11 +1856,168 @@ def by_another_name():
     report("  and all of it can be forgotten", not STATE.exists() and not docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-"))
 
 
+BUCKET = "http://192.168.77.7:9000/backups"
+
+
+def backups(env=None):
+    code, text = script("backup", "state", env=env or quick.instance())
+    return code == 0, text
+
+
+def by_the_backup():
+    """People have a DID in the directory, and the server backs itself up. Then there is nothing left but the bucket and a copy of the secrets."""
+    global began
+    began = len(seen())
+    with open(EDGE / "bucket.log", "w") as log:
+        quick.programs.append(subprocess.Popen([sys.executable, HERE.parent / "tools/backup/bucket.py", "--unix", EDGE / "bucket.sock", "--folder", KEYS / "bucket"], stdout=log, stderr=subprocess.STDOUT))
+    (EDGE / "directory").write_text(f"https://{DIRECTORY}\n")
+    KEYS.mkdir(mode=0o700)
+    (KEYS / "bucket").mkdir()
+    settings = (BUILD / "settings").read_text()
+    # The build's settings name a backup, as they will have to later. An instance that begins has none yet.
+    (BUILD / "settings").write_text(f"{settings}\nBACKUP_BUCKET={BUCKET}\nBACKUP_ACCESS_KEY=key\nBACKUP_PREFIX=rehearsal/\n")
+    code, text = script("quick", "open")
+    if code:
+        raise RuntimeError(text)
+    first = name()
+    place(first, "cloudflared")
+    quick.visitors_come_in()
+    begins, _ = first_account(names=True)
+    for file in ("writes", "joins"):
+        (BUILD / file).write_text(TAG + "\n")
+    copy = KEYS / "secrets"
+    without = settings_of("server"), settings_of("egress"), backups()
+    report("an instance that begins has no backup, and says so", begins == 0 and not any("DIAMONDBACK_BACKUP" in one for one in without[0]) and "-storage" not in without[1] and not without[2][0] and "THERE IS NO BACKUP" in without[2][1], without[2][1][-200:])
+    script("backup-secrets", str(KEYS / "early"), env=quick.instance())
+    turned = plc("--write", str(KEYS / "early"))[0], connect(str(network({"PLC_URL": None})))[0]
+    relay_takes(True)
+    (status, one), (also, two) = signs_up("one", invite()), signs_up("two", invite())
+    if (*turned, status, also) != (0, 0, 200, 200):
+        raise RuntimeError(f"nobody can sign up: {turned} {status} {also} {one} {two}")
+    dids = [one["did"], two["did"]]
+
+    no_key = script("backup", "key", env=quick.instance())
+    with open(STATE / "settings", "a") as file:
+        file.write(f"\nBACKUP_BUCKET={BUCKET}\nBACKUP_ACCESS_KEY=key\nBACKUP_PREFIX=rehearsal/\n")
+    too_early = script("quick", "mend")
+    alive = ask("GET", "/xrpc/_health")[0]
+    done = subprocess.run([HERE / "backup", "key"], env=quick.ENV | quick.instance(), input="secret\n", capture_output=True, text=True)
+    report("the settings name a bucket. Without its keys the server isn't started anew, and goes on as it was", no_key[0] != 0 and too_early[0] != 0 and alive == 200 and done.returncode == 0, (too_early[1].splitlines() or [""])[-1][:200])
+    code, text = script("quick", "mend")
+    well = until(lambda: backups()[0], 60)
+    told, lets_out = settings_of("server"), settings_of("egress")
+    report("  with them `quick mend` turns it on, and all is safe", code == 0 and well and f"DIAMONDBACK_BACKUP_BUCKET={BUCKET}" in told and BUCKET in lets_out and "well. All from before" in script("quick", "state")[1], backups()[1])
+    report("  no secret is in what Docker shows", not any(word in "\n".join(told + lets_out) for word in ("BACKUP_KEY=", "SECRET_KEY=")))
+    others = {url: out("GET", url) for url in (f"{BUCKET}?list-type=2", "http://192.168.77.7:9000/", "https://192.168.77.7/", "http://10.0.0.1:9000/backups")}
+    report("  whatever else asks for that address gets nothing", all(others.values()), f"{others}")
+    script("backup-secrets", str(copy), env=quick.instance())
+    has = [line.split(" ")[0] for line in copy.read_text().splitlines() if line[0] != "#"]
+    checked = script("backup", "check", "--within", "5", "--all", env=quick.instance())
+    report("  the copy of the secrets has its two, and `deploy/backup check` finds all that is needed", has == ["rotation-key", "session-secret", "admin-password", "backup-key", "bucket-secret"] and f"#BACKUP_BUCKET={BUCKET}\n" in copy.read_text() and script("backup-secrets", "--compare", str(copy), env=quick.instance())[0] == 0 and checked[0] == 0, checked[1][-300:])
+
+    reads = until(lambda: under_way() == 1, 60)
+    picture = b"\x89PNG\r\n\x1a\n" + os.urandom(300_000)
+    blob = json.loads(ask("POST", "/xrpc/com.atproto.repo.uploadBlob", picture, token=one["accessJwt"], more={"Content-Type": "image/png"})[1])["blob"]
+    ask("POST", "/xrpc/com.atproto.repo.createRecord", {"repo": dids[0], "collection": "com.example.large", "record": {"$type": "com.example.large", "blob": blob}}, token=one["accessJwt"])
+    earlier = posts(one, "a test, before the end")
+    heard = until(lambda: in_timeline(one, earlier), 60)
+    written_at = time.time()
+    safe = until(lambda: (when := re.search(r"All from before (\S+)Z is safe", backups()[1])) and time.mktime(time.strptime(when[1].split(".")[0], "%Y-%m-%dT%H:%M:%S")) - time.timezone > written_at, 60)
+    report("  somebody posts, others see it, and it is in the backup", reads and heard and safe, backups()[1][:200])
+
+    # It says which name that is about, by a file of the instance.
+    relay_takes(True)
+    # The machine is gone: all containers at once, and then every volume, the instance's folder, and its watcher.
+    script("quick", "end", "--now")
+    for container in docker("ps", "-aq", "--filter", f"name={NAME}-").split():
+        docker("rm", "-f", container)
+    for volume in docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-").split():
+        docker("volume", "rm", "-f", volume)
+    shutil.rmtree(STATE)
+    # And the build's settings are new ones, which know of no backup: only the copy of the secrets does.
+    (BUILD / "settings").write_text(settings)
+    not_ours = KEYS / "not-ours"
+    not_ours.write_text(re.sub(r"(?m)^rotation-key [0-9a-f]+", "rotation-key " + "11" * 32, copy.read_text()))
+    refused = script("quick", "open", "--restore", str(KEYS / "nothing"))[0], script("quick", "open", "--restore", str(KEYS / "early"))
+    if STATE.exists():
+        script("quick", "end", "--now")
+        script("quick", "forget")
+    report("the machine is gone, with all that was on it. A copy of the secrets without the backup's key brings nothing back", refused[0] != 0 and refused[1][0] != 0 and not STATE.exists(), refused[1][1].splitlines()[-1][:200])
+    for sign in (KEYS / "bucket").glob("backups/rehearsal/alive/*"):
+        os.utime(sign, (time.time() - 170, time.time() - 170))
+    wrong = script("quick", "open", "--restore", str(not_ours))
+    said = (STATE / "restore.log").read_text() if (STATE / "restore.log").exists() else ""
+    script("quick", "end", "--now")
+    script("quick", "forget")
+    report("  nor does one with another rotation key, which it says", wrong[0] != 0 and "THE ROTATION KEY ISN'T THE ONE" in said and "this waits until then" in said, wrong[1].splitlines()[-1][:200])
+    code, text = script("quick", "open", "--restore", str(copy))
+    if code:
+        raise RuntimeError(text)
+    second = name()
+    place(second, "cloudflared")
+    report("  with the right one all is open again under another name, and the server knows the one from before", second != first and f"DIAMONDBACK_HOSTNAMES_BEFORE={first}" in settings_of("server") and f"DIAMONDBACK_HOSTNAME={second}" in settings_of("server") and backups()[1].count("backup to") == 1, text[-300:])
+    same = [signs_in(f"{who}.{first}") for who in ("one", "two")]
+    kept = ask("GET", f"/xrpc/com.atproto.repo.getRecord?repo={dids[0]}&collection={POST}&rkey={earlier.rsplit('/', 1)[1]}")[0]
+    stays = ask("GET", "/xrpc/com.atproto.server.getSession", token=one["accessJwt"])[0]
+    shows = ask("GET", f"/xrpc/com.atproto.sync.getBlob?did={dids[0]}&cid={blob['ref']['$link']}")[1] == picture
+    report("  everybody has their account, their records, their pictures and their session", same == dids and (kept, stays, shows) == (200, 200, True), f"{same} {kept} {stays} {shows}")
+    turned = plc("--write", str(copy))[0]
+    # First, so that the relay hears of each DID that changes.
+    connected = connect(str(network({"PLC_URL": None})))[0]
+    looked = a_round()
+    done = a_round(send=True, anyway=True)
+    now = [home_of(did) for did in dids]
+    report("  their DIDs come after them", turned == 0 and looked["counts"].get("would change") == 2 and done["counts"].get("changed") == 2 and now == [(f"https://{second}", [f"at://{who}.{second}"]) for who in ("one", "two")], f"{done}"[:400])
+    reads = until(lambda: under_way() == 1, 60)
+    # The account of first-account waits for good, as its DID was at the other tunnel, which is gone.
+    told = until(lambda: (still := re.search(r"(\d+) of \d+ accounts are still", backups()[1])) is None or int(still[1]) <= 1, 120)
+    token = json.loads(ask("POST", "/xrpc/com.atproto.server.createSession", {"identifier": f"one.{second}", "password": PASSWORD}, more={"Test-Visitor": next(visits)})[1])
+    later = posts(token, "a test, after it")
+    heard = until(lambda: in_timeline(token, later), 60)
+    report("  connected again, the relay comes, and what is written there is in the AppView, after what was written before", connected == 0 and reads and told and heard and in_timeline(token, earlier), f"{reads} {told} {heard} {backups()[1][-300:]}")
+    well = until(lambda: backups()[0], 60)
+    report("  it goes on with its backup", well and script("backup", "check", env=quick.instance())[0] == 0, backups()[1])
+
+    # A folder as well.
+    place_for = KEYS / "folder"
+    place_for.mkdir()
+    with open(STATE / "settings", "a") as file:
+        file.write(f"\nBACKUP_FOLDER={place_for}\n")
+    code, _ = script("quick", "mend")
+    well = until(lambda: backups()[0], 60)
+    report("a folder beside the bucket: both are well", code == 0 and well and backups()[1].count("well. All") == 2, backups()[1])
+
+    # An update that comes to nothing: the server from before goes on with a copy that is older than the backup.
+    to = f"{TAG}.other"
+    newer = another_build(to)
+    for file in ("writes", "connected", "joins"):
+        (newer / file).write_text(to + "\n")
+    (newer / f"upgrade-from-{TAG}").write_text(f"{TAG} -> {to}: the newer one takes over the data, with usual and with small limits\n")
+    failing, text = script("quick", "update", str(newer), env=refuses(f"^run .*--name {NAME}-server "))
+    well = until(lambda: backups()[0], 60)
+    last = posts(token, "a test, after an update that failed")
+    log = (STATE / "log").read_text()
+    report("an update fails, and the server from before goes on with the copy of its data, and with both backups", failing != 0 and (STATE / "tag").read_text().strip() == TAG and "a server can go on with /data" in log and well and last.startswith("at://"), f"{text[-300:]} {backups()[1]}")
+    code, text = script("quick", "update", str(newer))
+    lost = posts(token, "a test, in the newer one")
+    names = script("quick", "back")[1]
+    back = script("quick", "back", "--lose-it")
+    well = until(lambda: backups()[0], 60)
+    heard = until(lambda: in_timeline(token, posts(token, "a test, after the way back")), 60)
+    report("  one that is good, and is taken back by hand: the same", code == 0 and lost.startswith("at://") and back[0] == 0 and well and heard and (STATE / "tag").read_text().strip() == TAG, f"{code} {text[-1500:]} {names[-200:]} {back[1][-300:]} {backups()[1]}")
+    script("quick", "end", "--now")
+    script("quick", "forget", "--lose-keys-of", ",".join(noted()))
+    stays = docker("run", "--rm", "--network", "none", "--user", "10001:10001", "--mount", f"type=bind,src={place_for},dst=/backup", "--entrypoint", "/tools", f"diamondback.invalid/diamondback-tools:{TAG}", "lift", "/backup", "none")
+    report("  and when all of it is forgotten, what is in the folder stays", not STATE.exists() and not docker("volume", "ls", "-q", "--filter", f"name=^{NAME}-") and stays == "full", stays)
+    docker("run", "--rm", "--network", "none", "--user", "10001:10001", "--mount", f"type=bind,src={place_for},dst=/backup", "--entrypoint", "/tools", f"diamondback.invalid/diamondback-tools:{TAG}", "empty", "/backup")
+    (BUILD / "settings").write_text(settings)
+
+
 def main():
     parts = {"web": by_web, "plc": by_plc, "late": ends_late}
     whole = len(parts)
     if sys.argv[1:]:
-        others = parts | {"apps": by_app, "writes": by_directory, "joins": by_joining, "again": by_another_name}
+        others = parts | {"apps": by_app, "writes": by_directory, "joins": by_joining, "again": by_another_name, "restored": by_the_backup}
         if len(sys.argv) != 3 or sys.argv[1] != "--only" or sys.argv[2] not in others:
             sys.exit(__doc__)
         parts = {sys.argv[2]: others[sys.argv[2]]}

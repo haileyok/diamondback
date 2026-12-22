@@ -10,6 +10,8 @@ use store::files::{RECORD, ROW};
 use store::names;
 use store::{Batch, Engine, Event, Options, ReadError, Reads, SubmitError};
 
+mod loads;
+
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
@@ -789,6 +791,75 @@ fn a_damaged_byte() {
     crate::enough!(kinds.values().all(|(count, harmed)| *count > 40 && *harmed > 5) && as_is > 10);
 }
 
+/// An account has lost some of its keys, and nobody knows which. A repository that comes for it as a whole has the rows that are left, and mustn't say that there were no others.
+#[test]
+fn a_repository_for_an_account_that_has_lost_keys() {
+    let (mut harmed, mut holed, mut came, mut refused) = (0, 0, 0, BTreeMap::<String, usize>::new());
+    for seed in crate::seeds(0, 120) {
+        let mut world = World::new(70_000 + seed, small());
+        let account = world.create();
+        for part in 0..5 {
+            let mut batch = Batch::empty();
+            for number in 0..100 {
+                let (key, value) = (format!("r/{:04}", part * 100 + number), vec![number as u8; 30]);
+                world.truths.get_mut(&account).unwrap().rows.insert(is(ROW, key.as_bytes()), value.clone());
+                batch.meta.push((account, key.into_bytes(), Some(value)));
+            }
+            world.submit(account, batch);
+        }
+        world.pass(2 * DAY);
+        let name = world.disk.names().into_iter().find(|name| name.contains(&names::top(account, 0)[..20]) && name.ends_with(".top")).unwrap();
+        let bytes = world.disk.bytes(&name);
+        let from = (world.random)() as usize % bytes.len();
+        let Some(at) = (from..bytes.len()).find(|at| bytes[*at] != 0) else { continue };
+        world.disk.damage(&name, at);
+        // Until the housekeeper writes it as it is.
+        for day in 0..12 {
+            world.set_row(account, "another", Some(&day.to_string()));
+            world.pass(DAY);
+        }
+        let truth = &world.truths[&account];
+        let view = world.engine.view(account, Reads::Wait).unwrap();
+        if is_right(&view, truth) {
+            continue;
+        }
+        harmed += 1;
+        let has_lost_keys = world.reports().iter().any(|report| report.contains("as it is")) && view.meta(b"no such row").is_err();
+        holed += has_lost_keys as usize;
+        drop(view);
+
+        world.rev += 1;
+        let commit = world.truths.get_mut(&account).unwrap().commit_these(account, world.rev, BTreeMap::new());
+        let head = store::Head { commit: commit.cid, rev: commit.rev, data: commit.data };
+        let result = world.engine.load(account, head).and_then(|mut load| {
+            load.block(&commit.cid, &commit.commit_block)?;
+            for (cid, node) in &commit.new_nodes {
+                load.block(cid, node)?;
+            }
+            while !load.end_base(1 << 20)? {}
+            load.begin_rows(None)?;
+            while !load.rows(1 << 20, &mut |old| Some(old.value))? {}
+            let mut batch = Batch::empty();
+            batch.commits.push(store::Commit { changes: Vec::new(), new_nodes: Vec::new(), ..commit.clone() });
+            load.submit(batch, &[])
+        });
+        match result {
+            Ok(_) => {
+                assert!(!has_lost_keys, "seed {seed}");
+                came += 1;
+                while world.engine.sync() {}
+                // Each answer is right, or an error.
+                println!("seed {seed}: a repository has come, and the account had lost keys: {has_lost_keys}");
+                is_right(&world.engine.view(account, Reads::Wait).unwrap(), &world.truths[&account]);
+            }
+            Err(store::load::Refused::Disk(error)) => *refused.entry(error.to_string()).or_default() += 1,
+            Err(_) => panic!("seed {seed}: it is refused"),
+        }
+    }
+    println!("{harmed} were harmed, {holed} of them have lost keys, {came} repositories came, and these didn't: {refused:?}");
+    crate::enough!(harmed > 20 && holed > 5 && refused.len() == 2);
+}
+
 /// A record in a base is damaged, and another one that is in it was removed. The base can't be written again, so it stays, and that is tried once a day and
 /// not in each round. What it has to forget isn't forgotten: once the damage is gone, so is the removed record.
 #[test]
@@ -846,6 +917,10 @@ fn a_file_that_comes_back() {
         let mut names: Vec<String> = world.disk.names().into_iter().filter(|name| name.starts_with("accounts/")).collect();
         if seed % 4 < 2 {
             names.retain(|name| name.ends_with(".base"));
+        }
+        if names.is_empty() {
+            // A few accounts with a few records each: they have a top, and no base yet.
+            continue;
         }
         let name = &names[(world.random)() as usize % names.len()];
         let account = names::parse_file(&name[12..]).unwrap().0;

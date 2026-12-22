@@ -1,0 +1,854 @@
+//! What a bucket has, by the names alone: which lives there were, the log of each, and which points can be gone back to.
+
+use crate::names::{self, Checkpoint, List, Part, Piece};
+use crate::seal::{Keys, MORE};
+use crate::target::{Fault, Found, Hand};
+use crate::texts::{Alive, Claim};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// An object with one of our small texts isn't longer.
+pub const SMALL: usize = 1 << 20;
+
+/// One life of the server.
+#[derive(Clone)]
+pub struct Life {
+    pub claim: Claim,
+    /// By their start, and of two with the same one the longer first. Those that a longer one has as well may be missing.
+    pub pieces: Vec<Piece>,
+    /// Those of which all parts are there, with how many there are, oldest first.
+    pub checkpoints: Vec<(Checkpoint, u32)>,
+    pub lists: Vec<(List, u32)>,
+    /// When the pieces and the lists came, by the clock of whoever keeps them, and by their names. Our own clock may have been wrong when it gave them theirs.
+    pub came: BTreeMap<String, u64>,
+}
+
+#[derive(Clone)]
+pub struct History {
+    pub lives: BTreeMap<u32, Life>,
+    /// `Claims::lost`
+    pub lost: Vec<u32>,
+    /// How far the log of each life reached by the names of its pieces, also of those that are to be avoided.
+    pub ends: BTreeMap<u32, u64>,
+}
+
+/// A piece of the log, and how far it counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub piece: Piece,
+    pub until: u64,
+}
+
+/// The log of a life from a position on, as far as nothing is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Log {
+    pub cuts: Vec<Cut>,
+    pub end: u64,
+}
+
+/// A point that somebody may want.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub life: u32,
+    pub at: u64,
+    /// The time of the last that is in it, about, and the time before which nothing is missing (names.rt).
+    pub time_ms: u64,
+    pub sure_ms: u64,
+}
+
+impl Point {
+    /// The one behind this piece.
+    pub fn behind(piece: &Piece) -> Point {
+        Point { life: piece.life, at: piece.end, time_ms: piece.time_ms, sure_ms: piece.sure_ms }
+    }
+}
+
+/// Who has written there.
+#[derive(Default)]
+pub struct Claims {
+    /// By their lives, each with the number in its name. Two of one life are a contest that nobody has won yet.
+    pub by_life: BTreeMap<u32, Vec<(u64, Claim)>>,
+    /// Those of them that aren't there any more, or damaged. The sign of life has them too.
+    pub gone: BTreeSet<(u32, u64)>,
+    /// Lives of which something is there, and nobody knows whose they were or where they went on from.
+    pub lost: Vec<u32>,
+}
+
+impl Claims {
+    pub fn last(&self) -> Option<(u32, &[(u64, Claim)])> {
+        self.by_life.last_key_value().map(|(life, its)| (*life, its.as_slice()))
+    }
+
+    /// Whether there is a life behind all that are known.
+    pub fn lost_last(&self) -> Option<u32> {
+        let last = self.by_life.last_key_value().map_or(0, |(life, _)| *life);
+        self.lost.iter().copied().max().filter(|lost| *lost > last)
+    }
+}
+
+/// A claim is a small object that everything hangs on. So a sign of life has it as well.
+pub fn claims(hand: &mut Hand, keys: &Keys) -> Result<Claims, Fault> {
+    let mut all = Claims::default();
+    let before = hand.strangers().len();
+    let mut there: BTreeSet<u32> = BTreeSet::new();
+    let mut other = None;
+    for found in hand.list_all(names::CLAIMS)? {
+        let Some((life, id)) = names::read_claim(&found.name) else {
+            other = other.max(names::kind_of(&found.name));
+            continue;
+        };
+        let object = match hand.get(&found.name, SMALL) {
+            // Whoever wrote it has taken it back.
+            Err(Fault::Missing) => continue,
+            other => other?,
+        };
+        there.insert(life);
+        if let Some(claim) = keys.open(&found.name, object).and_then(|text| Claim::read(&text)).filter(|claim: &Claim| claim.life == life) {
+            all.by_life.entry(life).or_default().push((id, claim));
+        }
+    }
+    // One that a newer program has written with our key counts in any case, and one that anybody can have written only if there is nothing else.
+    let is_strange = there.is_empty() && hand.strangers().len() > before;
+    if is_strange {
+        other = other.max(hand.strangers().iter().filter_map(|name| names::kind_of(name)).filter(|kind| *kind != names::KIND).max());
+    }
+    if let Some(other) = other {
+        return Err(Fault::Refused(format!("this backup is of the kind {}, and this program knows the kind {}. {}", other, names::KIND, if other > names::KIND { "Take a newer program" } else { "Take an older program for it, or begin another backup (DIAMONDBACK_BACKUP_PREFIX)" })));
+    }
+    for found in hand.list_all(names::ALIVE)? {
+        let Some(life) = names::read_alive(&found.name) else { continue };
+        there.insert(life);
+        if all.by_life.contains_key(&life) {
+            continue;
+        }
+        if let Some((id, claim)) = alive(keys, hand, life)?.and_then(|(sign, _)| sign.claim).filter(|(_, claim)| claim.life == life) {
+            all.by_life.insert(life, vec![(id, claim)]);
+            all.gone.insert((life, id));
+        }
+    }
+    // One whose claim and whose sign are both gone still has its log.
+    let last = there.last().copied().unwrap_or(0);
+    if let Some(next) = hand.first_behind("log/", &format!("{}~", names::pieces(last).trim_end_matches('/')))?.and_then(|found| names::Piece::read(&found.name)) {
+        there.insert(next.life);
+    }
+    all.lost = there.into_iter().filter(|life| !all.by_life.contains_key(life)).collect();
+    if is_strange && all.by_life.is_empty() && all.lost.is_empty() {
+        return Err(Fault::Refused("nothing there opens with this key. Either DIAMONDBACK_BACKUP_KEY is another one, or they are somebody else's objects".to_string()));
+    }
+    Ok(all)
+}
+
+/// The last sign of this life, and how long ago it was. One that is damaged says nothing, and the next one takes its place.
+pub fn alive(keys: &Keys, hand: &mut Hand, life: u32) -> Result<Option<(Alive, u64)>, Fault> {
+    let name = names::alive(life);
+    let found = hand.list_all(&name)?;
+    let Some(found) = found.first() else { return Ok(None) };
+    let object = match hand.get(&name, SMALL) {
+        Err(Fault::Missing) => return Ok(None),
+        other => other?,
+    };
+    // By their clock alone, so ours may be wrong.
+    let age = hand.now_ms().saturating_sub(found.time_ms);
+    Ok(keys.open(&name, object).and_then(|text| Alive::read(&text)).map(|sign| (sign, age)))
+}
+
+/// Of objects that come in parts, those that are whole.
+fn whole<T: PartialEq + Copy>(found: &[Found], read: fn(&str) -> Option<(T, Part)>) -> Vec<(T, u32)> {
+    let mut all: Vec<(T, u32)> = Vec::new();
+    let mut last: Option<(T, Part)> = None;
+    for one in found {
+        let Some((it, part)) = read(&one.name) else { continue };
+        let goes_on = match last {
+            Some((before, its)) => before == it && its.count == part.count && its.number.checked_add(1) == Some(part.number),
+            None => false,
+        };
+        last = if goes_on || part.number == 0 { Some((it, part)) } else { None };
+        if last.is_some() && part.number.checked_add(1) == Some(part.count) {
+            all.push((it, part.count));
+        }
+    }
+    all
+}
+
+/// The part count and the length of a thing that is there with all its parts, of those whose names these are.
+pub fn thing_of(found: &[Found]) -> Option<(u32, u64)> {
+    let mut parts: Vec<(u32, u32, u64)> = Vec::new();
+    for one in found {
+        if let Some((_, part)) = names::read_thing(&one.name) {
+            parts.push((part.count, part.number, one.length.saturating_sub(MORE as u64)));
+        }
+    }
+    parts.sort_unstable();
+    // They are in their order, so those of one count are all there if as many follow on the first as there have to be.
+    let (mut next, mut sum) = (0, 0u64);
+    for (count, number, length) in parts {
+        (next, sum) = if number == 0 { (1, length) } else if number == next { (next.saturating_add(1), sum.saturating_add(length)) } else { (0, 0) };
+        if next == count {
+            return Some((count, sum));
+        }
+    }
+    None
+}
+
+/// The pieces of a life from a position on, less those that a longer one has as well.
+pub fn pieces(hand: &mut Hand, life: u32, from: u64) -> Result<Vec<Piece>, Fault> {
+    Ok(pieces_with_times(hand, life, from)?.0)
+}
+
+/// And when each came, by the clock of whoever keeps them.
+pub fn pieces_with_times(hand: &mut Hand, life: u32, from: u64) -> Result<(Vec<Piece>, BTreeMap<String, u64>), Fault> {
+    let mut last = Last::default();
+    hand.list_each(&names::pieces(life), &names::before_piece(life, from), |_, found| {
+        for one in found {
+            last.take(&one);
+        }
+        Ok(())
+    })?;
+    Ok((last.pieces, last.came))
+}
+
+/// A server that may not remove anything leaves a small piece there for each second, two and a half millions in a month, and somebody has to find the large ones among them. So this keeps only those that no longer one has as
+/// well. `avoid`: these can't be used.
+#[derive(Default)]
+struct Last {
+    pieces: Vec<Piece>,
+    came: BTreeMap<String, u64>,
+    end: u64,
+    /// The end of any piece.
+    named: u64,
+    avoid: BTreeSet<String>,
+}
+
+impl Last {
+    /// They come by their start, and of two with the same one the shorter comes first.
+    fn take(&mut self, found: &Found) {
+        let Some(piece) = Piece::read(&found.name) else { return };
+        self.named = self.named.max(piece.end);
+        if piece.end <= self.end || self.avoid.contains(&found.name) {
+            return;
+        }
+        while let Some(before) = self.pieces.last().copied().filter(|before| before.start == piece.start) {
+            self.pieces.pop();
+            self.came.remove(&before.name());
+        }
+        self.end = piece.end;
+        self.pieces.push(piece);
+        self.came.insert(found.name.clone(), found.time_ms);
+    }
+}
+
+pub fn checkpoints(hand: &mut Hand, life: u32) -> Result<Vec<(Checkpoint, u32)>, Fault> {
+    Ok(whole(&hand.list_all(&names::checkpoints(life))?, Checkpoint::read))
+}
+
+pub fn lists(hand: &mut Hand, life: u32) -> Result<Vec<(List, u32)>, Fault> {
+    Ok(whole(&hand.list_all(&names::lists(life))?, List::read))
+}
+
+/// When the last list was begun that has all that each account needs.
+pub fn complete_ms(hand: &mut Hand) -> Result<Option<u64>, Fault> {
+    let lists = whole(&hand.list_all("lists/")?, List::read);
+    Ok(lists.iter().filter(|(list, _)| list.broken == 0).max_by_key(|(list, _)| (list.life, list.end)).map(|(list, _)| list.time_ms))
+}
+
+impl Life {
+    /// The time in a name, or when the object came if that was later. Never earlier than the truth, if the other clock is right.
+    pub fn at_least(&self, name: &str, time_ms: u64) -> u64 {
+        time_ms.max(self.came.get(name).copied().unwrap_or(0))
+    }
+
+    /// Goes on with the pieces of this life, as far as they reach and not beyond `until`.
+    ///
+    /// The next piece may begin inside of the one before: a larger one ends where a group does, and that is often in the middle of a small one. If the next larger one isn't there, that small one goes on. What two of them have
+    /// both is the same, so of all that begin at the end so far or in front of it the one is right that reaches furthest.
+    fn walk(&self, log: &mut Log, until: u64) {
+        let mut next = 0;
+        let mut best: Option<Piece> = None;
+        while log.end < until {
+            while let Some(piece) = self.pieces.get(next).filter(|piece| piece.start <= log.end) {
+                if best.is_none_or(|best| piece.end >= best.end) {
+                    best = Some(*piece);
+                }
+                next += 1;
+            }
+            let Some(piece) = best.filter(|piece| piece.end > log.end) else { return };
+            log.cuts.push(Cut { piece, until: piece.end.min(until) });
+            log.end = piece.end.min(until);
+        }
+    }
+
+    /// The last piece in front of a time, and in its place a moment inside of a larger one that is nearer to it. Behind a moment at which the server's clock went back the times say nothing, so nothing behind a later time
+    /// counts. `marks`: as for `History::last`.
+    fn before<E>(&self, time_ms: u64, marks: &mut Marks<E>) -> Result<u64, E> {
+        let mut by_end: Vec<&Piece> = self.pieces.iter().collect();
+        by_end.sort_unstable_by_key(|piece: &&Piece| piece.end);
+        let mut at = by_end.iter().take_while(|piece| piece.time_ms <= time_ms).last().map_or(0, |piece| piece.end);
+        for piece in &self.pieces {
+            if piece.time_ms <= time_ms || piece.end <= at {
+                continue;
+            }
+            let last = marks(piece)?.into_iter().take_while(|(_, its_ms, _)| *its_ms <= time_ms).last();
+            // All that begins behind this one is later still.
+            let Some((inside, _, _)) = last else { break };
+            at = at.max(inside);
+        }
+        Ok(at)
+    }
+}
+
+/// Gives the ends of the small pieces that a larger one was made of, with their two times, or what is wrong with it.
+pub type Marks<'a, E> = dyn FnMut(&Piece) -> Result<Vec<(u64, u64, u64)>, E> + 'a;
+
+/// Which of the points that there are somebody wants.
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    /// Nothing from behind this time.
+    pub time_ms: Option<u64>,
+    /// Of these lives nothing from behind this position, as it can't be made.
+    pub ends: BTreeMap<u32, u64>,
+}
+
+impl History {
+    pub fn read(hand: &mut Hand, keys: &Keys) -> Result<History, Fault> {
+        History::read_without(hand, keys, &BTreeSet::new())
+    }
+
+    /// As if these pieces of the log weren't there.
+    pub fn read_without(hand: &mut Hand, keys: &Keys, avoid: &BTreeSet<String>) -> Result<History, Fault> {
+        let (mut lives, mut ends) = (BTreeMap::new(), BTreeMap::new());
+        let claims = claims(hand, keys)?;
+        for (life, claims) in claims.by_life {
+            let Some((_, claim)) = claims.into_iter().next() else { continue };
+            let mut last = Last { avoid: avoid.clone(), ..Last::default() };
+            hand.list_each(&names::pieces(life), "", |_, found| {
+                for one in found {
+                    last.take(&one);
+                }
+                Ok(())
+            })?;
+            let its_lists = hand.list_all(&names::lists(life))?;
+            let Last { pieces, mut came, named, .. } = last;
+            ends.insert(life, named);
+            came.extend(its_lists.iter().map(|found| (found.name.clone(), found.time_ms)));
+            let its = Life { claim, pieces, checkpoints: checkpoints(hand, life)?, lists: whole(&its_lists, List::read), came };
+            lives.insert(life, its);
+        }
+        Ok(History { lives, lost: claims.lost, ends })
+    }
+
+    /// How far the log of the newest life reaches by the names that are there, and by what its server said last. A restore that doesn't come that far isn't the newest state that there was. `None`: a server had only begun with
+    /// that life, and what it went on from is the state of the life before.
+    pub fn most(&self, sign: Option<&Alive>) -> Option<(u32, u64)> {
+        let (&life, its) = self.lives.last_key_value()?;
+        let named = self.ends.get(&life).copied().unwrap_or(0);
+        let said = sign.map_or(0, |sign| sign.shipped);
+        Some((life, named.max(said))).filter(|(_, at)| *at > its.claim.first)
+    }
+
+    /// A life and those that it goes on from, the first one first, each with the position up to which it counts.
+    pub fn line(&self, life: u32) -> Vec<(u32, u64)> {
+        let mut line = Vec::new();
+        let mut next = Some((life, u64::MAX));
+        while let Some((number, until)) = next {
+            let Some(life) = self.lives.get(&number) else { break };
+            line.push((number, until));
+            // A later one goes on from an earlier one, so this ends.
+            next = life.claim.base.filter(|base| base.life < number).map(|base| (base.life, base.at));
+        }
+        line.reverse();
+        line
+    }
+
+    /// The log that a server of this life has, from this position on. It has to be where a file of the log begins.
+    pub fn log(&self, life: u32, from: u64) -> Log {
+        let mut log = Log { cuts: Vec::new(), end: from };
+        for (number, until) in self.line(life) {
+            let Some(its) = self.lives.get(&number) else { continue };
+            if log.end >= until {
+                continue;
+            }
+            // A life whose log begins ahead of where the one before it ends goes on there.
+            if log.end < its.claim.first {
+                let Some(base) = its.claim.base else { return log };
+                // If the lives before were never here, this one has their log too, as far as its store did.
+                for (from, to) in &its.claim.jumps {
+                    if log.end < *to {
+                        its.walk(&mut log, *from);
+                        if log.end == *from && *to < its.claim.first {
+                            log.end = *to;
+                        }
+                    }
+                }
+                if log.end != base.at {
+                    return log;
+                }
+                log.end = its.claim.first;
+            }
+            its.walk(&mut log, until);
+        }
+        log
+    }
+
+    /// The checkpoints that are good for this point, the newest first, with the log from the oldest position on that a store needs which begins with it. `None` stands for the beginning
+    /// of all: a store that never had a checkpoint has its whole log.
+    pub fn ways(&self, point: &Point) -> Vec<(Option<(Checkpoint, u32)>, Vec<Cut>)> {
+        let mut ways = Vec::new();
+        // Those of the lives before are no good, as no replay goes over a jump.
+        for (checkpoint, count) in self.lives.get(&point.life).map_or(&[][..], |life| &life.checkpoints).iter().rev() {
+            if checkpoint.end <= point.at
+                && let Some(cuts) = self.up_to(point, checkpoint.oldest)
+            {
+                ways.push((Some((*checkpoint, *count)), cuts));
+            }
+        }
+        if let Some(cuts) = self.beginning(point.life).and_then(|first| self.up_to(point, first)) {
+            ways.push((None, cuts));
+        }
+        ways
+    }
+
+    /// Where this life began, if that was with an empty store.
+    pub fn beginning(&self, life: u32) -> Option<u64> {
+        let claim = &self.lives.get(&life)?.claim;
+        if claim.base.is_none() { Some(claim.first) } else { None }
+    }
+
+    /// The log from here up to a point, if all of it is there.
+    pub fn up_to(&self, point: &Point, from: u64) -> Option<Vec<Cut>> {
+        let mut cuts = Vec::new();
+        for cut in self.log(point.life, from).cuts {
+            if cut.piece.start >= point.at {
+                break;
+            }
+            cuts.push(Cut { until: cut.until.min(point.at), ..cut });
+        }
+        if cuts.last().is_some_and(|last| last.until == point.at) { Some(cuts) } else { None }
+    }
+
+    /// When the last list in front of a point was begun that has all that each account needed.
+    pub fn complete_ms(&self, point: &Point) -> Option<u64> {
+        for (number, until) in self.line(point.life).into_iter().rev() {
+            let lists = self.lives.get(&number).map_or(&[][..], |life| &life.lists);
+            let last = lists.iter().filter(|(list, _)| list.broken == 0 && list.end <= until.min(point.at)).max_by_key(|(list, _)| list.end);
+            if let Some((last, _)) = last {
+                return Some(last.time_ms);
+            }
+        }
+        None
+    }
+
+    /// If the last list lacks what some accounts need, as they couldn't be read: how many these are, and when the last one was begun that has all. Nothing that was needed then goes, and nothing that came since.
+    pub fn broken(&self) -> Option<(u32, Option<u64>)> {
+        let lists: Vec<&List> = self.lives.values().flat_map(|life| &life.lists).map(|(list, _)| list).collect();
+        let last = lists.iter().max_by_key(|list| (list.life, list.end)).filter(|list| list.broken > 0)?;
+        Some((last.broken, lists.iter().filter(|list| list.broken == 0).max_by_key(|list| (list.life, list.end)).map(|list| list.time_ms)))
+    }
+
+    /// This point with the best time that is known of it. A server that has just started doesn't know at once up to when its log is out, but the last piece in front of that which knows says it, also one of the
+    /// lives before. Not the latest time of all: a clock that was ahead for a moment would count for ever. 0: nobody knows.
+    pub fn dated(&self, point: &Point) -> Point {
+        if point.sure_ms > 0 {
+            return *point;
+        }
+        for (number, until) in self.line(point.life).into_iter().rev() {
+            let pieces = self.lives.get(&number).map_or(&[][..], |life| &life.pieces);
+            let last = pieces.iter().filter(|piece| piece.end <= until.min(point.at) && piece.sure_ms > 0).max_by_key(|piece| piece.end);
+            if let Some(last) = last {
+                return Point { sure_ms: last.sure_ms, ..*point };
+            }
+        }
+        *point
+    }
+
+    /// From where on and up to where a store of this life can be made, for each of its checkpoints and for its beginning. Every end of a group in there is a point.
+    fn reaches(&self, life: u32) -> Vec<(u64, u64)> {
+        let Some(its) = self.lives.get(&life) else { return Vec::new() };
+        // Where the log has to begin, and up to where it has to reach at least.
+        let mut from: Vec<(u64, u64)> = its.checkpoints.iter().map(|(checkpoint, _)| (checkpoint.oldest, checkpoint.end)).collect();
+        from.extend(self.beginning(life).map(|first| (first, first)));
+        from.sort_unstable();
+        from.dedup_by_key(|(from, _): &mut (u64, u64)| *from);
+        let mut reaches = Vec::new();
+        for (from, least) in from {
+            let log = self.log(life, from);
+            if log.cuts.last().is_some_and(|last| last.piece.life == life) && log.end >= least {
+                // At least one group, as no store begins with an empty log.
+                reaches.push((least.max(from.saturating_add(1)), log.end));
+            }
+        }
+        reaches
+    }
+
+    /// The newest point of a life, if there is one.
+    pub fn newest(&self, life: u32) -> Option<Point> {
+        let end = self.reaches(life).into_iter().map(|(_, end)| end).max()?;
+        // The log ends where a piece does.
+        self.lives.get(&life)?.pieces.iter().find(|piece| piece.end == end).map(Point::behind)
+    }
+
+    /// The newest point of a life that is no further than this. `marks` opens a larger piece. If it isn't as it was, that is what comes of this: without that piece there may be another way.
+    fn newest_up_to<E>(&self, life: u32, most: u64, marks: &mut Marks<E>) -> Result<Option<Point>, E> {
+        let reaches = self.reaches(life);
+        let can_be = |at: u64| at <= most && reaches.iter().any(|(least, end)| (*least..=*end).contains(&at));
+        let Some(its) = self.lives.get(&life) else { return Ok(None) };
+        let mut best = its.pieces.iter().filter(|piece| can_be(piece.end)).max_by_key(|piece| piece.end).map(Point::behind);
+        for piece in its.pieces.iter().filter(|piece| piece.start < most && piece.end > most && reaches.iter().any(|(least, end)| *least <= most && *end > piece.start)) {
+            for (at, time_ms, sure_ms) in marks(piece)? {
+                if can_be(at) && best.is_none_or(|best| at > best.at) {
+                    best = Some(Point { life, at, time_ms, sure_ms });
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// The life that there was at a time, and how far its log was, by the names. Whether all of that is still there is another matter.
+    pub fn then<E>(&self, time_ms: u64, marks: &mut Marks<E>) -> Result<Option<(u32, u64)>, E> {
+        for (&number, life) in self.lives.iter().rev() {
+            if life.claim.time_ms > time_ms && number > 1 {
+                continue;
+            }
+            let at = life.before(time_ms, marks)?;
+            if at > 0 {
+                return Ok(Some((number, at)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The last point within these limits: of the newest life that has one.
+    pub fn last<E>(&self, limits: &Limits, marks: &mut Marks<E>) -> Result<Option<Point>, E> {
+        for (&number, life) in self.lives.iter().rev() {
+            let mut most = limits.ends.get(&number).copied().unwrap_or(u64::MAX);
+            if let Some(time_ms) = limits.time_ms {
+                // The life that there was then.
+                if life.claim.time_ms > time_ms && number > 1 {
+                    continue;
+                }
+                most = most.min(life.before(time_ms, marks)?);
+            }
+            let point = if most == u64::MAX { self.newest(number) } else { self.newest_up_to(number, most, marks)? };
+            if point.is_some() {
+                return Ok(point);
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texts::Base;
+
+    fn life(number: u32, first: u64, base: Option<(u32, u64)>, pieces: &[(u64, u64)], checkpoints: &[(u64, u64, u64)]) -> Life {
+        let claim = Claim { life: number, host: String::new(), store: Vec::new(), first, base: base.map(|(life, at)| Base { life, at }), jumps: Vec::new(), time_ms: number as u64 * 1000, secrets: Vec::new() };
+        let mut pieces: Vec<Piece> = pieces.iter().map(|&(start, end)| Piece { life: number, start, end, time_ms: end, sure_ms: end }).collect();
+        pieces.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        let checkpoints = checkpoints.iter().map(|&(from, end, oldest)| (Checkpoint { life: number, from, end, oldest }, 1)).collect();
+        Life { claim, pieces, checkpoints, lists: Vec::new(), came: BTreeMap::new() }
+    }
+
+    fn spans(cuts: &[Cut]) -> Vec<(u32, u64, u64)> {
+        cuts.iter().map(|cut| (cut.piece.life, cut.piece.start, cut.until)).collect()
+    }
+
+    #[test]
+    fn the_log_goes_through_the_lives() {
+        let mut lives = BTreeMap::new();
+        // Small pieces that were made into a larger one are passed over, and so is what the second life doesn't go on from.
+        lives.insert(1, life(1, 10, None, &[(10, 20), (20, 30), (10, 30), (30, 40), (40, 50), (60, 70)], &[(20, 25, 10)]));
+        lives.insert(2, life(2, 100, Some((1, 35)), &[(100, 110), (110, 120)], &[(100, 100, 30)]));
+        lives.insert(3, life(3, 300, Some((2, 110)), &[(300, 310)], &[(300, 300, 30)]));
+        let history = History { lives, lost: Vec::new(), ends: BTreeMap::new() };
+        assert_eq!(history.line(3), [(1, 35), (2, 110), (3, u64::MAX)]);
+        // The piece up to 40 has more than the second life goes on from, so its time is no good there.
+        for (life, at, sure_ms, best) in [(3, 300, 0, 110), (3, 310, 0, 310), (3, 300, 120, 120), (2, 110, 0, 110), (2, 100, 0, 30), (1, 35, 0, 30), (1, 5, 0, 0)] {
+            assert_eq!(history.dated(&Point { life, at, time_ms: 0, sure_ms }).sure_ms, best, "{life} {at}");
+        }
+        assert_eq!(spans(&history.log(1, 10).cuts), [(1, 10, 30), (1, 30, 40), (1, 40, 50)]);
+        assert_eq!(spans(&history.log(2, 10).cuts), [(1, 10, 30), (1, 30, 35), (2, 100, 110), (2, 110, 120)]);
+        assert_eq!(spans(&history.log(3, 30).cuts), [(1, 30, 35), (2, 100, 110), (3, 300, 310)]);
+        assert_eq!(history.log(2, 100).end, 120);
+        assert_eq!([1, 2, 3].map(|life| history.newest(life).map(|point| point.at)), [Some(50), Some(120), Some(310)]);
+
+        let ways = |life, at| history.ways(&Point { life, at, time_ms: 0, sure_ms: 0 }).iter().map(|(checkpoint, cuts)| (checkpoint.map(|it| it.0.from), spans(cuts))).collect::<Vec<_>>();
+        assert_eq!(ways(1, 40), [(Some(20), vec![(1, 10, 30), (1, 30, 40)]), (None, vec![(1, 10, 30), (1, 30, 40)])]);
+        assert_eq!(ways(1, 20), [(None, vec![(1, 10, 20)])], "in the middle of a larger piece, and before the checkpoint's end");
+        assert_eq!(ways(2, 110)[0], (Some(100), vec![(1, 30, 35), (2, 100, 110)]));
+        assert_eq!(ways(1, 65), []);
+    }
+
+    /// The next larger piece may not be there: the server has ended in between, or may not remove the small ones, or somebody has spoilt it.
+    #[test]
+    fn a_larger_piece_may_end_inside_of_a_small_one() {
+        let mut lives = BTreeMap::new();
+        lives.insert(1, life(1, 10, None, &[(10, 20), (20, 30), (30, 40), (10, 25)], &[]));
+        let history = History { lives, lost: Vec::new(), ends: BTreeMap::new() };
+        assert_eq!((spans(&history.log(1, 10).cuts), history.newest(1).unwrap().at), (vec![(1, 10, 25), (1, 20, 30), (1, 30, 40)], 40));
+        assert_eq!(spans(&history.up_to(&Point { life: 1, at: 28, time_ms: 0, sure_ms: 0 }, 10).unwrap()), [(1, 10, 25), (1, 20, 28)]);
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, most: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % most
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// How long a group is here.
+    const GROUP: u64 = 10;
+
+    /// Some lives, whose logs were cut at random into small pieces, and once or twice into larger ones that begin and end anywhere. Of all of these some are gone, and others are spoilt, which nobody can see by a name.
+    struct World {
+        /// The claims and the checkpoints.
+        lives: BTreeMap<u32, Life>,
+        /// What each life has written, as (first, end). More than one if its log goes over a jump.
+        ranges: BTreeMap<u32, Vec<(u64, u64)>>,
+        there: BTreeMap<String, (Piece, Vec<(u64, u64, u64)>)>,
+        spoilt: BTreeSet<String>,
+    }
+
+    impl World {
+        fn new(dice: &mut Dice) -> World {
+            let mut world = World { lives: BTreeMap::new(), ranges: BTreeMap::new(), there: BTreeMap::new(), spoilt: BTreeSet::new() };
+            let (gone, spoilt) = ([0, 10, 40][dice.below(3) as usize], [0, 10, 30][dice.below(3) as usize]);
+            let mut at = 1000;
+            for number in 1..=1 + dice.below(3) as u32 {
+                let mut its = life(number, 0, None, &[], &[]);
+                let mut ranges = Vec::new();
+                // The first life of an empty bucket may be that of a server that was restored twice before, and then it has all of their log.
+                let before = if number == 1 && dice.chance(30) { 1 + dice.below(2) } else { 0 };
+                let mut files = Vec::new();
+                for range in 0..=before {
+                    let first = at;
+                    for _ in 0..1 + dice.below(3) {
+                        let end = at + GROUP * (1 + dice.below(30));
+                        files.push((at, end));
+                        at = end;
+                    }
+                    ranges.push((first, at));
+                    if range < before {
+                        its.claim.jumps.push((at, at + 5000));
+                        at += 5000;
+                    }
+                }
+                its.claim.first = ranges[before as usize].0;
+                its.claim.time_ms = its.claim.first;
+                if before > 0 {
+                    its.claim.base = Some(Base { life: 0, at: ranges[before as usize - 1].1 });
+                } else if number > 1 {
+                    let base = 1 + dice.below(number as u64 - 1) as u32;
+                    let (first, end) = *world.ranges[&base].last().unwrap();
+                    its.claim.base = Some(Base { life: base, at: first + GROUP * (1 + dice.below((end - first) / GROUP)) });
+                }
+                for &(first, end) in &files {
+                    let mut small = Vec::new();
+                    let mut from = first;
+                    while from < end {
+                        let to = (from + GROUP * (1 + dice.below(4))).min(end);
+                        small.push(Piece { life: number, start: from, end: to, time_ms: to, sure_ms: to });
+                        from = to;
+                    }
+                    let mut all: Vec<(Piece, Vec<(u64, u64, u64)>)> = small.iter().map(|piece| (*piece, Vec::new())).collect();
+                    for _ in 0..dice.below(3) {
+                        let mut from = first + GROUP * dice.below((end - first) / GROUP);
+                        while from < end && !dice.chance(10) {
+                            let to = (from + GROUP * (2 + dice.below(12))).min(end);
+                            let time_ms = small.iter().find(|its| its.end >= to).unwrap().end;
+                            let marks = small.iter().filter(|its| its.end > from && its.end < to).map(|its| (its.end, its.time_ms, its.sure_ms)).collect();
+                            all.push((Piece { life: number, start: from, end: to, time_ms, sure_ms: from }, marks));
+                            from = to;
+                        }
+                    }
+                    for (piece, marks) in all {
+                        if !dice.chance(gone) {
+                            if dice.chance(spoilt) {
+                                world.spoilt.insert(piece.name());
+                            }
+                            world.there.insert(piece.name(), (piece, marks));
+                        }
+                    }
+                }
+                world.ranges.insert(number, ranges);
+                world.lives.insert(number, its);
+                // Each checkpoint needs the log from where one of its files begins, its own or one of a life before.
+                let groups = world.groups(number);
+                let own: Vec<u64> = groups.iter().filter(|(its, _)| *its == number).map(|(_, from)| *from).filter(|from| *from >= world.lives[&number].claim.first).collect();
+                for _ in 0..dice.below(4) {
+                    let from = own[dice.below(own.len() as u64) as usize];
+                    let end = own.iter().copied().filter(|end| *end >= from).nth(dice.below(3) as usize).unwrap_or(from);
+                    let oldest = groups[dice.below(groups.iter().position(|(_, at)| *at == from).unwrap() as u64 + 1) as usize].1;
+                    world.lives.get_mut(&number).unwrap().checkpoints.push((Checkpoint { life: number, from, end, oldest }, 1));
+                }
+                world.lives.get_mut(&number).unwrap().checkpoints.sort_unstable_by_key(|(its, _)| its.end);
+                at += 100_000;
+            }
+            world
+        }
+
+        /// The whole log of a life, group by group, with whose each is.
+        fn groups(&self, life: u32) -> Vec<(u32, u64)> {
+            let mut before = match self.lives[&life].claim.base {
+                Some(base) if base.life > 0 => self.groups(base.life).into_iter().filter(|(_, from)| *from < base.at).collect(),
+                _ => Vec::new(),
+            };
+            before.extend(self.ranges[&life].iter().flat_map(|(first, end)| (*first..*end).step_by(GROUP as usize)).map(|from| (life, from)));
+            before
+        }
+
+        /// What a bucket says of it, less some that can't be used.
+        fn history(&self, avoid: &BTreeSet<String>) -> History {
+            let mut lives = self.lives.clone();
+            let mut ends = BTreeMap::new();
+            for (number, its) in &mut lives {
+                let mut last = Last { avoid: avoid.clone(), ..Last::default() };
+                // Their names are in this order there, whenever they came.
+                for (name, _) in self.there.iter().filter(|(_, (piece, _))| piece.life == *number) {
+                    last.take(&Found { name: name.clone(), length: 1, time_ms: 0 });
+                }
+                ends.insert(*number, last.named);
+                (its.pieces, its.came) = (last.pieces, last.came);
+            }
+            History { lives, lost: Vec::new(), ends }
+        }
+
+        /// All points of a life, one group after the other from each place where a store can begin.
+        fn points(&self, life: u32) -> BTreeSet<u64> {
+            let good: BTreeSet<(u32, u64)> = self.there.iter().filter(|(name, _)| !self.spoilt.contains(*name)).flat_map(|(_, (piece, _))| (piece.start..piece.end).step_by(GROUP as usize).map(|from| (piece.life, from))).collect();
+            let its = &self.lives[&life];
+            let mut begins: Vec<(u64, u64)> = its.checkpoints.iter().map(|(checkpoint, _)| (checkpoint.oldest, checkpoint.end)).collect();
+            if its.claim.base.is_none() {
+                begins.push((its.claim.first, its.claim.first));
+            }
+            let groups = self.groups(life);
+            let mut points = BTreeSet::new();
+            for (oldest, least) in begins {
+                let there = groups.iter().skip_while(|(_, from)| *from != oldest).take_while(|group| good.contains(group));
+                points.extend(there.filter(|(number, from)| *number == life && *from >= its.claim.first && from + GROUP >= least).map(|(_, from)| from + GROUP));
+            }
+            points
+        }
+
+        /// As a restore goes about it (restore.rt): it takes a point and the first way to it, and if something of that is spoilt it looks again without.
+        fn restored(&self, limits: &Limits) -> (Option<Point>, usize) {
+            let mut avoid = BTreeSet::new();
+            loop {
+                let history = self.history(&avoid);
+                let found = history.last(limits, &mut |piece: &Piece| {
+                    let name = piece.name();
+                    if self.spoilt.contains(&name) { Err(name) } else { Ok(self.there[&name].1.clone()) }
+                });
+                let point = match found {
+                    Err(name) => {
+                        assert!(avoid.insert(name));
+                        continue;
+                    }
+                    Ok(None) => return (None, avoid.len()),
+                    Ok(Some(point)) => point,
+                };
+                let ways = history.ways(&point);
+                assert!(!ways.is_empty(), "{point:?}");
+                if let Some(cut) = ways[0].1.iter().find(|cut| self.spoilt.contains(&cut.piece.name())) {
+                    assert!(avoid.insert(cut.piece.name()));
+                    continue;
+                }
+                // All of the log is in it from where that store begins, and nothing from behind the point.
+                let (checkpoint, cuts) = &ways[0];
+                let oldest = checkpoint.map_or(self.lives[&point.life].claim.first, |(checkpoint, _)| checkpoint.oldest);
+                let has: BTreeSet<(u32, u64)> = cuts.iter().flat_map(|cut| (cut.piece.start..cut.until).step_by(GROUP as usize).map(|from| (cut.piece.life, from))).collect();
+                let needs: BTreeSet<(u32, u64)> = self.groups(point.life).into_iter().skip_while(|(_, from)| *from != oldest).filter(|(number, from)| *number < point.life || *from < point.at).collect();
+                assert!(needs.is_subset(&has) && has.iter().all(|(_, from)| *from < point.at), "{point:?} {cuts:?}");
+                return (Some(point), avoid.len());
+            }
+        }
+    }
+
+    /// Whatever is gone or spoilt, a restore comes as far as what is there can bring it.
+    #[test]
+    fn a_restore_goes_as_far_as_it_can() {
+        let (mut some, mut none, mut avoided, mut limited, mut behind_large) = (0, 0, 0, 0, 0);
+        for seed in 1..=6000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let world = World::new(&mut dice);
+            let points: BTreeMap<u32, BTreeSet<u64>> = world.lives.keys().map(|life| (*life, world.points(*life))).collect();
+            let best = points.iter().rev().find_map(|(life, points)| points.last().map(|at| (*life, *at)));
+            let (point, spoilt) = world.restored(&Limits::default());
+            assert_eq!(point.map(|point| (point.life, point.at)), best, "seed {seed}");
+            avoided += spoilt;
+            match best {
+                Some((life, at)) => {
+                    some += 1;
+                    behind_large += world.there.values().any(|(piece, marks)| piece.life == life && !marks.is_empty() && piece.end < at && !world.there.values().any(|(next, _)| next.life == life && next.start == piece.end)) as usize;
+                }
+                None => none += 1,
+            }
+            // Not behind some time, or some position of a life.
+            let Some((&number, ranges)) = world.ranges.iter().nth(dice.below(world.ranges.len() as u64) as usize) else { continue };
+            let (first, end) = *ranges.last().unwrap();
+            let most = first + dice.below(end - first + 20);
+            let limits = if dice.chance(50) { Limits { time_ms: Some(most), ends: BTreeMap::new() } } else { Limits { time_ms: None, ends: BTreeMap::from([(number, most)]) } };
+            let is_within = |life: u32, at: u64| limits.time_ms.is_none_or(|time_ms| at <= time_ms && (life == 1 || world.lives[&life].claim.time_ms <= time_ms)) && limits.ends.get(&life).is_none_or(|most| at <= *most);
+            // Of those only the ones that somebody can know of: the end of a piece, by its time, and the moments that a good larger one names. A larger one that is in another one as a whole says nothing, but a small one does: its end is among the moments of that.
+            let is_covered = |its: &Piece| world.there.values().any(|(piece, _)| piece != its && piece.life == its.life && piece.start <= its.start && piece.end >= its.end);
+            let known: BTreeSet<(u32, u64)> = world.there.iter().filter(|(name, _)| !world.spoilt.contains(*name)).flat_map(|(_, (piece, marks))| {
+                let end = Some(piece.end).filter(|_| (is_within(piece.life, piece.time_ms) || limits.time_ms.is_none()) && (piece.sure_ms == piece.end || !is_covered(piece)));
+                marks.iter().map(|(at, _, _)| *at).chain(end).map(|at| (piece.life, at))
+            }).collect();
+            let best = points.iter().rev().find_map(|(life, points)| points.iter().rev().find(|at| is_within(*life, **at) && known.contains(&(*life, **at))).map(|at| (*life, *at)));
+            let (point, _) = world.restored(&limits);
+            let found = point.map(|point| (point.life, point.at));
+            assert!(found.is_none_or(|(life, at)| points[&life].contains(&at) && is_within(life, at)), "seed {seed}: {found:?} {limits:?}");
+            assert!(found >= best, "seed {seed}: {found:?}, and {best:?} is there, {limits:?}");
+            limited += found.is_some() as usize;
+        }
+        // Enough of each: with a point and without, spoilt pieces that were in the way, points within a limit, and logs that go on behind a larger piece where no other one begins.
+        let counts = [some, none, avoided, limited, behind_large];
+        assert!(counts.iter().zip([3000, 100, 1000, 2000, 200]).all(|(count, least)| *count > least), "{counts:?}");
+    }
+
+    #[test]
+    fn a_gap_ends_the_log() {
+        let mut lives = BTreeMap::new();
+        lives.insert(1, life(1, 10, None, &[(10, 20), (30, 40)], &[(30, 35, 30)]));
+        lives.insert(2, life(2, 100, Some((1, 40)), &[], &[]));
+        let mut history = History { lives, lost: Vec::new(), ends: BTreeMap::new() };
+        assert_eq!(history.log(1, 10).end, 20);
+        assert_eq!(history.newest(1).unwrap().at, 40, "from the checkpoint behind the gap");
+        assert_eq!(history.newest(2), None, "it has written nothing yet");
+        // One that lacks the end of the life before can't be gone back to.
+        history.lives.insert(3, life(3, 200, Some((1, 45)), &[(200, 210)], &[(200, 200, 30)]));
+        assert_eq!(history.newest(3), None);
+    }
+
+    #[test]
+    fn a_restored_server_may_begin_in_an_empty_bucket() {
+        let mut lives = BTreeMap::new();
+        // It was restored twice before.
+        let mut one = life(1, 100, Some((0, 55)), &[(10, 20), (20, 25), (50, 55), (100, 110)], &[(100, 100, 10)]);
+        one.claim.jumps = vec![(25, 50), (55, 100)];
+        lives.insert(1, one);
+        let history = History { lives, lost: Vec::new(), ends: BTreeMap::new() };
+        assert_eq!(spans(&history.log(1, 10).cuts), [(1, 10, 20), (1, 20, 25), (1, 50, 55), (1, 100, 110)]);
+        assert_eq!(spans(&history.log(1, 50).cuts), [(1, 50, 55), (1, 100, 110)]);
+        assert_eq!(spans(&history.log(1, 100).cuts), [(1, 100, 110)]);
+        let point = history.newest(1).unwrap();
+        assert_eq!(point.at, 110);
+        assert_eq!(history.ways(&point).len(), 1, "a log that begins in the middle is good only with a checkpoint");
+    }
+
+    #[test]
+    fn only_what_has_all_parts_counts() {
+        let list = |time_ms| List { life: 1, start: 1, end: 2, time_ms, broken: 0 };
+        let names = [(5, 0, 2), (5, 1, 2), (6, 0, 2), (7, 1, 2), (8, 0, 1), (9, 0, 3), (9, 2, 3)];
+        let found: Vec<Found> = names.iter().map(|&(time, number, count)| Found { name: list(time).name(Part { number, count }), length: 1, time_ms: 0 }).collect();
+        assert_eq!(whole(&found, List::read), [(list(5), 2), (list(8), 1)]);
+    }
+}

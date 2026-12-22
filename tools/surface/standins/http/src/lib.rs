@@ -8,7 +8,7 @@ mod serve;
 
 pub use client::{Client, ClientError, ClientLimits, ClientOptions, ClientRequest};
 pub use headers::Headers;
-pub use incoming::Incoming;
+pub use incoming::{Incoming, Reading};
 pub use serve::serve;
 
 use std::os::fd::OwnedFd;
@@ -69,6 +69,7 @@ pub enum RequestBody {
 pub enum Admit {
     Body { max: usize },
     Stream,
+    Either { max: usize },
     Answer(Response),
     Refuse { max: usize, response: Response },
 }

@@ -1,0 +1,297 @@
+//! Objects in an S3-compatible bucket: requests with a signature of version 4, and what comes back.
+//!
+//! The bucket is named by its URL, so it doesn't matter whether its name is in the host or in the path. All names that we make have only letters, digits, `/` and `-`, and what an operator adds in front is held
+//! to as few signs. So nothing has to be escaped, and no two programs can read one name in two ways.
+
+use crate::line::{Answer, Asked, Line};
+use crate::target::{Fault, Found};
+use crate::when::{self, compact, now_ms};
+use encoding::hex_encode;
+use hash::{hmac_sha256, sha256};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// A list has a thousand names of some 500 bytes at the most.
+const LIST: usize = 4 << 20;
+const SAYS: usize = 64 << 10;
+
+/// Which bucket, and who asks.
+pub struct Place {
+    /// `https://HOST/BUCKET` or `https://BUCKET.HOST`, without a slash at the end.
+    pub url: String,
+    /// In front of all names: nothing, or a text that ends with a slash.
+    pub prefix: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl Place {
+    /// Its host, and the path of the bucket.
+    fn split(&self) -> (&str, &str) {
+        let rest = self.url.split_once("://").map_or("", |url| url.1);
+        match rest.find('/') {
+            Some(at) => rest.split_at(at),
+            None => (rest, ""),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        format!("{}/{}", self.url, self.prefix)
+    }
+}
+
+pub struct Bucket {
+    place: Arc<Place>,
+    line: Line,
+    /// How far the bucket's clock is ahead of ours.
+    ahead_ms: i64,
+    /// It has said that it doesn't know `If-None-Match`.
+    is_plain: bool,
+}
+
+struct Request<'a> {
+    method: &'a str,
+    /// Below the bucket, with a slash in front, or nothing.
+    path: &'a str,
+    query: &'a str,
+    body: &'a [u8],
+    is_new: bool,
+    most: usize,
+}
+
+impl Bucket {
+    pub fn new(egress: SocketAddr, place: Arc<Place>) -> Bucket {
+        Bucket { place, line: Line::new(egress), ahead_ms: 0, is_plain: false }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        now_ms().saturating_add_signed(self.ahead_ms)
+    }
+
+    fn ask(&mut self, request: &Request) -> Result<Answer, Fault> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let answer = self.ask_once(request).map_err(Fault::Away)?;
+            if let Some(date) = answer.header("date").and_then(when::read_date) {
+                // It has whole seconds.
+                let ahead = date as i64 + 500 - now_ms() as i64;
+                let is_new = (ahead - self.ahead_ms).abs() > 60_000;
+                self.ahead_ms = if ahead.abs() < 2000 { 0 } else { ahead };
+                // A signature is good for some minutes only, so with a wrong clock it wasn't.
+                if answer.status == 403 && is_new && tries == 1 {
+                    continue;
+                }
+            }
+            if answer.status == 501 && request.is_new && !self.is_plain {
+                self.is_plain = true;
+                continue;
+            }
+            return Ok(answer);
+        }
+    }
+
+    fn ask_once(&mut self, request: &Request) -> Result<Answer, String> {
+        let place = self.place.clone();
+        let (host, bucket) = place.split();
+        let time = compact(self.now_ms());
+        let digest = hex_encode(&sha256(request.body));
+        let path = format!("{}{}", bucket, request.path);
+        let path = if path.is_empty() { "/" } else { path.as_str() };
+        let to_sign = ToSign { method: request.method, host, path, query: request.query, digest: &digest, time: &time };
+        let mut headers = vec![("Authorization", authorization(&place, &to_sign)), ("x-amz-content-sha256", digest), ("x-amz-date", time)];
+        if request.is_new && !self.is_plain {
+            headers.push(("If-None-Match", "*".to_string()));
+        }
+        let scheme = if place.url.starts_with("http://") { "http" } else { "https" };
+        let mut url = format!("{}://{}{}", scheme, host, path);
+        if !request.query.is_empty() {
+            url.push('?');
+            url.push_str(request.query);
+        }
+        let answer = self.line.ask(&Asked { method: request.method, url: &url, headers: &headers, body: request.body, most: request.most })?;
+        match answer.header("egress-error") {
+            Some(why) => Err(format!("the egress proxy says {}: {}", why, String::from_utf8_lossy(&answer.body).trim())),
+            None => Ok(answer),
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        format!("/{}{}", self.place.prefix, name)
+    }
+
+    pub fn put(&mut self, name: &str, object: &[u8], is_new: bool) -> Result<(), Fault> {
+        let path = self.path(name);
+        let answer = self.ask(&Request { method: "PUT", path: &path, query: "", body: object, is_new, most: SAYS })?;
+        match answer.status {
+            200..300 => Ok(()),
+            412 if is_new => Err(Fault::Exists),
+            _ => Err(fault(&answer)),
+        }
+    }
+
+    pub fn get(&mut self, name: &str, most: usize) -> Result<Vec<u8>, Fault> {
+        let path = self.path(name);
+        let answer = self.ask(&Request { method: "GET", path: &path, query: "", body: &[], is_new: false, most: most.max(SAYS) })?;
+        if answer.status == 200 { Ok(answer.body) } else { Err(fault(&answer)) }
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<(), Fault> {
+        let path = self.path(name);
+        let answer = self.ask(&Request { method: "DELETE", path: &path, query: "", body: &[], is_new: false, most: SAYS })?;
+        match answer.status {
+            200..300 => Ok(()),
+            _ => match fault(&answer) {
+                Fault::Missing => Ok(()),
+                other => Err(other),
+            },
+        }
+    }
+
+    pub fn list(&mut self, prefix: &str, after: &str) -> Result<(Vec<Found>, bool), Fault> {
+        let ours = self.place.prefix.clone();
+        // In the order of their names, as the signature wants them.
+        let mut query = format!("list-type=2&max-keys=1000&prefix={}", escaped(&format!("{}{}", ours, prefix)));
+        if !after.is_empty() {
+            query.push_str(&format!("&start-after={}", escaped(&format!("{}{}", ours, after))));
+        }
+        let answer = self.ask(&Request { method: "GET", path: "", query: &query, body: &[], is_new: false, most: LIST })?;
+        if answer.status != 200 {
+            return Err(fault(&answer));
+        }
+        let text = String::from_utf8_lossy(&answer.body);
+        // Whoever takes half of a list for a whole one doesn't see what is there.
+        let has_more = match element(&text, "IsTruncated").map(str::trim) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => return Err(Fault::Refused("the answer to a list isn't one, or not a whole one".to_string())),
+        };
+        if !text.contains("<ListBucketResult") || !text.trim_end().ends_with("</ListBucketResult>") {
+            return Err(Fault::Refused("the answer to a list isn't one, or not a whole one".to_string()));
+        }
+        let mut found = Vec::new();
+        for one in elements(&text, "Contents") {
+            let (Some(key), Some(size), Some(time)) = (element(one, "Key"), element(one, "Size"), element(one, "LastModified")) else {
+                return Err(Fault::Refused("a list lacks a name, a size or a time".to_string()));
+            };
+            // Some have other names there that they shouldn't have, and nobody asked for those.
+            let key = plain(key);
+            let Some(name) = key.strip_prefix(ours.as_str()).filter(|name: &&str| name.starts_with(prefix) && *name > after) else { continue };
+            let (Ok(length), Some(time_ms)) = (size.trim().parse::<u64>(), when::read_iso(time.trim())) else {
+                return Err(Fault::Refused(format!("a list has the size {:?} and the time {:?}", size, time)));
+            };
+            found.push(Found { name: name.to_string(), length, time_ms });
+        }
+        Ok((found, has_more))
+    }
+}
+
+/// A name as it is, as XML writes some characters in another way. None of ours has any of these.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, behind)) = rest.split_once('&') {
+        out.push_str(before);
+        let (word, more) = behind.split_once(';').unwrap_or((behind, ""));
+        let number = word.strip_prefix("#x").map(|digits| u32::from_str_radix(digits, 16)).or(word.strip_prefix('#').map(|digits| digits.parse::<u32>()));
+        out.push(match word {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => number.and_then(|number| char::from_u32(number.ok()?)).unwrap_or('?'),
+        });
+        rest = more;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What is between the first pair of these tags.
+fn element<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.split_once(&format!("<{}>", name))?.1;
+    Some(rest.split_once(&format!("</{}>", name))?.0)
+}
+
+fn elements<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let (from, to) = (format!("<{}>", name), format!("</{}>", name));
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some((_, behind)) = rest.split_once(&from) {
+        let Some((one, more)) = behind.split_once(&to) else { break };
+        found.push(one);
+        rest = more;
+    }
+    found
+}
+
+fn fault(answer: &Answer) -> Fault {
+    let text = String::from_utf8_lossy(&answer.body);
+    let code = element(&text, "Code").unwrap_or("").to_string();
+    // What it says goes into the log, so it is cut.
+    let message: String = element(&text, "Message").unwrap_or("").chars().take(200).collect();
+    let why = format!("the bucket answered {} {} {}", answer.status, code, message).trim_end().to_string();
+    match answer.status {
+        404 if code != "NoSuchBucket" => Fault::Missing,
+        408 | 409 | 425 | 429 | 500..600 => Fault::Away(why),
+        _ => Fault::Refused(why),
+    }
+}
+
+/// For a query. A slash is escaped there, and in a path it isn't.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub struct ToSign<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    /// Of the body, in hexadecimal.
+    pub digest: &'a str,
+    pub time: &'a str,
+}
+
+/// The header of that name, for a request with these headers and no others that count.
+pub fn authorization(place: &Place, it: &ToSign) -> String {
+    let names = "host;x-amz-content-sha256;x-amz-date";
+    let request = format!(
+        "{}\n{}\n{}\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n\n{}\n{}",
+        it.method, it.path, it.query, it.host, it.digest, it.time, names, it.digest
+    );
+    let day = &it.time[..8];
+    let scope = format!("{}/{}/s3/aws4_request", day, place.region);
+    let text = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", it.time, scope, hex_encode(&sha256(request.as_bytes())));
+    let mut key = hmac_sha256(format!("AWS4{}", place.secret_key).as_bytes(), day.as_bytes());
+    for part in [place.region.as_str(), "s3", "aws4_request"] {
+        key = hmac_sha256(&key, part.as_bytes());
+    }
+    let signature = hex_encode(&hmac_sha256(&key, text.as_bytes()));
+    format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", place.access_key, scope, names, signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_read() {
+        let text = "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"x\"><IsTruncated>true</IsTruncated><Contents><Key>a/1</Key><Size>7</Size></Contents><Contents><Key>a/2</Key><Size>8</Size></Contents></ListBucketResult>";
+        let found: Vec<_> = elements(text, "Contents").into_iter().map(|one| (element(one, "Key"), element(one, "Size"))).collect();
+        assert_eq!(found, [(Some("a/1"), Some("7")), (Some("a/2"), Some("8"))]);
+        assert_eq!(element(text, "IsTruncated"), Some("true"));
+        assert_eq!(escaped("server/log/0-1"), "server%2Flog%2F0-1");
+        assert_eq!(["a/1", "a&lt;b&amp;&#10;&#x3e;&no;c", "&", "a&lt"].map(plain), ["a/1", "a<b&\n>?c", "?", "a<"]);
+    }
+}

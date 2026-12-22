@@ -108,4 +108,12 @@ ROUNDS = [
         "table-impl-Regions-fit": (T, "self.fences - self.keys < SUM as u64", "self.fences - self.keys <= SUM as u64"),
         "files-impl-Table-F-open": (F, "Ok(Table { file, stamp, regions, seal, fences })", "Ok(Table { file, stamp: Stamp { base: 0, ..stamp }, regions, seal, fences })"),
     },
+    {
+        # Two pages whose keys share something. The fence is then what both have in common, which comes before the last key of the first page.
+        "table-write_fence": (T, "shared(before, first) + 1", "shared(before, first).max(1)"),
+    },
+    {
+        # The same as if the page before had no keys: whatever two pages have in common in the first byte, the second fence is that byte again.
+        "table-write_fence": (T, "shared(before, first) + 1", "shared(&before[..0], first) + 1"),
+    },
 ]

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# The server's backups (docs/BACKUPS.md). BACKUP_BUCKET or BACKUP_FOLDER in the settings turns them on, and deploy/restore makes a server of one.
+#
+#   deploy/backup key                      makes the key that encrypts them, unless there is one, and asks for the secret key of the bucket, if there is a bucket. That one can come from a pipe, too. Then
+#                                          deploy/backup-secrets FILE, as WITHOUT THE FIRST ONE NOBODY CAN READ A BACKUP, and a new start of the server: `deploy/quick mend`, or deploy/stop and deploy/start --public
+#   deploy/backup state                    how old the newest safe point is. Exit status 1 if something needs somebody, so a timer can ring by it
+#   deploy/backup check [--within MINUTES] [--all]     whether the newest point could be restored now, by what is really there. --all reads every object
+#   deploy/backup refetch [ACCOUNT ..]     for a server that is stopped: brings back what can't be read any more in its data. The log says which accounts. Without a number it reads everything
+#
+# For a quick tunnel's instance: $(deploy/quick env) deploy/backup ..
+. "$(dirname "$0")/common.sh"
+[[ -f $STATE/tag ]] || die "there is no instance in $STATE"
+TAG=$(cat "$STATE/tag")
+load_settings
+tool() { # switches of the mount, tool, file
+	docker run --rm -i "${walls[@]}" --network none --user 10001:10001 --mount "type=volume,src=$NAME-secrets,dst=/secrets$1" --entrypoint /tools "$IMAGES-tools:$TAG" "$2" "/secrets/$3"
+}
+usage="usage: deploy/backup key | state | check [--within MINUTES] [--all] | refetch [ACCOUNT ..]"
+case ${1:-} in
+key)
+	[[ $# == 1 ]] || die "$usage"
+	check_backups
+	[[ ${#backup_settings[@]} != 0 ]] || die "the settings name no BACKUP_BUCKET and no BACKUP_FOLDER: $STATE/settings"
+	docker volume inspect "$NAME-secrets" >/dev/null 2>&1 || docker volume create "$NAME-secrets" >/dev/null
+	if [[ -n $BACKUP_BUCKET ]]; then
+		[[ ! -t 0 ]] || echo -n "the secret key of the bucket's key $BACKUP_ACCESS_KEY (nothing is shown): " >&2
+		IFS= read -rs secret || true
+		[[ ! -t 0 ]] || echo >&2
+		[[ $secret =~ ^[[:graph:]]+$ ]] || die "that is no secret key. Nothing is changed"
+		echo "$secret" | tool "" put bucket-secret
+	fi
+	if tool ,readonly show backup-key </dev/null >/dev/null 2>&1; then
+		say "there is a key for the backups already, and it stays"
+	else
+		head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n' | tool "" put backup-key
+	fi
+	[[ $(tool ,readonly show backup-key </dev/null) =~ ^[0-9a-f]{64}$ ]] || die "the key isn't there. The same command again"
+	say "now a copy of all secrets, to another place than this machine: deploy/backup-secrets FILE. Without the key nobody can read a backup"
+	! running "$NAME-server" || say "and the server has to start once more: $([[ -e $STATE/name ]] && echo "deploy/quick mend" || echo "deploy/stop, and deploy/start --public")"
+	;;
+state)
+	[[ $# == 1 ]] || die "$usage"
+	backup_state
+	;;
+check)
+	check_plc >/dev/null
+	[[ ${#backup_settings[@]} != 0 ]] || die "the settings name no BACKUP_BUCKET and no BACKUP_FOLDER: $STATE/settings"
+	running "$NAME-relay" || die "it asks through the relay and the egress proxy, and they don't run: deploy/start"
+	program_run check-backup "${@:2}"
+	;;
+refetch)
+	check_plc >/dev/null
+	[[ ${#backup_settings[@]} != 0 ]] || die "the settings name no BACKUP_BUCKET and no BACKUP_FOLDER: $STATE/settings"
+	! running "$NAME-server" || die "the server runs, and nobody else may change its data meanwhile: deploy/stop, then this, and then deploy/start"
+	"$here/stop" --quiet --remove
+	docker network inspect "$NAME-egress" >/dev/null 2>&1 || docker network create "$NAME-egress" >/dev/null
+	trap '"$here/stop" --quiet --remove' EXIT
+	relay_run
+	egress_run
+	command_mounts=(--mount "type=volume,src=$(data_volume),dst=/data") command_walls=(-rw /data)
+	program_run refetch /data "${@:2}"
+	;;
+*) die "$usage" ;;
+esac

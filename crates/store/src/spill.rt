@@ -1,0 +1,356 @@
+//! Room on the disk for what would be too much for memory while a large file is written, and sorting there. Nothing of it outlives the file that it is
+//! for: its name goes as soon as it is open, and if a crash comes before that, the next start removes it.
+
+#![dialect(Rust)]
+
+use crate::batch::sum_on;
+use crate::disk::DiskFile;
+use crate::sum::{Secret, Sum};
+use crate::types::Reads;
+use std::io;
+
+/// Makes such a file, once somebody needs it.
+pub type Maker<F> = Box<dyn FnOnce() -> io::Result<F> + Send>;
+
+/// How many bytes one run of a sort has in memory. After so many runs it is twice that, and never more, whatever comes: whoever sends a repository chooses how much there is to sort.
+const RUN: usize = 8 << 20;
+const RUNS: usize = 1024;
+/// How much all runs have in memory together while somebody goes through them, unless there are so many that a piece with a sum of each is more.
+const WALK: usize = 16 << 20;
+
+/// How much is read of a run at once, at most, and written.
+const BUFFER: usize = 64 << 10;
+const AT_ONCE: usize = 16 * BUFFER;
+/// So many bytes of a run go into its sum at a time.
+const SUMMED: usize = 4 << 10;
+
+/// What an entry takes beside its bytes, in memory. On the disk it is `HEAD`.
+const PLACE: usize = 16;
+const HEAD: usize = 4;
+
+/// The disk begins with what was written whenever it is so much more.
+const PART: u64 = 16 << 20;
+
+pub struct Spill<F: DiskFile> {
+    maker: Option<Maker<F>>,
+    file: Option<F>,
+    end: u64,
+    begun: u64,
+}
+
+impl<F: DiskFile> Spill<F> {
+    pub fn new(maker: Maker<F>) -> Spill<F> {
+        Spill { maker: Some(maker), file: None, end: 0, begun: 0 }
+    }
+
+    /// For who has no such room. Whatever asks for some gets an error.
+    pub fn none() -> Spill<F> {
+        Spill { maker: None, file: None, end: 0, begun: 0 }
+    }
+
+    /// Whether there is any room.
+    pub fn is_there(&self) -> bool {
+        self.maker.is_some() || self.file.is_some()
+    }
+
+    /// Puts bytes behind all others, and says where.
+    pub fn put(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        let file = match (self.file.take(), self.maker.take()) {
+            (Some(file), _) => file,
+            (None, Some(make)) => make()?,
+            (None, None) => return Err(io::Error::other("there is no room to put something aside")),
+        };
+        let file = self.file.insert(file);
+        let at = self.end;
+        file.write(at, bytes)?;
+        self.end += bytes.len() as u64;
+        if self.end - self.begun >= PART {
+            file.begin_sync();
+            self.begun = self.end;
+        }
+        Ok(at)
+    }
+
+    pub fn read(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let failed = || io::Error::other("what was put aside can't be read again");
+        self.file.as_ref().ok_or_else(failed)?.read(at, buffer, Reads::Wait).map_err(|_| failed())
+    }
+
+    /// How many bytes are in it.
+    pub fn len(&self) -> u64 {
+        self.end
+    }
+}
+
+// ---- Sorting
+
+/// Entries that come in any order, and are wanted in that of their bytes. In memory are those of one run. What comes back from the disk is compared with the sum
+/// of what went there.
+pub struct Runs {
+    secret: Secret,
+    bytes: Vec<u8>,
+    /// Of each entry in `bytes`: where it begins, and its length
+    places: Vec<(u32, u32)>,
+    /// The runs that were put aside
+    done: Vec<Run>,
+    count: u64,
+    size: u64,
+    /// `RUN` and `WALK`
+    run: usize,
+    walk: usize,
+}
+
+/// Where a run begins and ends, and its sum.
+#[derive(Clone, Copy)]
+struct Run {
+    at: u64,
+    end: u64,
+    sum: u64,
+}
+
+impl Runs {
+    pub fn new(secret: u64) -> Runs {
+        Runs::sized(secret, RUN, WALK)
+    }
+
+    /// With another length of a run, and of what all of them have in memory. A test has many runs without gigabytes that way.
+    pub fn sized(secret: u64, run: usize, walk: usize) -> Runs {
+        Runs { secret: Secret::new(secret), bytes: Vec::new(), places: Vec::new(), done: Vec::new(), count: 0, size: 0, run, walk }
+    }
+
+    /// How many entries there are.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// How many bytes these have.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Adds one, which is the bytes of all parts, one after the other. Without room in `spill` all stay in memory.
+    pub fn push<F: DiskFile>(&mut self, spill: &mut Spill<F>, parts: &[&[u8]]) -> io::Result<()> {
+        let length: usize = parts.iter().map(|part| part.len()).sum();
+        let limit = if self.done.len() < RUNS { self.run } else { 2 * self.run };
+        if self.bytes.len() + self.places.len() * PLACE + length > limit && !self.places.is_empty() && spill.is_there() {
+            self.put_aside(spill)?;
+        }
+        let at = self.bytes.len();
+        if at + length > u32::MAX as usize {
+            return Err(io::Error::other("too much to sort in memory"));
+        }
+        if self.bytes.len() + length > self.bytes.capacity() && spill.is_there() {
+            // By itself it could take twice as much as it ever has.
+            let wanted = (2 * self.bytes.capacity()).max(1 << 10).min(limit).max(self.bytes.len() + length);
+            self.bytes.reserve_exact(wanted - self.bytes.len());
+        }
+        for part in parts {
+            self.bytes.extend_from_slice(part);
+        }
+        self.places.push((at as u32, length as u32));
+        self.count += 1;
+        self.size += length as u64;
+        Ok(())
+    }
+
+    /// The entries of the run in memory, in their order.
+    fn sort(&mut self) {
+        let bytes = &self.bytes;
+        let entry = |place: &(u32, u32)| &bytes[place.0 as usize..(place.0 + place.1) as usize];
+        let Some(first) = self.places.first().map(entry) else { return };
+        // Most begin alike. So the 8 bytes behind that nearly always say which of two comes first, and they lie side by side.
+        let same = self.places.iter().map(|place| shared(first, entry(place))).min().unwrap_or(0);
+        let mut order: Vec<(u64, u32, u32)> = self.places.iter().map(|place| (word(entry(place), same), place.0, place.1)).collect();
+        order.sort_unstable_by(|one, other| one.0.cmp(&other.0).then_with(|| entry(&(one.1, one.2)).cmp(entry(&(other.1, other.2)))));
+        for (place, (_, at, length)) in self.places.iter_mut().zip(order) {
+            *place = (at, length);
+        }
+    }
+
+    fn put_aside<F: DiskFile>(&mut self, spill: &mut Spill<F>) -> io::Result<()> {
+        self.sort();
+        let begin = spill.len();
+        let mut sum = 0;
+        let mut out = Vec::with_capacity(AT_ONCE + BUFFER);
+        for (at, length) in &self.places {
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&self.bytes[*at as usize..(*at + *length) as usize]);
+            if out.len() >= AT_ONCE {
+                let whole = out.len() / BUFFER * BUFFER;
+                sum = go_on(&self.secret, sum, &out[..whole]);
+                spill.put(&out[..whole])?;
+                out.drain(..whole);
+            }
+        }
+        sum = go_on(&self.secret, sum, &out);
+        spill.put(&out)?;
+        self.done.push(Run { at: begin, end: spill.len(), sum });
+        self.bytes.clear();
+        self.places.clear();
+        Ok(())
+    }
+
+    /// No more come. What is in memory stays there if it is all.
+    pub fn end<F: DiskFile>(&mut self, spill: &mut Spill<F>) -> io::Result<()> {
+        if self.done.is_empty() {
+            self.sort();
+            return Ok(());
+        }
+        if !self.places.is_empty() {
+            self.put_aside(spill)?;
+        }
+        (self.bytes, self.places) = (Vec::new(), Vec::new());
+        Ok(())
+    }
+
+    /// Goes through all from the first one on. Only after `end`, and as often as somebody likes.
+    pub fn walk<F: DiskFile>(&self, spill: &Spill<F>) -> io::Result<Sorted> {
+        let mut heads = Vec::with_capacity(self.done.len());
+        let piece = (self.walk / self.done.len().max(1) / SUMMED * SUMMED).clamp(SUMMED, BUFFER);
+        for run in &self.done {
+            let mut run = Reader { buffer: Vec::new(), piece, from: 0, to: 0, at: run.at, end: run.end, sum: 0, wanted: run.sum };
+            if run.next(spill, &self.secret)? {
+                heads.push(run);
+            }
+        }
+        let mut sorted = Sorted { runs: heads, order: Vec::new(), next: 0, is_first: true };
+        sorted.order = (0..sorted.runs.len()).collect();
+        for place in (0..sorted.order.len() / 2).rev() {
+            sorted.sink(place);
+        }
+        Ok(sorted)
+    }
+}
+
+/// How many bytes two begin with that are the same.
+fn shared(one: &[u8], other: &[u8]) -> usize {
+    one.iter().zip(other).take_while(|(a, b)| a == b).count()
+}
+
+/// The 8 bytes from `at` on as a number that is in the same order. What isn't there counts as zeros.
+fn word(entry: &[u8], at: usize) -> u64 {
+    let rest = entry.get(at..).unwrap_or(&[]);
+    let mut eight = [0; 8];
+    let length = rest.len().min(8);
+    eight[..length].copy_from_slice(&rest[..length]);
+    u64::from_be_bytes(eight)
+}
+
+/// The sum of a run up to the end of these bytes, `SUMMED` at a time, of which some are read again at once. Only the last ones may be fewer. `sum`: up to where they begin.
+fn go_on(secret: &Secret, sum: u64, bytes: &[u8]) -> u64 {
+    bytes.chunks(SUMMED).fold(sum, |sum, piece| sum_on(Sum::resumed(secret, sum), piece))
+}
+
+/// A run on the disk, and the entry that it is at.
+struct Reader {
+    buffer: Vec<u8>,
+    /// How much it reads at once
+    piece: usize,
+    /// The entry in `buffer`
+    from: usize,
+    to: usize,
+    /// What isn't in `buffer` yet
+    at: u64,
+    end: u64,
+    /// Of all that was read, and what it has to be in the end
+    sum: u64,
+    wanted: u64,
+}
+
+impl Reader {
+    fn entry(&self) -> &[u8] {
+        &self.buffer[self.from..self.to]
+    }
+
+    /// Goes on to the next one, if there is one.
+    fn next<F: DiskFile>(&mut self, spill: &Spill<F>, secret: &Secret) -> io::Result<bool> {
+        self.from = self.to;
+        if !self.fill(spill, secret, HEAD)? {
+            return if self.from == self.buffer.len() { Ok(false) } else { Err(too_short()) };
+        }
+        let mut length = [0; HEAD];
+        length.copy_from_slice(&self.buffer[self.from..self.from + HEAD]);
+        let length = u32::from_le_bytes(length) as usize;
+        if !self.fill(spill, secret, HEAD + length)? {
+            return Err(too_short());
+        }
+        self.from += HEAD;
+        self.to = self.from + length;
+        Ok(true)
+    }
+
+    /// Reads on until `least` bytes from `from` on are there. `false`: there are fewer.
+    fn fill<F: DiskFile>(&mut self, spill: &Spill<F>, secret: &Secret, least: usize) -> io::Result<bool> {
+        if self.buffer.len() - self.from >= least {
+            return Ok(true);
+        }
+        self.buffer.drain(..self.from);
+        self.from = 0;
+        while self.buffer.len() < least && self.at < self.end {
+            let there = self.buffer.len();
+            let more = (self.end - self.at).min(self.piece as u64) as usize;
+            self.buffer.resize(there + more, 0);
+            spill.read(self.at, &mut self.buffer[there..])?;
+            self.at += more as u64;
+            self.sum = go_on(secret, self.sum, &self.buffer[there..]);
+            if self.at == self.end && self.sum != self.wanted {
+                return Err(io::Error::other("what was put aside isn't as it was written"));
+            }
+        }
+        Ok(self.buffer.len() >= least)
+    }
+}
+
+fn too_short() -> io::Error {
+    io::Error::other("what was put aside ends too early")
+}
+
+/// All entries of some `Runs` in their order.
+pub struct Sorted {
+    runs: Vec<Reader>,
+    /// Numbers of these as a heap: none comes after the two below it.
+    order: Vec<usize>,
+    /// The next one in memory, if there are no runs on the disk
+    next: usize,
+    is_first: bool,
+}
+
+impl Sorted {
+    /// The next one. `all` has to be what this was made of.
+    pub fn next<'a, F: DiskFile>(&'a mut self, all: &'a Runs, spill: &Spill<F>) -> io::Result<Option<&'a [u8]>> {
+        if all.done.is_empty() {
+            let Some(&(at, length)) = all.places.get(self.next) else { return Ok(None) };
+            self.next += 1;
+            return Ok(Some(&all.bytes[at as usize..(at + length) as usize]));
+        }
+        if !self.is_first
+            && let Some(&run) = self.order.first()
+        {
+            // The one that was given last
+            if !self.runs[run].next(spill, &all.secret)? {
+                self.order.swap_remove(0);
+                self.runs[run].buffer = Vec::new();
+            }
+            self.sink(0);
+        }
+        self.is_first = false;
+        Ok(self.order.first().map(|run| self.runs[*run].entry()))
+    }
+
+    /// Puts what is at `place` below all that come before it.
+    fn sink(&mut self, mut place: usize) {
+        loop {
+            let mut least = place;
+            for below in [2 * place + 1, 2 * place + 2] {
+                if below < self.order.len() && self.runs[self.order[below]].entry() < self.runs[self.order[least]].entry() {
+                    least = below;
+                }
+            }
+            if least == place {
+                return;
+            }
+            self.order.swap(place, least);
+            place = least;
+        }
+    }
+}

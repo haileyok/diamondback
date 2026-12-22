@@ -17,11 +17,13 @@
 //! crates/repo or crates/server, and here is the place to find it.
 
 mod dice;
+mod load;
 mod owner;
 mod sync;
 mod view;
 
-pub use view::{Export, View, ViewBlocks};
+pub use load::{Load, Old, Refused};
+pub use view::{Export, Nodes, View, ViewBlocks};
 
 use cbor::{Cid, Codec};
 use dice::Dice;
@@ -37,11 +39,12 @@ use syntax::Tid;
 pub struct Options {
     pub keep_events_ms: u64,
     pub tail_bytes: usize,
+    pub open_bytes: usize,
     pub steady: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Options {
     pub fn new() -> Options {
-        Options { keep_events_ms: 0, tail_bytes: 0, steady: Arc::new(|| 0) }
+        Options { keep_events_ms: 0, tail_bytes: 0, open_bytes: 0, steady: Arc::new(|| 0) }
     }
 }
 
@@ -186,74 +189,7 @@ impl Store {
     }
 
     pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
-        let mut state = self.shared.state.lock().unwrap();
-        if state.is_closed {
-            return Err(SubmitError::Closed);
-        }
-        check_shape(&batch)?;
-        check_accounts(&batch, state.next_account)?;
-        if self.shared.dice.conflict() {
-            return Err(SubmitError::Conflict);
-        }
-        let mut next = state.contents.clone();
-        let start = state.end;
-
-        for (number, key, version) in &batch.expect {
-            let owner = next.owners.get(number).ok_or(SubmitError::Conflict)?;
-            if owner.written.get(key).is_some_and(|at| *at > version.0) {
-                return Err(SubmitError::Conflict);
-            }
-        }
-        for (number, did) in batch.accounts {
-            if next.owners.contains_key(&number) || next.numbers.contains_key(&did) {
-                return Err(SubmitError::Conflict);
-            }
-            next.numbers.insert(did.clone(), number);
-            next.owners.insert(number, Arc::new(Owner::new(did)));
-        }
-        // Positions behind the batch's start, so that a row which this batch writes is newer than all views that there are.
-        let end = (start + 4096 + batch.events.iter().map(|event| 64 + event.bytes.len() as u64).sum::<u64>()).next_multiple_of(4096);
-        for commit in batch.commits {
-            let owner = next.owners.get_mut(&commit.account).ok_or(SubmitError::Conflict)?;
-            if owner.head.map(|head| head.0) != commit.prev {
-                return Err(SubmitError::Conflict);
-            }
-            if let Err(reason) = Arc::make_mut(owner).commit(commit) {
-                return refuse(&reason);
-            }
-        }
-        for (number, key, value) in batch.meta {
-            let owner = Arc::make_mut(next.owners.get_mut(&number).ok_or(SubmitError::Conflict)?);
-            owner.written.insert(key.clone(), end);
-            match value {
-                Some(value) => owner.rows.insert(key, value),
-                None => owner.rows.remove(&key),
-            };
-        }
-        for event in &batch.events {
-            if event.account != 0 && !next.owners.contains_key(&event.account) {
-                return Err(SubmitError::Conflict);
-            }
-        }
-        for number in batch.deletions {
-            let owner = next.owners.remove(&number).ok_or(SubmitError::Conflict)?;
-            next.numbers.remove(&owner.did);
-            next.events.retain(|event| event.account != number);
-        }
-        let mut position = start;
-        for mut event in batch.events {
-            position += 64;
-            event.bytes[event.seq_at..event.seq_at + 8].copy_from_slice(&position.to_be_bytes());
-            let length = event.bytes.len() as u64;
-            let kept = Kept { position, account: event.account, time_ms: event.time_ms, bytes: Arc::new(event.bytes) };
-            next.events.push(Arc::new(kept));
-            position += length;
-        }
-
-        state.contents = next;
-        state.end = end;
-        self.shared.work.notify_one();
-        Ok(Ticket(end))
+        self.shared.submit(batch, LARGEST_BATCH, |_, _| Ok(()))
     }
 
     /// Here and now if there is nothing to wait for, and else on the sync thread.
@@ -271,6 +207,10 @@ impl Store {
     /// The ticket of everything that was submitted so far.
     pub fn now(&self) -> Ticket {
         Ticket(self.shared.state.lock().unwrap().end)
+    }
+
+    pub fn most_fences(&self) -> u64 {
+        128 << 20
     }
 
     /// It has no files, so nothing is ever left to be written to them.
@@ -361,6 +301,85 @@ impl Store {
     }
 }
 
+impl Shared {
+    /// `last`: what is found out about the batch only now that nobody else can come before it.
+    fn submit<E: From<SubmitError>>(&self, mut batch: Batch, most: usize, last: impl FnOnce(&Contents, &mut Batch) -> Result<(), E>) -> Result<Ticket, E> {
+        let mut state = self.state.lock().unwrap();
+        if state.is_closed {
+            return Err(SubmitError::Closed.into());
+        }
+        last(&state.contents, &mut batch)?;
+        check_shape(&batch, most)?;
+        check_accounts(&batch, state.next_account)?;
+        if self.dice.conflict() {
+            return Err(SubmitError::Conflict.into());
+        }
+        Ok(self.apply(&mut state, batch)?)
+    }
+
+    fn apply(&self, state: &mut sync::State, batch: Batch) -> Result<Ticket, SubmitError> {
+        let mut next = state.contents.clone();
+        let start = state.end;
+
+        for (number, key, version) in &batch.expect {
+            let owner = next.owners.get(number).ok_or(SubmitError::Conflict)?;
+            if owner.written.get(key).is_some_and(|at| *at > version.0) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        for (number, did) in batch.accounts {
+            if next.owners.contains_key(&number) || next.numbers.contains_key(&did) {
+                return Err(SubmitError::Conflict);
+            }
+            next.numbers.insert(did.clone(), number);
+            next.owners.insert(number, Arc::new(Owner::new(did)));
+        }
+        // Positions behind the batch's start, so that a row which this batch writes is newer than all views that there are.
+        let end = (start + 4096 + batch.events.iter().map(|event| 64 + event.bytes.len() as u64).sum::<u64>()).next_multiple_of(4096);
+        for commit in batch.commits {
+            let owner = next.owners.get_mut(&commit.account).ok_or(SubmitError::Conflict)?;
+            if owner.head.map(|head| head.0) != commit.prev {
+                return Err(SubmitError::Conflict);
+            }
+            if let Err(reason) = Arc::make_mut(owner).commit(commit) {
+                return refuse(&reason);
+            }
+        }
+        for (number, key, value) in batch.meta {
+            let owner = Arc::make_mut(next.owners.get_mut(&number).ok_or(SubmitError::Conflict)?);
+            owner.written.insert(key.clone(), end);
+            match value {
+                Some(value) => owner.rows.insert(key, value),
+                None => owner.rows.remove(&key),
+            };
+        }
+        for event in &batch.events {
+            if event.account != 0 && !next.owners.contains_key(&event.account) {
+                return Err(SubmitError::Conflict);
+            }
+        }
+        for number in batch.deletions {
+            let owner = next.owners.remove(&number).ok_or(SubmitError::Conflict)?;
+            next.numbers.remove(&owner.did);
+            next.events.retain(|event| event.account != number);
+        }
+        let mut position = start;
+        for mut event in batch.events {
+            position += 64;
+            event.bytes[event.seq_at..event.seq_at + 8].copy_from_slice(&position.to_be_bytes());
+            let length = event.bytes.len() as u64;
+            let kept = Kept { position, account: event.account, time_ms: event.time_ms, bytes: Arc::new(event.bytes) };
+            next.events.push(Arc::new(kept));
+            position += length;
+        }
+
+        state.contents = next;
+        state.end = end;
+        self.work.notify_one();
+        Ok(Ticket(end))
+    }
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
         let _ = self.close();
@@ -398,14 +417,14 @@ fn check_accounts(batch: &Batch, next_account: u32) -> Result<(), SubmitError> {
 }
 
 /// What can be said of a batch without looking at the state.
-fn check_shape(batch: &Batch) -> Result<(), SubmitError> {
+fn check_shape(batch: &Batch, most: usize) -> Result<(), SubmitError> {
     let blocks = |commit: &Commit| {
         let records = commit.changes.iter().map(|change| change.key.len() + change.record.as_ref().map_or(0, |record| record.1.len()));
         commit.commit_block.len() + records.sum::<usize>() + commit.new_nodes.iter().map(|node| node.1.len()).sum::<usize>()
     };
     let rows = batch.meta.iter().map(|(_, key, value)| key.len() + value.as_ref().map_or(0, Vec::len));
     let events = batch.events.iter().map(|event| event.bytes.len());
-    if batch.commits.iter().map(blocks).chain(rows).chain(events).sum::<usize>() > LARGEST_BATCH {
+    if batch.commits.iter().map(blocks).chain(rows).chain(events).sum::<usize>() > most {
         return refuse("over 32 MB");
     }
     let keys = batch.commits.iter().flat_map(|commit| commit.changes.iter().map(|change| &change.key));

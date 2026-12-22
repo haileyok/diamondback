@@ -10,6 +10,8 @@ from data import CBOR, RAW, cid_of, cid_text, encode
 NOTE, POST, FOLLOW = "com.example.crash.note", "app.bsky.feed.post", "app.bsky.graph.follow"
 COLLECTIONS = [NOTE, POST, FOLLOW]
 PNG = b"\x89PNG\r\n\x1a\n"
+# Others hear of an activation once more a minute later (the server's again.rt). Its answer comes a little after the first time.
+AGAIN = 60 - 10
 
 
 class Record:
@@ -140,6 +142,8 @@ class Account:
         self.head = None
         # Whom a moderator took it down for, and whether its owner has turned it off.
         self.ref, self.is_off, self.is_deleted = None, False, False
+        # When it was turned on, for those times of which nobody has heard once more yet.
+        self.activated = []
         # The change of state that has no answer yet, how many were asked for, and how many ended all sessions.
         self.unsure, self.turns, self.epoch = None, 0, 0
         # Uploads without an answer.
@@ -156,6 +160,15 @@ class Account:
         self.touched = set()
         # What the firehose has to say of it besides its commits.
         self.told = []
+
+    def is_said_again(self, at):
+        """Whether the three events of an activation at this time are those that come once more a minute after it, once for each."""
+        due = next((when for when in self.activated if when + AGAIN <= at), None)
+        if due is None:
+            return False
+        # A later activation takes the place of the ones before.
+        self.activated = [when for when in self.activated if when > due]
+        return True
 
     def join(self, answer, at=None):
         """`at`: it was made before that. Without it: just now."""
@@ -196,6 +209,7 @@ class Account:
         self.told.append(Said(f"#account {self.status() or 'active'}", at))
         if wish == "activate":
             self.told += [Said("#identity", at), Said("#sync", at)]
+            self.activated.append(at or time.time())
         if wish in ("takedown", "lift"):
             self.end_sessions()
 

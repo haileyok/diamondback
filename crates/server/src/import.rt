@@ -4,40 +4,39 @@
 //! the repository is this account's. The commit's signature isn't checked: whoever sends the file has the account's own session, and the key
 //! that signed it may be out of use since. We sign the tree again with the account's key here, as a new revision.
 //!
-//! What comes is one batch if it fits into one. If the old records that go don't fit into it too, they go before it, in as many batches as it takes, each of
-//! which leaves a signed repository with fewer of them. So a crash leaves the old repository, one like that, or the new one. All that can be wrong with the file
+//! What comes is one batch if it fits into one, together with the old records that go. So a crash leaves the old repository or the new one. All that can be wrong with the file
 //! is found before anything changes. Everything is done in the order of the keys, in one walk through the new tree and one through the old, so the time goes
 //! with the size. One thread does all imports (`Server::imports`): while the store takes a large one in nobody else gets a View.
 //!
-//! What doesn't fit into one batch comes in parts (large.rt), if the account isn't active.
+//! What doesn't fit into one batch goes into the account's files at once (large.rt), and is as whole.
 
 use crate::account::{self, Found};
 use crate::clock::{self, MINUTE};
 use crate::fault::Fault;
-use crate::large::{self, More, Source};
-use crate::limits::COVERED;
+use crate::files::Promise;
+use crate::large::{self, More, Source, TENTH};
+use crate::links;
+use crate::pay;
+use crate::pieces;
 use crate::refusals::Why;
-use crate::rows::{self, Blob, Coming};
-use crate::turn::{Done, Need, Part, Stop, Turn, batch};
+use crate::rows;
+use crate::turn::{Done, Need, Server, Stop, Turn, batch};
 use crate::write::{Ready, find_present, point, weigh_delete, weigh_meta};
 use car::Reader;
 use cbor::{Cid, Codec, Cursor, Item, Limits, Value, key_follows};
 use curve::SecretKey;
-use http::{Body, Response};
-use mst::{BlockError, Blocks, MstError, Step, Tree, Walk};
+use http::{Body, Method, Response};
+use mst::{BlockError, Blocks, MstError, Step, Walk};
 use repo::Action;
-use say::say;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use store::{Batch, Change, Commit, Head, Reads, View, ViewBlocks};
 use syntax::{Did, Tid};
 
 /// The largest file that is held in memory, which is about what the store takes as one batch.
 pub const MOST: usize = 32 << 20;
-/// The largest file.
-pub const MOST_FILE: u64 = 900_000_000;
 /// What `weight` may be. The store refuses a batch from 32 MiB on.
-pub const ROOM: usize = 32_000_000;
+const ROOM: usize = 32_000_000;
 /// Each takes some 100 bytes of memory, and one block some 40 of the file.
 const MOST_BLOCKS: usize = 400_000;
 /// What a key takes of memory beside its bytes, about.
@@ -45,9 +44,7 @@ const KEY: usize = 64;
 /// What the keys of old records may take of memory.
 const MOST_OLD: usize = 32_000_000;
 /// The old records that are read for one batch, in bytes.
-pub const MOST_READ: usize = 64_000_000;
-/// About what a part of an import weighs. It is small enough that others don't notice it.
-pub const PART: usize = 8_000_000;
+const MOST_READ: usize = 64_000_000;
 /// Of a record. One that a client writes here can't be larger.
 pub const LONGEST: usize = 2_000_000;
 /// Nobody notes that he has seen a block as a record if it is shorter than this.
@@ -88,10 +85,30 @@ pub fn too_large(what: &str) -> Stop {
     Fault::new(413, "PayloadTooLarge", &message).into()
 }
 
-/// For a file that is longer than any may be.
-pub fn too_long(longest: u64) -> Fault {
-    let what = if longest == MOST_FILE { "repository" } else { "space" };
-    let message = format!("This {} is too large to be imported here: its file may have {} MB at the most", what, longest / 1_000_000);
+/// For a file that is longer than any may be, or than one for an account in use.
+pub fn too_long(server: &Server, is_active: bool) -> Fault {
+    let most = most_file(server, is_active);
+    if is_active && most < server.config.account_data {
+        return too_large_while_active(most);
+    }
+    longer_than(most, "repository")
+}
+
+/// `what`: a repository or a space
+pub fn longer_than(most: u64, what: &str) -> Fault {
+    let message = format!("This {} is too large to be imported here: its file may have {} MB at the most", what, most / 1_000_000);
+    Fault::new(413, "PayloadTooLarge", &message)
+}
+
+/// How long a file may be. An account that is in use pays with the points for writing, and an hour has so many of those.
+pub fn most_file(server: &Server, is_active: bool) -> u64 {
+    let most = server.config.account_data;
+    if is_active && server.config.has_rate_limits { most.min(pay::WHILE_ACTIVE) } else { most }
+}
+
+fn too_large_while_active(most: u64) -> Fault {
+    let message = format!("This repository is too large to be imported into an account that is active: its file may have {} MB then. Deactivate the account \
+        (com.atproto.server.deactivateAccount), send the file again, and activate the account when that has answered", most / 1_000_000);
     Fault::new(413, "PayloadTooLarge", &message)
 }
 
@@ -101,17 +118,23 @@ pub fn too_slow() -> Fault {
     Fault::new(503, "NotEnoughResources", message)
 }
 
-/// For one that would cost more points than anybody has at once, so that waiting doesn't help.
-pub fn too_much(points: u32) -> Fault {
-    let message = format!("This repository is too large to be imported here: it would take more than {} MB", points as usize * COVERED / 1_000_000);
+/// For one whose records, with all that the server has to note of them, are more than an account may have. `bytes`: what they would take, as far as that is known.
+pub fn too_much(server: &Server, bytes: u64) -> Fault {
+    let most = server.config.account_data / 1_000_000;
+    let message = format!("This repository is too large to be imported here: it would take {} MB with all that belongs to it, and an account may have {} MB", (bytes / 1_000_000).max(most + 1), most);
     Fault::new(413, "PayloadTooLarge", &message)
 }
 
-/// An active account has followers, who would fetch a repository that grows in many steps after each of them.
-fn too_large_while_active() -> Stop {
-    let message = "This repository is too large to be imported into an account that is active. Deactivate the account \
-        (com.atproto.server.deactivateAccount), send the file again, and activate the account when that has answered";
-    Fault::new(413, "PayloadTooLarge", message).into()
+/// For one that would cost more points than anybody has at once, so that waiting doesn't help.
+pub fn too_costly(bytes: usize) -> Fault {
+    Fault::new(413, "PayloadTooLarge", &format!("This repository is too large to be imported here: it would take more than {} MB", bytes / 1_000_000))
+}
+
+/// For one that the disk has no room for. `missing`: how many bytes more it would need, if that is known.
+pub fn no_room(server: &Server, missing: Option<u64>) -> Fault {
+    server.refusals.add(Why::Room);
+    let more = missing.map_or(String::new(), |missing: u64| format!(": it lacks {} MB for this one", missing.div_ceil(1_000_000)));
+    Fault::new(503, "NotEnoughResources", &format!("This server's disk has no room for a repository of this size{}", more))
 }
 
 /// Why what came isn't written as one batch.
@@ -140,8 +163,16 @@ pub fn in_tree(error: MstError) -> Stop {
     wrong(&message)
 }
 
+/// Whether a file that begins like this can be one, as far as its head says.
+pub fn is_repository(bytes: &[u8]) -> bool {
+    Reader::new(bytes).is_ok_and(|reader: Reader| reader.roots().len() == 1)
+}
+
 /// com.atproto.repo.importRepo
 pub fn import_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    if pieces::is_first(turn.head) && turn.facts.brought.is_none() && turn.head.method == Method::Post {
+        return pieces::begin(turn);
+    }
     let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
     // The session's own. `found` has the next one if there is a new password since `auth::access` looked, and then this would keep its owner waiting.
     let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
@@ -150,14 +181,13 @@ pub fn import_repo(turn: &mut Turn) -> Result<Done, Stop> {
     if !turn.hold(format!("import/{}/{}", found.did, epoch).into_bytes()) {
         return Err(Fault::busy().into());
     }
+    if turn.head.method == Method::Post {
+        pieces::give_up(turn, &found)?;
+    }
     let is_active = found.account.status().is_none();
     if turn.is_coming {
-        let length = turn.head.content_length().unwrap_or(0);
-        if length > MOST_FILE {
-            return Err(too_long(MOST_FILE).into());
-        }
-        if is_active && length > MOST as u64 {
-            return Err(too_large_while_active());
+        if turn.head.content_length().unwrap_or(0) > most_file(turn.server, is_active) {
+            return Err(too_long(turn.server, is_active).into());
         }
         return Err(Stop::Need(Need::Receive(found.number, epoch)));
     }
@@ -176,22 +206,19 @@ pub fn import_repo(turn: &mut Turn) -> Result<Done, Stop> {
     if turn.reads == Reads::Cached {
         return Err(Stop::Cold);
     }
-    large::wait_for_store(turn.server)?;
-    let (left, begun) = (turn.facts.left.take(), turn.facts.large.take());
+    if file.is_some_and(|file| file.len() > most_file(turn.server, is_active)) {
+        // Its head didn't say how long it is.
+        return Err(too_long(turn.server, is_active).into());
+    }
+    let begun = turn.facts.large.take();
     let plan = Plan { turn, found: &found, did: did_of(&found)?, signing: found.signing_key()? };
     if let (Some((reader, root)), None) = (root, &begun) {
-        match plan.at_once(reader, root, left) {
-            Ok(Outcome::Done(done)) => return Ok(done),
-            Ok(Outcome::First(part, left)) => {
-                turn.facts.left = Some(left);
-                return Err(Stop::Part(part));
-            }
+        large::wait_for_store(turn.server)?;
+        match plan.at_once(reader, root) {
+            Ok(done) => return Ok(done),
             Err(Halt::Stop(stop)) => return Err(stop),
             Err(Halt::Full) => {}
         }
-    }
-    if is_active {
-        return Err(too_large_while_active());
     }
     let source = match file {
         Some(file) => Source::File(file),
@@ -201,41 +228,8 @@ pub fn import_repo(turn: &mut Turn) -> Result<Done, Stop> {
     turn.facts.large = Some(large);
     match more {
         More::Done(done) => Ok(done),
-        More::Part(part) => Err(Stop::Part(part)),
-        More::Looked(whole) => Err(Stop::Looked(whole)),
-    }
-}
-
-/// How far one batch gets.
-enum Outcome {
-    Done(Done),
-    /// The old records take more, so some of them go first.
-    First(Box<Part>, Left),
-}
-
-/// What a run that deletes some of the old records leaves to the next one. Without it each would walk through all that are still there.
-pub struct Left {
-    /// The commit in the file.
-    root: Cid,
-    /// The repository's commit when it looked, the one that it made, and how many of the old records that deletes.
-    before: Cid,
-    after: Cid,
-    count: usize,
-    old: Old,
-    /// What the last batch has for deletes, at the least.
-    room: usize,
-    /// The keys of blobs that are named again by what comes in the end. They stay until then.
-    later: BTreeSet<Vec<u8>>,
-}
-
-impl Left {
-    /// What is left with this commit. `None`: somebody else wrote. The store may not have taken the part, so that all is as it was before.
-    fn now(self, head: Option<Head>) -> Option<Left> {
-        let (mut left, at) = (self, head?.commit);
-        if at == left.after {
-            left.old.keys.truncate(left.old.keys.len().saturating_sub(left.count));
-        }
-        if at == left.after || at == left.before { Some(Left { before: at, after: at, count: 0, ..left }) } else { None }
+        More::Looked(whole) => Err(Stop::Looked(whole / TENTH)),
+        More::Behind(time) => Err(Stop::Behind(time)),
     }
 }
 
@@ -302,45 +296,36 @@ struct Changed {
     weight: Weight,
     /// The longer blocks among them that are records. Many keys can name one, and to look at it takes longer than to copy it.
     known: HashSet<[u8; 32], RandomState>,
-    /// What all nodes of the new tree take, also those that the old one has. `None`: some aren't in the file.
-    tree: Option<usize>,
     old: Old,
 }
 
-/// The records that the repository has and the file hasn't, or has with another value: the last of them, in the order of their keys.
+/// The records that the repository has and the file hasn't, or has with another value, in the order of their keys.
 struct Old {
     /// The key, and whether another record comes in its place.
-    keys: VecDeque<(Vec<u8>, bool)>,
+    keys: Vec<(Vec<u8>, bool)>,
     /// What the keys take of memory.
     bytes: usize,
-    /// There are none before these.
-    is_all: bool,
 }
 
 impl Old {
-    fn push(&mut self, key: Vec<u8>, is_replaced: bool) {
+    fn push(&mut self, key: Vec<u8>, is_replaced: bool) -> Result<(), Halt> {
         self.bytes += key.len() + KEY;
-        self.keys.push_back((key, is_replaced));
-        while self.bytes > MOST_OLD
-            && let Some((key, _)) = self.keys.pop_front()
-        {
-            self.bytes -= key.len() + KEY;
-            self.is_all = false;
-        }
+        self.keys.push((key, is_replaced));
+        if self.bytes > MOST_OLD { Err(Halt::Full) } else { Ok(()) }
     }
 }
 
 /// The records that the account has now, one after the other. Whoever goes on with it has the blocks of a view with the same commit.
-pub struct Now {
+struct Now {
     walk: Option<Walk>,
     /// Those that it came by, if somebody wants to know.
     nodes: Option<HashSet<[u8; 32], RandomState>>,
     /// The record that it is at.
-    pub next: Option<(Vec<u8>, Cid)>,
+    next: Option<(Vec<u8>, Cid)>,
 }
 
 impl Now {
-    pub fn of(view: &View, keeps_nodes: bool) -> Result<Now, Stop> {
+    fn of(view: &View, keeps_nodes: bool) -> Result<Now, Stop> {
         let nodes = if keeps_nodes { Some(HashSet::with_hasher(RandomState::new())) } else { None };
         let mut now = Now { walk: view.head().map(|head: Head| Walk::new(head.data)), nodes, next: None };
         now.go_on(&view.blocks())?;
@@ -351,7 +336,7 @@ impl Now {
         self.nodes.as_ref().is_some_and(|nodes| nodes.contains(&cid.digest))
     }
 
-    pub fn go_on(&mut self, tree: &ViewBlocks) -> Result<(), Stop> {
+    fn go_on(&mut self, tree: &ViewBlocks) -> Result<(), Stop> {
         self.next = None;
         while let Some(walk) = &mut self.walk {
             match walk.next(tree)? {
@@ -371,7 +356,7 @@ impl Now {
     }
 
     /// Takes the record that it is at if its key comes before this one.
-    pub fn before(&mut self, tree: &ViewBlocks, key: Option<&[u8]>) -> Result<Option<Vec<u8>>, Stop> {
+    fn before(&mut self, tree: &ViewBlocks, key: Option<&[u8]>) -> Result<Option<Vec<u8>>, Stop> {
         if !self.next.as_ref().is_some_and(|next| key.is_none_or(|key| next.0.as_slice() < key)) {
             return Ok(None);
         }
@@ -392,18 +377,18 @@ impl Weight {
 }
 
 // What the store counts for each beside its bytes and its key.
-pub const NODE: usize = 52;
-pub const RECORD: usize = 62;
-pub const DELETED: usize = 26;
+const NODE: usize = 52;
+const RECORD: usize = 62;
+const DELETED: usize = 26;
 const EVENT: usize = 29;
 /// For a blob that is there already: its row and the note about it
-pub const TAKEN: usize = 400;
+const TAKEN: usize = 400;
 /// The commit, the event and the rows of which there is one
-pub const SMALL: usize = 4096;
+const SMALL: usize = 4096;
 
 fn compare(tree: &Both, view: &View, data: Cid) -> Result<Changed, Halt> {
-    let old = Old { keys: VecDeque::new(), bytes: 0, is_all: true };
-    let mut changed = Changed { writes: Vec::new(), changes: Vec::new(), nodes: Vec::new(), weight: Weight(SMALL), known: HashSet::with_hasher(RandomState::new()), tree: Some(0), old };
+    let old = Old { keys: Vec::new(), bytes: 0 };
+    let mut changed = Changed { writes: Vec::new(), changes: Vec::new(), nodes: Vec::new(), weight: Weight(SMALL), known: HashSet::with_hasher(RandomState::new()), old };
     if view.head().is_some_and(|head: Head| head.data == data) {
         return Ok(changed);
     }
@@ -412,7 +397,6 @@ fn compare(tree: &Both, view: &View, data: Cid) -> Result<Changed, Halt> {
     while let Some(step) = walk.next(tree).map_err(in_tree)? {
         let (key, cid) = match step {
             Step::Node { cid, block } => {
-                changed.tree = changed.tree.filter(|_| tree.sent.contains_key(&cid.digest)).map(|weight| weight + NODE + block.len());
                 // One that both trees have comes at the same place in both.
                 if !now.has_node(&cid) {
                     changed.weight.add(NODE + block.len())?;
@@ -423,7 +407,7 @@ fn compare(tree: &Both, view: &View, data: Cid) -> Result<Changed, Halt> {
             Step::Record { key, value } => (key, value),
         };
         while let Some(gone) = now.before(&had, Some(&key))? {
-            changed.old.push(gone, false);
+            changed.old.push(gone, false)?;
         }
         let old = now.next.as_ref().filter(|next| next.0 == key).map(|next| next.1);
         if old.is_some() {
@@ -434,12 +418,12 @@ fn compare(tree: &Both, view: &View, data: Cid) -> Result<Changed, Halt> {
         }
         let action = if old.is_some() { Action::Update } else { Action::Create };
         if old.is_some() {
-            changed.old.push(key.clone(), true);
+            changed.old.push(key.clone(), true)?;
         }
         changed.put(tree, action, key, cid)?;
     }
     while let Some(gone) = now.before(&had, None)? {
-        changed.old.push(gone, false);
+        changed.old.push(gone, false)?;
     }
     changed.nodes.retain(|node| !now.has_node(&node.0));
     Ok(changed)
@@ -479,17 +463,36 @@ pub fn no_record(name: &str) -> Stop {
 /// Whether it is a record, which is a map that `cbor::decode` takes. This says the same and makes nothing of what it reads. A record of 2 MB can have half a million
 /// values, and to have each of them made takes several times as long.
 pub fn is_record(bytes: &[u8]) -> bool {
-    values_of_record(bytes).is_ok()
+    look_at(bytes).is_record
 }
 
-/// How many values its containers hold. `Err`: it isn't a record, and that was clear after so many.
-pub fn values_of_record(bytes: &[u8]) -> Result<usize, usize> {
+/// What one look at a block says of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Look {
+    pub is_record: bool,
+    /// How many values its containers hold. If it is no record, how many there were when that was clear.
+    pub values: usize,
+    /// How many times it names a blob (`links::blobs_in`).
+    pub blobs: usize,
+}
+
+pub fn look_at(bytes: &[u8]) -> Look {
+    let mut blobs = 0;
+    match values_of_record(bytes, &mut blobs) {
+        Ok(values) => Look { is_record: true, values, blobs },
+        Err(values) => Look { is_record: false, values, blobs },
+    }
+}
+
+fn values_of_record(bytes: &[u8], blobs: &mut usize) -> Result<usize, usize> {
     let mut cursor = Cursor::new(bytes);
     // Those that hold the value at the cursor, from the outside to the inside
     let mut around: Vec<Inside> = Vec::new();
     let mut count = 0;
     match cursor.next() {
-        Ok(Item::Map(members)) if bytes.len() <= LONGEST && enter(&mut around, &mut count, members, true) => {}
+        Ok(Item::Map(members)) if bytes.len() <= LONGEST && enter(&mut around, &mut count, members, true) => {
+            *blobs += usize::from(links::blob_behind(members, cursor).is_some());
+        }
         _ => return Err(0),
     }
     'values: while let Some(inside) = around.last_mut() {
@@ -506,7 +509,10 @@ pub fn values_of_record(bytes: &[u8]) -> Result<usize, usize> {
         }
         let is_right = match cursor.next() {
             Ok(Item::Array(values)) => enter(&mut around, &mut count, values, false),
-            Ok(Item::Map(members)) => enter(&mut around, &mut count, members, true),
+            Ok(Item::Map(members)) => {
+                *blobs += usize::from(links::blob_behind(members, cursor).is_some());
+                enter(&mut around, &mut count, members, true)
+            }
             Ok(_) => true,
             Err(_) => false,
         };
@@ -536,13 +542,6 @@ fn enter(around: &mut Vec<Inside>, count: &mut usize, left: usize, is_map: bool)
     true
 }
 
-/// What goes with the last batch, or before it.
-struct Choice {
-    is_all: bool,
-    /// So many of the last ones may go before it.
-    count: usize,
-}
-
 /// What a run needs to write what it found.
 pub struct Plan<'a, 'b> {
     pub turn: &'a Turn<'b>,
@@ -552,38 +551,43 @@ pub struct Plan<'a, 'b> {
 }
 
 impl Plan<'_, '_> {
-    /// Writes what is in memory as one batch, or that after the old records that have to make room for it.
-    fn at_once(&self, reader: Reader, root: Cid, left: Option<Left>) -> Result<Outcome, Halt> {
-        let (found, is_first) = (self.found, left.is_none());
-        if let Some(left) = left.and_then(|left: Left| left.now(found.view.head()))
-            && let Some(outcome) = self.go_on(left)?
-        {
-            return Ok(outcome);
-        }
+    /// Writes what is in memory as one batch.
+    fn at_once(&self, reader: Reader, root: Cid) -> Result<Done, Halt> {
+        let found = self.found;
         let sent = blocks_of(reader)?;
         let claims = read_commit(found, root, sent.get(&root.digest).copied())?;
         let tree = Both { sent, had: found.view.blocks() };
         // All that can be wrong with the file is found here, before anything changes.
         let changed = compare(&tree, &found.view, claims.data)?;
-        if is_first {
-            self.has_room(changed.weight.0)?;
+        self.has_room(changed.weight.0 as u64)?;
+        // An empty repository is a way to make room.
+        if !changed.writes.is_empty() {
+            // The file of an upload is gone when this is written.
+            found.has_room_beside(self.turn.server, changed.weight.0, 0)?;
         }
         self.whole(&tree, &claims, changed)
     }
 
-    /// Whether the disk has room for so much, beside what has to stay free there. Whoever has the points for an import is refused all the same, before anything is
-    /// written. Later on it takes what there is, or it would be given up halfway.
-    pub fn has_room(&self, bytes: usize) -> Result<(), Stop> {
+    /// The same for so much as will be written little by little, and for what others have promised.
+    pub fn goes_on(&self, promise: &Promise, bytes: u64) -> Result<(), Stop> {
         let server = self.turn.server;
-        if server.files.has_room(bytes as u64) {
-            return Ok(());
+        match server.files.goes_on(promise, bytes) {
+            0 => Ok(()),
+            missing => Err(no_room(server, Some(missing)).into()),
         }
-        server.refusals.add(Why::Room);
-        Err(Fault::busy().into())
+    }
+
+    /// Whether the disk has room for so much, beside what has to stay free there. Whoever has the points for an import is refused all the same, before anything of the account has changed.
+    pub fn has_room(&self, bytes: u64) -> Result<(), Stop> {
+        let server = self.turn.server;
+        match server.files.lacks(bytes) {
+            0 => Ok(()),
+            missing => Err(no_room(server, Some(missing)).into()),
+        }
     }
 
     /// A batch that nothing is written with but if the account and its key are still as they were, and no other import has begun or ended.
-    fn batch(&self) -> Batch {
+    pub fn batch(&self) -> Batch {
         let mut batch = batch();
         for row in [rows::ACCOUNT, rows::SIGNING_KEY, rows::COMING] {
             batch.expect.push((self.found.number, row.to_vec(), self.found.version()));
@@ -591,22 +595,11 @@ impl Plan<'_, '_> {
         batch
     }
 
-    /// The row that keeps the account from being activated before the import is at its end. `at`: the commit of a part, or `None` for the last one, which removes the row.
-    fn mark(&self, root: Cid, at: Option<Cid>, batch: &mut Batch) -> Result<(), Stop> {
-        let found = self.found;
-        let row = found.view.meta(rows::COMING)?;
-        let row = match at {
-            // One that is active can't be activated. Those who follow it hear of each part.
-            Some(at) if found.account.status().is_some() => {
-                let (commit, epoch) = (root.to_text(), found.account.epoch);
-                let before = row.and_then(|row| Coming::read(&row)).filter(|coming: &Coming| coming.commit == commit && coming.epoch == epoch);
-                Some(Coming { commit, began: before.map_or(self.turn.now, |coming| coming.began), epoch, at: at.to_text() }.write())
-            }
-            Some(_) => return Ok(()),
-            None if row.is_none() => return Ok(()),
-            None => None,
-        };
-        batch.meta.push((found.number, rows::COMING.to_vec(), row));
+    /// Whatever an import in parts has left of its own, by an older program: this is its end.
+    pub fn mark_end(&self, batch: &mut Batch) -> Result<(), Stop> {
+        if self.found.view.meta(rows::COMING)?.is_some() {
+            batch.meta.push((self.found.number, rows::COMING.to_vec(), None));
+        }
         Ok(())
     }
 
@@ -620,12 +613,12 @@ impl Plan<'_, '_> {
         }
     }
 
-    /// All of it in one batch, so that nobody ever sees a part, unless the records that go don't fit into it too.
-    fn whole(&self, tree: &Both, claims: &Claims, changed: Changed) -> Result<Outcome, Halt> {
+    /// All of it in one batch, so that nobody ever sees a part.
+    fn whole(&self, tree: &Both, claims: &Claims, changed: Changed) -> Result<Done, Halt> {
         let (turn, found) = (self.turn, self.found);
         let mut changed = changed;
         let mut batch = self.batch();
-        self.mark(claims.commit, None, &mut batch)?;
+        self.mark_end(&mut batch)?;
         let blobs = find_present(found, &changed.writes, &mut batch)?;
         let blobs_weight = blobs.len() * TAKEN;
         if changed.weight.0 + blobs_weight > ROOM {
@@ -633,20 +626,8 @@ impl Plan<'_, '_> {
         }
         let rows = changed.writes.iter().map(|write: &Ready| write.weigh_rows()).sum::<usize>();
         let mut weight = changed.weight.0 - rows;
-        // What the last batch is if parts of the old repository go first. By then the old tree has none of the new one's nodes any more, so the
-        // file has to have them all.
-        let nodes = changed.nodes.iter().map(|node: &(Cid, Vec<u8>)| NODE + node.1.len()).sum::<usize>();
-        let last = changed.tree.map(|tree| changed.weight.0 - nodes + tree + blobs_weight);
-
-        let choice = self.choose(&changed.old, ROOM - changed.weight.0 - blobs_weight)?;
-        if !choice.is_all {
-            let room = match last {
-                Some(last) if last <= ROOM => ROOM - last,
-                _ => return Err(Halt::Full),
-            };
-            let later = changed.writes.iter().flat_map(|write: &Ready| write.blob_keys()).collect();
-            let left = Left { root: claims.commit, before: claims.commit, after: claims.commit, count: 0, old: changed.old, room, later };
-            return Ok(self.part(left, choice.count)?);
+        if !self.can_go(&changed.old, ROOM - changed.weight.0 - blobs_weight)? {
+            return Err(Halt::Full);
         }
         let mut changes = Vec::new();
         for (key, is_replaced) in &changed.old.keys {
@@ -656,147 +637,60 @@ impl Plan<'_, '_> {
                 changes.push(Change { key: key.clone(), record: None });
             }
         }
-        let head = found.view.head();
         let rev = self.rev(claims.rev)?;
         let rows = ROOM.saturating_sub(weight);
-        let Some(unneeded) = point(turn, found, &changed.writes, &blobs, &BTreeSet::new(), rev, rows, &mut batch)? else {
-            return Err(self.stuck().into());
-        };
+        let Some(unneeded) = point(turn, found, &changed.writes, &blobs, &BTreeSet::new(), rev, rows, &mut batch)? else { return Err(Halt::Full) };
         changes.append(&mut changed.changes);
         changes.sort_by(|one: &Change, other: &Change| one.key.cmp(&other.key));
-        let commit = self.commit(claims.commit, claims.data, rev, tree)?;
-        self.put(Commit { prev: head.map(|head| head.commit), changes, new_nodes: changed.nodes, ..commit }, &mut batch);
-        self.check(&batch)?;
-        Ok(Outcome::Done(Done { unneeded, ..Done::write(Response::new(200, Body::Empty), batch) }))
+        let commit = self.commit(claims, rev, tree)?;
+        self.put(Commit { changes, new_nodes: changed.nodes, ..commit }, &mut batch);
+        // It was counted before it was built. The store would refuse what is too much.
+        if weight_of(&batch) > ROOM {
+            return Err(Halt::Full);
+        }
+        Ok(Done { unneeded, ..Done::write(Response::new(200, Body::Empty), batch) })
     }
 
-    /// Whoever follows an account that is in use has to fetch it again. Of any other nobody hears anything until it is activated. A part says so too: it may
-    /// be the last thing that happens, and then nobody else would know that those records are gone.
-    fn put(&self, commit: Commit, batch: &mut Batch) {
+    /// The file has the repository that there is. So that only gets another commit.
+    pub fn unchanged(&self, claims: &Claims) -> Result<Done, Stop> {
+        let mut batch = self.batch();
+        self.mark_end(&mut batch)?;
+        self.put(self.commit(claims, self.rev(claims.rev)?, &self.found.view.blocks())?, &mut batch);
+        Ok(Done::write(Response::new(200, Body::Empty), batch))
+    }
+
+    /// Whoever follows an account that is in use has to fetch it again. Of any other nobody hears anything until it is activated.
+    pub fn put(&self, commit: Commit, batch: &mut Batch) {
         if self.found.account.status().is_none() {
             batch.events.push(repo::sync_event(&self.did, &commit, &clock::datetime(self.turn.now), self.turn.now));
         }
         batch.commits.push(commit);
     }
 
-    /// It was counted before it was built, so this finds nothing unless the count is wrong. The store would refuse it.
-    fn check(&self, batch: &Batch) -> Result<(), Stop> {
-        let weight = weight_of(batch);
-        if weight > ROOM {
-            say!("an import would have taken {} bytes in one batch: {}", weight, self.found.did);
-            return Err(too_large("what changes doesn't fit into one step"));
-        }
-        Ok(())
+    /// The commit that we make of a tree which somebody else has put into another. Neither its records nor its nodes are in it.
+    pub fn sign<B: Blocks>(&self, claims: &Claims, tree: &B) -> Result<Commit, Stop> {
+        self.commit(claims, self.rev(claims.rev)?, tree)
     }
 
-    /// The commit of a tree that is there as it is. What it did to the records is left out.
-    fn commit<B: Blocks>(&self, before: Cid, data: Cid, rev: Tid, tree: &B) -> Result<Commit, Stop> {
-        let head = Head { commit: before, rev, data };
-        Ok(repo::apply(self.found.number, &self.did, Some(&head), tree, Vec::new(), &self.signing, rev)?.commit)
+    fn commit<B: Blocks>(&self, claims: &Claims, rev: Tid, tree: &B) -> Result<Commit, Stop> {
+        let head = Head { commit: claims.commit, rev, data: claims.data };
+        let commit = repo::apply(self.found.number, &self.did, Some(&head), tree, Vec::new(), &self.signing, rev)?.commit;
+        Ok(Commit { prev: self.found.view.head().map(|head: Head| head.commit), changes: Vec::new(), new_nodes: Vec::new(), ..commit })
     }
 
-    /// Whether all of the old records can go with a batch that has so much room for them, and which would go before it.
-    fn choose(&self, old: &Old, room: usize) -> Result<Choice, Stop> {
-        let mut choice = Choice { is_all: old.is_all, count: 0 };
+    /// Whether all of the old records can go with a batch that has so much room for them.
+    fn can_go(&self, old: &Old, room: usize) -> Result<bool, Stop> {
         let (mut weight, mut reads) = (0, 0);
-        for (key, _) in old.keys.iter().rev() {
+        for (key, _) in &old.keys {
             let (rows, read) = weigh_delete(&self.found.view, key)?;
             weight += rows + DELETED + key.len();
             reads += read;
-            if choice.count == 0 || (weight <= PART && reads <= MOST_READ) {
-                choice.count += 1;
-            }
             if weight > room || reads > MOST_READ {
-                choice.is_all = false;
-            }
-            if !choice.is_all && (weight > PART || reads > MOST_READ) {
-                break;
+                return Ok(false);
             }
         }
-        Ok(choice)
+        Ok(true)
     }
-
-    /// Another part, if it takes one, by what the last run left. `None`: the file has to be looked at again.
-    fn go_on(&self, left: Left) -> Result<Option<Outcome>, Stop> {
-        let choice = self.choose(&left.old, left.room)?;
-        if choice.is_all || choice.count == 0 { Ok(None) } else { Ok(Some(self.part(left, choice.count)?)) }
-    }
-
-    /// Deletes so many of the old records, or fewer, as a client might, so that the rest fits. The last ones go first: a node loses its last key
-    /// quickly, and its first only after all others were moved.
-    fn part(&self, left: Left, count: usize) -> Result<Outcome, Stop> {
-        let Some(head) = self.found.view.head() else { return Err(self.stuck()) };
-        let mut count = count;
-        while count > 0 {
-            let keys: Vec<&[u8]> = left.old.keys.iter().rev().take(count).map(|old: &(Vec<u8>, bool)| old.0.as_slice()).collect();
-            if let Some((part, after)) = self.without(&head, &keys, &left)? {
-                return Ok(Outcome::First(Box::new(part), Left { before: head.commit, after, count, ..left }));
-            }
-            // Their nodes were large.
-            count /= 2;
-        }
-        Err(self.stuck())
-    }
-
-    pub fn stuck(&self) -> Stop {
-        say!("an import didn't fit, though nothing was left to make room: {}", self.found.did);
-        too_large("what changes doesn't fit into one step")
-    }
-
-    /// The repository without these records, and its commit. `None`: that takes more than one batch.
-    fn without(&self, head: &Head, keys: &[&[u8]], left: &Left) -> Result<Option<(Part, Cid)>, Stop> {
-        let found = self.found;
-        let mut tree = Tree::open(head.data);
-        for key in keys {
-            tree.remove(&found.view.blocks(), key)?;
-        }
-        let mut nodes = Vec::new();
-        let data = tree.finish(&mut nodes);
-        let weight = SMALL + nodes.iter().map(|node: &(Cid, Vec<u8>)| NODE + node.1.len()).sum::<usize>()
-            + keys.iter().map(|key: &&[u8]| DELETED + key.len()).sum::<usize>();
-        if weight > ROOM {
-            return Ok(None);
-        }
-        let writes: Vec<Ready> = keys.iter().map(|key: &&[u8]| Ready::delete(String::from_utf8_lossy(key).into_owned())).collect();
-        let mut changes = keys.iter().rev().map(|key: &&[u8]| Change { key: key.to_vec(), record: None }).collect();
-        let step = Next { root: left.root, theirs: None, writes: &writes, later: &left.later, data, room: ROOM - weight, is_last: false };
-        let Some((batch, unneeded, at)) = self.next(step, &mut changes, nodes)? else { return Ok(None) };
-        Ok(Some((Part { batch, unneeded, whole: 0 }, at)))
-    }
-
-    /// The batch of a tree that was made here from the one that there is, and its commit. It takes the changes. `None`: the rows take more than there is room
-    /// for, and it has left them.
-    pub fn next(&self, step: Next, changes: &mut Vec<Change>, nodes: Vec<(Cid, Vec<u8>)>) -> Result<Option<(Batch, Vec<(u32, Cid)>, Cid)>, Stop> {
-        let (turn, found) = (self.turn, self.found);
-        let mut batch = self.batch();
-        let blobs = find_present(found, step.writes, &mut batch)?;
-        let rev = self.rev(step.theirs)?;
-        let Some(unneeded) = point(turn, found, step.writes, &blobs, step.later, rev, step.room, &mut batch)? else { return Ok(None) };
-        let before = found.view.head().map(|head: Head| head.commit);
-        let sent = nodes.iter().map(|node: &(Cid, Vec<u8>)| (node.0.digest, node.1.as_slice())).collect();
-        let commit = self.commit(before.unwrap_or(step.root), step.data, rev, &Both { sent, had: found.view.blocks() })?;
-        let at = commit.cid;
-        self.mark(step.root, if step.is_last { None } else { Some(at) }, &mut batch)?;
-        self.put(Commit { prev: before, changes: std::mem::take(changes), new_nodes: nodes, ..commit }, &mut batch);
-        self.check(&batch)?;
-        Ok(Some((batch, unneeded, at)))
-    }
-}
-
-/// What a step changes, beside the records and the nodes themselves.
-pub struct Next<'a> {
-    /// The commit in the file, and its rev.
-    pub root: Cid,
-    pub theirs: Option<Tid>,
-    pub writes: &'a [Ready],
-    /// The keys of blobs that records name which come later, or in this step.
-    pub later: &'a BTreeSet<Vec<u8>>,
-    /// The tree's root after it.
-    pub data: Cid,
-    /// What its rows may take.
-    pub room: usize,
-    /// The repository is the file's then.
-    pub is_last: bool,
 }
 
 /// At least as much as the store finds in it.
@@ -870,7 +764,7 @@ mod tests {
     fn agree(bytes: &[u8]) -> bool {
         match cbor::decode(bytes, &Limits::RECORD) {
             Ok(it @ Value::Map(_)) => {
-                assert_eq!(values_of_record(bytes), Ok(count(&it)), "{:?}", bytes);
+                assert_eq!(look_at(bytes), Look { is_record: true, values: count(&it), blobs: links::blobs_in(bytes).len() }, "{:?}", bytes);
                 true
             }
             _ => {

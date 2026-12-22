@@ -1,0 +1,262 @@
+//! What the objects are called (DESIGN.md, "What is in the bucket"). Numbers have a fixed length, so names sort as they do.
+
+use encoding::{hex_decode, hex_encode};
+use hash::HmacKey;
+
+/// 128 bits of a MAC of what a thing is.
+pub type Name = [u8; 16];
+
+/// Files are cut into parts of this size.
+pub const PART: usize = 4 << 20;
+
+pub const CLAIMS: &str = "claims/";
+pub const ALIVE: &str = "alive/";
+pub const THINGS: &str = "things/";
+
+/// Which of how many parts, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    pub count: u32,
+}
+
+/// How many parts so many bytes have. Even an empty file has one.
+pub fn parts_of(length: u64) -> u32 {
+    length.div_ceil(PART as u64).max(1).min(u32::MAX as u64) as u32
+}
+
+fn part(part: Part) -> String {
+    format!("{:08x}-{:08x}", part.number, part.count)
+}
+
+/// Numbers in hexadecimal with a hyphen between them, each as long as it says there.
+fn numbers<const N: usize>(text: &str, lengths: [usize; N]) -> Option<[u64; N]> {
+    let mut found = [0; N];
+    let mut parts = text.split('-');
+    for (place, length) in found.iter_mut().zip(lengths) {
+        let part = parts.next()?;
+        if part.len() != length || !part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+            return None;
+        }
+        *place = u64::from_str_radix(part, 16).ok()?;
+    }
+    if parts.next().is_none() { Some(found) } else { None }
+}
+
+fn as_part(number: u64, count: u64) -> Option<Part> {
+    if number < count { Some(Part { number: number as u32, count: count as u32 }) } else { None }
+}
+
+// ---- What only we can have named
+
+/// How an object is called there. Each name ends with a tag that takes the key. So whoever may write there, and hasn't the key, can take away what is there or spoil it, but can't add anything that we would go by: names say
+/// how far the log is, what is covered by what, and when things were.
+pub fn tagged(tags: &HmacKey, name: &str) -> String {
+    format!("{}-{}", name, hex_encode(&tags.mac(name.as_bytes())[..8]))
+}
+
+/// The name without its tag. `None`: we haven't given it.
+pub fn untagged<'a>(tags: &HmacKey, name: &'a str) -> Option<&'a str> {
+    let (rest, _) = name.rsplit_once('-')?;
+    if tagged(tags, rest) == name { Some(rest) } else { None }
+}
+
+/// Behind all objects whose names without their tags are up to this one, and in front of all others. No digit is behind a `g`.
+pub fn behind(name: &str) -> String {
+    if name.is_empty() { String::new() } else { format!("{}-g", name) }
+}
+
+// ---- Who writes
+
+/// Which kind of backup this is. A program that calls things by other names, or writes something else into them, gives it another number, and then others can say so.
+pub const KIND: u32 = 1;
+
+pub fn claim(life: u32, id: u64) -> String {
+    format!("{}{}-{:08x}-{:016x}", CLAIMS, KIND, life, id)
+}
+
+pub fn read_claim(name: &str) -> Option<(u32, u64)> {
+    let (_, rest) = name.strip_prefix(CLAIMS)?.split_once('-').filter(|_| kind_of(name) == Some(KIND))?;
+    let [life, id] = numbers(rest, [8, 16])?;
+    Some((life as u32, id))
+}
+
+/// The kind of backup that the name of a claim says, also of one that this program can't read.
+pub fn kind_of(name: &str) -> Option<u32> {
+    let (kind, _) = name.strip_prefix(CLAIMS)?.split_once('-')?;
+    if kind.len() <= 3 && !kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_digit()) { kind.parse::<u32>().ok() } else { None }
+}
+
+pub fn alive(life: u32) -> String {
+    format!("{}{:08x}", ALIVE, life)
+}
+
+pub fn read_alive(name: &str) -> Option<u32> {
+    let [life] = numbers(name.strip_prefix(ALIVE)?, [8])?;
+    Some(life as u32)
+}
+
+// ---- The log
+
+/// A piece of the log, from one group's start to another's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub life: u32,
+    pub start: u64,
+    pub end: u64,
+    /// The time of the last that is in it, about.
+    pub time_ms: u64,
+    /// Whatever somebody was told before this time is in it, or in front of it.
+    pub sure_ms: u64,
+}
+
+pub fn pieces(life: u32) -> String {
+    format!("log/{:08x}/", life)
+}
+
+impl Piece {
+    pub fn name(&self) -> String {
+        format!("{}{:016x}-{:016x}-{:012x}-{:012x}", pieces(self.life), self.start, self.end, self.time_ms, self.sure_ms)
+    }
+
+    pub fn read(name: &str) -> Option<Piece> {
+        let (life, rest) = name.strip_prefix("log/")?.split_once('/')?;
+        let [life] = numbers(life, [8])?;
+        let [start, end, time_ms, sure_ms] = numbers(rest, [16, 16, 12, 12])?;
+        if start < end { Some(Piece { life: life as u32, start, end, time_ms, sure_ms }) } else { None }
+    }
+}
+
+/// In front of the names of all pieces that begin at this position or behind it.
+pub fn before_piece(life: u32, start: u64) -> String {
+    format!("{}{:016x}", pieces(life), start)
+}
+
+// ---- Checkpoints
+
+/// The replay begins at `from`. It is good for each point from `end` on, if the log is there from `oldest` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub life: u32,
+    pub from: u64,
+    pub end: u64,
+    pub oldest: u64,
+}
+
+pub fn checkpoints(life: u32) -> String {
+    format!("index/{:08x}/", life)
+}
+
+impl Checkpoint {
+    pub fn name(&self, its: Part) -> String {
+        format!("{}{:016x}-{:016x}-{:016x}-{}", checkpoints(self.life), self.from, self.end, self.oldest, part(its))
+    }
+
+    pub fn read(name: &str) -> Option<(Checkpoint, Part)> {
+        let (life, rest) = name.strip_prefix("index/")?.split_once('/')?;
+        let [life] = numbers(life, [8])?;
+        let [from, end, oldest, number, count] = numbers(rest, [16, 16, 16, 8, 8])?;
+        Some((Checkpoint { life: life as u32, from, end, oldest }, as_part(number, count)?))
+    }
+}
+
+// ---- Lists
+
+/// What each state from `end` on needs of the things: these, and whatever the log has named since `start`. `time_ms` is when it was begun.
+///
+/// `broken`: so many accounts couldn't be read as a whole then. They may need things that aren't in it, and nobody knows which. So nothing goes because it isn't in such a list, nor anything that came after the last one
+/// without any (cleaning.rt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct List {
+    pub life: u32,
+    pub start: u64,
+    pub end: u64,
+    pub time_ms: u64,
+    pub broken: u32,
+}
+
+pub fn lists(life: u32) -> String {
+    format!("lists/{:08x}/", life)
+}
+
+impl List {
+    pub fn name(&self, its: Part) -> String {
+        format!("{}{:016x}-{:016x}-{:012x}-{:08x}-{}", lists(self.life), self.start, self.end, self.time_ms, self.broken, part(its))
+    }
+
+    pub fn read(name: &str) -> Option<(List, Part)> {
+        let (life, rest) = name.strip_prefix("lists/")?.split_once('/')?;
+        let [life] = numbers(life, [8])?;
+        let [start, end, time_ms, broken, number, count] = numbers(rest, [16, 16, 12, 8, 8, 8])?;
+        Some((List { life: life as u32, start, end, time_ms, broken: broken as u32 }, as_part(number, count)?))
+    }
+}
+
+// ---- Things
+
+/// In front of the names of a thing's parts. There are 256 folders for them, as a folder on a disk shouldn't have a million files.
+pub fn parts(name: &Name) -> String {
+    let text = hex_encode(name);
+    format!("{}{}/{}-", THINGS, &text[..2], &text[2..])
+}
+
+pub fn thing(name: &Name, its: Part) -> String {
+    format!("{}{}", parts(name), part(its))
+}
+
+pub fn read_thing(name: &str) -> Option<(Name, Part)> {
+    let (folder, rest) = name.strip_prefix(THINGS)?.split_once('/')?;
+    let [first] = numbers(folder, [2])?;
+    let (thing, its) = rest.split_once('-')?;
+    let more = hex_decode(thing)?;
+    if more.len() != 15 || hex_encode(&more) != thing {
+        return None;
+    }
+    let mut name = [first as u8; 16];
+    name[1..].copy_from_slice(&more);
+    let [number, count] = numbers(its, [8, 8])?;
+    Some((name, as_part(number, count)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_we_have_not_given() {
+        let (ours, other) = (HmacKey::new(&[1; 32]), HmacKey::new(&[2; 32]));
+        let name = "log/00000003/0000000100000000";
+        let there = tagged(&ours, name);
+        assert!(there.len() == name.len() + 17 && untagged(&ours, &there) == Some(name));
+        assert!(name < there.as_str() && there < behind(name) && behind(name) < tagged(&ours, "log/00000003/0000000100000001"));
+        for wrong in [name.to_string(), tagged(&other, name), there.to_uppercase(), there.replace("3/", "4/"), format!("{}0", there), there[..there.len() - 1].to_string(), "-".to_string(), String::new()] {
+            assert_eq!(untagged(&ours, &wrong), None, "{}", wrong);
+        }
+    }
+
+    #[test]
+    fn names_are_read_as_they_are_written() {
+        let its = Part { number: 2, count: 17 };
+        let piece = Piece { life: 3, start: 1 << 32, end: (1 << 32) + 4096, time_ms: 1_797_909_120_123, sure_ms: 0x123 };
+        assert_eq!(piece.name(), "log/00000003/0000000100000000-0000000100001000-01a29bbc047b-000000000123");
+        assert_eq!(Piece::read(&piece.name()), Some(piece));
+        assert!(before_piece(3, 1 << 32) < piece.name() && before_piece(3, (1 << 32) + 1) > piece.name());
+        let checkpoint = Checkpoint { life: 1, from: 5, end: 6, oldest: 4 };
+        assert_eq!(Checkpoint::read(&checkpoint.name(its)), Some((checkpoint, its)));
+        let list = List { life: 1, start: 5, end: 6, time_ms: 7, broken: 8 };
+        assert_eq!(List::read(&list.name(its)), Some((list, its)));
+        assert_eq!(thing(&[7; 16], its), "things/07/070707070707070707070707070707-00000002-00000011");
+        assert_eq!(read_thing(&thing(&[7; 16], its)), Some(([7; 16], its)));
+        assert_eq!(read_claim(&claim(4, u64::MAX)), Some((4, u64::MAX)));
+        assert_eq!(claim(4, 5), "claims/1-00000004-0000000000000005");
+        assert_eq!(["claims/2-00000004-0000000000000005", "claims/12-whatever", "claims/1234-x", "claims/x-1", "claims/", "log/2-1"].map(|name| (kind_of(name), read_claim(name))), [(Some(2), None), (Some(12), None), (None, None), (None, None), (None, None), (None, None)]);
+
+        for wrong in ["", "log/", "log/00000003/0000000100000000-0000000100001000", "log/00000003/0000000100001000-0000000100000000-01a29bbc047b-000000000123", "log/3/0000000100000000-0000000100001000-01a29bbc047b-000000000123", "log/00000003/0000000100000000-000000010000100G-01a29bbc047b-000000000123", "log/00000003/0000000100000000-0000000100001000-01a29bbc047b-000000000123-1"] {
+            assert_eq!(Piece::read(wrong), None, "{}", wrong);
+        }
+        for wrong in ["things/07/00000000-00000001", "things/07/070707070707070707070707070707-00000001-00000001", "things/07/07070707070707070707070707070A-00000000-00000001"] {
+            assert_eq!(read_thing(wrong), None, "{}", wrong);
+        }
+        assert_eq!([0, 1, PART as u64, PART as u64 + 1].map(parts_of), [1, 1, 1, 2]);
+    }
+}

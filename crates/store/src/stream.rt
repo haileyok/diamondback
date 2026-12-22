@@ -1,19 +1,100 @@
 //! The nodes in an account's file stand in the order in which a walk from the root meets them. So whoever has found one there needn't look for the next
-//! ones by their digests, which takes a page of digests and two reads for each.
+//! ones by their digests, which takes a page of digests and two reads for each. `Along` does that for a whole walk.
 
 #![dialect(Rust)]
 
 use crate::disk::Disk;
+use crate::many::Near;
 use crate::table::{HEADER, PIECE};
 use crate::types::{ReadError, Reads};
 use crate::view::{Placed, Source, View};
 use cbor::Cid;
 use encoding::varint_decode;
+use mst::{BlockError, Blocks};
+use std::cell::RefCell;
 
 const CID: usize = 36;
 
 /// The most bytes that a block's length takes.
 const LENGTH: usize = 10;
+
+/// Where a walk from the root is.
+#[derive(Default)]
+pub(crate) struct Along {
+    /// In each of the account's files.
+    streams: Vec<Stream>,
+    /// What it has read of the log around the last node.
+    pub near: Near,
+}
+
+impl Along {
+    /// How many bytes it keeps.
+    pub fn held(&self) -> usize {
+        self.near.held() + self.streams.iter().map(Stream::held).sum::<usize>()
+    }
+
+    /// The block of the node that comes next.
+    pub fn node<D: Disk>(&mut self, view: &View<D>, cid: &Cid, reads: Reads) -> Result<Vec<u8>, ReadError> {
+        let mut index = 0;
+        while let Some(stream) = self.streams.get_mut(index) {
+            match stream.next(view, cid, reads) {
+                Ok(Some(block)) => return Ok(block),
+                Ok(None) => index += 1,
+                Err(ReadError::Cold) => return Err(ReadError::Cold),
+                // It may be fine for all that.
+                Err(ReadError::Failed) => drop(self.streams.remove(index)),
+            }
+        }
+        let (placed, block) = view.needed(cid, &mut self.near, reads)?;
+        if placed.source != Source::Log {
+            let index = match self.streams.iter().position(|stream| stream.source() == placed.source) {
+                Some(index) => index,
+                None => {
+                    self.streams.push(Stream::new(view, placed.source, reads)?);
+                    self.streams.len() - 1
+                }
+            };
+            self.streams[index].go_behind(&placed);
+        }
+        Ok(block)
+    }
+}
+
+/// The nodes of the repo's tree for one walk that goes through all of them. It gives those that come in any other order too, and takes longer for that.
+/// It is a view by itself, so a walk can go on later, and finds what it had begun with.
+pub struct Nodes<D: Disk> {
+    view: View<D>,
+    along: RefCell<Along>,
+}
+
+impl<D: Disk> Nodes<D> {
+    pub(crate) fn new(view: View<D>) -> Nodes<D> {
+        Nodes { view, along: RefCell::new(Along::default()) }
+    }
+
+    pub fn view(&self) -> &View<D> {
+        &self.view
+    }
+
+    /// About how many bytes of memory it keeps.
+    pub fn held(&self) -> usize {
+        self.along.borrow().held()
+    }
+}
+
+/// It promises as little as `ViewBlocks`.
+impl<D: Disk> Blocks for Nodes<D> {
+    ghost holds = { λ _ _ _. ⊤ };
+    ghost fails = { λ _ _ _. ⊤ };
+
+    /// One that isn't there is damage, and the log says which it is.
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        self.along.borrow_mut().node(&self.view, cid, self.view.reads).map_err(|error| match error {
+            ReadError::Cold => BlockError::Cold,
+            ReadError::Failed => BlockError::Failed,
+        })
+    }
+}
 
 pub(crate) struct Stream {
     source: Source,

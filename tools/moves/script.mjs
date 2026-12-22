@@ -18,7 +18,7 @@ const given = JSON.parse(readFileSync(0, 'utf8'))
 
 const oldAgent = new AtpAgent({ service: given.oldUrl })
 const newAgent = new AtpAgent({ service: given.newUrl })
-await oldAgent.login({ identifier: given.handle, password: given.password, ...(given.isTakenDown && { allowTakendown: true }) })
+await oldAgent.login({ identifier: given.handle, password: given.password, ...(given.isTakenDown && { allowTakendown: true }), ...(given.signInCode && { authFactorToken: given.signInCode }) })
 const did = oldAgent.session?.did
 
 // Create account

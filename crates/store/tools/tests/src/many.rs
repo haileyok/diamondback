@@ -495,6 +495,65 @@ fn an_export_along_the_files() {
     assert_eq!(*world.reports.lock().unwrap(), Vec::<String>::new());
 }
 
+/// However long the keys are, and however many accounts somebody looks at, open files have only so much in memory. Those that somebody reads all the time stay, and one that has more than
+/// all may have is opened once and not for each read.
+#[test]
+fn what_open_files_have_in_memory() {
+    let mut world = World::new(7);
+    let mut accounts = Vec::new();
+    // Each is larger than the one before.
+    for i in 0..30u32 {
+        let rows: Vec<_> = (0..100 + 50 * i).map(|n| (format!("x/{:08x}/{}", n.wrapping_mul(0x9e37_79b9), "k".repeat(900)).into_bytes(), Some(vec![1; 5]))).collect();
+        for some in rows.chunks(300) {
+            let record = text(&mut world.seed, 50);
+            world.write(vec![(b"app.bsky.feed.like/1".to_vec(), Some(record))], some.to_vec());
+        }
+        accounts.push(std::mem::replace(&mut world.account, Account::new(world.engine.reserve_account())));
+        (world.records, world.rows) = (Map::new(), Map::new());
+    }
+    world.to_files();
+    let one = |options: &Options, account: &Account| {
+        let engine = Engine::open_on(world.disk.kill(), options).unwrap();
+        look(&engine, account);
+        engine.open_files().1
+    };
+    fn look(engine: &Engine<Sim>, account: &Account) {
+        assert!(engine.view(account.number, Reads::Wait).unwrap().meta(b"nothing").unwrap().is_none());
+    }
+    let mut options = Options::new();
+    options.by_hand = true;
+    options.segment_bytes = 1 << 20;
+    let sizes: Vec<usize> = accounts.iter().map(|account| one(&options, account)).collect();
+    assert!(sizes.is_sorted() && sizes[0] > 1000 && sizes[29] > 8 * sizes[0], "{sizes:?}");
+
+    options.open_bytes = sizes[27] + sizes[28] + sizes[29] - 1;
+    let disk = world.disk.kill();
+    let engine = Engine::open_on(disk.clone(), &options).unwrap();
+    for _ in 0..3 {
+        for (number, account) in accounts.iter().enumerate() {
+            look(&engine, account);
+            // Somebody reads this one all the time.
+            let before = disk.reads();
+            look(&engine, &accounts[3]);
+            assert!(number < 3 || disk.reads() == before, "it is still open");
+            let (count, bytes) = engine.open_files();
+            assert!(bytes <= options.open_bytes && count >= 2, "{count} have {bytes}");
+        }
+    }
+
+    options.open_bytes = sizes[0];
+    let disk = world.disk.kill();
+    let engine = Engine::open_on(disk.clone(), &options).unwrap();
+    look(&engine, &accounts[1]);
+    look(&engine, &accounts[29]);
+    assert_eq!(engine.open_files(), (1, sizes[29]));
+    let before = disk.reads();
+    for _ in 0..10 {
+        look(&engine, &accounts[29]);
+    }
+    assert!(disk.reads() - before < 40, "{}", disk.reads() - before);
+}
+
 /// Somebody who writes one record with each commit, into three collections by turns. What an export wants of the log stands all over it then, and it takes that with few reads.
 /// It gives the blocks in the order of a walk from the root, whether it reads them this way or another, and says of a damaged one what it says of any.
 #[test]

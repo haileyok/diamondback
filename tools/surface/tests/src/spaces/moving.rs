@@ -203,6 +203,34 @@ fn one_that_takes_many_parts() {
     assert_eq!(rows(&world, 0, "z/").len(), 0);
 }
 
+/// What is in spaces counts for the account like all else, whichever way it comes: a file that goes into one part, a longer one before any of it is written, and a single record.
+#[test]
+fn an_account_that_is_full() {
+    let world = World::with(|config| config.account_data = 6_000_000);
+    let alice = person(&world, "alice");
+    let space = alice.space(&world, "main", &members(""));
+    let import = |count: usize, size: usize| world.ask(&alice.import("importRepo", &file(&alice.did, &space, &notes(count, size), true)));
+    import(3, 1_000_000).ok();
+    let full = "This account's records and settings may take 6 MB here, and they do. Delete some to make room: it is there when the server has written the account's file anew, within a week.";
+    let count = world.server.store.standin_submits();
+    // The old one is there until the new one is.
+    import(4, 1_000_000).is(400, "AccountDataFull", full);
+    assert_eq!(world.server.store.standin_submits(), count);
+    let create = |rkey: &str, size: usize| {
+        let body = format!(r#"{{"space":"{space}","repo":"{}","collection":"{NOTE}","rkey":"{rkey}","record":{{"text":"{}"}}}}"#, alice.did, "x".repeat(size));
+        alice.post(&world, super::CREATE, &body)
+    };
+    for rkey in ["a", "b"] {
+        create(rkey, 900_000).ok();
+    }
+    create("c", 900_000).ok();
+    let count = world.server.store.standin_submits();
+    create("d", 900_000).is(400, "AccountDataFull", full);
+    import(1, 900_000).is(400, "AccountDataFull", full);
+    assert_eq!(world.server.store.standin_submits(), count);
+    import(1, 9_000).ok();
+}
+
 #[test]
 fn one_that_is_wrong_at_its_end() {
     let world = World::new();

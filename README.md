@@ -4,17 +4,18 @@ An [atproto](https://atproto.com) Personal Data Server written in [Rattle](https
 contracts are checked by a proof assistant.
 
 It does what a PDS does: accounts, repositories, blobs, the firehose, OAuth, moving accounts in and out. It links no C and no database. The HTTP server, the
-storage engine, the hashes, the curves and the parsers are all here, in Rattle, and what comes out is one static binary of about 9.5 MB.
+storage engine, the hashes, the curves and the parsers are all here, in Rattle, and what comes out is one static binary of about 12 MB.
 
 > [!WARNING]
 > **This is an experiment. Don't put an account on it that you'd be sorry to lose.** Rattle is a research preview without a security audit, and says itself that it
-> shouldn't be used for deployment. This server is days old, has never carried real traffic, and has no backup function yet.
+> shouldn't be used for deployment. This server is days old, and has never carried real traffic. If you try it, turn on its [backups](docs/BACKUPS.md).
 
 - [What works](#what-works)
 - [What is proved, and what isn't](#what-is-proved-and-what-isnt)
 - [How fast it is](#how-fast-it-is)
 - [Getting started](#getting-started)
 - [Settings](#settings)
+- [Backups](#backups)
 - [Putting it on the internet](#putting-it-on-the-internet)
 - [How it's built](#how-its-built)
 - [Tests](#tests)
@@ -35,11 +36,11 @@ All 112 methods of the reference PDS. We compare the two request by request, in 
 | OAuth | any app, as in the reference, or only those that you name; permission sets; a page where people see which apps have access and end it |
 | Spaces | records that only some may read, with members, syncers and credentials, and their move to another server. Off unless you turn it on |
 | Other services | requests passed on to an AppView or a moderation service, service tokens |
+| Backups | while it runs, encrypted, to a folder or an S3-compatible bucket, about a second behind; a restore to the newest moment or to any one of the last days |
 | Administration | takedowns, invite codes, account changes, by password or by a moderation service |
 
 **What's missing:**
 
-- **Backups.** The only safe one today is to stop the server and copy its folder and its secrets.
 - **TLS.** The server listens on loopback only. A reverse proxy or a tunnel in front has the certificate, and a small egress proxy, in Go, makes all outgoing requests.
 - **Any system but Linux on x86-64.**
 
@@ -59,7 +60,7 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 
 ### That the answers are right, in part
 
-13 crates have proofs of what they promise: `encoding`, `hash`, `syntax`, `cbor`, `car`, `json`, `lexicon`, `mst`, `repo`, `token`, `password`, `http_wire` and `store`. Three examples:
+14 crates have proofs of what they promise: `encoding`, `hash`, `syntax`, `cbor`, `car`, `json`, `lexicon`, `mst`, `repo`, `token`, `password`, `http_wire`, `space` and `store`, the last two in part. Three examples:
 
 - Whoever follows an account through our firehose from its first commit on has exactly the account's records: none missing, none too many, each with its content.
 - After a crash, the storage engine finds every group of writes that was synced, whole and in order. How a disk behaves in a crash is an assumption there, and is written down as one.
@@ -68,8 +69,8 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 ### What isn't proved
 
 - **Signatures.** Most of `curve` is proved. That a signature which we make passes a check of it isn't, as that takes the mathematics of the curves. Tests cover it, with vectors that others made.
-- **`server`, `http`, `oauth` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
-- **Much of `store`.** 340 of its 729 functions have a contract.
+- **`server`, `http`, `oauth`, `backup`, `cipher` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
+- **Much of `store` and `space`.** 341 of 886 functions have a contract in the one, and 69 of 190 in the other.
 
 [docs/STATUS.md](docs/STATUS.md) says for each crate what is proved, what is only tested, and which faults and limits are known.
 
@@ -172,7 +173,7 @@ All are environment variables that start with `DIAMONDBACK_`. A mistake in one s
 | `SESSION_SECRET` | at least 32 bytes. With another one all sessions end |
 | `ADMIN_PASSWORD` | for the admin methods |
 
-The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So can `ROTATION_KEYS_BEFORE`.
+The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So can `ROTATION_KEYS_BEFORE`, `BACKUP_KEY` and `BACKUP_SECRET_KEY`.
 
 **Who may do what**
 
@@ -183,6 +184,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 | `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
 | `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
 | `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. New, and nobody from outside this project has looked at it yet |
+| `PULL` | `false` | whether an account that moves here can have this server fetch its records and pictures from the server that has them, instead of sending them itself. Its owner says when, and its DID says where from. The way there goes through the egress proxy, which has to let such requests out |
 | `RATE_LIMITS` | `true` | whether clients are limited |
 | `LOOKUPS_ACCOUNTS_ONLY` | `false` | whether records and handles from elsewhere are looked up only for people who are signed in. Good for a public server |
 | `ANY_SERVICE` | `false` | whether an `atproto-proxy` header may name any service, and not only those below |
@@ -200,15 +202,27 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 | `HOSTNAMES_BEFORE` | names that the server had before, with commas between them. With them [all accounts can be moved to the new name](docs/PUBLIC.md#the-same-accounts-at-another-address) |
 | `ROTATION_KEYS_BEFORE` | rotation keys from before, which sign for DIDs that don't know the new one yet |
 
+**Backups**, which are off without one of the first two
+
+| | Default | |
+|---|---|---|
+| `BACKUP_BUCKET`, `BACKUP_FOLDER` | | where they go: a bucket's URL, and a folder on another disk |
+| `BACKUP_KEY` | | 64 hex digits that encrypt them. **Without it nobody can read them, you neither** |
+| `BACKUP_PREFIX`, `BACKUP_REGION`, `BACKUP_ACCESS_KEY`, `BACKUP_SECRET_KEY` | region `us-east-1` | for the bucket |
+| `BACKUP_EVERY`, `BACKUP_KEEP` | 1 (10 with `BACKUP_DELETES=false`), 14 | seconds between two pieces of the log, and days for which each moment can be gone back to |
+| `BACKUP_DELETES`, `BACKUP_RATE`, `BACKUP_ANNOUNCE`, `BACKUP_LET_GO` | `true`, no limit, 15000, none | whether the server removes old objects; bytes a second for files and blobs; events a day about accounts after a restore; damaged accounts that may stay as they are |
+
 **Limits, and the rest**
 
 | | Default | |
 |---|---|---|
 | `LISTEN` | `127.0.0.1:2583` | has to be on loopback |
 | `CLIENT_HEADER` | | the header in which the proxy in front names the client, such as `CF-Connecting-IP`. **Set it behind a proxy,** or all visitors together have the limits of one |
-| `BLOB_LIMIT` | 5 MB | the largest upload |
+| `BLOB_LIMIT` | 5 MB | the largest upload, in bytes. A video in a post may have 300 MB, so set `300000000` if people come here from Bluesky's servers, and `ACCOUNT_BLOBS` with it: an account may upload 1,000 files a day, whatever their size |
 | `ACCOUNT_BLOBS` | no limit | bytes of blobs for one account |
-| `KEEP_FREE` | 1 GB | uploads are refused when the disk would have less left |
+| `ACCOUNT_DATA` | a twenty-fifth of the disk, from 500 MB to 10 GB | bytes on the disk for one account's records and settings, beside its blobs. 1 GB is some 1.8 million records. An import, and the file that it comes from, may have no more either, and may take four times as much for a moment. An account that has more keeps it, and can write nothing new |
+| `FILES_MEMORY` | 256 MB | memory for what the server knows of the accounts' files that it has open. Besides, an import of a repository takes 200 MB at the most, or 240 for a million records, and all that come at once 600 MB, whatever is in them |
+| `KEEP_FREE` | 1 GB | uploads and imports are refused when the disk would have less left |
 | `PASS_LIMIT` | 10 MB | the longest body that is passed on |
 | `CONNECTIONS`, `CLIENT_CONNECTIONS` | | how many connections in all, and for one client |
 | `LOOPS` | one per core, 8 at most | event loops |
@@ -218,6 +232,18 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 | `PLC_OPERATIONS_AN_HOUR` | | how many operations whatever is in front of the server lets out to it in an hour, such as the egress proxy of `deploy/`. Only to say how long a round through all accounts takes |
 | `END_DIDS` | | DIDs that an interrupted sign-up left behind and that are to be ended for good. Read [crates/server/DESIGN.md](crates/server/DESIGN.md) first |
 | `CONTACT_EMAIL`, `PRIVACY_URL`, `TERMS_URL` | | for `describeServer` |
+
+## Backups
+
+```bash
+export DIAMONDBACK_BACKUP_BUCKET=https://s3.eu-central-1.amazonaws.com/my-bucket DIAMONDBACK_BACKUP_REGION=eu-central-1
+export DIAMONDBACK_BACKUP_ACCESS_KEY=... DIAMONDBACK_BACKUP_SECRET_KEY_FILE=... DIAMONDBACK_BACKUP_KEY_FILE=$PWD/backup-key
+diamondback.link                                  # the server, which says when the first backup is whole, and follows from there on
+diamondback.link check-backup --within 10         # from anywhere: could it be restored now?
+diamondback.link restore ~/diamondback/data       # makes a data folder, and says what is missing
+```
+
+The log goes out once a second, an account's files before the log names them, and each blob once. All of it is encrypted with a key that isn't in the bucket. **Keep that key, the rotation key and the session secret somewhere else.** [docs/BACKUPS.md](docs/BACKUPS.md) has all of it, and a drill.
 
 ## Putting it on the internet
 
@@ -250,14 +276,14 @@ only `encoding` goes without them.
 
 | Crates | |
 |---|---|
-| `encoding`, `hash`, `curve`, `password`, `gzip` | encodings, SHA-2, secp256k1 and P-256, scrypt, compression |
+| `encoding`, `hash`, `cipher`, `curve`, `password`, `gzip` | encodings, SHA-2, ChaCha20-Poly1305, secp256k1 and P-256, scrypt, compression |
 | `cbor`, `json`, `car`, `syntax`, `lexicon` | the data formats, and the grammar and schemas of atproto |
 | `mst`, `repo`, `token`, `oauth`, `space` | the search tree, commits, JWTs, and the parts of OAuth and of permissioned spaces that need no server |
-| `store` | the storage engine |
+| `store`, `backup` | the storage engine, and its copy elsewhere |
 | `http_wire`, `http` | HTTP/1.1 and WebSockets: the parsing, and the event loops |
 | `server`, `diamondback`, `say` | the XRPC methods, the program and its settings, and the log |
 
-That is about 71,000 lines of Rattle, some of them tests, and 157,000 lines of specifications and proofs in AnTT, Rattle's proof assistant.
+That is about 101,000 lines of Rattle, some of them tests, and 164,000 lines of specifications and proofs in AnTT, Rattle's proof assistant.
 
 ```
 crates/        the server. Each crate has src/, and most have specs/ (what is promised) and proofs/
@@ -280,6 +306,7 @@ vectors/       test files that other implementations made
 | `tools/reference-tests/run.py` | the reference's own tests, asked of this server |
 | `tools/oauth/library.py`, `browser.py` | sign-ins with the reference's own client library, and in a real browser |
 | `tools/rig/crash.py` | kills at random moments under load, and whether anything that was confirmed is lost |
+| `tools/backup/kills.py` | kills under load, a restore after each, and whether anything that was confirmed before the restored moment is missing or wrong |
 | `tools/net/attack/` | hostile clients: slow ones, half-sent requests, floods, random bytes |
 | `tools/rattle/prove.py CRATE` | the proofs of a crate |
 
@@ -294,8 +321,9 @@ A test is only as good as what it notices. So we planted hundreds of faults in t
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the measurements
 - [docs/MOVING.md](docs/MOVING.md): bringing an account here and taking one away, step by step
 - [docs/PUBLIC.md](docs/PUBLIC.md): running it where strangers can reach it
+- [docs/BACKUPS.md](docs/BACKUPS.md): setting up a backup, watching it, restoring, and a drill
 - [docs/INTERFACES.md](docs/INTERFACES.md) and [docs/WORKING.md](docs/WORKING.md): for whoever works on it
-- [crates/server/OAUTH.md](crates/server/OAUTH.md) and the `DESIGN.md` of `server`, `store` and `http`: why each part is as it is
+- [crates/server/OAUTH.md](crates/server/OAUTH.md) and the `DESIGN.md` of `server`, `store`, `backup` and `http`: why each part is as it is
 
 diamondback is a sibling of [cocoon](https://github.com/haileyok/cocoon), a PDS in Go. Its performance lessons and its comparison with the reference come from there. The code here was written
 by Claude agents.

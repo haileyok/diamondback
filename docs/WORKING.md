@@ -105,6 +105,9 @@ Without `--real store` the rig puts a model in the place of the store. [tools/ri
 **A time under rustc isn't that of the program.** Rattle's has no libc, so its comparisons, copies and allocations are others. An object with many empty names took json 0.27 s under rustc because of glibc's `memcmp`, and 0.02 s in Rattle's program. So measure what matters there too: a crate of a few lines
 with a `main.rt` in a copy of the tree, and `compile.py $R --link --optimize 3 --checked --out FOLDER NAME`. It takes 12 s. [PERFORMANCE.md](PERFORMANCE.md) says how requests are measured.
 
+**How a large repository moves in** is measured with `go run -C tools/import . measure -program PROGRAM -records 1000000`: it makes a life-like repository of that size, or takes one from a file, starts the server on an empty folder, brings an account, sends the repository while others read and write, and compares the export with the file, block by block. It says how much processor time,
+memory and room on the disk that took. The head of `tools/import/main.go` has all options.
+
 ## Specs and contracts
 
 A crate's `specs/` say in AnTT what its functions promise, and the contracts in `src/` name them. Two scripts look at these with antt alone, in seconds and without the compiler:
@@ -357,6 +360,9 @@ that only the proof refuses needs a value for which the goal is false, or it was
 ```bash
 tools/rig/build.py --real store build    # rustc, into $RIG
 tools/surface/life.py                    # one account's whole life, with kills between the scenes. It prints how many checks there were
+tools/surface/pieces.py                  # a repository that comes in pieces past a proxy that takes no large ones, with kills, and lines that break off. 1 minute
+tools/surface/large_blobs.py              # videos of up to 300 MB that go into files as they come: 32 kills, what they take of memory, a backup and a restore with one, and eight slow ones. 2 minutes
+tools/surface/pull.py                    # an account that one server of ours fetches from another, with kills, breaks and a stop. 1 minute
 tools/surface/older.py OLD NEW           # what a program from before there were spaces leaves of them, and the newer one after it
 tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills
 tools/surface/goat.py --directory DID_METHOD_PLC   # what an owner does with goat, against the same. In a network of its own: it says how
@@ -378,6 +384,29 @@ names the `node_modules` that has it. `browser.py` needs those, `openssl`, and P
 Run all but `--slow` after every change to crates/server. [tools/rig/README.md](../tools/rig/README.md) has the longer ones, such as `crash.py`, which kills the server again and again under load, and `tools/net/attack/` has hostile clients. **Without `--real store` the rig puts a model
 in the place of the store**, also for the scenarios of `tools/rig/conform.py`, so say which of the two you used.
 
+### Backups
+
+```bash
+tools/rig/build.py --real store build && tools/rig/crash/plants.py small
+tools/rig/build.py --real store test -p rig_tests -p backup -p cipher        # formats, names, which objects go, and a small store that comes back
+tools/backup/kills.py --binary $RIG/../plants/small                          # kills under load, a restore after each, and a consumer that follows the firehose over it
+tools/backup/plants.py short-log && tools/backup/kills.py --binary $RIG/../plants/short-log --rounds 5 --seconds 60 --longest 20000 --accounts 8 --keeps   # the same with the real limits, where a file of the log becomes several larger pieces
+tools/backup/after.py                                                        # accounts that have moved away since, sessions, and what others hear
+tools/backup/rot.py                                                          # damages and removes one object after the other
+tools/backup/stranger.py                                                     # a bucket whose answers are a stranger's, and whether the server is still there
+tools/backup/unread.py --binary $RIG/../plants/small                         # a blob, an account's file or a checkpoint that this server's disk doesn't give: 8 minutes
+tools/backup/plants.py hasty && tools/backup/kept.py                         # accounts that can't be read while days pass and old things go, and how they come back: 8 minutes, only with rustc's program
+tools/backup/coming.py --import TOOL                                         # an account that brings 84 MB while the backup is slow, and a machine that is lost meanwhile. TOOL: go build -C tools/import -o TOOL .
+tools/backup/plants.py aged && tools/backup/many.py --binary $RIG/../plants/aged   # a bucket with two million objects: time and memory
+tools/backup/clocks.py                                                       # sets the server's clock back and forth, also while the backup is away: 8 minutes, only with rustc's program
+tools/backup/stores.sh $RIG/../plants/small minio garage seaweedfs           # the same with buckets that others have written, in containers
+tools/backup/bucket.py --fail 0.05 --stall 0.01 --late 0.1 --lose 0.05       # a bucket that does what buckets do, for kills.py --store http://127.0.0.1:9000/bucket
+tools/backup/plants.py && tools/backup/mutants.py                            # servers with faults that kills.py has to find, and faults that the crate's tests have to
+tools/backup/large.py --binary PROGRAM                                       # 1,000,000 records and 5,000 blobs: time, memory, and what others notice
+```
+
+`cipher` and the signatures of requests are compared with vectors that OpenSSL and Amazon's library for Python have made (`tools/backup/vectors.py`, `signatures.py`).
+
 ### The comparison with the reference
 
 **You can't repeat these runs yet.** They need the conformance harness of cocoon, a PDS in Go, and that isn't published: [github.com/haileyok/cocoon](https://github.com/haileyok/cocoon) has no `conformance/` folder so far. `conformance/run.sh`, `tools/rig/conform.py`, `tools/rig/round.sh`,
@@ -393,7 +422,7 @@ tools/rattle/build-proved COMMIT FOLDER     # the program of a commit with its v
 tools/rattle/try-proved FOLDER OUT          # every test of the whole server, on that very file. Two hours
 ```
 
-[MEMORY-SAFETY.md](MEMORY-SAFETY.md) says what the verdict means, and has the quicker steps for a single change.
+[MEMORY-SAFETY.md](MEMORY-SAFETY.md) says what the verdict means, and has the quicker steps for a single change. **A verdict is about one program. So before a changed `crates/*/src` is published, run `build-proved` on it and put its row into that page:** otherwise the page and the README claim a proof for sources that have none. Its last lines have to say `allowed` for the calls, too.
 
 **None of the tests in `tools/` and `conformance/` talks to a real PDS, relay, PLC directory or AppView.** All of these are stand-ins, on loopback or in a container without a way out. Keep it so: what goes to the real PLC directory can't be taken back.
 

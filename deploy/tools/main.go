@@ -15,6 +15,7 @@
 //	tools drop FILE..                    takes away what `put` has written
 //	tools sweep SOCKET HOST METHOD...    see sweep.go
 //	tools empty DIR                      after an attempt that filled it
+//	tools lift DIR NAME                  what stands in DIR/NAME goes up into DIR, see lift
 //	tools pinned FIRST-LAST,.. ARGUMENTS the same program, on these CPUs only
 package main
 
@@ -92,6 +93,8 @@ func main() {
 		err = sweep(rest)
 	case "empty":
 		err = empty(rest)
+	case "lift":
+		err = lift(rest)
 	case "pinned":
 		err = pinned(rest)
 	default:
@@ -290,6 +293,42 @@ func empty(args []string) error {
 	entries, err := os.ReadDir(args[0])
 	for _, entry := range entries {
 		err = errors.Join(err, os.RemoveAll(filepath.Join(args[0], entry.Name())))
+	}
+	return err
+}
+
+// lift puts what a restore has made in DIR/NAME into DIR itself: a volume can't be made anew under its name. It says what DIR was: `lifted`, or `empty`, or `full` of something else.
+// If it is cut off, the next one goes on. Half a restore, NAME.unfinished, counts as nothing, as a restore goes on with that.
+func lift(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: lift DIR NAME")
+	}
+	dir, name := args[0], args[1]
+	there, err := os.ReadDir(filepath.Join(dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		all, err := os.ReadDir(dir)
+		for _, one := range all {
+			if one.Name() != name+".unfinished" {
+				fmt.Println("full")
+				return err
+			}
+		}
+		fmt.Println("empty")
+		return err
+	}
+	for _, one := range there {
+		if err == nil {
+			err = os.Rename(filepath.Join(dir, name, one.Name()), filepath.Join(dir, one.Name()))
+		}
+	}
+	if err == nil {
+		err = os.Remove(filepath.Join(dir, name))
+	}
+	if folder, wrong := os.Open(dir); err == nil && wrong == nil {
+		err = errors.Join(folder.Sync(), folder.Close())
+	}
+	if err == nil {
+		fmt.Println("lifted")
 	}
 	return err
 }

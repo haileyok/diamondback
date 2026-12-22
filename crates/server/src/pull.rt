@@ -1,0 +1,877 @@
+//! An account that moves here needn't send what it has: this server fetches the repository and the blobs from the server that has them, in the background. So nothing between a client
+//! and this server says how large a file may be or how long an answer may take, and nobody has to stay online. `DESIGN.md`, "An account that is fetched", has the reasons.
+//!
+//! The owner begins it, with a session that began with the account's own password, for an account that is here and isn't active. From where, nobody says: it is the server that the account's DID
+//! names at that moment. The repository comes into a file and goes through the import as any other (import.rt), and then each blob that a record names and that isn't here comes by itself. The
+//! way goes through the egress proxy, with its walls.
+//!
+//! What it does is a job for each file, as if somebody had sent it (`Auth::Pull`). `Pulls` says which one is next, and has one thread. Rows say how far it is, so it goes on after a restart:
+//!
+//! - `i/p` in the account is what the owner can ask for: how it is, or how the last one ended.
+//! - `i/g/<when it began>` is there as long as it goes on. Each of its jobs expects this row, so whatever is under way ends when somebody stops it (`Turn::grant`).
+//! - `c/p/<account>` among the server's own says to a process that begins which ones to go on with.
+
+use crate::account::{self, Found};
+use crate::arrival::{Filed, PULLED};
+use crate::blob;
+use crate::clock::{self, DAY, HOUR, MINUTE, SECOND};
+use crate::did::{self, Resolved};
+use crate::fault::Fault;
+use crate::import;
+use crate::input::LARGE;
+use crate::job::{Asked, Job, Sent};
+use crate::moving::Uses;
+use crate::obj::{Obj, text_param};
+use crate::pay::{self, Free};
+use crate::proxy::origin_of;
+use crate::route::{Body as Takes, Kind, Limit, Route, Verb};
+use crate::rows::{self, Blob, Pull};
+use crate::turn::{Bring, Brought, Done, Need, Question, Server, Stop, Turn, batch};
+use cbor::Cid;
+use http::{Body, Head, Headers, Method, Response};
+use json::Json;
+use say::say;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+use store::{Batch, Reads, SubmitError, View};
+
+/// The names of these methods are this project's own: no lexicon of atproto has them, and as the domain is this project's owner's, nobody else can give the same ones. All of them begin like this.
+pub const OURS: &str = "at.hailey.diamondback.";
+pub const START: &str = "at.hailey.diamondback.startPull";
+pub const SHOW: &str = "at.hailey.diamondback.getPull";
+pub const STOP: &str = "at.hailey.diamondback.stopPull";
+
+/// How many blobs are on their way at once, for all accounts and for one. They are in memory up to `LARGE`, and `IN_MEMORY` has room for as many. A larger one waits for a place among the files (`Server::fetches`). An account has no more than half of what
+/// others leave, so that whoever has theirs come from a server that takes its time doesn't keep the places from all others.
+const AT_ONCE: usize = 16;
+const EACH: usize = 8;
+const IN_MEMORY: usize = 100_000_000;
+/// How often somebody whose repository waits for a place looks whether there is one.
+const LOOKS: u64 = 5 * SECOND;
+/// How many of the next ones are known.
+const AHEAD: usize = 64;
+/// How many pages of rows one look goes through before others have their turn.
+const PAGES: usize = 8;
+/// How long the other server may take to begin with an answer: with a large repository, and with a blob.
+const REPO_MS: u64 = 120 * SECOND;
+const BLOB_MS: u64 = 60 * SECOND;
+/// After so many failures one after the other it waits so long, and after the last one it ends. The first is for a repository, all of which has to come again, and the second for blobs.
+const PAUSES: [u64; 8] = [10 * SECOND, MINUTE, 10 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY];
+const BLOB_PAUSES: [u64; 8] = [SECOND, 10 * SECOND, MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOUR, 6 * HOUR, 12 * HOUR];
+/// Whoever asked too much there, or has no points left here, waits as long as such windows last.
+const TOO_MANY: u64 = 5 * MINUTE;
+const NO_POINTS: u64 = HOUR;
+/// A blob that has failed so often counts as one that can't be had, though others can.
+const MOST_TRIES: u32 = 5;
+/// If the other server has none of so many blobs in a row, it won't have the others either. Without this an account whose records name millions of blobs that never were would keep us asking for weeks.
+const MOST_MISSING: u64 = 1000;
+/// What one account may have fetched in a day: questions, and bytes. Then it goes on the next day.
+const MOST_ASKED: u64 = 200_000;
+const MOST_BYTES: u64 = 20_000_000_000;
+/// How often it is written down how far it is, if that has changed.
+const NOTED: u64 = 5 * SECOND;
+/// The longest that the thread rests.
+const REST: u64 = HOUR;
+
+// ---- What the owner asks
+
+fn wrong(name: &str, message: &str) -> Stop {
+    Fault::named(name, message).into()
+}
+
+/// The account that asks, whatever its state.
+fn own(turn: &Turn) -> Result<Found, Stop> {
+    match account::find(turn, turn.who.did().unwrap_or(""))? {
+        Some(found) => Ok(found),
+        None => Err(Fault::new(403, "AccountNotFound", "Account not found").into()),
+    }
+}
+
+/// The last one of this account, whether it goes on or not.
+fn read(view: &View) -> Result<Option<Pull>, Stop> {
+    let Some(row) = view.meta(rows::PULL)? else { return Ok(None) };
+    match Pull::read(&row) {
+        Some(pull) => Ok(Some(pull)),
+        None => Err(Fault::internal("the row of a pull can't be read").into()),
+    }
+}
+
+fn time(ms: u64) -> String {
+    clock::datetime(ms).as_str().to_string()
+}
+
+/// How the pull is that this row says, and what is known of it since the row was written.
+fn shown(server: &Server, account: u32, row: Option<Pull>) -> Response {
+    let Some(row) = row else { return Obj::new().text("state", "none").response() };
+    let (pull, came) = match server.pulls.now(account, row.began) {
+        Some((pull, came)) if row.ended.is_none() => (pull, came),
+        _ => (row, 0),
+    };
+    let repository = Obj::new().flag("isHere", !pull.is_at_repository()).number("receivedBytes", came);
+    let blobs = Obj::new().number("fetched", pull.fetched).number("fetchedBytes", pull.bytes).number("missing", pull.missing);
+    let all = Obj::new().text("state", pull.end.as_deref().unwrap_or("running")).text("step", if pull.is_at_repository() { "repository" } else { "blobs" });
+    all.maybe("source", if pull.source.is_empty() { None } else { Some(pull.source.as_str()) })
+        .text("startedAt", &time(pull.began))
+        .maybe("endedAt", pull.ended.map(time).as_deref())
+        .maybe("problem", pull.problem.as_deref())
+        .maybe("nextTryAt", pull.next.filter(|_| pull.ended.is_none()).map(time).as_deref())
+        .put("repository", repository.done())
+        .put("blobs", blobs.done())
+        .response()
+}
+
+/// at.hailey.diamondback.getPull
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = own(turn)?;
+    let row = read(&found.view)?;
+    Ok(Done::read(shown(turn.server, found.number, row)))
+}
+
+/// at.hailey.diamondback.startPull. If one is under way already the answer is how that is.
+pub fn start(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let before = read(&found.view)?;
+    if before.as_ref().is_some_and(|pull: &Pull| pull.ended.is_none()) {
+        return Ok(Done::read(shown(turn.server, found.number, before)));
+    }
+    is_off(&found)?;
+    let source = source_of(turn, &found)?;
+    let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+    let pull = Pull { source, ..Pull::new(turn.now, epoch) };
+    let mut batch = batch();
+    batch.expect.push((found.number, rows::PULL.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::PULL.to_vec(), Some(pull.write())));
+    batch.meta.push((found.number, rows::pull_key(pull.began), Some(Vec::new())));
+    batch.meta.push((0, rows::pulled_key(found.number), Some(Vec::new())));
+    let answer = shown(turn.server, found.number, Some(pull));
+    let done = found.write(turn, answer, batch)?;
+    Ok(Done { pulls: true, ..done })
+}
+
+/// at.hailey.diamondback.stopPull. What has come stays. If none is under way the answer says how the last one ended.
+pub fn stop(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = own(turn)?;
+    let Some(row) = read(&found.view)? else { return Ok(Done::read(shown(turn.server, found.number, None))) };
+    if row.ended.is_some() {
+        return Ok(Done::read(shown(turn.server, found.number, Some(row))));
+    }
+    let known = turn.server.pulls.now(found.number, row.began).map_or(row, |now| now.0);
+    let pull = Pull { end: Some("stopped".to_string()), ended: Some(turn.now), next: None, ..known };
+    let mut batch = batch();
+    batch.expect.push((found.number, rows::PULL.to_vec(), found.version()));
+    end(found.number, &pull, &mut batch);
+    let answer = shown(turn.server, found.number, Some(pull));
+    let done = found.write(turn, answer, batch)?;
+    Ok(Done { pulls: true, ..done })
+}
+
+/// The rows of one that is over.
+fn end(account: u32, pull: &Pull, batch: &mut Batch) {
+    batch.meta.push((account, rows::PULL.to_vec(), Some(pull.write())));
+    batch.meta.push((account, rows::pull_key(pull.began), None));
+    batch.meta.push((0, rows::pulled_key(account), None));
+}
+
+/// The repository of an account that is in use isn't replaced by what another server says.
+fn is_off(found: &Found) -> Result<(), Stop> {
+    match found.account.status() {
+        Some("deactivated") => Ok(()),
+        _ => Err(wrong("AccountActive", "This account is in use here, so its repository isn't fetched from anywhere else")),
+    }
+}
+
+/// The server that has the account, by what its DID says now.
+fn source_of(turn: &Turn, found: &Found) -> Result<String, Stop> {
+    let unknown = || wrong("SourceUnknown", "The account's DID document can't be read, or names no server that has the account");
+    let Resolved::Found(document) = did::resolve(turn, &found.did, true)? else { return Err(unknown()) };
+    let home = document.home(&found.did).unwrap_or("");
+    let config = &turn.server.config;
+    if home == config.url || config.is_former_url(home) {
+        return Err(wrong("SourceIsHere", "The account's DID document names this server already, so nobody knows where else its data is"));
+    }
+    // With a path, a query or a name in it, it would be something else than a server.
+    origin_of(home).ok_or_else(unknown)
+}
+
+// ---- Its jobs
+
+/// An account's file that this server fetches is as good as one that its owner sends, and costs the same. So it has the name of that method.
+static REPO: Route = Route {
+    auth: crate::auth::Auth::Pull,
+    body: Takes::Car { most: import::MOST, longest: None, mime: CAR },
+    limit: Limit::Sized { points: 1, most: Some(20) },
+    ..route("com.atproto.repo.importRepo", bring_repo)
+};
+/// These cost no points: `Pulls` says how many there are in a day.
+static BLOB: Route = Route { body: Takes::Any, ..route("com.atproto.repo.uploadBlob", bring_blob) };
+const CAR: &str = "application/vnd.ipld.car";
+
+const fn route(nsid: &'static str, handler: crate::route::Handler) -> Route {
+    Route { nsid, kind: Kind::Own, verb: Verb::Post, auth: crate::auth::Auth::Pull, body: Takes::None, limit: Limit::None, floor_ms: 0, is_secret: false, is_loose: false, handler }
+}
+
+/// One of its jobs, which runs as a request does.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Task {
+    pub account: u32,
+    pub began: u64,
+    epoch: u64,
+    /// `None`: the repository
+    blob: Option<(String, String)>,
+}
+
+impl Task {
+    pub fn is_blob(&self) -> bool {
+        self.blob.is_some()
+    }
+
+    pub fn job(&self) -> Job {
+        let mut query = vec![("account".to_string(), self.account.to_string()), ("epoch".to_string(), self.epoch.to_string()), ("began".to_string(), self.began.to_string())];
+        if let Some((cid, source)) = &self.blob {
+            query.push(("cid".to_string(), cid.clone()));
+            query.push(("source".to_string(), source.clone()));
+        }
+        let mut headers = Headers::new();
+        // Until the other server says more
+        headers.add("Content-Type", CAR);
+        headers.add("Content-Length", "0");
+        let client = self.client();
+        let head = Head {
+            method: Method::Post,
+            target: String::new(),
+            path: String::new(),
+            query,
+            headers,
+            peer: (client, 0).into(),
+            client: Some(client),
+            upgrades: false,
+            note: OnceLock::new(),
+        };
+        let route = if self.blob.is_some() { &BLOB } else { &REPO };
+        Job::new(Asked { route, head, body: Sent::Whole(Vec::new()), client })
+    }
+
+    /// An address that is this account's alone, and nobody's in the world (fd00::/8). Whoever counts by addresses sees that these are of different people.
+    pub fn client(&self) -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0, (self.account >> 16) as u16, self.account as u16, 0, 0, 0, 1))
+    }
+}
+
+fn number(turn: &Turn, name: &str) -> u64 {
+    text_param(turn.params, name).and_then(|text: &str| text.parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// Whose job this is, for `auth::verify`: the account's number and epoch, and the row that has to be there.
+pub fn asker(turn: &Turn) -> (u32, u64, Vec<u8>) {
+    (number(turn, "account") as u32, number(turn, "epoch"), rows::pull_key(number(turn, "began")))
+}
+
+/// The other server's answer isn't what we wanted. `Err`: what its owner hears. Whether it is of use to ask again is in the name.
+fn fault_of(brought: &Brought) -> Fault {
+    // Whoever has the account has chosen whom we ask. What our network looks like from here is none of their business, so all of these sound the same.
+    let away = "The server that has the account can't be reached, or gives no answer";
+    let (is_over, message) = match (&brought.failure, brought.status) {
+        (Some(why), _) if why == "too-large" => (true, "The server that has the account sends more than this one takes".to_string()),
+        (Some(_), _) => (false, away.to_string()),
+        (None, 429) => return Fault::new(429, "SourceBusy", "The server that has the account wants fewer questions for a while"),
+        (None, 400..=499) => (true, format!("The server that has the account says: {}", brought.error.as_deref().unwrap_or("no"))),
+        (None, status) => (false, format!("The server that has the account answers with an error (status {})", status)),
+    };
+    if is_over { Fault::named("SourceRefuses", &message) } else { Fault::new(502, "SourceAway", &message) }
+}
+
+fn question(source: &str, method: &str, query: &str, most: usize, timeout_ms: u64) -> Question {
+    Question { most, timeout_ms, ..Question::get(format!("{}/xrpc/com.atproto.sync.{}?{}", source, method, query)) }
+}
+
+/// Fetches the repository and imports it. The same batch says that the blobs are next.
+fn bring_repo(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    is_off(&found)?;
+    let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+    // As in the import itself: if the owner sends one just now, this comes later.
+    if !turn.hold(format!("import/{}/{}", found.did, epoch).into_bytes()) {
+        return Err(Fault::busy().into());
+    }
+    let status = turn.facts.brought.as_ref().map(|brought: &Brought| brought.status);
+    if status.is_none() {
+        // It may have moved on since the last try.
+        let source = source_of(turn, &found)?;
+        let most = usize::try_from(turn.server.config.account_data).unwrap_or(usize::MAX);
+        let question = question(&source, "getRepo", &format!("did={}", found.did), most, REPO_MS);
+        return Err(Stop::Need(Need::Bring(Box::new(Bring { question, into: Some((found.number, epoch)) }))));
+    }
+    if let Some(brought) = &turn.facts.brought
+        && brought.status != 200
+    {
+        return Err(fault_of(brought).into());
+    }
+    let mut done = import::import_repo(turn)?;
+    let Some(pull) = read(&found.view)? else { return Err(over().into()) };
+    let pull = Pull { step: "blobs".to_string(), source: source_of(turn, &found)?, problem: None, next: None, tries: 0, ..pull };
+    let mut batch = done.batch.take().unwrap_or_else(batch);
+    batch.expect.push((found.number, rows::PULL.to_vec(), found.version()));
+    batch.meta.push((found.number, rows::PULL.to_vec(), Some(pull.write())));
+    done.batch = Some(batch);
+    Ok(done)
+}
+
+/// The other server's answer isn't a CAR, or not one of a repository.
+pub fn no_repository() -> Fault {
+    Fault::named("SourceRefuses", "What the server sends that has the account is no repository")
+}
+
+/// The other server's answer has broken off.
+pub fn cut() -> Fault {
+    Fault::new(502, "SourceAway", "What the server sends that has the account ends too early, or comes too slowly")
+}
+
+/// What `auth::over` says of a job whose row is gone.
+pub fn over() -> Fault {
+    Fault::named("PullEnded", "This was stopped")
+}
+
+/// Fetches a blob, and does with it what an upload does.
+fn bring_blob(turn: &mut Turn) -> Result<Done, Stop> {
+    let found = account::usable(turn, turn.who.did().unwrap_or(""), false)?;
+    let (name, source) = (text_param(turn.params, "cid").unwrap_or("").to_string(), text_param(turn.params, "source").unwrap_or("").to_string());
+    let cid = Cid::from_text(&name);
+    let says = |is: &str, size: usize| Ok(Done::read(Obj::new().text("is", is).number("size", size as u64).response()));
+    let Some(cid) = cid else { return says("missing", 0) };
+    if found.view.meta(&rows::blob_key(&cid))?.is_some() || !blob::is_used(&found.view, &cid)? {
+        return says("unneeded", 0);
+    }
+    let limit = turn.server.config.blob_limit;
+    let is_too_large = turn.facts.brought.as_ref().is_some_and(|brought: &Brought| brought.failure.as_deref() == Some("too-large"));
+    if is_too_large && !turn.facts.is_large && limit > LARGE {
+        // Few are, so each is asked for as one that fits into memory. This one goes into a file, and there are few places for those.
+        (turn.facts.is_large, turn.facts.brought) = (true, None);
+    }
+    let is_large = turn.facts.is_large;
+    let Some(brought) = &turn.facts.brought else {
+        let (most, into) = if is_large { (limit, Some((found.number, turn.who.epoch().unwrap_or(found.account.epoch)))) } else { (limit.min(LARGE), None) };
+        let question = question(&source, "getBlob", &format!("did={}&cid={}", found.did, name), most, BLOB_MS);
+        return Err(Stop::Need(Need::Bring(Box::new(Bring { question, into }))));
+    };
+    if brought.status != 200 {
+        // It says that it has none, or that nobody gets it. One that is too large here is as good as missing.
+        let is_missing = (400..=404).contains(&brought.status) && (brought.error.is_some() || is_large) || is_too_large;
+        return if is_missing { says("missing", 0) } else { Err(fault_of(brought).into()) };
+    }
+    if turn.bytes.len() > SHORT && turn.reads == Reads::Cached {
+        return Err(Stop::Cold);
+    }
+    let is_it = match turn.filed {
+        _ if turn.is_coming || turn.facts.file.is_some() => true,
+        Some(filed) => Cid { codec: cid.codec, ..filed.cid } == cid,
+        None => Cid::of(cid.codec, turn.bytes) == cid,
+    };
+    if !is_it {
+        return says("missing", 0);
+    }
+    let size = turn.filed.map_or(turn.bytes.len() as u64, |filed: &Filed| filed.length);
+    let done = blob::upload(turn)?;
+    Ok(Done { response: Obj::new().text("is", "here").number("size", size).response(), ..done })
+}
+
+/// An event loop hashes no more than this.
+const SHORT: usize = 256 * 1024;
+
+// ---- Which one is next
+
+/// What there is to fetch, and what is under way.
+pub struct Pulls {
+    inbox: Mutex<Inbox>,
+    changed: Condvar,
+    /// Only for the thread that says what is next. It reads rows with this, so nobody else waits for it.
+    state: Mutex<State>,
+    /// What an owner sees of those that go on: how each is, and how much of its file has come.
+    shown: Mutex<BTreeMap<u32, (Pull, u64)>>,
+}
+
+struct Inbox {
+    /// Somebody has begun or stopped one since the rows were read, or the process has just begun.
+    is_new: bool,
+    is_closing: bool,
+    back: Vec<(Task, Response)>,
+}
+
+struct State {
+    going: BTreeMap<u32, Going>,
+    /// The account that had its turn last
+    last: u32,
+}
+
+/// One that is under way.
+struct Going {
+    pull: Pull,
+    /// When it goes on, by `clock::steady_ms`
+    due: u64,
+    under_way: BTreeSet<String>,
+    is_repository_under_way: bool,
+    /// The blobs that are next, and what is behind them. `None`: that isn't known yet.
+    ahead: VecDeque<String>,
+    uses: Option<Uses>,
+    is_listed: bool,
+    /// Those that have failed though others came, and how often.
+    failed: BTreeMap<String, u32>,
+    /// Those behind `from` that are counted already: the length of each that came, and `None` for one that can't be had. Another process goes through them again, so what is written down doesn't have them.
+    counted: BTreeMap<String, Option<u64>>,
+    /// When it was written down, and whether something has changed since.
+    noted: u64,
+    is_changed: bool,
+}
+
+impl Going {
+    fn new(pull: Pull, now: u64) -> Going {
+        Going {
+            pull,
+            due: now,
+            under_way: BTreeSet::new(),
+            is_repository_under_way: false,
+            ahead: VecDeque::new(),
+            uses: None,
+            is_listed: false,
+            failed: BTreeMap::new(),
+            counted: BTreeMap::new(),
+            noted: now,
+            is_changed: false,
+        }
+    }
+
+    /// From where on nothing is known to be there. Another process begins with this one.
+    fn from(&self) -> Option<String> {
+        self.under_way.iter().chain(&self.ahead).min().cloned()
+    }
+
+    fn has_come(&mut self, cid: &str, length: u64) {
+        self.pull.fetched += 1;
+        self.pull.bytes += length;
+        self.counted.insert(cid.to_string(), Some(length));
+    }
+
+    fn is_missing(&mut self, cid: &str) {
+        self.pull.missing += 1;
+        self.counted.insert(cid.to_string(), None);
+    }
+
+    /// Nobody got anywhere, so it waits, and longer each time.
+    fn wait(&mut self, problem: &str, least: u64, steady: u64) -> bool {
+        let pauses = if self.pull.is_at_repository() { &PAUSES } else { &BLOB_PAUSES };
+        let Some(pause) = pauses.get(self.pull.tries as usize) else { return false };
+        let pause = (*pause).max(least);
+        self.pull.tries += 1;
+        self.pull.problem = Some(problem.to_string());
+        self.pull.next = Some(clock::now_ms() + pause);
+        self.due = steady + pause;
+        self.is_changed = true;
+        true
+    }
+}
+
+/// What the answer of a job says.
+struct Said {
+    status: u16,
+    name: String,
+    message: String,
+    is: String,
+    size: u64,
+}
+
+fn said(response: &Response) -> Said {
+    let bytes: &[u8] = match &response.body {
+        Body::Bytes(bytes) => bytes,
+        Body::Shared(bytes) => bytes,
+        _ => &[],
+    };
+    let json = json::parse(bytes, &cbor::Limits::RECORD).unwrap_or(Json::Null);
+    let text = |name: &str| match json.get(name) {
+        Some(Json::Text(text)) => text.clone(),
+        _ => String::new(),
+    };
+    let size = match json.get("size") {
+        Some(Json::Number(size)) => size.parse::<u64>().unwrap_or(0),
+        _ => 0,
+    };
+    Said { status: response.status, name: text("error"), message: text("message"), is: text("is"), size }
+}
+
+impl Pulls {
+    pub fn new() -> Pulls {
+        Pulls {
+            inbox: Mutex::new(Inbox { is_new: true, is_closing: false, back: Vec::new() }),
+            changed: Condvar::new(),
+            state: Mutex::new(State { going: BTreeMap::new(), last: 0 }),
+            shown: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Somebody has begun one or stopped one, and that is on the disk.
+    pub fn look(&self) {
+        self.inbox.lock().unwrap().is_new = true;
+        self.changed.notify_all();
+    }
+
+    pub fn stop(&self) {
+        self.inbox.lock().unwrap().is_closing = true;
+        self.changed.notify_all();
+    }
+
+    /// What came of a job.
+    pub fn back(&self, task: Task, response: Response) {
+        self.inbox.lock().unwrap().back.push((task, response));
+        self.changed.notify_all();
+    }
+
+    /// So much of the account's file is here.
+    pub fn came(&self, account: u32, length: u64) {
+        if let Some(shown) = self.shown.lock().unwrap().get_mut(&account) {
+            shown.1 = length;
+        }
+    }
+
+    /// How this one is, if it goes on here.
+    fn now(&self, account: u32, began: u64) -> Option<(Pull, u64)> {
+        self.shown.lock().unwrap().get(&account).filter(|shown| shown.0.began == began).cloned()
+    }
+
+    /// Waits until there may be something to do, but no longer than this. `false`: the process ends.
+    fn wait(&self, most: u64) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        if !inbox.is_new && !inbox.is_closing && inbox.back.is_empty() && most > 0 {
+            inbox = self.changed.wait_timeout(inbox, Duration::from_millis(most)).unwrap().0;
+        }
+        !inbox.is_closing
+    }
+}
+
+/// The thread that says what is next. `launch` begins with a job, and gives what comes of it to `Pulls::back`.
+pub fn run(server: &Server, launch: &dyn Fn(Task)) {
+    let mut rest = 0;
+    while server.pulls.wait(rest) {
+        rest = step(server, clock::steady_ms(), launch);
+    }
+}
+
+/// One look at all of them. Gives for how long there is nothing more to do, unless something comes back.
+pub fn step(server: &Server, steady: u64, launch: &dyn Fn(Task)) -> u64 {
+    let (back, is_new) = {
+        let mut inbox = server.pulls.inbox.lock().unwrap();
+        (std::mem::take(&mut inbox.back), std::mem::replace(&mut inbox.is_new, false))
+    };
+    let mut state = server.pulls.state.lock().unwrap();
+    for (task, response) in back {
+        take_back(server, &mut state, &task, &said(&response), steady);
+    }
+    if is_new && let Err(problem) = read_all(server, &mut state, steady) {
+        say!("can't read which accounts are to be fetched: {}", problem);
+        server.pulls.inbox.lock().unwrap().is_new = true;
+        // Not at once again.
+        std::thread::sleep(Duration::from_millis(SECOND));
+        return SECOND;
+    }
+    let mut rest = REST;
+    let mut tasks = Vec::new();
+    let at_once = AT_ONCE.min(IN_MEMORY / server.config.blob_limit.clamp(1, LARGE)).max(1);
+    // They take turns, and whoever had the last one is the last.
+    let last = state.last;
+    let mut order: Vec<u32> = state.going.keys().copied().collect();
+    order.sort_by_key(|account: &u32| (*account <= last, *account));
+    let mut repositories = state.going.values().filter(|going| going.is_repository_under_way).count();
+    loop {
+        let mut has_begun = false;
+        for account in &order {
+            let under_way: usize = state.going.values().map(|going| going.under_way.len()).sum();
+            let Some(going) = state.going.get_mut(account) else { continue };
+            if going.due > steady {
+                rest = rest.min(going.due - steady);
+                continue;
+            }
+            let task = Task { account: *account, began: going.pull.began, epoch: going.pull.epoch, blob: None };
+            if going.pull.is_at_repository() {
+                if going.is_repository_under_way {
+                    continue;
+                }
+                // The others wait, and that isn't a try. One that comes too slowly gives its place to the next (arrival.rt).
+                if repositories < PULLED.all || repositories == PULLED.all && server.pulled.has_slow(steady) {
+                    tasks.push(task);
+                    going.is_repository_under_way = true;
+                    repositories += 1;
+                    state.last = *account;
+                } else {
+                    rest = rest.min(LOOKS);
+                }
+                continue;
+            }
+            let own = going.under_way.len();
+            if under_way >= at_once || own >= EACH.min((at_once - under_way + own).div_ceil(2)) {
+                continue;
+            }
+            match next_blob(server, *account, going) {
+                Next::Blob(cid) => {
+                    tasks.push(Task { blob: Some((cid.clone(), going.pull.source.clone())), ..task });
+                    going.under_way.insert(cid);
+                    going.pull.asked += 1;
+                    going.is_changed = true;
+                    state.last = *account;
+                    has_begun = true;
+                }
+                // There is more, and it takes a while to find.
+                Next::Looks => rest = 0,
+                Next::Tomorrow(pause) => {
+                    going.due = steady + pause;
+                    going.pull.next = Some(clock::now_ms() + pause);
+                    going.pull.problem = Some("This is as much as one account may have fetched in a day".to_string());
+                    going.is_changed = true;
+                    rest = rest.min(pause);
+                }
+                Next::Nothing if going.under_way.is_empty() => {
+                    let missing = going.pull.missing;
+                    let problem = if missing > 0 { Some(format!("The server that has the account doesn't have {} of the blobs, or doesn't give them", missing)) } else { None };
+                    finish(server, &mut state, *account, "done", problem);
+                }
+                Next::Nothing => {}
+                Next::Broken => finish(server, &mut state, *account, "failed", Some("The account's rows can't be read".to_string())),
+            }
+        }
+        if !has_begun {
+            break;
+        }
+    }
+    for (account, going) in &mut state.going {
+        if going.is_changed {
+            if steady >= going.noted + NOTED {
+                note(server, *account, going);
+                going.noted = steady;
+            } else {
+                rest = rest.min(going.noted + NOTED - steady);
+            }
+        }
+    }
+    let mut shown = server.pulls.shown.lock().unwrap();
+    shown.retain(|account, _| state.going.contains_key(account));
+    for (account, going) in &state.going {
+        let came = shown.get(account).filter(|shown| shown.0.began == going.pull.began && !tasks.iter().any(|task: &Task| task.account == *account && !task.is_blob())).map_or(0, |shown| shown.1);
+        shown.insert(*account, (going.pull.clone(), came));
+    }
+    drop(shown);
+    drop(state);
+    // With all locks open, as one of them may be back at once.
+    tasks.into_iter().for_each(launch);
+    rest
+}
+
+/// Finds those that the rows name and that aren't known yet, and lets go of those that somebody has stopped.
+fn read_all(server: &Server, state: &mut State, steady: u64) -> Result<(), String> {
+    let said = |error: store::ReadError| format!("{:?}", error);
+    let Some(root) = server.store.view(0, Reads::Wait) else { return Ok(()) };
+    let mut there = BTreeSet::new();
+    for (key, _) in root.scan_meta(rows::PULLED, None, usize::MAX).map_err(said)? {
+        let Some(account) = rows::pulled_of(&key) else { continue };
+        there.insert(account);
+        let row = match server.store.view(account, Reads::Wait) {
+            Some(view) => view.meta(rows::PULL).map_err(said)?.and_then(|row| Pull::read(&row)),
+            None => None,
+        };
+        match row {
+            Some(pull) if pull.ended.is_none() => {
+                if state.going.get(&account).is_none_or(|going| going.pull.began != pull.began) {
+                    state.going.insert(account, Going::new(pull, steady));
+                }
+            }
+            _ => forget(server, account),
+        }
+    }
+    state.going.retain(|account, _| there.contains(account));
+    Ok(())
+}
+
+/// What `next_blob` says.
+enum Next {
+    Blob(String),
+    /// It hasn't come to one yet, and there are more rows.
+    Looks,
+    Nothing,
+    /// Not before so many milliseconds are over.
+    Tomorrow(u64),
+    Broken,
+}
+
+/// The next blob that isn't here.
+fn next_blob(server: &Server, account: u32, going: &mut Going) -> Next {
+    let now = clock::now_ms();
+    if going.pull.day + DAY <= now || going.pull.day > now {
+        (going.pull.day, going.pull.asked, going.pull.day_bytes) = (now, 0, 0);
+    }
+    if going.pull.asked >= MOST_ASKED || going.pull.day_bytes >= MOST_BYTES {
+        return Next::Tomorrow(going.pull.day + DAY - now);
+    }
+    if going.ahead.is_empty() && !going.is_listed && look_ahead(server, account, going).is_err() {
+        return Next::Broken;
+    }
+    match going.ahead.pop_front() {
+        Some(cid) => Next::Blob(cid),
+        None if going.is_listed => Next::Nothing,
+        None => Next::Looks,
+    }
+}
+
+fn look_ahead(server: &Server, account: u32, going: &mut Going) -> Result<(), Stop> {
+    let Some(view) = server.store.view(account, Reads::Wait) else {
+        going.is_listed = true;
+        return Ok(());
+    };
+    let mut uses = going.uses.take().unwrap_or_else(|| Uses::from(going.pull.from.as_deref()));
+    for _ in 0..PAGES {
+        let named = uses.next(&view)?;
+        going.is_listed = uses.is_over();
+        for cid in named {
+            match view.meta(&rows::blob_key_of(&cid))? {
+                None => going.ahead.push_back(cid),
+                // It came after another process had last written down how far it was, or its owner has brought it meanwhile.
+                Some(row) => {
+                    if let Some(blob) = Blob::read(&row).filter(|blob: &Blob| blob.created > going.pull.began && !blob.is_gone) {
+                        going.has_come(&cid, blob.size);
+                    }
+                }
+            }
+        }
+        if going.is_listed || going.ahead.len() >= AHEAD {
+            break;
+        }
+    }
+    going.uses = Some(uses);
+    Ok(())
+}
+
+/// What came of a job.
+fn take_back(server: &Server, state: &mut State, task: &Task, said: &Said, steady: u64) {
+    let Some(going) = state.going.get_mut(&task.account).filter(|going| going.pull.began == task.began) else { return };
+    let cid = match &task.blob {
+        None => {
+            going.is_repository_under_way = false;
+            None
+        }
+        Some((cid, _)) => {
+            going.under_way.remove(cid);
+            Some(cid)
+        }
+    };
+    if said.status == 200 {
+        match (cid, said.is.as_str()) {
+            (None, _) => {
+                // The import's batch has the row too.
+                let row = server.store.view(task.account, Reads::Wait).and_then(|view: View| view.meta(rows::PULL).ok().flatten());
+                match row.and_then(|row: Vec<u8>| Pull::read(&row)) {
+                    Some(pull) if pull.began == task.began => going.pull = pull,
+                    _ => return,
+                }
+            }
+            (Some(cid), "here") => {
+                going.has_come(cid, said.size);
+                going.pull.day_bytes += said.size;
+                going.pull.in_a_row = 0;
+                going.failed.remove(cid);
+            }
+            (Some(cid), "missing") => {
+                going.is_missing(cid);
+                going.pull.in_a_row += 1;
+                going.failed.remove(cid);
+            }
+            (Some(_), _) => {}
+        }
+        (going.pull.tries, going.pull.problem, going.pull.next) = (0, None, None);
+        going.is_changed = true;
+        if going.pull.in_a_row >= MOST_MISSING {
+            let problem = format!("The server that has the account has none of the last {} blobs, so the others weren't asked for", MOST_MISSING);
+            finish(server, state, task.account, "failed", Some(problem));
+        }
+        return;
+    }
+    // Whoever has stopped it knows that, and a new password or a takedown ends it too.
+    if matches!(said.name.as_str(), "PullEnded" | "ExpiredToken" | "AccountTakedown" | "AccountNotFound" | "NotFound") {
+        let problem = "The account got a new password, or was taken down";
+        return finish(server, state, task.account, "stopped", Some(problem.to_string()));
+    }
+    let least = match (said.status, said.name.as_str()) {
+        (429, "SourceBusy") => TOO_MANY,
+        (429, _) => NO_POINTS,
+        (status, _) if status >= 500 => 0,
+        // Nothing gets better by itself.
+        _ => return finish(server, state, task.account, "failed", Some(said.message.clone())),
+    };
+    if let Some(cid) = cid {
+        let count = going.failed.get(cid).copied().unwrap_or(0) + 1;
+        going.failed.insert(cid.clone(), count);
+        if count >= MOST_TRIES && going.pull.tries == 0 {
+            // Others came meanwhile, so it's this one.
+            going.failed.remove(cid);
+            going.is_missing(cid);
+            return;
+        }
+        going.ahead.push_front(cid.clone());
+        if going.due > steady {
+            // Another one has just said the same.
+            return;
+        }
+    }
+    if !going.wait(&said.message, least, steady) {
+        finish(server, state, task.account, "failed", Some(said.message.clone()));
+    }
+}
+
+/// Writes down how far it is.
+fn note(server: &Server, account: u32, going: &mut Going) {
+    going.is_changed = false;
+    if let Some(from) = going.from().or(going.uses.as_ref().and_then(|uses| uses.place())) {
+        going.counted = going.counted.split_off(&from);
+        going.pull.from = Some(from);
+    }
+    let mut pull = going.pull.clone();
+    for length in going.counted.values() {
+        match length {
+            Some(length) => (pull.fetched, pull.bytes) = (pull.fetched.saturating_sub(1), pull.bytes.saturating_sub(*length)),
+            None => pull.missing = pull.missing.saturating_sub(1),
+        }
+    }
+    write(server, account, &pull, false);
+}
+
+fn finish(server: &Server, state: &mut State, account: u32, how: &str, problem: Option<String>) {
+    let Some(going) = state.going.remove(&account) else { return };
+    let pull = Pull { end: Some(how.to_string()), ended: Some(clock::now_ms()), problem, next: None, from: None, ..going.pull };
+    write(server, account, &pull, true);
+}
+
+/// The account is gone, and its rows with it.
+fn forget(server: &Server, account: u32) {
+    let mut batch = batch();
+    batch.meta.push((0, rows::pulled_key(account), None));
+    let _ = pay::submit_free(server, Free::Sweep, batch);
+}
+
+/// How often somebody else may be first.
+const TRIES: u32 = 8;
+
+fn write(server: &Server, account: u32, pull: &Pull, is_over: bool) {
+    for _ in 0..TRIES {
+        let Some(view) = server.store.view(account, Reads::Wait) else { return forget(server, account) };
+        // It may have been stopped, or the import has just written that the repository is here.
+        let Ok(Some(row)) = view.meta(rows::PULL) else { return };
+        let Some(known) = Pull::read(&row).filter(|known: &Pull| known.began == pull.began && known.ended.is_none()) else { return };
+        let pull = if known.is_at_repository() { pull.clone() } else { Pull { step: known.step, source: known.source, ..pull.clone() } };
+        let mut batch = batch();
+        batch.expect.push((account, rows::PULL.to_vec(), view.version()));
+        if is_over {
+            end(account, &pull, &mut batch);
+        } else {
+            batch.meta.push((account, rows::PULL.to_vec(), Some(pull.write())));
+        }
+        match pay::submit_free(server, Free::Sweep, batch) {
+            Err(SubmitError::Conflict) => {}
+            _ => return,
+        }
+    }
+}

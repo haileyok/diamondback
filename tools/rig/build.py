@@ -23,10 +23,10 @@ RIG = pathlib.Path(os.environ.get("RIG", paths.WORK / "rig/build"))
 
 # In the order of docs/ARCHITECTURE.md: a crate may only use those before it.
 ORDER = [
-    "say", "encoding", "hash", "cbor", "syntax", "json", "mst", "car", "curve", "password", "token", "space", "store", "repo", "http_wire", "http", "lexicon", "gzip", "oauth",
-    "server", "diamondback",
+    "say", "encoding", "hash", "cipher", "cbor", "syntax", "json", "mst", "car", "curve", "password", "token", "space", "store", "repo", "http_wire", "http", "lexicon", "gzip", "oauth",
+    "backup", "server", "diamondback",
 ]  # fmt: skip
-STANDINS = {"store": HERE / "store"}
+STANDINS = {"store": HERE / "store", "backup": HERE / "backup"}
 # The model takes the real store's place until told otherwise.
 ALWAYS_STANDIN = ["store"]
 
@@ -96,6 +96,9 @@ def main():
     parser.add_argument("--only", type=comma, default=[])
     args, cargo = parser.parse_known_args()
     args.standin += [crate for crate in ALWAYS_STANDIN if crate not in args.real]
+    if "store" in args.standin:
+        # It copies the store's files, and the model has none.
+        args.standin.append("backup")
 
     sources = {}
     for crate in ORDER:
@@ -133,6 +136,8 @@ def main():
             continue
         out = RIG / "crates" / crate
         subprocess.run([sys.executable, "-I", ROOT / "tools/strip.py", folder / "src", out / "src"], check=True)
+        if crate == "diamondback" and "backup" in args.standin:
+            write(out / "src/backups.rs", (STANDINS["backup"] / "backups.rs").read_text())
         extra = folder / "extra.toml"
         write(
             out / "Cargo.toml",

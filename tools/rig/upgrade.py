@@ -67,6 +67,19 @@ def same_blocks(one, other):
     return len(one) == len(other) and roots == roots2 and blocks == blocks2
 
 
+def without_what_is_said_again(frames, since):
+    """A server says a minute after an activation once more that the account is active, in three events. A copy that has just started does that too, and one of an older program may not. `since`: when it was made."""
+    left, at = [], 0
+    while at < len(frames):
+        three = [Frame(frame) for frame in frames[at : at + 3]]
+        if [frame.kind for frame in three] == ["#account", "#identity", "#sync"] and three[0].status == "active" and len({frame.did for frame in three}) == 1 and three[0].time >= since:
+            at += 3
+        else:
+            left.append(frames[at])
+            at += 1
+    return left
+
+
 class Picture:
     """What one program answers about everything that we know of. It runs on a copy of the data."""
 
@@ -189,6 +202,7 @@ class Upgrade:
 
     async def compare(self, first, second):
         """Both programs on copies of the same data, at the same time. Gives what the second one says if it doesn't start."""
+        copied = time.time()
         one, two = self.copy(first), self.copy(second)
         if await one.start() is None:
             self.report.bad("start", f"{first} doesn't start on a copy of its own data: {one.said()[-3:]}")
@@ -204,10 +218,10 @@ class Upgrade:
             if await two.start() is None:
                 self.report.bad("damaged", f"after that {first} doesn't start on that copy any more: {two.said()[-3:]}")
             else:
-                await self.look(one, two)
+                await self.look(one, two, copied)
             await self.stop(one, two)
             return said
-        await self.look(one, two)
+        await self.look(one, two, copied)
         if self.world.operations != sent:
             self.report.bad("directory", "a start sent something to the PLC directory")
         for text in two.said():
@@ -222,7 +236,7 @@ class Upgrade:
                 self.report.bad("exit", f"{server.binary} ends with {status} after a SIGTERM")
             shutil.rmtree(server.folder / "data")
 
-    async def look(self, one, two):
+    async def look(self, one, two, copied):
         load = self.load
         # A few revisions of each account that exports can start from.
         for account in [*load.everyone(), *load.movers.accounts(), *load.deleted]:
@@ -278,7 +292,7 @@ class Upgrade:
             print(f"  getSession for {count} access tokens whose session {state}: the older one says {older[0]} {older[1] or ''}, and the newer one {newer[0]} {newer[1] or ''}")
         for cursor in cursors:
             # The first frame says perhaps that older ones are gone.
-            a, b = ([frame for frame in picture.events[cursor] if b"e#info" not in frame[:20]] for picture in (first, second))
+            a, b = (without_what_is_said_again([frame for frame in picture.events[cursor] if b"e#info" not in frame[:20]], copied) for picture in (first, second))
             # Between the two, the oldest may have gone: a whole file of the log at once, if all in it are old enough.
             shorter, longer = sorted((a, b), key=len)
             missing, late = longer[: len(longer) - len(shorter)], max(first.began[cursor], second.began[cursor])

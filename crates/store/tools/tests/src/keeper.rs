@@ -699,7 +699,7 @@ fn generations() {
             match random() % 4 {
                 0 => {
                     let stamp = account.stamp(Kind::Top, 0);
-                    let written = pair::write_whole(&account, &top, SECRET, stamp, u64::MAX, true).unwrap();
+                    let written = pair::write_whole(&account, &top, None, SECRET, stamp, u64::MAX, true).unwrap();
                     assert!(!written.is_stale && written.lost == 0);
                     account.use_files(top, None);
                     let table = account.top.as_ref().unwrap();
@@ -708,9 +708,9 @@ fn generations() {
                 }
                 1 => {
                     let base = file("base");
-                    let written = pair::write_whole(&account, &base, SECRET, account.stamp(Kind::Base, 0), u64::MAX, false);
+                    let written = pair::write_whole(&account, &base, None, SECRET, account.stamp(Kind::Base, 0), u64::MAX, false);
                     let stamp = account.stamp(Kind::Top, account.rev);
-                    pair::write_rows_only(&account, &top, SECRET, stamp).unwrap();
+                    pair::write_rows_only(&account, &top, None, SECRET, stamp).unwrap();
                     account.use_files(top, Some(base));
                     let table = account.base.as_ref().unwrap();
                     assert_eq!(table.car_length(), written.unwrap().repo);
@@ -719,7 +719,7 @@ fn generations() {
                 }
                 _ if old == 0 => continue,
                 _ => {
-                    let written = pair::write_top(&account, &top, SECRET, account.stamp(Kind::Top, old), u64::MAX).unwrap();
+                    let written = pair::write_top(&account, &top, None, SECRET, account.stamp(Kind::Top, old), u64::MAX).unwrap();
                     assert_eq!(written.is_stale, account.is_stale());
                     account.use_files(top, None);
                     account.has_nothing_twice();
@@ -754,20 +754,20 @@ fn damage() {
         let has_base = random() % 3 != 0;
         let base = has_base.then(|| disk.create("1.base").unwrap());
         if let Some(base) = &base {
-            pair::write_whole(&account, base, SECRET, account.stamp(Kind::Base, 0), u64::MAX, false).unwrap();
+            pair::write_whole(&account, base, None, SECRET, account.stamp(Kind::Base, 0), u64::MAX, false).unwrap();
         }
         let top = disk.create("2.top").unwrap();
         if has_base {
-            pair::write_rows_only(&account, &top, SECRET, account.stamp(Kind::Top, account.rev)).unwrap();
+            pair::write_rows_only(&account, &top, None, SECRET, account.stamp(Kind::Top, account.rev)).unwrap();
         } else {
-            pair::write_whole(&account, &top, SECRET, account.stamp(Kind::Top, 0), u64::MAX, true).unwrap();
+            pair::write_whole(&account, &top, None, SECRET, account.stamp(Kind::Top, 0), u64::MAX, true).unwrap();
         }
         account.use_files(top, base);
         if random() % 2 == 0 && has_base {
             // A top with records too.
             account.commit(&mut random, 5, keys);
             let top = disk.create("3.top").unwrap();
-            pair::write_top(&account, &top, SECRET, account.stamp(Kind::Top, account.base_position()), u64::MAX).unwrap();
+            pair::write_top(&account, &top, None, SECRET, account.stamp(Kind::Top, account.base_position()), u64::MAX).unwrap();
             account.use_files(top, None);
             disk.remove("2.top").unwrap();
         }
@@ -792,9 +792,9 @@ fn damage() {
         let file = disk.create("4.top").unwrap();
         let old = account.base_position();
         let written = if old == 0 || random() % 3 == 0 {
-            pair::write_whole(&account, &file, SECRET, account.stamp(Kind::Top, 0), u64::MAX, true)
+            pair::write_whole(&account, &file, None, SECRET, account.stamp(Kind::Top, 0), u64::MAX, true)
         } else {
-            pair::write_top(&account, &file, SECRET, account.stamp(Kind::Top, old), u64::MAX)
+            pair::write_top(&account, &file, None, SECRET, account.stamp(Kind::Top, old), u64::MAX)
         };
         match written {
             Ok(written) => {
@@ -817,7 +817,7 @@ fn damage() {
             let kind = if pair::is_holed(&account) { Kind::Holed } else { Kind::AsIs };
             holed += (kind == Kind::Holed) as usize;
             let file = disk.create(&format!("{generation}.top")).unwrap();
-            let written = pair::write_as_is(&account, &file, SECRET, account.stamp(kind, old)).unwrap();
+            let written = pair::write_as_is(&account, &file, None, SECRET, account.stamp(kind, old)).unwrap();
             lost += written.lost;
             account.use_files(file, None);
             let after = account.check_damaged();
@@ -827,7 +827,7 @@ fn damage() {
                 // A usual top would forget that keys are missing.
                 let file = disk.create("no.top").unwrap();
                 let stamp = account.stamp(Kind::Top, 0);
-                assert!(matches!(pair::write_whole(&account, &file, SECRET, stamp, u64::MAX, true), Err(Fault::Damaged(_))));
+                assert!(matches!(pair::write_whole(&account, &file, None, SECRET, stamp, u64::MAX, true), Err(Fault::Damaged(_))));
                 disk.remove("no.top").unwrap();
             }
             // Life goes on.
@@ -851,7 +851,7 @@ fn limits() {
             disk.create(name).unwrap()
         };
         let whole = |account: &Account, limit| {
-            pair::write_whole(account, &file("whole"), SECRET, account.stamp(Kind::Top, 0), limit, true)
+            pair::write_whole(account, &file("whole"), None, SECRET, account.stamp(Kind::Top, 0), limit, true)
         };
         let repo = whole(&account, u64::MAX).unwrap().repo;
         assert_eq!(whole(&account, repo).unwrap().repo, repo);
@@ -859,14 +859,14 @@ fn limits() {
         assert!(matches!(whole(&account, random() % repo), Err(Fault::TooLarge)));
 
         let base = disk.create("base").unwrap();
-        pair::write_whole(&account, &base, SECRET, account.stamp(Kind::Base, 0), repo, false).unwrap();
+        pair::write_whole(&account, &base, None, SECRET, account.stamp(Kind::Base, 0), repo, false).unwrap();
         let top = disk.create("top").unwrap();
-        pair::write_rows_only(&account, &top, SECRET, account.stamp(Kind::Top, account.rev)).unwrap();
+        pair::write_rows_only(&account, &top, None, SECRET, account.stamp(Kind::Top, account.rev)).unwrap();
         account.use_files(top, Some(base));
         account.commit(&mut random, 1 + round % 7, 100);
         let on_top = |limit| {
             let stamp = account.stamp(Kind::Top, account.base_position());
-            pair::write_top(&account, &file("again"), SECRET, stamp, limit)
+            pair::write_top(&account, &file("again"), None, SECRET, stamp, limit)
         };
         let repo = on_top(u64::MAX).unwrap().repo;
         assert_eq!(on_top(repo).unwrap().repo, repo);

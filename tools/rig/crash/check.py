@@ -5,7 +5,7 @@ import collections
 import hashlib
 import time
 
-from accounts import COLLECTIONS, NOTE, Change, Record, token_id
+from accounts import COLLECTIONS, NOTE, Change, Record, Said, token_id
 from apps import AppChecks
 from data import Bad, cid_text, decode, read_car, walk
 from grants import GrantChecks
@@ -167,7 +167,7 @@ class Story:
                 self.follow(repo, frame)
                 commits[frame.did].append(frame)
             else:
-                self.news[frame.did].append(f"#account {frame.status}" if frame.kind == "#account" else frame.kind)
+                self.news[frame.did].append(Said(f"#account {frame.status}" if frame.kind == "#account" else frame.kind, frame.time))
             repo.seq = seq
             self.followed.add(seq)
         for seq in missing:

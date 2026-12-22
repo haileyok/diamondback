@@ -1,0 +1,144 @@
+//! Brings back what can't be read any more in the data of a server that is stopped, from its backup (DESIGN.md, "What the server can't read"). The log and the index stay as they are, and so does all that can be read: this
+//! is no restore, and the same server goes on afterwards.
+
+use crate::common::Rows;
+use crate::restore::{Object, Source, Wanted, accounts, each, fetch, make_folder, options, words};
+use crate::sender::is_blob;
+use crate::target::Hand;
+use crate::texts::{Kind, Unread};
+use cbor::Cid;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use store::{Reads, Store};
+
+/// What came of it.
+pub struct Refetched {
+    /// How many files and blobs were read.
+    pub looked: u64,
+    /// Those that are back, in words.
+    pub back: Vec<String>,
+    /// Those that can't be read and aren't in the backup either, or not as they were.
+    pub lacking: Vec<String>,
+    /// The accounts that the store had to write without something, with their DIDs. What that was is only in older points.
+    pub lost: Vec<(u32, String)>,
+}
+
+/// How a file is called until it is known to be right. The store and the server pass over such a name.
+fn unproved(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.refetched", path.display()))
+}
+
+/// Gives it its name, and sees to it that it has it after a crash too.
+fn put_back(path: &Path) -> Result<(), String> {
+    let above = path.parent().unwrap_or(Path::new("."));
+    fs::rename(unproved(path), path).and_then(|()| File::open(above)?.sync_all()).map_err(|error| words(&format!("can't put {} back", path.display()), error))
+}
+
+/// `only`: these accounts, or all if there are none. With a whole server that reads everything it has.
+pub fn refetch(source: &Source, folder: &Path, only: &BTreeSet<u32>) -> Result<Refetched, String> {
+    let owner = |path: &Path| fs::metadata(path).map(|its| its.uid());
+    let theirs = owner(&folder.join("store")).map_err(|error| words(&format!("there are no data in {}", folder.display()), error))?;
+    if owner(Path::new("/proc/self")).is_ok_and(|ours| ours != theirs) {
+        return Err(format!("{} belongs to another user, and the server couldn't read what this brings. Say it as the user who the server runs as", folder.display()));
+    }
+    let open = || Store::open(&folder.join("store"), &options()).map_err(|error| words("the store doesn't open. If the server still runs, stop it. If it doesn't start either, restore the backup into a new folder", error));
+    let done = Mutex::new((Vec::new(), Vec::new()));
+    let looked = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let note = |it: Unread, why: &str, is_back: bool| {
+        let mut done = done.lock().unwrap();
+        if is_back { done.0.push(format!("{} ({})", it.text(), why)) } else { done.1.push(format!("{} ({})", it.text(), why)) }
+    };
+
+    let store = open()?;
+    let all: Vec<u32> = accounts(&store).into_iter().filter(|number| only.is_empty() || only.contains(number)).collect();
+    if let Some(unknown) = only.iter().find(|number| !all.contains(*number)) {
+        return Err(format!("there is no account {} here", unknown));
+    }
+    let shipping = store.shipping();
+    (source.say)(&format!("it looks at the files of {} accounts", all.len()));
+    each::<_, String, _>(source.target, source.keys, &all, |hand, account| {
+        let Some(view) = store.view(*account, Reads::Wait) else { return Ok(()) };
+        for path in view.file_names() {
+            looked.fetch_add(1, Ordering::Relaxed);
+            let Err(why) = shipping.look_over(&path, &path) else { continue };
+            let place = folder.join("store").join(&path);
+            let _ = fs::remove_file(unproved(&place));
+            let wanted = Wanted { object: Object::Thing(source.keys.of_file(&path)), path: unproved(&place), length: None, cid: None };
+            let is_back = fetch(source, hand, &wanted, &bytes)? && shipping.look_over(&path, &format!("{}.refetched", path)).is_ok();
+            if is_back {
+                put_back(&place)?;
+            } else {
+                let _ = fs::remove_file(unproved(&place));
+            }
+            note(Unread { account: *account, kind: Kind::File, what: path }, &why.to_string(), is_back);
+        }
+        Ok(())
+    })?;
+    store.close().map_err(|error| words("the store didn't close", error))?;
+
+    // Now their rows can be read, if they are ever to be, and these say which blobs there are.
+    let store = open()?;
+    let lost = Mutex::new(Vec::new());
+    (source.say)("and at their blobs");
+    each::<_, String, _>(source.target, source.keys, &all, |hand, account| {
+        let Some(view) = store.view(*account, Reads::Wait) else { return Ok(()) };
+        if view.has_lost().unwrap_or(false) {
+            lost.lock().unwrap().push((*account, store.shipping().did(*account).unwrap_or_default()));
+        }
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let Ok((blobs, next)) = (source.rows.blobs_of)(&view, after.as_deref()) else {
+                note(Unread { account: *account, kind: Kind::Rows, what: String::new() }, "and they say which blobs it has", false);
+                return Ok(());
+            };
+            for (cid, length) in blobs {
+                looked.fetch_add(1, Ordering::Relaxed);
+                look_at(source, hand, *account, &cid, length, &bytes, &note)?;
+            }
+            match next {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
+    })?;
+    store.close().map_err(|error| words("the store didn't close", error))?;
+    let (back, lacking) = std::mem::take(&mut *done.lock().unwrap());
+    let mut lost = std::mem::take(&mut *lost.lock().unwrap());
+    lost.sort_unstable();
+    Ok(Refetched { looked: looked.into_inner(), back, lacking, lost })
+}
+
+/// Looks at one blob, and brings it back if it has to be.
+fn look_at<N: Fn(Unread, &str, bool)>(source: &Source, hand: &mut Hand, account: u32, cid: &Cid, length: u64, bytes: &AtomicU64, note: &N) -> Result<(), String> {
+    let Rows { blobs, .. } = source.rows;
+    let above = blobs.join(account.to_string());
+    let place = above.join(cid.to_text());
+    let look = || -> io::Result<()> {
+        let file = File::open(&place)?;
+        let its = file.metadata()?.len();
+        if its != length {
+            return Err(io::Error::other(format!("it has {} bytes and not {}", its, length)));
+        }
+        is_blob(cid, length, |at, length| {
+            let mut bytes = vec![0; length];
+            file.read_exact_at(&mut bytes, at)?;
+            Ok(bytes)
+        })
+    };
+    let Err(why) = look() else { return Ok(()) };
+    make_folder(&above)?;
+    let _ = fs::remove_file(unproved(&place));
+    // It has to have its digest there, or it isn't taken.
+    let is_back = fetch(source, hand, &Wanted { object: Object::Thing(source.keys.of_blob(cid)), path: unproved(&place), length: Some(length), cid: Some(*cid) }, bytes)?;
+    if is_back {
+        put_back(&place)?;
+    }
+    note(Unread { account, kind: Kind::Blob, what: cid.to_text() }, &why.to_string(), is_back);
+    Ok(())
+}

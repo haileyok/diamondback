@@ -8,8 +8,8 @@ use crate::account::{self, Found};
 use crate::auth::{Auth, Who};
 use crate::fault::Fault;
 use crate::import;
-use crate::large::STRIDE_COSTS;
-use crate::limits::{self, Counted, Purse};
+use crate::large::{Halted, Large, STRIDE_COSTS, TENTH};
+use crate::limits::{self, COVERED, Counted, Purse};
 use crate::oauth::exchange::{REVOKE, TOKEN};
 use crate::oauth::list;
 use crate::route::{Limit, Route, is_of_spaces};
@@ -26,9 +26,18 @@ static WRITING: Purse = Purse { name: "write", hour: 5000, day: 35_000 };
 /// What it writes in spaces is apart from that, as in the reference.
 static SPACES: Purse = Purse { name: "space", hour: 5000, day: 35_000 };
 
-/// An account that moves here writes all that it ever wrote, and has to be able to write afterwards. A million records of the usual kind are some 25,000 points, and
-/// looking at their file 1,000 more. So one of that size comes in one go, and once more on the same day. Only while the account isn't active (`Payer::of_import`).
-static MOVING: Purse = Purse { name: "move", hour: 30_000, day: 60_000 };
+/// An account that moves here writes all that it ever wrote, and has to be able to write afterwards. This is for as much as an account may have, which costs a point for each 200 KB and half as much again
+/// for the look at it: once in an hour, and twice on a day. Only while the account isn't active (`Payer::of_import`).
+fn moving(account_data: u64) -> Purse {
+    let hour = u32::try_from(account_data / 100_000).unwrap_or(u32::MAX / 2).clamp(WRITING.hour, u32::MAX / 2);
+    Purse { name: "move", hour, day: 2 * hour }
+}
+
+/// How large a file may be for an account that is active, so that an hour has the points for it.
+pub const WHILE_ACTIVE: u64 = 400_000_000;
+
+/// The files of spaces that such an account brings. All of these go through the log, so a point covers a tenth of what it covers of a repository.
+static MOVING_SPACES: Purse = Purse { name: "move spaces", hour: 30_000, day: 60_000 };
 
 /// The files that come with it: those that its records name. Somebody who has posted pictures for years has thousands, and while they are elsewhere the account can't go. So these don't
 /// count among a day's uploads, and have points of their own, one for each. Only while the account isn't active (`Payer::of_upload`), and what no record names counts as for everybody (blob.rt).
@@ -92,9 +101,6 @@ const fn owners(name: &'static str) -> Purse {
 static STRANGERS: Purse = Purse { name: "strangers", hour: 5000, day: 120_000 };
 const FOR_STRANGERS: [&str; 2] = ["com.atproto.server.reserveKemKey", "com.atproto.server.reserveSigningKey"];
 
-/// What the store takes as one batch, in bytes, at the most.
-const LARGEST: usize = 32 << 20;
-
 /// What is written and costs nobody anything.
 pub enum Free {
     /// What the server does by itself, whenever it sees fit.
@@ -103,6 +109,9 @@ pub enum Free {
     /// accounts there may be is for whoever gives out the invite codes.
     Genesis,
 }
+
+/// What the largest batch has, about: the store takes none that is larger.
+const LARGEST: usize = 32 << 20;
 
 /// Why nothing was written.
 pub enum Unwritten {
@@ -118,7 +127,7 @@ pub struct Payer {
     /// With whom it shares an end for all of them.
     pub others: Option<Others>,
     /// Which of its points. `None`: those of the method (`purse`).
-    pub purse: Option<&'static Purse>,
+    pub purse: Option<Purse>,
 }
 
 /// All of them have so many times as much as each.
@@ -156,18 +165,23 @@ impl Payer {
     }
 
     /// Whoever sends a repository. An account that is active has moved in already, and pays with what it writes with.
-    pub fn of_import(route: &Route, account: u32, epoch: u64, is_active: bool) -> Payer {
-        Payer { purse: if is_active { None } else { Some(&MOVING) }, ..Payer::of_user(route, account, epoch) }
+    pub fn of_import(account_data: u64, route: &Route, account: u32, epoch: u64, is_active: bool) -> Payer {
+        let purse = match (is_active, route.nsid) {
+            (true, _) => None,
+            (false, IMPORT) => Some(moving(account_data)),
+            (false, _) => Some(MOVING_SPACES),
+        };
+        Payer { purse, ..Payer::of_user(route, account, epoch) }
     }
 
     /// Whoever sends a file. Until it is here nobody knows whether a record names it.
     pub fn of_upload(route: &Route, account: u32, epoch: u64, is_active: bool) -> Payer {
-        Payer { purse: if is_active { None } else { Some(&BRINGING) }, ..Payer::of_user(route, account, epoch) }
+        Payer { purse: if is_active { None } else { Some(BRINGING) }, ..Payer::of_user(route, account, epoch) }
     }
 
     /// Whether what it does counts for an account that brings its files.
     pub fn brings(&self) -> bool {
-        self.purse.is_some_and(|purse: &Purse| purse.name == BRINGING.name)
+        self.purse.is_some_and(|purse: Purse| purse.name == BRINGING.name)
     }
 
     fn named(name: String) -> Payer {
@@ -212,11 +226,12 @@ impl Payer {
 
     /// The end of one of these, whichever method finds that it has to be. One that has used up its points ends all the same.
     pub fn of_end(account: u32, epoch: u64) -> Payer {
-        Payer { purse: Some(named(REVOKE)), ..Payer::named(by_password(account, epoch)) }
+        Payer { purse: Some(*named(REVOKE)), ..Payer::named(by_password(account, epoch)) }
     }
 }
 
-const IMPORTS: [&str; 3] = ["com.atproto.repo.importRepo", "com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"];
+const IMPORT: &str = "com.atproto.repo.importRepo";
+const IMPORTS: [&str; 3] = [IMPORT, "com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"];
 pub const UPLOAD: &str = "com.atproto.repo.uploadBlob";
 
 /// The points that a method costs.
@@ -230,13 +245,14 @@ fn named(name: &str) -> &'static Purse {
 }
 
 /// The points that a request costs.
-pub fn purse_of(payer: Option<&Payer>, route: &Route) -> &'static Purse {
-    payer.and_then(|payer| payer.purse).unwrap_or_else(|| purse(route))
+pub fn purse_of(payer: Option<&Payer>, route: &Route) -> Purse {
+    payer.and_then(|payer| payer.purse).unwrap_or_else(|| *purse(route))
 }
 
 /// The operator's and the moderators' methods cost nobody anything. Whoever may use them can do worse than to fill the disk.
 fn is_free(route: &Route) -> bool {
-    matches!(route.auth, Auth::Admin | Auth::Moderator | Auth::Courier | Auth::Ours)
+    // For how many blobs one account may have fetched there is another bound (pull.rt).
+    matches!(route.auth, Auth::Admin | Auth::Moderator | Auth::Courier | Auth::Ours) || matches!(route.auth, Auth::Pull) && route.nsid != IMPORT
 }
 
 /// Whose points a request costs, if that is known before it is looked at: those of the account that is signed in. A new account under the same DID has another
@@ -260,8 +276,10 @@ pub fn asker(turn: &Turn, route: &Route) -> Result<Option<Payer>, Stop> {
     if IMPORTS.contains(&route.nsid) || route.nsid == UPLOAD {
         // What the account is when the request begins counts to its end.
         let is_active = account::find(turn, did)?.is_some_and(|found: Found| found.account.status().is_none());
-        let of = if route.nsid == UPLOAD { Payer::of_upload } else { Payer::of_import };
-        return Ok(Some(of(route, number, epoch, is_active)));
+        if route.nsid == UPLOAD {
+            return Ok(Some(Payer::of_upload(route, number, epoch, is_active)));
+        }
+        return Ok(Some(Payer::of_import(turn.server.config.account_data, route, number, epoch, is_active)));
     }
     Ok(Some(Payer::of_user(route, number, epoch)))
 }
@@ -276,6 +294,19 @@ pub fn submit(server: &Server, route: &Route, counted: &mut Counted, batch: Batc
 /// more. Then none that comes after it costs more, and nothing stops halfway because the points are used up. `whole`: what all of them weigh.
 pub fn submit_part(server: &Server, route: &Route, counted: &mut Counted, batch: Batch, whole: usize) -> Result<Ticket, Unwritten> {
     write(server, route, counted, &Weight { records: 0, rest: LARGEST.max(whole) }, batch)
+}
+
+/// Makes a repository the account's whose files are written already, with so many bytes.
+pub fn submit_files(server: &Server, route: &Route, counted: &mut Counted, batch: Batch, large: &mut Large, bytes: usize) -> Result<Ticket, Unwritten> {
+    let mut weight = weigh(&batch);
+    weight.rest += bytes / TENTH;
+    charge(server, route, counted, &owners_of(&batch), &weight).map_err(Unwritten::Unpaid)?;
+    let ticket = large.submit(server, batch).map_err(|halted| match halted {
+        Halted::Store(error) => Unwritten::Store(error),
+        Halted::Fault(fault) => Unwritten::Unpaid(fault),
+    })?;
+    counted.keep();
+    Ok(ticket)
 }
 
 fn write(server: &Server, route: &Route, counted: &mut Counted, weight: &Weight, batch: Batch) -> Result<Ticket, Unwritten> {
@@ -302,30 +333,30 @@ pub fn charge(server: &Server, route: &Route, counted: &mut Counted, owners: &[u
             // With the points of all strangers one of them could keep everybody from it. Its handler has to say who pays.
             return Err(Fault::internal(&format!("nobody pays for what {} writes", route.nsid)));
         }
-        purse = &STRANGERS;
+        purse = STRANGERS;
         owners.push(Payer::named("all".to_string()));
     }
-    if server.limits.charge(counted, purse, &owners, weight) { Ok(()) } else { Err(limits::exceeded()) }
+    if server.limits.charge(counted, &purse, &owners, weight) { Ok(()) } else { Err(limits::exceeded()) }
 }
 
-/// Takes the points for the next stride of an import that looks at its file, which nothing gives back. `whole`: what the import would write, as far as that is known. If there
-/// aren't the points for that, it ends here, and costs as much as if it had looked at the rest too.
+/// Takes the points for the next stride of an import that looks at its file, which nothing gives back. `whole`: what the import would write to the log, or the tenth of what it would write into the
+/// account's files, as far as that is known. If there aren't the points for that, it ends here, and costs as much as if it had gone on to its end.
 pub fn look(server: &Server, route: &Route, counted: &mut Counted, whole: usize) -> Result<(), Fault> {
     let purse = purse_of(counted.asker.as_ref(), route);
-    if !server.limits.charge_work(counted, purse, STRIDE_COSTS) {
+    if !server.limits.charge_work(counted, &purse, STRIDE_COSTS) {
         return Err(limits::exceeded());
     }
     let weight = Weight { records: 0, rest: whole };
-    if server.limits.is_over_all(counted, purse, &weight) {
-        return Err(import::too_much(purse.hour));
+    if server.limits.is_over_all(counted, &purse, &weight) {
+        return Err(import::too_costly(purse.hour as usize * COVERED * if route.nsid == IMPORT { TENTH } else { 1 }));
     }
-    if server.limits.can_pay(counted, purse, &weight) { Ok(()) } else { charge(server, route, counted, &[], &weight) }
+    if server.limits.can_pay(counted, &purse, &weight) { Ok(()) } else { charge(server, route, counted, &[], &weight) }
 }
 
 /// Takes the point that everything costs at least, before a request does something that it can't take back, such as a mail or an operation for the PLC
 /// directory. If it had none left after that, the store would never hear of what was done.
 pub fn charge_ahead(server: &Server, route: &Route, counted: &mut Counted) -> bool {
-    is_free(route) || server.limits.pay_ahead(counted, purse_of(counted.asker.as_ref(), route))
+    is_free(route) || server.limits.pay_ahead(counted, &purse_of(counted.asker.as_ref(), route))
 }
 
 /// The accounts that a batch is about.

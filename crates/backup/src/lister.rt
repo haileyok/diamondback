@@ -1,0 +1,455 @@
+//! At each start, and once a day: compares all that the server's state needs with what is there, sends what is missing, writes the list, and removes what nobody needs any more. The first backup is that too.
+
+use crate::cleaning;
+use crate::common::{Came, Common, Group, LOST, Lack, Listed, Standing};
+use crate::history::{self, History};
+use crate::names::{self, List, Name, PART, Part, parts_of};
+use crate::seal::MORE;
+use crate::sender::{Order, Senders, Source, unread};
+use crate::standing;
+use crate::target::{Fault, Hand};
+use crate::texts::{ENTRIES, Held, Kind, Needed, Unread, write_needs};
+use crate::when::{DAY, MINUTE, SECOND, now_ms, span};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use store::{Reads, View, disk::DiskFile};
+
+/// So many accounts are asked for at a time.
+const PAGE: usize = 256;
+
+pub struct Lister {
+    pub common: Arc<Common>,
+    pub senders: Arc<Senders>,
+    /// Some of the log was lost for the backup, so a list has to be made at once.
+    pub gap: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Lister {
+    pub fn run(&self) {
+        let common = &self.common;
+        let mut hand = common.target.hand_with(&common.keys, 3);
+        let Standing::Life(life) = common.status().standing else { return };
+        let Some(Ok(lists)) = common.insist(&mut hand, "can't list", |hand| history::lists(hand, life)) else { return };
+        // The one of the last position, whatever the times say. It was begun before it was written, and that is the time that counts.
+        if let Some((last, _)) = lists.iter().max_by_key(|(list, _)| list.end) {
+            let written = common.insist(&mut hand, "can't list", |hand| written_ms(hand, last));
+            let Some(Ok(theirs_ms)) = written else { return };
+            common.set(|status| status.listed = Some(Listed { theirs_ms, steady: 0, time_ms: last.time_ms }));
+        }
+        let mut tried = common.steady();
+        while !common.is_over() && !common.is_closing() {
+            tried = self.again(tried);
+            let is_asked = std::mem::replace(&mut *self.gap.0.lock().unwrap(), false);
+            let is_due = match common.status().listed {
+                None => true,
+                // The clock of whoever keeps them may be wrong, but it is the one by which that list was written.
+                Some(Listed { steady: 0, theirs_ms, .. }) => hand.now_ms().saturating_sub(theirs_ms) >= DAY || common.steady() >= DAY,
+                Some(Listed { steady, .. }) => common.steady().saturating_sub(steady) >= DAY,
+            };
+            // What the process before thought of what is there may be wrong, so this one looks for itself. That needs no new list.
+            if is_asked || is_due || !common.status().is_compared {
+                let done = self.list(&mut hand, life, is_asked || is_due).and_then(|words| self.find_root(&mut hand, life, &words));
+                if done.is_none() {
+                    if common.is_over() || common.is_closing() {
+                        return;
+                    }
+                    common.sleep(MINUTE);
+                    continue;
+                }
+                if is_asked || is_due {
+                    self.look_at_log(&mut hand, life);
+                    if common.deletes {
+                        self.clean(&mut hand);
+                    }
+                    // And in the places where only somebody else would put anything.
+                    for place in [names::CLAIMS, names::ALIVE, "log/", "index/", "lists/"] {
+                        let _ = common.insist(&mut hand, "can't list", |hand| hand.first_behind(place, ""));
+                    }
+                    common.note_strangers(hand.strangers());
+                    hand = common.target.hand_with(&common.keys, 3);
+                }
+            }
+            common.sleep(5 * SECOND);
+        }
+    }
+
+    /// Once a day, whether all of the log is still there that our own disk has too. If not it goes out once more.
+    fn look_at_log(&self, hand: &mut Hand, life: u32) {
+        let common = &self.common;
+        let mut look = || common.insist(hand, "can't list", |hand| standing::gap(common, hand, life)).and_then(|gap| gap.ok().flatten());
+        // A list takes a while, and in the middle of it small pieces may have gone into a larger one. So it is one only if somebody sees it twice.
+        let Some(first) = look() else { return };
+        common.sleep(5 * SECOND);
+        if look() == Some(first) {
+            common.say(&format!("A PART OF THE LOG THAT WAS THERE IS GONE OR DAMAGED, from {} on. It is sent once more. This server hasn't done that, so somebody else has, or a disk", first));
+            common.again.store(first, Ordering::Release);
+            common.ring();
+        }
+    }
+
+    /// Once a minute, what couldn't be read here is tried again, a hundred things at most. Nobody waits for that. Gives when that was the last time.
+    fn again(&self, tried: u64) -> u64 {
+        let (now, minute) = (self.common.steady(), self.common.every_ms.min(SECOND) * 60);
+        if now.saturating_sub(tried) < minute {
+            return tried;
+        }
+        // Not those that somebody has just asked for.
+        for source in self.common.lacks_since(now.saturating_sub(minute / 2), 100) {
+            self.senders.send(Order::new(source, Group::new(1), None));
+        }
+        let unlisted = self.common.lacks().into_iter().filter(|lack| lack.it.kind == Kind::Rows).take(100);
+        for lack in unlisted {
+            if self.look_again(&lack).is_none() {
+                break;
+            }
+        }
+        now
+    }
+
+    /// Nobody could read which blobs an account has. If that goes by now, all that it needs is compared, as a list does it for all accounts. `None`: nothing goes on any more.
+    fn look_again(&self, lack: &Lack) -> Option<()> {
+        let common = &self.common;
+        let account = lack.it.account;
+        // Nothing is known to be there, so the senders look for each thing.
+        let mut pass = Pass::new(Vec::new(), common.steady(), true);
+        if let Some(view) = common.shipping.view(account) {
+            if (common.rows.blobs_of)(&view, None).is_err() {
+                return Some(());
+            }
+            self.look_at(&mut pass, account, &Arc::new(view));
+            for asked in std::mem::take(&mut pass.orders) {
+                self.settle(&mut pass, asked)?;
+            }
+        }
+        if !pass.broken.get(&account).is_some_and(|how| how.has_rows_unread) {
+            common.lacks_no_more(&lack.it, true);
+        }
+        Some(())
+    }
+
+    /// Waits until there is something from which a store can be made: a checkpoint, or the log from its beginning on. Without one all of this is worth nothing.
+    fn find_root(&self, hand: &mut Hand, life: u32, words: &str) -> Option<()> {
+        let common = &self.common;
+        let begun = common.steady();
+        let (mut is_told, mut tried) = (false, begun);
+        while !common.status().is_rooted {
+            if common.is_over() || common.is_closing() {
+                return None;
+            }
+            let has_checkpoint = !common.insist(hand, "can't list", |hand| history::checkpoints(hand, life))?.ok()?.is_empty();
+            let first = common.insist(hand, "can't list", |hand| hand.list(&names::pieces(life), ""))?.ok()?.0.first().and_then(|found| names::Piece::read(&found.name));
+            if has_checkpoint || first.is_some_and(|first| first.start == common.shipping.origin()) {
+                common.set(|status| status.is_rooted = true);
+                break;
+            }
+            if !is_told && common.steady().saturating_sub(begun) > MINUTE {
+                is_told = true;
+                common.say("ALL FILES AND BLOBS ARE THERE, BUT NO CHECKPOINT OF THE STORE CAN BE READ HERE, so nothing could be restored yet. It goes on trying, and takes the next one that the store writes");
+            }
+            common.sleep(common.every_ms.min(SECOND));
+            tried = self.again(tried);
+        }
+        let lacks: Vec<Lack> = common.lacks().into_iter().filter(|lack| lack.held == Held::Nothing).collect();
+        let but = match lacks.first() {
+            None => String::new(),
+            Some(first) => format!(" BUT FOR {} THAT CAN'T BE READ HERE, such as {}. The rest", things(lacks.len()), first.it.text()),
+        };
+        if !words.is_empty() {
+            common.say(&format!("THE BACKUP IS WHOLE{}{}", but, words));
+        } else if !lacks.is_empty() {
+            common.say(&format!("THE BACKUP LACKS {} THAT CAN'T BE READ HERE, such as {}", things(lacks.len()), lacks.first().map_or(String::new(), |first| first.it.text())));
+        }
+        Some(())
+    }
+
+    /// Compares, sends what isn't there, and writes the list if one is due. Gives words for the operator if it is the first one. `None`: it didn't come to its end.
+    fn list(&self, hand: &mut Hand, life: u32, is_due: bool) -> Option<String> {
+        let common = &self.common;
+        let (time_ms, steady) = (now_ms(), common.steady());
+        let start = common.shipping.durable();
+        let there = self.there(hand)?;
+        // Before that was asked it wasn't later there.
+        let theirs_ms = hand.now_ms().saturating_sub(common.steady().saturating_sub(steady));
+        let is_first = common.status().listed.is_none();
+        let mut pass = Pass::new(there, steady, is_due);
+        let mut account = Some(0);
+        let mut page = Vec::new().into_iter();
+        while let Some(number) = account {
+            if common.is_over() || common.is_closing() {
+                return None;
+            }
+            // One that is gone since needs nothing.
+            if let Some(view) = common.shipping.view(number) {
+                self.look_at(&mut pass, number, &Arc::new(view));
+            }
+            let (count, sent) = (pass.needs.len() as u64, pass.sent);
+            common.set(|status| status.listing = Some((count, sent)));
+            let (done, orders): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut pass.orders).into_iter().partition(|asked: &Asked| asked.group.is_done());
+            pass.orders = orders;
+            for asked in done {
+                self.settle(&mut pass, asked)?;
+            }
+            account = page.next();
+            if account.is_none() {
+                page = common.shipping.accounts_after(number, PAGE).into_iter();
+                account = page.next();
+            }
+        }
+        for asked in std::mem::take(&mut pass.orders) {
+            self.settle(&mut pass, asked)?;
+        }
+        let Pass { mut needs, sent, mut noted, broken, without_file, .. } = pass;
+        // Each view was made after `start` and before this. One may have shown a batch that isn't durable yet, and then the list has the files that this names, and not those before them, which each point in front of
+        // it needs. So what counts is what was submitted.
+        let end = common.shipping.submitted();
+        while common.status().shipped < end {
+            if common.is_over() {
+                return None;
+            }
+            common.sleep(50);
+        }
+        needs.sort_unstable();
+        needs.dedup();
+        if without_file > 0 {
+            common.say(&format!("{} blobs have a row and no file, so the backup lacks them too", without_file));
+        }
+        if !broken.is_empty() {
+            let complete = common.insist(hand, "can't list", history::complete_ms)?.ok()?;
+            for (account, how) in &broken {
+                self.note(*account, how, complete, &mut noted);
+            }
+        }
+        if is_due {
+            // What this list doesn't have isn't needed by any account that could be read, and nobody knows of the others. Whoever cleans goes by that (cleaning.rt).
+            let broken = broken.keys().filter(|account| **account == 0 || !common.let_go.contains(*account)).count() as u32;
+            let list = List { life, start, end, time_ms, broken };
+            let count = needs.len().div_ceil(ENTRIES).max(1) as u32;
+            for number in 0..count {
+                let from = number as usize * ENTRIES;
+                let text = write_needs(&needs[from..needs.len().min(from + ENTRIES)]);
+                common.put(hand, &list.name(Part { number, count }), &text, false)?.ok()?;
+            }
+            common.note_list(needs.iter().map(|(name, _)| *name));
+        }
+        // Whatever this hasn't found again can be read, or isn't needed any more, but for a checkpoint, which isn't looked for here.
+        common.keep_lacks(|lack| noted.contains(&lack.it) || lack.is_since(steady) || lack.it.kind == Kind::Checkpoint);
+        common.set(|status| {
+            if is_due {
+                status.listed = Some(Listed { theirs_ms, steady, time_ms });
+            }
+            status.is_compared = true;
+            status.listing = None;
+        });
+        let took = span(common.steady().saturating_sub(steady));
+        if is_first {
+            return Some(format!(", after {}: it needs {} files and blobs, and {} of them were sent now. From here on it follows the server", took, needs.len(), sent));
+        }
+        if sent > 0 {
+            common.say(&format!("{} of {} files and blobs weren't there and were sent again", sent, needs.len()));
+        }
+        Some(String::new())
+    }
+
+    /// Compares what an account needs with what is there, and orders what isn't. What can't be read here is ordered too: the sender tries it a few times, and says whether it is there.
+    fn look_at(&self, pass: &mut Pass, account: u32, view: &Arc<View>) {
+        let common = &self.common;
+        for path in view.file_names() {
+            let length = common.shipping.open(&path).ok().flatten().and_then(|file| file.length().ok());
+            self.want(pass, account, Source::File(path.clone()), common.keys.of_file(&path), length, view);
+        }
+        match view.has_lost() {
+            Ok(false) => {}
+            Ok(true) => pass.broken.entry(account).or_default().has_lost = true,
+            // Then its rows can't be read either.
+            Err(_) => pass.broken.entry(account).or_default().has_rows_unread = true,
+        }
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let Ok((blobs, next)) = (common.rows.blobs_of)(view, after.as_deref()) else {
+                pass.broken.entry(account).or_default().has_rows_unread = true;
+                return;
+            };
+            for (cid, length) in blobs {
+                // Once a day somebody has to see that a file has gone that was sent long ago, or can't be opened. That reads none of it.
+                let path = common.rows.blobs.join(account.to_string()).join(cid.to_text());
+                let is_here = !pass.looks || File::open(path).and_then(|file: File| file.metadata()).is_ok_and(|its| its.len() == length);
+                self.want(pass, account, Source::Blob(account, cid, false), common.keys.of_blob(&cid), if is_here { Some(length) } else { None }, view);
+            }
+            match next {
+                Some(next) => after = Some(next),
+                None => return,
+            }
+        }
+    }
+
+    /// `length`: how long it should be there. `None`: it can't be read here.
+    fn want(&self, pass: &mut Pass, account: u32, source: Source, name: Name, length: Option<u64>, view: &Arc<View>) {
+        let common = &self.common;
+        if let Some(length) = length
+            && (is_there(&pass.there, &name, length) || common.has_sent(&name, pass.steady))
+            // One that couldn't be read before is looked at as a whole.
+            && (common.lacks_count() == 0 || !common.is_lacking(&unread(&source)))
+        {
+            pass.needs.push((name, length));
+            return;
+        }
+        let group = Group::new(1);
+        self.senders.send(Order::new(source.clone(), group.clone(), Some(view.clone())));
+        pass.orders.push(Asked { group, account, source, name });
+    }
+
+    /// Waits for an order. `None`: nothing goes on any more.
+    fn settle(&self, pass: &mut Pass, asked: Asked) -> Option<()> {
+        let came = asked.group.wait(&self.common)?.first().map_or(Came::Gone, |(_, came)| *came);
+        let is_file = matches!(asked.source, Source::File(_));
+        match came {
+            Came::There(length) => {
+                pass.needs.push((asked.name, length));
+                pass.sent += 1;
+            }
+            Came::Held(length) => {
+                pass.needs.push((asked.name, length));
+                pass.noted.insert(unread(&asked.source));
+            }
+            Came::Unreadable => {
+                pass.noted.insert(unread(&asked.source));
+            }
+            // It may have been deleted since.
+            Came::Gone => pass.without_file += (!is_file && self.senders.is_needed(&asked.source)) as usize,
+        }
+        // One that is gone and that the account still names would be unreadable. So the account has other files by now, and what came after this began stays anyway.
+        if is_file && matches!(came, Came::Held(_) | Came::Unreadable) {
+            pass.broken.entry(asked.account).or_default();
+        }
+        Some(())
+    }
+
+    /// Something of this account couldn't be read. Its files and blobs are noted already, each for itself.
+    fn note(&self, account: u32, how: &Broken, complete: Option<u64>, noted: &mut BTreeSet<Unread>) {
+        let common = &self.common;
+        let mut note = |kind: Kind, held: Held, why: &str| {
+            let it = Unread { account, kind, what: String::new() };
+            common.lack(&it, held, why, None);
+            noted.insert(it);
+        };
+        if how.has_lost {
+            // The lane knows better when that was, unless it was before this backup. What came before may go once the operator says so.
+            let known = common.held(&Unread { account, kind: Kind::Lost, what: String::new() }).filter(|held| *held != Held::Nothing);
+            let held = known.or(complete.map(Held::Until)).filter(|_| !common.let_go.contains(&account)).unwrap_or(Held::Nothing);
+            note(Kind::Lost, held, LOST);
+        }
+        if how.has_rows_unread && !how.has_lost {
+            // Each blob goes out when the log names it, and those from before that were in the last list that had all.
+            note(Kind::Rows, if complete.is_some() { Held::All } else { Held::Nothing }, "the store can't read them, and they say which blobs it has");
+        }
+    }
+
+    /// The things that are there with all their parts, and how long they are.
+    fn there(&self, hand: &mut Hand) -> Option<Vec<Needed>> {
+        let mut there: Vec<Needed> = Vec::new();
+        let mut after = String::new();
+        // The thing whose parts are being counted.
+        let mut now: Option<(Name, Part, u64)> = None;
+        loop {
+            let (found, has_more) = self.common.insist(hand, "can't list", |hand| hand.list(names::THINGS, &after))?.ok()?;
+            let Some(last) = found.last() else { break };
+            after = last.name.clone();
+            for one in &found {
+                let Some((name, part)) = names::read_thing(&one.name) else { continue };
+                let length = one.length.saturating_sub(MORE as u64);
+                now = match now {
+                    Some((before, its, sum)) if before == name && its.count == part.count && its.number.checked_add(1) == Some(part.number) => Some((name, part, sum.saturating_add(length))),
+                    _ if part.number == 0 => Some((name, part, length)),
+                    _ => None,
+                };
+                if let Some((name, part, sum)) = now
+                    && part.number.checked_add(1) == Some(part.count)
+                {
+                    there.push((name, sum));
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        Some(there)
+    }
+
+    fn clean(&self, hand: &mut Hand) {
+        let common = &self.common;
+        hand.tidy();
+        let done = History::read(hand, &common.keys).and_then(|history| {
+            cleaning::each(hand, &common.keys, &history, common.keep_ms, |hand, name| hand.delete(name), || !common.is_over() && !common.is_closing())
+        });
+        match done {
+            Ok(freed) if freed.objects > 0 => {
+                common.say(&format!("{} old objects are gone, with {} MB", freed.objects, freed.bytes >> 20));
+                common.growth.lock().unwrap().removed(freed.bytes);
+            }
+            Ok(_) => {}
+            Err(fault) => common.say(&format!("can't remove old objects: {}. It is tried again tomorrow", fault.text())),
+        }
+    }
+}
+
+/// What one look at all accounts has come to so far.
+struct Pass {
+    /// What was there when it began, at this time by `Common::steady`.
+    there: Vec<Needed>,
+    steady: u64,
+    /// Whether it also looks for the files of blobs that are there.
+    looks: bool,
+    needs: Vec<Needed>,
+    orders: Vec<Asked>,
+    sent: u64,
+    /// What can't be read here.
+    noted: BTreeSet<Unread>,
+    /// The accounts that can't be read as a whole, so that nobody knows all that they need.
+    broken: BTreeMap<u32, Broken>,
+    /// Blobs whose files aren't here, such as those that a restore has said to be missing. Nobody can bring them.
+    without_file: usize,
+}
+
+#[derive(Default)]
+struct Broken {
+    has_rows_unread: bool,
+    /// The store had to write it without something.
+    has_lost: bool,
+}
+
+/// Something that was ordered.
+struct Asked {
+    group: Arc<Group>,
+    account: u32,
+    source: Source,
+    name: Name,
+}
+
+impl Pass {
+    fn new(there: Vec<Needed>, steady: u64, looks: bool) -> Pass {
+        Pass { there, steady, looks, needs: Vec::new(), orders: Vec::new(), sent: 0, noted: BTreeSet::new(), broken: BTreeMap::new(), without_file: 0 }
+    }
+}
+
+fn things(count: usize) -> String {
+    if count == 1 { "ONE THING".to_string() } else { format!("{} THINGS", count) }
+}
+
+/// When the first part of this list was written, by the clock of whoever keeps it.
+fn written_ms(hand: &mut Hand, list: &List) -> Result<u64, Fault> {
+    let whole = list.name(Part { number: 0, count: 1 });
+    let prefix = whole.rsplitn(3, '-').last().unwrap_or("").to_string();
+    Ok(hand.list_all(&prefix)?.first().map_or(0, |found| found.time_ms))
+}
+
+/// Whether it is among these, as long as it should be.
+fn is_there(there: &[Needed], name: &Name, length: u64) -> bool {
+    match there.binary_search_by(|(its, _)| its.cmp(name)) {
+        // With as many parts as it has to have, and all its bytes.
+        Ok(at) => there.get(at).is_some_and(|its| its.1 == length),
+        Err(_) => false,
+    }
+}
+

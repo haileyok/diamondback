@@ -5,8 +5,9 @@
 
 use crate::after::Theirs;
 use crate::answer;
-use crate::arrival::{Arrived, Arriving, LOOK, Unarrived};
+use crate::arrival::{self, Arrivals, Arrived, Arriving, Filed, LOOK, Unarrived, Upload};
 use crate::auth;
+use crate::blob;
 use crate::clock::{self, MINUTE};
 use crate::did;
 use crate::fault::Fault;
@@ -18,24 +19,27 @@ use crate::limits::{self, Counted};
 use crate::oauth;
 use crate::orphans::{self, Note};
 use crate::pay::{self, Payer, Unwritten};
+use crate::pieces::{self, Appended};
 use crate::plc::{Genesis, Publication, Writer};
 use crate::proxy::Passage;
+use crate::pull;
 use crate::refusals::Why;
-use crate::route::{Body as Takes, Route};
+use crate::route::{Body as Takes, Kind, Route};
 use crate::rows::{self, Account};
 use crate::shares::OPERATOR;
 use crate::spaces::After;
 use crate::staged;
-use crate::turn::{Done, Facts, Failure, Fetched, Hashed, Hashing, Need, Question, Server, Stop, Turn};
+use crate::turn::{Append, Brought, Done, Facts, Failure, Fetched, Hashed, Hashing, Filing, Need, Question, Server, Stop, Turn};
 use crate::weight::Weight;
 use cbor::Cid;
 use encoding::base32_encode;
-use http::{Body, Head, Incoming, Response};
+use http::{Body, Head, Headers, Incoming, Reading, Response};
 use json::Json;
 use say::say;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use store::{Batch, Reads, SubmitError, Ticket, Version};
@@ -56,12 +60,22 @@ const MOST_ON_A_THREAD: u32 = 40;
 const PATIENT: u32 = 4;
 /// How long a job waits for the store's next file, which is usually there within a fraction of a second.
 const MOST_WAIT: Duration = Duration::from_secs(5);
-/// How long one waits that has written a part, and for whatever the store has no room.
+/// What a batch is of all that its job writes.
+enum Whole {
+    /// All of it
+    Batch,
+    /// More comes behind it, and all of it weighs so much.
+    Part(usize),
+    /// It names files with so many bytes, as in `Done`.
+    Files(usize),
+}
+
+/// How long one waits that has written a whole repository or a part of something already, and for whatever the store has no room.
 const MOST_HALFWAY: Duration = Duration::from_secs(30);
 /// The shortest and the longest pause between two of its tries.
 const SOON: Duration = Duration::from_millis(25);
 const A_MOMENT: Duration = Duration::from_millis(500);
-/// How long an import may wait for others between two of its parts, or before the first.
+/// How long an import may wait for others between two of its strides, or before the first.
 const MOST_BEHIND: u64 = 10 * MINUTE;
 
 /// Whether the account still has the password that it had when its body began to come, and the app that sends it still has access (`Turn::grant`). If that can't be read now, somebody
@@ -75,6 +89,21 @@ fn is_current(server: &Server, place: &Arriving, grant: Option<&[u8]>) -> bool {
         Ok(row) => row.and_then(|row| Account::read(&row)).is_some_and(|account: Account| account.epoch == place.epoch),
         Err(_) => true,
     }
+}
+
+/// So much of a body is here. An error if nobody wants the rest any more. `looked`: when somebody last looked whether that is so.
+fn goes_on(server: &Server, place: &Arriving, holds: &[Hold], grant: Option<&[u8]>, looked: &mut u64, length: u64) -> Result<(), Unarrived> {
+    let now = clock::steady_ms();
+    let has_place = place.goes_on(length, now);
+    if now >= *looked + LOOK || !has_place {
+        *looked = now;
+        // It may take longer than a hold lasts.
+        holds.iter().for_each(|hold: &Hold| { hold.renew(now); });
+        if !is_current(server, place, grant) {
+            return Err(Unarrived::Revoked);
+        }
+    }
+    if has_place { Ok(()) } else { Err(Unarrived::Slow) }
 }
 
 /// A request for an XRPC method, or for one of OAuth's endpoints.
@@ -93,8 +122,12 @@ pub enum Sent {
     TooLong,
     /// Nobody has read it yet. It is for another server (`Body::Unread`), or it goes into a file (`Body::Car`).
     Coming(Incoming),
+    /// The same of what another server answers (`Need::Bring`).
+    Fetched(Reading),
     /// It is in a file.
     Kept(Arrived),
+    /// It is a blob, in a file that is to be the blob's.
+    Filed(Filed),
 }
 
 pub enum Step {
@@ -118,7 +151,13 @@ pub enum Step {
     Keep,
     /// Then `receive`, on a thread that may wait for the client, and run it again.
     Receive,
-    /// It has written a part of what it does. Run it again with `Reads::Wait`, after others that wait for the same thread.
+    /// Then `append`, on a thread that may wait for the client, and run it again.
+    Append,
+    /// Then `file`, on a thread that may wait for the client, and run it again.
+    File,
+    /// Then `brought`, and run it again. Without the flag all of the answer is to be there before that.
+    Bring(Question, bool),
+    /// It has done some of what it does. Run it again with `Reads::Wait`, after others that wait for the same thread.
     Again,
     /// The store has no room for it yet. Run it again with `Reads::Wait` after this pause, in which it takes nobody's thread.
     Later(Duration),
@@ -135,7 +174,7 @@ pub struct Job {
     holds: Vec<Hold>,
     needs: u32,
     conflicts: u32,
-    /// Whether it has written a part. Then it is on a lane's thread.
+    /// Whether it has written a part (`Stop::Part`). Then it is on a lane's thread.
     has_part: bool,
     /// Since when it waits for others (`Stop::Behind`).
     behind: Option<u64>,
@@ -169,10 +208,83 @@ pub struct Job {
     keeping: Option<(u32, Cid, Pin)>,
     /// Its place among the bodies that are in files, from the first byte to its end.
     arriving: Option<Arriving>,
+    /// The large blob that it brings
+    filing: Option<Filing>,
+    /// The piece of a file that it brings, and the file, if that is a new one that no row names yet.
+    appending: Option<Box<Append>>,
+    new_upload: Option<(u32, String, Pin)>,
+    /// Uploads whose files go
+    uploads: Vec<(u32, String)>,
     unneeded: Vec<(u32, Cid)>,
     gone: Option<u32>,
     ended: Option<u32>,
     spaces: After,
+    pulls: bool,
+}
+
+/// What goes through a file costs points by its length, also if nothing comes of it, but a tenth of what the same bytes cost in the store. That is for the disk's work and not for its room, which `Arrivals` and
+/// `Files` look after. It is paid before it is written: all of it, or if nobody has said how long it is, as it comes.
+struct Meter<'a> {
+    server: &'a Server,
+    route: &'static Route,
+    counted: &'a mut Counted,
+    paid: u64,
+}
+
+/// What is paid at once: with each of these the price grows by a point.
+const A_POINT: u64 = 10 * limits::COVERED as u64;
+
+impl<'a> Meter<'a> {
+    fn new(server: &'a Server, route: &'static Route, counted: &'a mut Option<Counted>, length: Option<u64>) -> Result<Meter<'a>, Fault> {
+        let mut meter = Meter { server, route, counted: counted.get_or_insert_with(Counted::new), paid: length.unwrap_or(0) };
+        meter.pay()?;
+        Ok(meter)
+    }
+
+    fn pay(&mut self) -> Result<(), Fault> {
+        let weight = Weight { records: 0, rest: usize::try_from(self.paid / 10).unwrap_or(usize::MAX) };
+        let paid = pay::charge(self.server, self.route, self.counted, &[], &weight);
+        self.counted.has_come();
+        paid
+    }
+
+    /// So much has come of it.
+    fn goes_on(&mut self, length: u64) -> Result<(), Unarrived> {
+        if length <= self.paid {
+            return Ok(());
+        }
+        self.paid = length.next_multiple_of(A_POINT);
+        self.pay().map_err(Unarrived::Unpaid)
+    }
+}
+
+/// The beginning of a repository that this server fetches. Whoever has the account has chosen where from, and what comes may never end. So it has to be a CAR's before the rest is let onto the disk.
+struct Beginning {
+    bytes: Vec<u8>,
+    is_done: bool,
+    is_wrong: Arc<AtomicBool>,
+}
+
+/// More than any CAR of a repository has before its blocks
+const A_HEAD: usize = 4096;
+
+impl Beginning {
+    fn look(&mut self, piece: Option<Arc<Vec<u8>>>) -> io::Result<Option<Arc<Vec<u8>>>> {
+        if self.is_done {
+            return Ok(piece);
+        }
+        if let Some(piece) = &piece {
+            self.bytes.extend_from_slice(&piece[..piece.len().min(A_HEAD)]);
+        }
+        if piece.is_none() || self.bytes.len() >= A_HEAD {
+            if !import::is_repository(&self.bytes) {
+                self.is_wrong.store(true, Ordering::Relaxed);
+                return Err(io::Error::from(ErrorKind::InvalidData));
+            }
+            (self.is_done, self.bytes) = (true, Vec::new());
+        }
+        Ok(piece)
+    }
 }
 
 impl Job {
@@ -207,10 +319,15 @@ impl Job {
             has_ended: false,
             keeping: None,
             arriving: None,
+            filing: None,
+            appending: None,
+            new_upload: None,
+            uploads: Vec::new(),
             unneeded: Vec::new(),
             gone: None,
             ended: None,
             spaces: After::nothing(),
+            pulls: false,
         }
     }
 
@@ -220,6 +337,35 @@ impl Job {
 
     pub fn hashed(&mut self, question: Hashing, answer: Hashed) {
         self.facts.hashes.push((question, answer));
+    }
+
+    /// The other server's answer, if there is one. Its body is this job's if it is a 200.
+    pub fn brought(&mut self, answer: Brought, body: Body, headers: &Headers) {
+        if answer.status == 200 {
+            let own = &mut self.asked.head.headers;
+            for name in ["content-length", "content-type"] {
+                match headers.get(name) {
+                    // A repository is one, whatever the other server calls it.
+                    Some(_) if name == "content-type" && matches!(self.asked.route.body, Takes::Car { .. }) => {}
+                    Some(value) => {
+                        own.set(name, value);
+                    }
+                    None if name == "content-length" => {
+                        own.remove(name);
+                        own.set("transfer-encoding", "chunked");
+                    }
+                    None => {}
+                }
+            }
+            self.asked.body = match body {
+                Body::Stream(_) => Sent::Fetched(Reading::new(body)),
+                Body::Bytes(bytes) if self.arriving.is_none() => Sent::Whole(bytes),
+                Body::Empty => Sent::Whole(Vec::new()),
+                body => Sent::Fetched(Reading::new(body)),
+            };
+            self.input = None;
+        }
+        self.facts.brought = Some(answer);
     }
 
     pub fn fetched(&mut self, question: Question, answer: Result<Fetched, Failure>) {
@@ -240,8 +386,13 @@ impl Job {
 
     /// Writes the body into the blob's file. `false`: it can't be written, and `refuse` has the answer. If the account was deleted meanwhile its folder goes too, and the next run says so.
     pub fn keep(&mut self, server: &Server) -> bool {
-        let (Some((account, cid, pin)), Sent::Whole(bytes)) = (self.keeping.take(), &self.asked.body) else { return false };
-        match server.files.keep(account, &cid, &base32_encode(&clock::random(10)), bytes) {
+        let Some((account, cid, pin)) = self.keeping.take() else { return false };
+        let kept = match &mut self.asked.body {
+            Sent::Whole(bytes) => server.files.keep(account, &cid, &base32_encode(&clock::random(10)), bytes),
+            Sent::Filed(filed) => server.files.settle(account, &cid, &mut filed.passing),
+            _ => return false,
+        };
+        match kept {
             Ok(()) => {
                 self.facts.file = Some((account, cid, pin));
                 true
@@ -260,48 +411,44 @@ impl Job {
 
     /// Puts the body into a file while it comes in, or into memory if it is no longer than one that comes at once. `Err`: `give_up` has the answer.
     pub fn receive(&mut self, server: &Server) -> Result<(), Fault> {
-        let longest = if let Takes::Car { longest, .. } = self.asked.route.body { longest } else { import::MOST_FILE };
-        let Sent::Coming(body) = std::mem::replace(&mut self.asked.body, Sent::TooLong) else { return Err(import::too_long(longest)) };
-        let length = self.asked.head.content_length();
-        if let Some(length) = length {
-            self.pay_for(server, length)?;
-        }
-        let Some(place) = &self.arriving else { return Err(Fault::internal("a body without a place")) };
-        let (holds, grant, mut looked, mut came) = (&self.holds, self.grant.as_deref(), clock::steady_ms(), 0);
-        let each = |length: u64| {
-            came = length;
-            let now = clock::steady_ms();
-            let has_place = place.goes_on(length, now);
-            if now >= looked + LOOK || !has_place {
-                looked = now;
-                // It may take longer than a hold lasts.
-                holds.iter().for_each(|hold: &Hold| { hold.renew(now); });
-                if !is_current(server, place, grant) {
-                    return Err(Unarrived::Revoked);
-                }
-            }
-            if has_place { Ok(()) } else { Err(Unarrived::Slow) }
+        // What a file of a space may have, or one of a repository.
+        let (longest, what) = match self.asked.route.body {
+            Takes::Car { longest: Some(longest), .. } => (longest, "space"),
+            _ => (server.config.account_data, "repository"),
         };
-        let arrived = Arrived::receive(&server.files, body, length, longest, each);
+        let is_fetched = matches!(self.asked.body, Sent::Fetched(_));
+        let is_wrong = Arc::new(AtomicBool::new(false));
+        let mut read: Box<dyn FnMut(Duration) -> io::Result<Option<Arc<Vec<u8>>>>> = match std::mem::replace(&mut self.asked.body, Sent::TooLong) {
+            Sent::Coming(mut body) => Box::new(move |most| body.read_within(most)),
+            Sent::Fetched(mut body) => {
+                let mut begins = Beginning { bytes: Vec::new(), is_done: false, is_wrong: is_wrong.clone() };
+                Box::new(move |most| begins.look(body.read_within(most)?))
+            }
+            Sent::Whole(_) | Sent::TooLong | Sent::Kept(_) | Sent::Filed(_) => return Err(import::longer_than(longest, what)),
+        };
+        let length = self.asked.head.content_length();
+        let mut meter = Meter::new(server, self.asked.route, &mut self.counted, length)?;
+        let Some(place) = &self.arriving else { return Err(Fault::internal("a body without a place")) };
+        let (holds, grant, mut looked) = (&self.holds, self.grant.as_deref(), clock::steady_ms());
+        let each = |length: u64| {
+            meter.goes_on(length)?;
+            if is_fetched {
+                server.pulls.came(place.account, length);
+            }
+            goes_on(server, place, holds, grant, &mut looked, length)
+        };
+        let arrived = Arrived::receive(&server.files, &mut *read, length, longest, each);
         let place = self.arriving.as_ref();
         if arrived.is_ok() {
             place.iter().for_each(|place: &&Arriving| { place.has_come(); });
         }
-        if length.is_none() {
-            // Also for a part of it, or nobody would pay for a place that is held by one that never ends.
-            let paid = self.pay_for(server, came);
-            if arrived.is_ok() {
-                paid?;
-            }
-        }
         let arrived = match arrived {
             Ok(arrived) => arrived,
+            Err(Unarrived::Cut) if is_wrong.load(Ordering::Relaxed) => return Err(pull::no_repository()),
+            Err(Unarrived::Cut) if is_fetched => return Err(pull::cut()),
             Err(Unarrived::Cut) => return Err(Fault::invalid("the body ended too early, or came too slowly")),
-            Err(Unarrived::TooLong) => return Err(import::too_long(longest)),
-            Err(Unarrived::Full) => {
-                server.refusals.add(Why::Room);
-                return Err(Fault::busy());
-            }
+            Err(Unarrived::TooLong) => return Err(import::longer_than(longest, what)),
+            Err(Unarrived::Full(missing)) => return Err(import::no_room(server, missing)),
             // As for whoever begins with such a token
             Err(Unarrived::Revoked) => return Err(auth::over(self.grant.as_deref())),
             Err(Unarrived::Slow) => {
@@ -312,8 +459,57 @@ impl Job {
                 }
                 return Err(import::too_slow());
             }
+            Err(Unarrived::Unpaid(fault)) => return Err(fault),
             Err(Unarrived::Failed(error)) => return Err(Fault::internal(&format!("a body can't be written: {}", error))),
         };
+        self.has_file(arrived)
+    }
+
+    /// Puts a large blob into a file while it comes in. `Err`: `give_up` has the answer.
+    pub fn file(&mut self, server: &Server) -> Result<(), Fault> {
+        let is_fetched = matches!(self.asked.body, Sent::Fetched(_));
+        let mut read: Box<dyn FnMut(Duration) -> io::Result<Option<Arc<Vec<u8>>>>> = match std::mem::replace(&mut self.asked.body, Sent::TooLong) {
+            Sent::Coming(mut body) => Box::new(move |most| body.read_within(most)),
+            Sent::Fetched(mut body) => Box::new(move |most| body.read_within(most)),
+            Sent::Whole(_) | Sent::TooLong | Sent::Kept(_) | Sent::Filed(_) => return Err(Fault::internal("a blob without a body")),
+        };
+        let (Some(place), Some(filing)) = (&self.arriving, self.filing.take()) else { return Err(Fault::internal("a blob without a place")) };
+        let limit = server.config.blob_limit as u64;
+        let most = filing.room.map_or(limit, |room: u64| room.min(limit));
+        let (holds, grant, mut looked) = (&self.holds, self.grant.as_deref(), clock::steady_ms());
+        let each = |length: u64| goes_on(server, place, holds, grant, &mut looked, length);
+        let fault = match Filed::receive(&server.files, &mut *read, self.asked.head.content_length(), most, &server.sniffing, each) {
+            Ok(filed) => {
+                place.has_come();
+                self.asked.body = Sent::Filed(filed);
+                return Ok(());
+            }
+            Err(Unarrived::Cut) if is_fetched => pull::cut(),
+            Err(Unarrived::Cut) => Fault::invalid("the body ended too early, or came too slowly"),
+            Err(Unarrived::TooLong) if most < limit => staged::full(server),
+            Err(Unarrived::TooLong) => blob::too_large(),
+            // As for one that is in memory
+            Err(Unarrived::Full(_)) => {
+                server.refusals.add(Why::Room);
+                Fault::busy()
+            }
+            Err(Unarrived::Revoked) => auth::over(grant),
+            Err(Unarrived::Slow) => {
+                server.refusals.add(Why::Uploads);
+                if let Some(counted) = &mut self.counted {
+                    counted.keep();
+                }
+                import::too_slow()
+            }
+            // Nobody pays for these by their length.
+            Err(Unarrived::Unpaid(fault)) => fault,
+            Err(Unarrived::Failed(error)) => Fault::internal(&format!("a blob can't be written: {}", error)),
+        };
+        Err(fault)
+    }
+
+    /// The body is in this file, or in memory if it is a short one.
+    fn has_file(&mut self, arrived: Arrived) -> Result<(), Fault> {
         if arrived.len() > import::MOST as u64 {
             self.asked.body = Sent::Kept(arrived);
             return Ok(());
@@ -326,14 +522,101 @@ impl Job {
         Ok(())
     }
 
-    /// What goes through a file costs points by its length, also if nothing comes of it, but a tenth of what the same bytes cost in the store. That is for the
-    /// disk's work and not for its room: the file is gone at the end of the request, whatever comes of it, and `Arrivals` says how many there are at once.
-    fn pay_for(&mut self, server: &Server, length: u64) -> Result<(), Fault> {
-        let weight = Weight { records: 0, rest: usize::try_from(length / 10).unwrap_or(usize::MAX) };
-        let counted = self.counted.get_or_insert_with(Counted::new);
-        let paid = pay::charge(server, self.asked.route, counted, &[], &weight);
-        counted.has_come();
-        paid
+    /// Puts the body behind what the file of an upload has (pieces.rt). `Err`: `give_up` has the answer.
+    pub fn append(&mut self, server: &Server) -> Result<(), Fault> {
+        let (Some(append), Some(holding)) = (self.appending.take(), self.facts.holding.take()) else { return Err(Fault::internal("a piece of nothing")) };
+        let Append { account, id, from: wanted, before, most, length, is_last, .. } = *append;
+        let mut read: Box<dyn FnMut(Duration) -> io::Result<Option<Arc<Vec<u8>>>>> = match std::mem::replace(&mut self.asked.body, Sent::Whole(Vec::new())) {
+            Sent::Coming(mut body) => Box::new(move |most| body.read_within(most)),
+            Sent::Whole(bytes) => {
+                let mut bytes = Some(bytes).filter(|bytes: &Vec<u8>| !bytes.is_empty());
+                Box::new(move |_| Ok(bytes.take().map(Arc::new)))
+            }
+            Sent::TooLong | Sent::Fetched(_) | Sent::Kept(_) | Sent::Filed(_) => return Err(Fault::internal("a piece without a body")),
+        };
+        let failed = |error: io::Error| match error.kind() {
+            ErrorKind::NotFound => pieces::unknown(),
+            ErrorKind::StorageFull => import::no_room(server, None),
+            _ => Fault::internal(&format!("an upload's file can't be written: {}", error)),
+        };
+        let there = if wanted.is_some() { Some(server.files.open_upload(account, &id, false).map_err(failed)?) } else { None };
+        let from = match &there {
+            Some(file) => file.metadata().map_err(failed)?.len(),
+            None => 0,
+        };
+        let piece = self.asked.head.content_length();
+        if wanted.is_some_and(|wanted: u64| wanted != from) {
+            self.arriving.take().into_iter().for_each(|place: Arriving| { place.is_done(clock::steady_ms()); });
+            self.facts.appended = Some(Appended::Elsewhere(from));
+            return Ok(());
+        }
+        // What is here has been paid for, or somebody could fill the disk with what they have no points for.
+        let mut meter = Meter::new(server, self.asked.route, &mut self.counted, piece)?;
+        let file = match there {
+            Some(file) => file,
+            None => {
+                // Whoever asks for a new one has given the last one up. Its row goes when this one has its own, but an account hasn't the room for both files until then.
+                before.iter().for_each(|before: &String| { server.files.remove_upload(account, before); });
+                self.new_upload = Some((account, id.clone(), server.files.pin_upload(account, &id)));
+                server.files.open_upload(account, &id, true).map_err(failed)?
+            }
+        };
+        let Some(place) = &self.arriving else { return Err(Fault::internal("a piece without a place")) };
+        let (holds, grant, mut looked) = (&self.holds, self.grant.as_deref(), clock::steady_ms());
+        let each = |length: u64| {
+            if !holding.goes_on() {
+                return Err(Unarrived::Cut);
+            }
+            goes_on(server, place, holds, grant, &mut looked, length)?;
+            meter.goes_on(length)
+        };
+        let promise = server.files.promise();
+        // Without a word of the whole file, room for this piece at least
+        let known = length.or(piece.map(|piece: u64| from.saturating_add(piece)));
+        let upload = Upload { files: &server.files, promise: &promise, file: &file, account, id: &id, from, length: known, most };
+        let (now, result) = arrival::append(&upload, &mut *read, each);
+        if now > from
+            && let Some(counted) = &mut self.counted
+        {
+            // It stays, whatever becomes of this request, and the next one doesn't pay for it again.
+            counted.keep();
+        }
+        // From here on nobody may hear that less is here.
+        file.sync_all().map_err(failed)?;
+        let is_whole = is_last && length.is_none_or(|length: u64| length == now);
+        match result {
+            Ok(()) if is_whole => {
+                self.arriving.iter().for_each(|place: &Arriving| { place.has_come(); });
+                holding.is_imported();
+                self.facts.holding = Some(holding);
+                self.facts.appended = Some(Appended::Whole(now));
+                if let Some(counted) = &mut self.counted {
+                    counted.has_paid(from);
+                }
+                return self.has_file(Arrived::of(file, now, promise));
+            }
+            Ok(()) => self.facts.appended = Some(Appended::Whole(now)),
+            Err(Unarrived::Cut) => self.facts.appended = Some(Appended::Cut(now)),
+            Err(Unarrived::TooLong) => self.facts.appended = Some(Appended::TooLong),
+            Err(Unarrived::Full(missing)) => return Err(import::no_room(server, missing)),
+            Err(Unarrived::Revoked) => return Err(auth::over(self.grant.as_deref())),
+            Err(Unarrived::Slow) => {
+                server.refusals.add(Why::Arrivals);
+                if let Some(counted) = &mut self.counted {
+                    counted.keep();
+                }
+                return Err(import::too_slow());
+            }
+            Err(Unarrived::Unpaid(fault)) => return Err(fault),
+            Err(Unarrived::Failed(error)) => return Err(failed(error)),
+        }
+        // Whoever waits for the file gets it now, and there has to be a place for them. One whose piece broke off has given its place up.
+        let place = self.arriving.take();
+        if !matches!(self.facts.appended, Some(Appended::Cut(_))) {
+            place.into_iter().for_each(|place: Arriving| { place.is_done(clock::steady_ms()); });
+        }
+        drop(holding);
+        Ok(())
     }
 
     /// When the answer may go out at the soonest, if the method has said so.
@@ -346,6 +629,11 @@ impl Job {
         self.arriving.is_some()
     }
 
+    /// Whether it has a large blob that is here as a whole.
+    pub fn has_blob(&self) -> bool {
+        matches!(self.asked.body, Sent::Filed(_))
+    }
+
     /// The end of a job that can't go on for this reason.
     pub fn give_up(&mut self, server: &Server, fault: Fault) -> Step {
         self.fail(server, fault)
@@ -356,7 +644,7 @@ impl Job {
         match std::mem::replace(&mut self.asked.body, Sent::TooLong) {
             Sent::Whole(bytes) if !bytes.is_empty() => Body::Bytes(bytes),
             Sent::Coming(incoming) => Body::Stream(Box::new(incoming)),
-            Sent::Whole(_) | Sent::TooLong | Sent::Kept(_) => Body::Empty,
+            Sent::Whole(_) | Sent::TooLong | Sent::Fetched(_) | Sent::Kept(_) | Sent::Filed(_) => Body::Empty,
         }
     }
 
@@ -383,13 +671,19 @@ impl Job {
         if !self.spaces.is_nothing() {
             server.courier.tell(std::mem::replace(&mut self.spaces, After::nothing()));
         }
+        for (account, id) in std::mem::take(&mut self.uploads) {
+            server.files.remove_upload(account, &id);
+        }
+        if std::mem::take(&mut self.pulls) {
+            server.pulls.look();
+        }
         if let Some(account) = self.ended.take() {
             staged::clear(server, account, &|ticket: Ticket| server.wait_for_disk(ticket));
         }
     }
 
     pub fn needs_cleaning(&self) -> bool {
-        !self.unneeded.is_empty() || self.gone.is_some() || self.ended.is_some() || !self.spaces.is_nothing()
+        !self.unneeded.is_empty() || self.gone.is_some() || self.ended.is_some() || !self.spaces.is_nothing() || self.pulls || !self.uploads.is_empty()
     }
 
     pub fn run(&mut self, server: &Server, reads: Reads) -> Step {
@@ -417,13 +711,17 @@ impl Job {
         loop {
             match self.once(server, reads) {
                 Ok(Done { response, batch: None, .. }) => return self.end_unwritten(server, response),
-                Ok(Done { mut response, batch: Some(batch), unneeded, gone, ended, spaces }) => match self.submit(server, batch, None) {
+                Ok(Done { mut response, batch: Some(batch), unneeded, gone, ended, spaces, files, pulls, uploads }) => match self.submit(server, batch, files.map_or(Whole::Batch, Whole::Files)) {
                     Ok(ticket) => {
                         // From here on the rows say what is taken, and a use of a code that is spent doesn't count twice.
                         self.holds.clear();
                         self.facts.large = None;
                         self.unneeded.extend(unneeded);
-                        (self.gone, self.ended, self.spaces) = (gone, ended, spaces);
+                        self.uploads.extend(uploads);
+                        self.new_upload = None;
+                        // Whoever asks for the upload finds in its row what came of it.
+                        self.facts.holding = None;
+                        (self.gone, self.ended, self.spaces, self.pulls) = (gone, ended, spaces, pulls);
                         self.add_headers(&mut response);
                         return Step::Commit(ticket, response);
                     }
@@ -440,11 +738,12 @@ impl Job {
                     return self.fail(server, paid.err().unwrap_or(fault));
                 }
                 Err(Stop::Pass(passage)) => return Step::Pass(passage),
-                Err(Stop::Part(part)) => match self.submit(server, part.batch, Some(part.whole)) {
+                Err(Stop::Part(part)) => match self.submit(server, part.batch, Whole::Part(part.whole)) {
                     Ok(_) => {
                         self.behind = None;
                         // The answer waits for this one too, as it comes after it.
                         self.unneeded.extend(part.unneeded);
+                        part.uploads.iter().for_each(|upload: &(u32, String)| { server.files.remove_upload(upload.0, &upload.1); });
                         self.conflicts = 0;
                         self.has_part = true;
                         return Step::Again;
@@ -458,12 +757,12 @@ impl Job {
                 },
                 Err(Stop::Looked(whole)) => {
                     self.behind = None;
-                    // Once a part is written all of it is paid for, and nothing stops it any more for want of points.
-                    if !self.has_part && let Err(fault) = pay::look(server, self.asked.route, self.counted.get_or_insert_with(Counted::new), whole) {
+                    if let Err(fault) = pay::look(server, self.asked.route, self.counted.get_or_insert_with(Counted::new), whole) {
                         return self.fail(server, fault);
                     }
                     return Step::Again;
                 }
+                Err(Stop::Paused) => return Step::Again,
                 Err(Stop::Behind(time)) => {
                     let now = clock::steady_ms();
                     if now > *self.behind.get_or_insert(now) + MOST_BEHIND {
@@ -501,6 +800,45 @@ impl Job {
                             self.keeping = Some((account, cid, server.files.pin(account, &cid)));
                             Step::Keep
                         }
+                        // The place among the files comes first, so that nothing is sent for which there is none.
+                        Need::Bring(bring) => match bring.into.map(|(account, epoch)| self.places(server).take(self.asked.client, account, epoch, clock::steady_ms())) {
+                            // Nobody waits for this answer, and the other server hasn't been asked yet.
+                            Some(None) if matches!(self.asked.route.body, Takes::Any) => {
+                                self.needs -= 1;
+                                Step::Later(A_MOMENT)
+                            }
+                            Some(None) => {
+                                server.refusals.add(Why::Arrivals);
+                                return self.fail(server, Fault::busy());
+                            }
+                            Some(Some(place)) => {
+                                self.arriving = Some(place);
+                                Step::Bring(bring.question, true)
+                            }
+                            None => Step::Bring(bring.question, false),
+                        },
+                        Need::Append(append) => match server.arrivals.take(self.asked.client, append.account, append.epoch, clock::steady_ms()) {
+                            Some(place) => {
+                                (self.arriving, self.appending) = (Some(place), Some(append));
+                                Step::Append
+                            }
+                            None => {
+                                server.refusals.add(Why::Arrivals);
+                                return self.fail(server, Fault::busy());
+                            }
+                        },
+                        Need::File(filing) => {
+                            if self.arriving.is_none() {
+                                self.arriving = self.places(server).take(self.asked.client, filing.account, filing.epoch, clock::steady_ms());
+                            }
+                            if self.arriving.is_none() {
+                                server.refusals.add(Why::Uploads);
+                                return self.fail(server, Fault::busy());
+                            }
+                            self.filing = Some(filing);
+                            Step::File
+                        }
+                        Need::Receive(..) if self.arriving.is_some() => Step::Receive,
                         Need::Receive(account, epoch) => match server.arrivals.take(self.asked.client, account, epoch, clock::steady_ms()) {
                             Some(place) => {
                                 self.arriving = Some(place);
@@ -511,7 +849,7 @@ impl Job {
                                 return self.fail(server, Fault::busy());
                             }
                         },
-                        Need::Note(batch, question) => match self.submit(server, *batch, None) {
+                        Need::Note(batch, question) => match self.submit(server, *batch, Whole::Batch) {
                             Ok(ticket) => {
                                 self.facts.has_noted = true;
                                 Step::Publish(ticket, question)
@@ -550,8 +888,17 @@ impl Job {
         }
     }
 
-    /// `whole`: more comes after it, and what all of it weighs.
-    fn submit(&mut self, server: &Server, mut batch: Batch, whole: Option<usize>) -> Result<Ticket, Unwritten> {
+    /// Where a blob gets a place that goes into a file, or whatever another server has.
+    fn places<'a>(&self, server: &'a Server) -> &'a Arrivals {
+        match self.asked.route.body {
+            Takes::Any if self.facts.is_large => &server.fetches,
+            Takes::Any => &server.uploads,
+            // A repository that this server fetches
+            _ => &server.pulled,
+        }
+    }
+
+    fn submit(&mut self, server: &Server, mut batch: Batch, whole: Whole) -> Result<Ticket, Unwritten> {
         if let Some(note) = &self.note {
             note.keep(&mut batch);
         }
@@ -577,9 +924,10 @@ impl Job {
             }
         }
         let (route, counted) = (self.asked.route, self.counted.get_or_insert_with(Counted::new));
-        let result = match whole {
-            Some(whole) => pay::submit_part(server, route, counted, batch, whole),
-            None => pay::submit(server, route, counted, batch),
+        let result = match (whole, &mut self.facts.large) {
+            (Whole::Files(bytes), Some(large)) => pay::submit_files(server, route, counted, batch, large, bytes),
+            (Whole::Part(bytes), _) => pay::submit_part(server, route, counted, batch, bytes),
+            _ => pay::submit(server, route, counted, batch),
         };
         // Somebody with a session can change an account so fast that a new password for it always comes too late, and that is what would put them out. So
         // from here on sessions wait. Those who are writing just now are no more than there are threads.
@@ -609,9 +957,10 @@ impl Job {
         match error {
             SubmitError::Conflict => {
                 self.conflicts += 1;
-                // One run of an import may take seconds, and others wait for the same thread.
+                // One run of an import that is a batch may take seconds, and others wait for the same thread. One that has written its files by now begins again with their last part at the most.
                 let is_import = matches!(self.asked.route.body, Takes::Car { .. });
-                if self.conflicts <= if reads == Reads::Wait && !is_import { MOST_ON_A_THREAD } else { MOST_CONFLICTS } {
+                let is_costly = is_import && self.facts.large.is_none();
+                if self.conflicts <= if reads == Reads::Wait && !is_costly { MOST_ON_A_THREAD } else { MOST_CONFLICTS } {
                     return if is_import { Some(Step::Again) } else { None };
                 }
                 server.refusals.add(Why::Conflicts);
@@ -627,8 +976,8 @@ impl Job {
             }
             SubmitError::Full | SubmitError::NotYet => {
                 let most = match error {
-                    // Nothing has to stay half done only because others write much at the moment.
-                    _ if self.has_part => MOST_HALFWAY,
+                    // Nobody has to bring a large repository twice only because others write much at the moment, and nothing has to stay half done.
+                    _ if self.facts.large.is_some() || self.has_part => MOST_HALFWAY,
                     // Nobody has to hear that a file isn't there which is being made.
                     SubmitError::NotYet => MOST_WAIT,
                     _ => Duration::ZERO,
@@ -727,6 +1076,7 @@ impl Job {
             drop(pin);
             self.unneeded.push((account, cid));
         }
+        self.uploads.extend(self.new_upload.take().map(|new| (new.0, new.1)));
         match std::mem::replace(&mut self.facts.publication, Publication::None) {
             Publication::Done(published) => {
                 if let Some(note) = &self.note {
@@ -746,6 +1096,9 @@ impl Job {
             }
             Publication::Refused | Publication::None => {
                 self.forget(server);
+                // Before the answer: whoever hears it may ask again at once, and shouldn't find that this one is still at it.
+                (self.facts.large, self.facts.holding, self.arriving) = (None, None, None);
+                self.holds.clear();
                 Step::Answer(response)
             }
         }
@@ -768,6 +1121,20 @@ impl Job {
         if let Some(counted) = &self.counted {
             counted.add_headers(response);
         }
+        if self.is_piece() {
+            pieces::mark(response);
+        }
+    }
+
+    /// Whether it is about an upload that comes in pieces, or begins one.
+    fn is_piece(&self) -> bool {
+        let route = self.asked.route;
+        route.kind == Kind::Piece || matches!(route.body, Takes::Car { longest: None, .. }) && self.facts.brought.is_none() && pieces::is_first(&self.asked.head)
+    }
+
+    /// Whether the thread for imports is the one that it needs, if it needs one.
+    pub fn is_import(&self) -> bool {
+        matches!(self.asked.route.body, Takes::Car { .. }) && (!self.is_piece() || self.facts.appended.is_some())
     }
 
     /// One run: parameters, credentials, body, limits, handler. The first of these that fails gives the answer, as in the
@@ -814,6 +1181,7 @@ impl Job {
             steady: clock::steady_ms(),
             is_coming: false,
             file: None,
+            filed: None,
             is_over: false,
             reads,
             facts: &mut self.facts,
@@ -829,7 +1197,7 @@ impl Job {
         // A file takes long to come and to be written. A token that was good when it began to come is good to its end, or an import could stop halfway for that.
         // What the account's rows say of the session and of the account counts as it is now.
         let now = turn.now;
-        if let Takes::Car { .. } = route.body {
+        if let Takes::Car { .. } | Takes::Any = route.body {
             turn.now = *self.begun.get_or_insert(now);
         }
         turn.who = auth::verify(&mut turn, route)?;
@@ -871,7 +1239,8 @@ impl Job {
                 match &self.asked.body {
                     Sent::Whole(bytes) => turn.bytes = bytes,
                     Sent::Kept(arrived) => turn.file = Some(arrived),
-                    Sent::Coming(_) => turn.is_coming = true,
+                    Sent::Filed(filed) => turn.filed = Some(filed),
+                    Sent::Coming(_) | Sent::Fetched(_) => turn.is_coming = true,
                     Sent::TooLong => {}
                 }
             }

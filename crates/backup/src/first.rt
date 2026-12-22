@@ -1,0 +1,387 @@
+//! The first start of data that were restored (DESIGN.md, "The first start"). A folder may be made today and started next week, and meanwhile the server that it is from may have gone on. So whoever makes one writes
+//! down what the backup had, and whoever starts it looks at the backup again. Only then it is clear where the numbers go on, and that nothing is left behind.
+
+use crate::common::Jump;
+use crate::history::{History, alive};
+use crate::names;
+use crate::restore::{Source, options, wait_for_end, words};
+use crate::seal::Keys;
+use crate::standing::{SILENT, say_ended};
+use crate::target::Fault;
+use crate::when::{DAY, MINUTE, iso, now_ms};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use store::jump::{jump, landing, settle};
+use store::segment::first_position;
+use store::Store;
+
+/// The file that says it, in the data folder. As long as it is there no server has begun with these data.
+pub const FILE: &str = "store/RESTORED";
+
+/// The least that the numbers jump ahead, and what the old server could have written in each millisecond since its last sign: 32 MB a second. After a year of that nobody asks any more.
+const FAR: u64 = 1 << 40;
+const FASTEST: u64 = 32_768;
+const FARTHEST: u64 = 1 << 50;
+
+/// What the old server has left behind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traces {
+    /// The largest position of anything that is there.
+    pub there: u64,
+    /// And of anything that it speaks of, as the last sign may have been ahead of the log.
+    pub spoken: u64,
+    /// The last time in any of it, by the old server's clock.
+    pub seen_ms: u64,
+    /// What that clock says now, going by the last sign and the time since then on the clock of whoever keeps the objects. 0: there was no sign.
+    pub theirs_ms: u64,
+    /// How long ago that sign was.
+    pub silent_ms: u64,
+    /// And whether it is so young that the old server must be thought to be there.
+    pub is_on: bool,
+}
+
+/// Where restored data are from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub host: String,
+    /// The life that was restored, where its log began, and the position up to which these data are its.
+    pub life: u32,
+    pub first: u64,
+    pub from: u64,
+    /// The time that they are from.
+    pub of_ms: u64,
+    pub made_ms: u64,
+    /// What the backup had when they were made. Whatever is above `there` they don't have, and nobody has decided to go without it.
+    pub there: u64,
+    pub spoken: u64,
+    pub seen_ms: u64,
+    /// The numbers have to be above this one too.
+    pub seq: u64,
+    pub ends_sessions: bool,
+    /// The accounts that these data don't have as a whole, and when each was, or 0. They are off once a server begins with this.
+    pub broken: Vec<(u32, u64)>,
+    /// Where they go on, once that was decided. 0: it wasn't.
+    pub to: u64,
+}
+
+/// The file has no more bytes, also with a hundred thousand accounts that are broken.
+const MOST: u64 = 4 << 20;
+
+impl Origin {
+    fn write(&self) -> String {
+        format!(
+            "These data were restored from a backup, and no server has begun with them yet. Whoever removes this file loses what makes that safe.\n\
+             host {}\nlife {}\nfirst {}\nfrom {}\nof {}\nmade {}\nthere {}\nspoken {}\nseen {}\nseq {}\nends {}\nbroken {}\nto {}\n",
+            self.host,
+            self.life,
+            self.first,
+            self.from,
+            self.of_ms,
+            self.made_ms,
+            self.there,
+            self.spoken,
+            self.seen_ms,
+            self.seq,
+            self.ends_sessions as u64,
+            self.broken.iter().map(|(account, whole_ms)| format!("{}:{}", account, whole_ms)).collect::<Vec<String>>().join(","),
+            self.to
+        )
+    }
+
+    fn read(text: &str) -> Option<Origin> {
+        // The last line is there only if all of them are.
+        let lines: BTreeMap<&str, &str> = text.strip_suffix('\n')?.lines().skip(1).filter_map(|line| line.split_once(' ')).collect();
+        let number = |name: &str| lines.get(name).and_then(|value| value.parse::<u64>().ok());
+        Some(Origin {
+            host: lines.get("host")?.to_string(),
+            life: u32::try_from(number("life")?).ok()?,
+            first: number("first")?,
+            from: number("from")?,
+            of_ms: number("of")?,
+            made_ms: number("made")?,
+            there: number("there")?,
+            spoken: number("spoken")?,
+            seen_ms: number("seen")?,
+            seq: number("seq")?,
+            ends_sessions: number("ends")? > 0,
+            broken: lines.get("broken")?.split(',').filter(|one| !one.is_empty()).map(|one| one.split_once(':').and_then(|(account, whole_ms)| Some((account.parse::<u32>().ok()?, whole_ms.parse::<u64>().ok()?)))).collect::<Option<Vec<(u32, u64)>>>()?,
+            to: number("to")?,
+        })
+    }
+
+    /// What this data folder says of itself. `None`: it wasn't restored, or a server has begun with it since.
+    pub fn of(folder: &Path) -> Result<Option<Origin>, String> {
+        let path = folder.join(FILE);
+        let mut text = String::new();
+        match File::open(&path).and_then(|file: File| file.take(MOST).read_to_string(&mut text)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(words(&format!("can't read {}", path.display()), error)),
+            Ok(_) => {}
+        }
+        Origin::read(&text).map(Some).ok_or_else(|| format!("{} is damaged. Restore the backup again, into a new folder", path.display()))
+    }
+
+    pub fn save(&self, folder: &Path) -> Result<(), String> {
+        let path = folder.join(FILE);
+        let next = PathBuf::from(format!("{}.next", path.display()));
+        let write = || -> io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&next)?;
+            file.write_all(self.write().as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&next, &path)?;
+            sync(&path)
+        };
+        write().map_err(|error| words(&format!("can't write {}", path.display()), error))
+    }
+}
+
+/// Puts the name of this file on the disk, or that it is gone.
+fn sync(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(above) => File::open(above)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// What a backup has of the server.
+fn traces_in(source: &Source, history: &History) -> Result<Traces, String> {
+    let wrong = |fault: Fault| fault.text();
+    let mut hand = source.target.patient_hand(source.keys);
+    let mut its = Traces::default();
+    // Nobody but us can have named them, so each says how far the old server has come, whatever has become of what is in it. Only the last one says what its clock was: that may have been days ahead for a moment, long ago.
+    for (at, time_ms) in history.lives.values().flat_map(|life| life.pieces.iter().map(|piece| (piece.end, piece.time_ms)).chain([(life.claim.first, life.claim.time_ms)])) {
+        if at >= its.there {
+            (its.there, its.seen_ms) = (at, time_ms);
+        }
+    }
+    its.spoken = its.there;
+    for life in history.lives.keys() {
+        let Some((sign, age)) = alive(source.keys, &mut hand, *life).map_err(wrong)? else { continue };
+        // One that knows of all that is there was given after it.
+        its.seen_ms = if sign.durable >= its.there { sign.time_ms } else { its.seen_ms.max(sign.time_ms) };
+        its.spoken = its.spoken.max(sign.durable);
+        // Those of the lives before are older, whatever the clocks said then.
+        (its.theirs_ms, its.silent_ms, its.is_on) = (sign.time_ms.saturating_add(age), age, !sign.is_over && age < SILENT);
+    }
+    Ok(its)
+}
+
+/// What all of these backups have together, and which of them have the life that the data are from. All have to answer.
+pub fn traces(sources: &[Source], origin: Option<&Origin>) -> Result<(Traces, bool), String> {
+    let mut all = Traces::default();
+    let mut has_it = false;
+    for source in sources {
+        let history = History::read(&mut source.target.patient_hand(source.keys), source.keys).map_err(|fault| format!("{}: {}", source.target.text(), fault.text()))?;
+        let its = traces_in(source, &history).map_err(|why| format!("{}: {}", source.target.text(), why))?;
+        has_it |= origin.is_some_and(|origin| history.lives.values().any(|life| life.claim.first == origin.first));
+        all = Traces {
+            there: all.there.max(its.there),
+            spoken: all.spoken.max(its.spoken),
+            seen_ms: all.seen_ms.max(its.seen_ms),
+            theirs_ms: all.theirs_ms.max(its.theirs_ms),
+            silent_ms: all.silent_ms.max(its.silent_ms),
+            is_on: all.is_on || its.is_on,
+        };
+    }
+    Ok((all, has_it))
+}
+
+/// Where the numbers go on: above all that the old server can have given out (DESIGN.md, "Numbers, and what the network has seen"). `now` is by the clock that is ahead.
+pub fn far_ahead(spoken: u64, silent_ms: u64, now: u64, seq: u64) -> Option<u64> {
+    let since = silent_ms.saturating_mul(FASTEST).min(FARTHEST);
+    let ahead = spoken.checked_add(FAR)?.checked_add(since)?;
+    landing(ahead.max(first_position(now).unwrap_or(0)).max(seq.checked_add(FAR)?))
+}
+
+/// Data that a server may go on with, once whoever has them has written into the store what the server is to know.
+pub struct Begun {
+    folder: PathBuf,
+    pub store: Store,
+    pub origin: Origin,
+    pub jump: Jump,
+    /// How far the old server has come, as far as anybody knows.
+    pub spoken: u64,
+    /// The time, by the clock that is ahead: ours, or the old server's. All that is written from now on has to look later than what that one wrote.
+    pub now_ms: u64,
+}
+
+/// The very command that somebody has to give who means these data as they are.
+fn meant(words: &str, folder: &Path) -> String {
+    let path = folder.display().to_string();
+    let is_plain = path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-+,:@%".contains(&byte));
+    let path = if is_plain { path } else { format!("'{}'", path.replace('\'', "'\\''")) };
+    format!("diamondback renumber {}{}", words, path)
+}
+
+const BLINDLY: &str = "--without-looking ";
+
+/// What a server does before it opens restored data, and `None` if they aren't. An error says why it must not go on with them.
+pub fn begin(folder: &Path, sources: &[Source]) -> Result<Option<Begun>, String> {
+    let Some(origin) = Origin::of(folder)? else {
+        // Whoever removed it may have ended before that was on the disk, and it must not come back once a server has begun.
+        let _ = sync(&folder.join(FILE));
+        return Ok(None);
+    };
+    let made = format!("THESE DATA WERE RESTORED at {}", iso(origin.made_ms));
+    if sources.is_empty() {
+        return Err(format!(
+            "{}, and the settings name no backup, so nobody can see whether it has more by now. Give this server the settings of the backup that they are from. For a look at the data without it: {}",
+            made,
+            meant("", folder)
+        ));
+    }
+    if let Some(source) = sources.first() {
+        (source.say)(&format!("{}, and no server has begun with them. So it looks at the backup again first", made));
+    }
+    let (now, has_it) = traces(sources, Some(&origin))
+        .map_err(|why| format!("{}, and before a server starts with them for the first time it has to see whether the backup has more by now. That can't be found out: {}. If there is no way to it any more: {}", made, why, meant(BLINDLY, folder)))?;
+    if !has_it {
+        return Err(format!(
+            "{}, but not from the backup that the settings name. Either they name the wrong one, or this server is to begin another one. Then somebody has to say so first, with the settings of the one that they are from: {}",
+            made,
+            meant("", folder)
+        ));
+    }
+    if now.there > origin.there {
+        return Err(format!(
+            "{}, AND THE BACKUP HAS MORE THAN THEY DO: the old server went on after that, or another one that was restored too. Restore the backup again, into a new folder, and start that one. Only if these data are really meant: {}",
+            made,
+            meant("", folder)
+        ));
+    }
+    // Before anything is done, as it may write more until it is stopped, and then this has to be asked again.
+    let mut origin = origin;
+    for source in sources.iter().filter(|_| now.is_on) {
+        if let Some(theirs_ms) = wait_for_end(source, origin.seen_ms)? {
+            // Whatever sign from before this moment is put there again says nothing the next time.
+            origin.seen_ms = origin.seen_ms.max(theirs_ms);
+            origin.save(folder)?;
+            return Err(format!("{}, and the server that they are from is still running: it gives one sign after the other. Stop it first, and then start this one again. If these data are meant beside it: {}", made, meant("", folder)));
+        }
+    }
+    // Meanwhile it may have written more.
+    let (now, _) = if now.is_on { traces(sources, Some(&origin))? } else { (now, has_it) };
+    if now.there > origin.there {
+        return Err(format!("{}, AND THE BACKUP HAS MORE THAN THEY DO: the old server went on until a moment ago. Restore the backup again, into a new folder, and start that one", made));
+    }
+    let begun = go_on(folder, origin, &now, false)?;
+    Ok(Some(begun))
+}
+
+/// The same for somebody who means these data as they are, whatever the backup has: an older copy, or a folder from a restore that was only to be a trial. `looks`: the backups are asked how far the old server has come.
+/// `has_ended`: whoever calls this has seen to it that it never starts again. Without that this waits until nothing has come from it for so long that it can't be there.
+pub fn renumber(folder: &Path, sources: &[Source], seq: u64, of_ms: u64, ends_sessions: bool, looks: bool, has_ended: bool) -> Result<Begun, String> {
+    let of_it = Origin::of(folder)?;
+    for source in sources.iter().filter(|_| looks) {
+        if has_ended {
+            say_ended(source.keys, &mut source.target.patient_hand(source.keys)).map_err(|fault| fault.text())?;
+        } else if wait_for_end(source, 0)?.is_some() {
+            return Err("THE OLD SERVER STILL RUNS: it has given another sign meanwhile. Stop it, and then say this again".to_string());
+        }
+    }
+    let (mut now, _) = if looks { traces(sources, None).map_err(|why| format!("{}. If there is no way to it any more: {}", why, meant(BLINDLY, folder)))? } else { (Traces::default(), false) };
+    let mut origin = match of_it {
+        Some(origin) => origin,
+        None => {
+            let store = folder.join("store");
+            let its = Store::open(&store, &options()).map_err(|error| words(&format!("{} doesn't open", store.display()), error))?;
+            let (from, first) = (its.shipping().durable(), its.shipping().origin());
+            its.close().map_err(|error| words("the store didn't close", error))?;
+            Origin { host: "a server".to_string(), life: 0, first, from, of_ms, made_ms: now_ms(), there: from, spoken: from, seen_ms: 0, seq: 0, ends_sessions: false, broken: Vec::new(), to: 0 }
+        }
+    };
+    origin.seq = origin.seq.max(seq);
+    origin.ends_sessions |= ends_sessions;
+    now.there = now.there.max(origin.there);
+    now.spoken = now.spoken.max(origin.spoken);
+    now.seen_ms = now.seen_ms.max(origin.seen_ms);
+    go_on(folder, origin, &now, !looks)
+}
+
+/// Makes the log go on where it has to. It may be cut off at any moment, and then the next one does it again.
+fn go_on(folder: &Path, origin: Origin, seen: &Traces, is_blind: bool) -> Result<Begun, String> {
+    let ours = now_ms();
+    let latest = ours.max(seen.seen_ms).max(seen.theirs_ms);
+    // Whoever is told of a time that far ahead takes nothing from this server until then. So somebody has to say that it was so.
+    if latest > ours.saturating_add(DAY) && !is_blind {
+        return Err(format!(
+            "this machine's clock says {}, and by what the old server wrote it is {}. Set the clock that is wrong, if it is this one. Otherwise: {}",
+            iso(ours),
+            iso(latest),
+            meant(BLINDLY, folder)
+        ));
+    }
+    let store = folder.join("store");
+    let mut origin = origin;
+    let is_done = origin.to > 0 && settle(&store, origin.to).map_err(|error| words("the store doesn't open", error))?;
+    // By their clock and by ours, whichever says more. Without any trace of the old server nobody knows when it was there last, and what the clock says is far beyond all that it wrote.
+    let silent = if seen.seen_ms > 0 { seen.silent_ms.max(ours.saturating_sub(seen.seen_ms)) } else { 0 };
+    if !is_done || origin.to < seen.spoken.saturating_add(FAR) {
+        let to = far_ahead(seen.spoken.max(origin.from).max(origin.to), silent, latest, origin.seq).ok_or("the firehose's numbers are used up")?;
+        origin = Origin { to, ..origin };
+        // Before anything of it is there.
+        origin.save(folder)?;
+        jump(&store, &options(), to).map_err(|error| words("the numbers can't jump ahead", error))?;
+    }
+    let jump = Jump { life: origin.life, from: origin.from, to: origin.to };
+    let store = Store::open(&store, &options()).map_err(|error| words("the store doesn't open", error))?;
+    Ok(Begun { folder: folder.to_path_buf(), store, spoken: seen.spoken.max(origin.from), origin, jump, now_ms: latest })
+}
+
+impl Begun {
+    /// Closes the store. From now on the data are like all others.
+    pub fn finish(&self) -> Result<(), String> {
+        self.store.close().map_err(|error| words("the store didn't close", error))?;
+        let path = self.folder.join(FILE);
+        fs::remove_file(&path).and_then(|()| sync(&path)).map_err(|error| words(&format!("can't remove {}", path.display()), error))
+    }
+
+    /// In words, for whoever starts it.
+    pub fn text(&self) -> String {
+        format!(
+            "these data are those that {} had at {}, and no server has begun with them before. The firehose goes on at {}, behind all that the old server can have given out",
+            self.origin.host,
+            iso(self.origin.of_ms),
+            self.jump.to
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_folder_says_of_itself() {
+        let origin = Origin { host: "pds.example".to_string(), life: 3, first: 100, from: 200, of_ms: 5, made_ms: 6, there: 210, spoken: 220, seen_ms: 7, seq: 8, ends_sessions: true, broken: vec![(7, 1_797_944_000_000), (9, 0)], to: 0 };
+        let text = origin.write();
+        assert_eq!(Origin::read(&text), Some(origin));
+        // Whatever is cut off, nobody takes the rest for the whole.
+        for length in 0..text.len() {
+            assert_eq!(Origin::read(&text[..length]), None, "{length}");
+        }
+    }
+
+    #[test]
+    fn a_command_can_be_copied() {
+        assert_eq!(meant(BLINDLY, Path::new("/srv/data")), "diamondback renumber --without-looking /srv/data");
+        assert_eq!(meant("", Path::new("/my data/it's")), "diamondback renumber '/my data/it'\\''s'");
+    }
+
+    #[test]
+    fn numbers_jump_far_enough() {
+        let year = 365 * DAY;
+        let first = first_position(56 * year + DAY * 20).unwrap();
+        assert_eq!(far_ahead(5, 0, 0, 0), landing(5 + FAR));
+        assert_eq!(far_ahead(5, 1000, 0, 0), landing(5 + FAR + 1000 * FASTEST));
+        assert_eq!(far_ahead(5, 0, 56 * year + DAY * 20, 0), landing(first.max(5 + FAR)));
+        assert_eq!(far_ahead(5, 0, 0, 1 << 45), landing((1 << 45) + FAR));
+        // Whatever a clock says, there is room for more than one of these.
+        assert_eq!(far_ahead(5, u64::MAX, u64::MAX, 0), landing(5 + FAR + FARTHEST));
+        assert_eq!(far_ahead(u64::MAX, 0, 0, 0), None);
+        assert_eq!(far_ahead(0, 0, 0, u64::MAX), None);
+    }
+}

@@ -11,10 +11,10 @@ use crate::gathered::{Gathered, are_scattered};
 use crate::kept::Kept;
 use crate::many::Near;
 use crate::node;
-use crate::stream::Stream;
+use crate::stream::Along;
 use crate::table::PIECE;
 use crate::types::{ReadError, Reads};
-use crate::view::{Merged, Placed, Source, View};
+use crate::view::{Merged, Placed, View};
 use cbor::Cid;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashSet, VecDeque};
@@ -88,10 +88,8 @@ struct Walk<D: Disk> {
     gathered: Gathered,
     /// While these are many.
     large: Option<Large>,
-    /// Where the walk is in each of the account's files, for a whole export.
-    streams: Vec<Stream>,
-    /// What it has read of the log around the last node.
-    near: Near,
+    /// Where it is in the account's files, for a whole export, and in the log.
+    along: Along,
     /// The first 16 bytes of each record's digest that was given, as one may have several keys. Two that differ and share them would take 2^64
     /// tries to find.
     given: HashSet<[u8; 16], RandomState>,
@@ -150,9 +148,8 @@ impl<D: Disk> Export<D> {
     /// About how many bytes of memory it keeps until the next call: what was read ahead, and the digests of the records that were given.
     pub fn held(&self) -> usize {
         let State::Walk(walk) = &self.state else { return 0 };
-        let streams: usize = walk.streams.iter().map(Stream::held).sum();
         let coming = walk.coming.len() * (size_of::<(Vec<u8>, Placed)>() + KEY) + walk.blocks.len() * size_of::<Result<Range<usize>, ReadError>>();
-        coming + walk.ahead.capacity() * size_of::<Item>() + walk.ahead.len() * KEY + walk.given.len() * GIVEN + walk.bytes.capacity() + walk.gathered.held() + walk.near.held() + streams
+        coming + walk.ahead.capacity() * size_of::<Item>() + walk.ahead.len() * KEY + walk.given.len() * GIVEN + walk.bytes.capacity() + walk.gathered.held() + walk.along.held()
     }
 
     fn start(&mut self, out: &mut Vec<u8>, reads: Reads) -> Result<(), ReadError> {
@@ -174,9 +171,9 @@ impl<D: Disk> Export<D> {
             ahead.push(Item::Node(head.data));
         }
         let records = if self.since.is_none() { Some(self.view.merged(in_records(b""), false, true, usize::MAX)) } else { None };
-        let (coming, blocks, bytes, gathered, streams) = (VecDeque::new(), VecDeque::new(), Vec::new(), Gathered::new(), Vec::new());
+        let (coming, blocks, bytes, gathered) = (VecDeque::new(), VecDeque::new(), Vec::new(), Gathered::new());
         let given = HashSet::with_hasher(RandomState::new());
-        self.state = State::Walk(Walk { ahead, records, coming, blocks, bytes, gathered, large: None, streams, near: Near::default(), given });
+        self.state = State::Walk(Walk { ahead, records, coming, blocks, bytes, gathered, large: None, along: Along::default(), given });
         Ok(())
     }
 
@@ -210,7 +207,7 @@ impl<D: Disk> Walk<D> {
                     node
                 } else {
                     let block = if let Some(since) = since {
-                        let (placed, block) = view.needed(&cid, &mut self.near, reads)?;
+                        let (placed, block) = view.needed(&cid, &mut self.along.near, reads)?;
                         if placed.rev <= since {
                             // Nothing beneath it can be newer.
                             self.ahead.pop();
@@ -218,7 +215,7 @@ impl<D: Disk> Walk<D> {
                         }
                         block
                     } else {
-                        self.node(view, &cid, reads)?
+                        self.along.node(view, &cid, reads)?
                     };
                     let node = node::read(&block).ok_or(ReadError::Failed)?;
                     car::write_block(&cid, &block, out);
@@ -273,32 +270,6 @@ impl<D: Disk> Walk<D> {
             }
         }
         Ok(true)
-    }
-
-    /// The block of the node that comes next in a whole export.
-    fn node(&mut self, view: &View<D>, cid: &Cid, reads: Reads) -> Result<Vec<u8>, ReadError> {
-        let mut index = 0;
-        while let Some(stream) = self.streams.get_mut(index) {
-            match stream.next(view, cid, reads) {
-                Ok(Some(block)) => return Ok(block),
-                Ok(None) => index += 1,
-                Err(ReadError::Cold) => return Err(ReadError::Cold),
-                // It may be fine for all that.
-                Err(ReadError::Failed) => drop(self.streams.remove(index)),
-            }
-        }
-        let (placed, block) = view.needed(cid, &mut self.near, reads)?;
-        if placed.source != Source::Log {
-            let index = match self.streams.iter().position(|stream| stream.source() == placed.source) {
-                Some(index) => index,
-                None => {
-                    self.streams.push(Stream::new(view, placed.source, reads)?);
-                    self.streams.len() - 1
-                }
-            };
-            self.streams[index].go_behind(&placed);
-        }
-        Ok(block)
     }
 
     /// Whether there is another record. If so, the first of `coming` is the next one, and that of `blocks` is what it says.

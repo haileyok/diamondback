@@ -2,6 +2,7 @@
 
 use crate::account::{self, Found};
 use crate::answer;
+use crate::arrival::Filed;
 use crate::fault::Fault;
 use crate::limits;
 use crate::links;
@@ -12,7 +13,7 @@ use crate::rows::{self, Blob};
 use crate::sniff::sniff;
 use crate::spaces::blobs;
 use crate::staged;
-use crate::turn::{self, Done, Stop, Turn};
+use crate::turn::{self, Done, Filing, Need, Stop, Turn};
 use cbor::{Cid, Codec};
 use http::{Body, Method, Response};
 use std::fs::File;
@@ -50,6 +51,10 @@ fn type_by(view: &View, key: &[u8], cid: &Cid) -> Result<Option<String>, Stop> {
     Ok(view.record(&record)?.and_then(|record: Record| links::type_in(&record.bytes, cid)))
 }
 
+pub fn too_large() -> Fault {
+    Fault::new(413, "PayloadTooLarge", "request entity too large")
+}
+
 /// com.atproto.repo.uploadBlob
 pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     let bytes: &[u8] = turn.bytes;
@@ -58,9 +63,23 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     }
     let did = turn.who.did().unwrap_or("").to_string();
     let found = account::usable(turn, &did, false)?;
-    let cid = match &turn.facts.file {
+    if turn.is_coming {
+        // Nothing of it is read before it is clear that there is room for it, as far as its head says how long it is.
+        let (room, length) = (staged::room(turn, &found)?, turn.head.content_length().unwrap_or(0));
+        if length > turn.server.config.blob_limit as u64 {
+            return Err(too_large().into());
+        }
+        if room.is_some_and(|room: u64| length > room) {
+            return Err(staged::full(turn.server).into());
+        }
+        let epoch = turn.who.epoch().unwrap_or(found.account.epoch);
+        return Err(Stop::Need(Need::File(Filing { account: found.number, epoch, room })));
+    }
+    let size = turn.filed.map_or(bytes.len() as u64, |filed: &Filed| filed.length);
+    let cid = match (&turn.facts.file, turn.filed) {
         // An earlier run has worked it out.
-        Some((number, cid, _)) if *number == found.number => *cid,
+        (Some((number, cid, _)), _) if *number == found.number => *cid,
+        (_, Some(filed)) => filed.cid,
         _ => Cid::of(Codec::Raw, bytes),
     };
     let known = row_of(&found.view, &cid)?;
@@ -93,12 +112,12 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     let staged = match &known {
         // It is counted, and for whom it has to be.
         Some(known) if !known.is_temporary || !is_used && known.by == by => None,
-        _ => Some(staged::with_one_more(turn, &found, bytes.len() as u64, known.as_ref(), &by)?),
+        _ => Some(staged::with_one_more(turn, &found, size, known.as_ref(), &by)?),
     };
     // This ends the run, until one that has the file. Nobody removes that while such a run reads the rows. So if the blob's row is there now, or
     // once we write it, its file is too.
     turn.keep(found.number, &cid)?;
-    let mime = match sniff(bytes) {
+    let mime = match turn.filed.map_or_else(|| sniff(bytes), |filed: &Filed| filed.mime) {
         Some(mime) => mime.to_string(),
         None => match &first_use {
             Some(key) if NO_TYPES.contains(&turn.mime) => type_by(&found.view, key, &cid)?.unwrap_or_else(|| turn.mime.to_string()),
@@ -124,7 +143,7 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
                     if let Some(key) = first_use {
                         batch.expect.push((number, key, found.version()));
                     }
-                    Blob { mime: mime.clone(), size: bytes.len() as u64, is_temporary: true, by: None, created: turn.now, takedown: None, is_gone: false }
+                    Blob { mime: mime.clone(), size, is_temporary: true, by: None, created: turn.now, takedown: None, is_gone: false }
                 }
             };
             if is_used { blob.named() } else { Blob { by, created: turn.now, ..blob } }
@@ -137,7 +156,7 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
         .text("$type", "blob")
         .put("ref", Obj::new().text("$link", &cid.to_text()).done())
         .text("mimeType", &mime)
-        .number("size", bytes.len() as u64);
+        .number("size", size);
     found.write(turn, Obj::new().put("blob", answer.done()).response(), batch)
 }
 

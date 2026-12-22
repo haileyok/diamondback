@@ -8,7 +8,8 @@
 //	                                three it came, with its headers and a small body
 //
 // The addresses are public ones, since the proxy and the relay refuse all others. Without a way out they lead back here. Two names have others: `home` has the one that the name server
-// says is the home's own, and `inside` a private one. Both lead here too, so whoever gets there is seen.
+// says is the home's own, and `inside` a private one. Both lead here too, so whoever gets there is seen. And at `storage`, a private address with a port of its own, is the bucket at bucket.sock beside SOCKET,
+// if there is one.
 package main
 
 import (
@@ -41,6 +42,8 @@ const (
 	address = "104.16.0.1"
 	home    = "198.17.0.7"
 	inside  = "10.0.0.1"
+	// A bucket at home, which the backups may go to and nothing else.
+	storage = "192.168.77.7:9000"
 	stands  = ".rehearsal.trycloudflare.com"
 )
 
@@ -129,11 +132,18 @@ func gate(socket string) error {
 			}()
 		}
 	}
+	if l, err := net.Listen("tcp4", storage); err == nil {
+		go lead(l, filepath.Join(filepath.Dir(socket), "bucket.sock"))
+	}
 	l, err := net.Listen("tcp4", address+":443")
 	if err != nil {
 		return err
 	}
 	log.Print("ready")
+	return lead(l, socket)
+}
+
+func lead(l net.Listener, socket string) error {
 	for {
 		c, err := l.Accept()
 		if err != nil {

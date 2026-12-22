@@ -1,0 +1,469 @@
+//! The lane of the log: reads what has become durable, sees to it that what it names is there, and sends it. One thread does that, one piece after the other.
+
+use crate::common::{Came, Common, Group, LOST};
+use crate::history;
+use crate::names;
+use crate::sender::{Order, Senders, Source};
+use crate::standing::{self, Us};
+use crate::target::{Fault, Hand};
+use crate::texts::{Held, Kind, Piece, Unread};
+use crate::when::{SECOND, now_ms};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use store::batch::{Part, decode};
+use store::names as paths;
+use store::ship::{self, Shipped};
+
+/// So much of the log goes out in one piece at the most. A single group may be larger.
+const MOST: usize = 8 << 20;
+
+/// So long the log waits for the files that it names, in milliseconds.
+const PATIENCE: u64 = 2_000;
+
+/// With so many pieces, or fewer for what they have, a file of the log stays as it was sent.
+const MANY: usize = 16;
+
+/// The last files that the log names of each account, and where the first piece begins that names any.
+type Files = BTreeMap<u32, (Vec<String>, u64)>;
+
+pub struct Lane {
+    common: Arc<Common>,
+    senders: Arc<Senders>,
+    hand: Hand,
+    us: Arc<Us>,
+    life: u32,
+    /// Everything before this was sent.
+    at: u64,
+    /// Whatever was durable at this time was sent.
+    sure_ms: u64,
+    /// The time of the last piece, or 0.
+    last_ms: u64,
+    /// The time of the last event that was seen.
+    event_ms: u64,
+    /// Blobs that are on their way, by the position of the batch that names them.
+    blobs: BTreeMap<u64, Vec<Arc<Group>>>,
+    /// The same by their names, for whoever names one again.
+    on_way: BTreeMap<names::Name, Arc<Group>>,
+    /// Accounts' files that are on their way, and where the log names them first.
+    files: BTreeMap<u32, (u64, Vec<Arc<Group>>)>,
+    /// Accounts whose files were gone before they could be sent, and where the log names them. A point behind that is whole only when new files are named.
+    lacking: BTreeMap<u32, u64>,
+    /// What the process before said of `whole`. More than that nobody knows before the lister has compared.
+    known_whole: u64,
+    /// When which position was durable, by `Common::steady`, for those that aren't whole yet.
+    marks: VecDeque<(u64, u64)>,
+    /// The pieces of the file of the log that is being sent, and where that begins.
+    pieces: Vec<names::Piece>,
+    segment: u64,
+    /// The checkpoints that were sent, the one that is on its way, and those that can't be read here.
+    checkpoints: Vec<u64>,
+    order: Option<(u64, Arc<Group>)>,
+    unread: Vec<u64>,
+    /// When it looked for checkpoints, by `Common::steady`.
+    looked: u64,
+    /// Rung when a list has to be made at once, as some of the log is gone.
+    pub gap: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Lane {
+    /// `None`: this server doesn't write there.
+    pub fn begin(common: Arc<Common>, senders: Arc<Senders>, us: Arc<Us>) -> Option<Lane> {
+        // To find out where to go on takes a dozen requests, and with one try for each a bad line would let it begin again and again.
+        let mut hand = common.target.hand_with(&common.keys, 3);
+        let (life, at, whole) = standing::settle(&common, &mut hand, &us)?;
+        common.say(&format!("life {} of this server's backup goes on at {}", life, at));
+        let checkpoints = common.insist(&mut hand, "can't list", |hand| history::checkpoints(hand, life))?.ok()?;
+        let mut lane = Lane {
+            common,
+            senders,
+            hand,
+            us,
+            life,
+            at,
+            sure_ms: 0,
+            last_ms: 0,
+            event_ms: 0,
+            blobs: BTreeMap::new(),
+            on_way: BTreeMap::new(),
+            files: BTreeMap::new(),
+            lacking: BTreeMap::new(),
+            known_whole: whole,
+            order: None,
+            unread: Vec::new(),
+            marks: VecDeque::new(),
+            pieces: Vec::new(),
+            segment: 0,
+            checkpoints: checkpoints.iter().map(|(checkpoint, _)| checkpoint.from).collect(),
+            looked: 0,
+            gap: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        lane.go_back()?;
+        Some(lane)
+    }
+
+    /// The pieces of the file of the log that it goes on with. What the log named before that is for the lister to compare.
+    fn go_back(&mut self) -> Option<()> {
+        let life = self.life;
+        let from = self.common.shipping.segments().iter().rev().find(|first| **first <= self.at).copied().unwrap_or(0);
+        self.pieces = self.common.insist(&mut self.hand, "can't list", |hand| history::pieces(hand, life, from))?.ok()?;
+        self.segment = from;
+        self.sure_ms = self.pieces.last().map_or(0, |piece| piece.sure_ms);
+        self.last_ms = self.pieces.last().map_or(0, |piece| piece.time_ms);
+        Some(())
+    }
+
+    pub fn run(&mut self) {
+        loop {
+            // Asked first, so that what comes while it works is for the next time.
+            let is_closing = self.common.is_closing();
+            let begun = self.common.steady();
+            let again = self.common.again.swap(0, Ordering::AcqRel);
+            if again > 0 && again < self.at {
+                self.at = again;
+                if self.go_back().is_none() {
+                    return;
+                }
+            }
+            if self.ship().is_none() || self.common.is_refused() {
+                return;
+            }
+            self.check();
+            if is_closing {
+                self.say_goodbye();
+                return;
+            }
+            self.common.pause(self.common.every_ms.saturating_sub(self.common.steady().saturating_sub(begun)));
+            let hurry = self.common.hurry.swap(0, Ordering::AcqRel);
+            if hurry > self.at {
+                self.common.shipping.wait(store::Position(hurry));
+            }
+        }
+    }
+
+    /// Sends all that is durable. `None`: nothing goes on any more.
+    fn ship(&mut self) -> Option<()> {
+        loop {
+            let (now, steady) = (now_ms(), self.common.steady());
+            match self.common.shipping.read_log(self.at, MOST) {
+                Ok(Shipped::Piece(piece)) => self.send(piece, now, steady)?,
+                Ok(Shipped::Nothing) => {
+                    self.sure_ms = now;
+                    self.note(steady);
+                    return Some(());
+                }
+                Ok(Shipped::Jump(to)) => self.at = to,
+                Ok(Shipped::Gone(to)) => {
+                    self.common.say(&format!(
+                        "THE LOG HAS LOST WHAT WASN'T SENT IN TIME, from {} to {}. Points from before that stay good, and the next one comes when all of this server's data were compared with the backup",
+                        self.at, to
+                    ));
+                    self.at = to;
+                    self.blobs.clear();
+                    self.files.clear();
+                    self.lacking.clear();
+                    self.marks.clear();
+                    self.common.set(|status| {
+                        status.listed = None;
+                        status.shipped = to;
+                        status.whole = to;
+                    });
+                    *self.gap.0.lock().unwrap() = true;
+                    self.gap.1.notify_all();
+                }
+                Err(error) => {
+                    // The store tells of damage too, and stops if it matters to it.
+                    self.common.say(&format!("the log can't be read: {}", error));
+                    self.common.sleep(10 * SECOND);
+                    return Some(());
+                }
+            }
+            if self.common.is_refused() {
+                return None;
+            }
+        }
+    }
+
+    /// Sees to it that the blobs that a piece names are there, or on their way, and gives the accounts' files.
+    fn look_at(&mut self, piece: &ship::Piece, files: &mut Files) {
+        let listed = self.common.status().listed.map_or(0, |listed| listed.steady);
+        for (from, to) in &piece.batches {
+            let batch = &piece.bytes[*from..*to];
+            let Some(parts) = decode(batch) else { continue };
+            // A batch is of one account, and of the server's own rows about it.
+            if let Some(account) = parts.iter().find_map(whose) {
+                self.common.growth.lock().unwrap().brought(account, batch.len() as u64);
+            }
+            for part in parts {
+                match part {
+                    Part::Files(its) => {
+                        let mut names = vec![paths::top(its.account, its.top)];
+                        if its.base != 0 {
+                            names.push(paths::base(its.account, its.base));
+                        }
+                        // Only the last word on an account counts at the end of a piece.
+                        let start = files.get(&its.account).map_or(piece.start, |(_, start)| *start);
+                        files.insert(its.account, (names, start));
+                    }
+                    Part::Event { time_ms, .. } => self.event_ms = self.event_ms.max(time_ms),
+                    Part::Deletion { account } => {
+                        files.remove(&account);
+                        self.lacking.remove(&account);
+                        self.files.remove(&account);
+                        self.common.keep_lacks(|lack| lack.it.account != account || lack.it.kind == Kind::Checkpoint);
+                    }
+                    Part::Row { owner, key, at, length, .. } if at != 0 && owner != 0 => {
+                        let value = batch.get(at as usize..at as usize + length as usize).unwrap_or(&[]);
+                        if let Some((cid, is_new)) = (self.common.rows.blob_of)(&key, value) {
+                            let name = self.common.keys.of_blob(&cid);
+                            // A row is written again whenever something names the blob, and each look costs a request. What this process has sent since the last list began, or found there, stays.
+                            if !is_new && self.common.has_sent(&name, listed) {
+                                continue;
+                            }
+                            let group = match self.on_way.get(&name).filter(|group| !group.is_done()) {
+                                Some(group) => group.clone(),
+                                None => {
+                                    let group = Group::new(1);
+                                    self.senders.send_first(Order::new(Source::Blob(owner, cid, is_new), group.clone(), None));
+                                    group
+                                }
+                            };
+                            self.on_way.insert(name, group.clone());
+                            self.blobs.entry(piece.start).or_default().push(group);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Waits a moment for these files. Mostly they are there, as the store gives them to the senders before it has the log name them. But one account may bring gigabytes, and nobody else's writes may wait for that. So then the
+    /// log goes on, and whoever restores it before they are there has that account back off (restore.rt).
+    fn bring(&mut self, files: Files) -> Option<()> {
+        for (account, (names, start)) in files {
+            let was_there = !self.common.lacks_a_file_of(account);
+            // Whatever couldn't be read of the files before these is of no use any more, and neither is what is still on its way.
+            self.common.keep_lacks(|lack| lack.it.account != account || lack.it.kind != Kind::File || names.contains(&lack.it.what));
+            self.lacking.remove(&account);
+            // The point in front of this piece still has the files that the store had before, and the backup has them as they were.
+            let it = Unread { account, kind: Kind::Lost, what: String::new() };
+            if !names.iter().any(|name| self.common.shipping.is_with_loss(name)) {
+                self.common.lacks_no_more(&it, false);
+            } else if !self.common.is_lacking(&it) && self.last_ms > 0 && was_there {
+                self.common.lack(&it, Held::Until(self.last_ms), LOST, None);
+            }
+            self.files.insert(account, (start, self.senders.bring(&names)));
+        }
+        let mut left_ms = PATIENCE;
+        while left_ms > 0 && !self.common.is_over() {
+            self.look_at_files();
+            if self.files.is_empty() {
+                break;
+            }
+            self.common.sleep(5);
+            left_ms = left_ms.saturating_sub(5);
+        }
+        if self.common.is_over() { None } else { Some(()) }
+    }
+
+    /// Which of the files that the log names have come. Those that are gone here are lacking from the piece on that names them, until another one names newer ones.
+    fn look_at_files(&mut self) {
+        let mut files = std::mem::take(&mut self.files);
+        files.retain(|account, (start, groups)| {
+            if !groups.iter().all(|group| group.is_done()) {
+                return true;
+            }
+            let is_gone = groups.iter().any(|group| group.wait(&self.common).is_none_or(|came| came.iter().any(|(_, came)| *came == Came::Gone)));
+            if is_gone {
+                self.lacking.insert(*account, *start);
+            }
+            false
+        });
+        self.files = files;
+    }
+
+    /// Up to where all that the log names is there.
+    fn whole(&mut self) -> u64 {
+        self.blobs.retain(|_, groups| {
+            groups.retain(|group| !group.is_done());
+            !groups.is_empty()
+        });
+        self.on_way.retain(|_, group| !group.is_done());
+        self.look_at_files();
+        let first = self.files.iter().map(|(account, (start, _))| (*start, *account)).min();
+        self.common.set(|status| status.waits_for = first.map(|(_, account)| account));
+        let blobs = self.blobs.first_key_value().map(|(at, _)| *at);
+        let files = self.lacking.values().min().copied();
+        let known = if self.common.status.lock().unwrap().is_compared { u64::MAX } else { self.known_whole };
+        blobs.unwrap_or(u64::MAX).min(first.map_or(u64::MAX, |(start, _)| start)).min(files.unwrap_or(u64::MAX)).min(known).min(self.at)
+    }
+
+    fn send(&mut self, piece: ship::Piece, now: u64, steady: u64) -> Option<()> {
+        let mut files = Files::new();
+        self.look_at(&piece, &mut files);
+        self.bring(files)?;
+        // Mostly a picture is there in a moment, and then the point behind this piece lacks nothing.
+        let mut left_ms = self.common.every_ms / 2;
+        while left_ms > 0 && self.blobs.contains_key(&piece.start) && self.whole() <= piece.start && !self.common.is_away() && !self.common.is_over() {
+            self.common.sleep(5);
+            left_ms = left_ms.saturating_sub(5);
+        }
+        if self.segment != piece.first {
+            self.join();
+            self.segment = piece.first;
+            self.pieces.clear();
+        }
+        // One that ends with a file of the log, or as it would be too long, hasn't all that was durable.
+        let is_all = piece.end >= piece.durable;
+        if is_all {
+            self.sure_ms = now;
+        }
+        let time_ms = if is_all { now } else { self.event_ms.min(now).max(self.sure_ms) };
+        let name = names::Piece { life: self.life, start: piece.start, end: piece.end, time_ms, sure_ms: self.sure_ms };
+        let logged = piece.end.saturating_sub(piece.start);
+        let whole = self.whole();
+        let text = Piece::new(piece, whole, Vec::new()).write();
+        match self.common.put(&mut self.hand, &name.name(), &text, true)? {
+            Ok(()) => {}
+            // An answer of ours was lost, or somebody else has written it. Names have the time in milliseconds, so that is ours.
+            Err(Fault::Exists) => {}
+            Err(_) => return None,
+        }
+        self.pieces.push(name);
+        self.last_ms = name.time_ms;
+        self.at = name.end;
+        let whole = self.whole();
+        let at = self.at;
+        self.common.set(|status| {
+            status.shipped = at;
+            status.whole = whole;
+            status.logged = status.logged.saturating_add(logged);
+        });
+        if is_all {
+            self.marks.push_back((at, steady));
+        }
+        Some(())
+    }
+
+    /// Everything that was durable at this moment was sent.
+    fn note(&mut self, now: u64) {
+        let whole = self.whole();
+        let mut safe = None;
+        if whole == self.at {
+            self.marks.clear();
+            safe = Some(now);
+        }
+        while self.marks.front().is_some_and(|(at, _)| *at <= whole) {
+            safe = self.marks.pop_front().map(|(_, time)| time).max(safe);
+        }
+        self.common.set(|status| {
+            status.whole = whole;
+            // Before there is a list nobody knows whether all is there, and what a process before this one knew is only what it thought.
+            if status.listed.is_some() && status.is_compared && status.is_rooted {
+                status.safe = status.safe.max(safe);
+            }
+        });
+    }
+
+    /// Sends the small pieces of a file of the log that has ended once more as a few large ones. If that isn't done, nothing is lost.
+    fn join(&mut self) {
+        let pieces = std::mem::take(&mut self.pieces);
+        let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return };
+        let (start, end) = (first.start, last.end);
+        if pieces.len() < MANY || pieces.len() < 2 * (end.saturating_sub(start) as usize).div_ceil(MOST) {
+            return;
+        }
+        let whole = self.whole();
+        let mut at = start;
+        while at < end {
+            // There may be hundreds of them, and the last sign must not wait for that.
+            if self.common.is_closing() {
+                return;
+            }
+            let Ok(Shipped::Piece(piece)) = self.common.shipping.read_log(at, MOST) else { return };
+            if piece.end > end {
+                return;
+            }
+            let inside = pieces.iter().filter(|its| its.end > piece.start && its.end < piece.end);
+            let its: Vec<(u64, u64, u64)> = inside.map(|its| (its.end, its.time_ms, its.sure_ms)).collect();
+            // It may end in the middle of one, and then it has less than that.
+            let time_ms = pieces.iter().find(|its| its.end >= piece.end).map_or(0, |its| its.time_ms);
+            let sure_ms = pieces.iter().rev().find(|its| its.end <= piece.end).map_or(0, |its| its.sure_ms);
+            let name = names::Piece { life: self.life, start: piece.start, end: piece.end, time_ms, sure_ms };
+            at = piece.end;
+            if pieces.contains(&name) {
+                continue;
+            }
+            let text = Piece::new(piece, whole, its).write();
+            if !matches!(self.common.put(&mut self.hand, &name.name(), &text, false), Some(Ok(()))) {
+                return;
+            }
+        }
+        // The small ones stay for two days, in case a disk spoils a larger one. Then the cleaning takes them.
+    }
+
+    /// What is due beside the log: new checkpoints.
+    fn check(&mut self) {
+        let now = self.common.steady();
+        if self.looked == 0 || now.saturating_sub(self.looked) >= 10 * SECOND || self.common.is_closing() {
+            self.looked = now;
+            self.look_for_checkpoints();
+        }
+    }
+
+    fn look_for_checkpoints(&mut self) {
+        let Ok(there) = self.common.shipping.checkpoints() else { return };
+        if let Some((from, group)) = self.order.take_if(|(_, group)| group.is_done())
+            && group.wait(&self.common).is_some_and(|came| came.iter().any(|(_, came)| !matches!(came, Came::There(_))))
+        {
+            // The one before it does as well, with more of the log.
+            self.checkpoints.retain(|sent| *sent != from);
+            self.unread.push(from);
+        }
+        self.unread.retain(|from| self.common.is_lacking(&Unread { account: 0, kind: Kind::Checkpoint, what: paths::checkpoint(*from) }));
+        let Some(newest) = there.iter().find(|from| !self.unread.contains(*from)).copied() else { return };
+        if self.checkpoints.contains(&newest) {
+            return;
+        }
+        // Every point from here on needs nothing of the log in front of the oldest file that there is now (crates/store/src/engine.rt, `drop_segment`).
+        let oldest = self.common.shipping.segments().first().copied().unwrap_or(0);
+        let end = self.common.shipping.durable();
+        let checkpoint = names::Checkpoint { life: self.life, from: newest, end, oldest };
+        let group = Group::new(1);
+        self.senders.send_first(Order::new(Source::Checkpoint(checkpoint), group.clone(), None));
+        self.order = Some((newest, group));
+        self.checkpoints.push(newest);
+        // One of the store's that is gone needs nobody.
+        self.common.keep_lacks(|lack| lack.it.kind != Kind::Checkpoint || there.iter().any(|from| paths::checkpoint(*from) == lack.it.what));
+    }
+
+    /// All is there, and nobody has to wait for us to be silent.
+    fn say_goodbye(&mut self) {
+        // Blobs that are still on their way. If this process hasn't compared yet, `whole` stays where it is, however long this waits, and that isn't what the others have to know now: it is that nothing more comes.
+        let mut is_whole = self.whole() == self.at;
+        while !(self.blobs.is_empty() && self.files.is_empty()) && self.lacking.is_empty() && !self.common.is_over() {
+            self.common.sleep(20);
+            is_whole = self.whole() == self.at;
+        }
+        let is_out = self.blobs.is_empty() && self.files.is_empty() && self.lacking.is_empty() && self.at >= self.common.shipping.durable();
+        let mut is_over = self.common.signs.lock().unwrap();
+        *is_over = true;
+        let _ = standing::sign(&self.common, &mut self.hand, &self.us, self.life, is_out, false);
+        drop(is_over);
+        if is_whole {
+            self.common.say("all is there");
+        }
+    }
+}
+
+/// The account that a part of a batch is about. The files of accounts are the store's own doing.
+fn whose(part: &Part) -> Option<u32> {
+    match part {
+        Part::Account { number, .. } => Some(*number),
+        Part::Commit { account, .. } | Part::Deletion { account } | Part::Event { account, .. } => Some(*account),
+        Part::Row { owner, .. } => Some(*owner),
+        Part::Files(_) => None,
+    }
+    .filter(|account| *account > 0)
+}

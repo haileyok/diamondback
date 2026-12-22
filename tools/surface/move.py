@@ -6,10 +6,10 @@
 
 Alice signs up at old.test and writes. Then she makes an account for her DID at new.test, brings her records, blobs and preferences, has the old server sign
 the operation that moves the DID, sends it by way of the new one, and turns one account on and the other off. The new server is killed while it takes the
-repository in, again and again, and while the PLC directory answers. At a third server an account has so much that an import has to make room for itself in
-several steps. It is killed between them, and what it has then has to be a repository like any other. At a fourth one an account that isn't active takes a file
-in that is too large for one batch, and comes in parts. That one is killed too, wherever it is, and ended by a new password. The directory, the mail server and all others are on loopback, in
-this program. The exit status is 1 if something was wrong, or if there were more or fewer checks than CHECKS, CROWD and PARTS, so that a scene that is left out
+repository in, again and again, and while the PLC directory answers. Two more servers have an account each for which no batch has room: one is active, and what
+goes would be too much, and the other one isn't, and what comes is. Their imports are killed too, wherever they are, left by their clients, and ended by a new
+password, and each time the account has the old repository or the new one, and nothing else is left. The directory, the mail server and all others are on loopback, in
+this program. The exit status is 1 if something was wrong, or if there were more or fewer checks than CHECKS, CROWD and LETTERS, so that a scene that is left out
 can't pass. The names of the wrong ones come last. What all servers had and said stays in the folder, and the next run puts it aside unless this one was clean to
 its end.
 """
@@ -47,10 +47,8 @@ STAR = "application/vnd.dasl.star"
 RECORDS = 3000
 KILLS = 12
 CHECKS = 119
-CROWD = 31
-PARTS = 30
-# How many times 130 more records there are when the server is stopped in good order, so that the import takes long enough
-LONGER = 8
+CROWD = 28
+LETTERS = 27
 
 I = "com.atproto.identity."
 SPACE = "com.atproto.space."
@@ -246,14 +244,13 @@ class Place:
             pass
         return is_there.is_set()
 
-
-    async def is_silent(self, did):
-        """Whether nothing was told of this account since it was turned off, once somebody else has been told of."""
+    async def told(self, did):
+        """All events of this account so far, once somebody else has been told of."""
         name = f"other{os.urandom(4).hex()}"
         other = {"handle": f"{name}.{self.name}.test", "email": f"{name}@mail.test", "password": "a password of somebody else"}
         other = await self.client.post(S + "createAccount", other)
         frames = await self.news(f"#commit {other.json()['did']}")
-        return [frame for frame in frames if did in frame][-1] == f"#account {did} deactivated"
+        return [frame.replace(f" {did}", "") for frame in frames if did in frame]
 
 
 class Move:
@@ -594,48 +591,56 @@ def album(first, count, text=""):
     return encode({"$type": NOTE, "text": text, "blobs": blobs})
 
 
-async def crowded(move):
-    place, password = move.full, "the password of carol"
+async def crowd(move):
+    """An account that is active and names so many blobs that no batch could delete them, and a file that has little"""
+    place = move.full
     await place.start()
-    made = await place.post("a third server", S + "createAccount", {"handle": "carol.full.test", "email": "carol@mail.test", "password": password}, None)
-    did, token = made["did"], made["accessJwt"]
-    key = (await place.get("her key", I + "getRecommendedDidCredentials", token))["verificationMethods"]["atproto"]
-
-    # ---- As much as one import may bring, three times
+    made = await place.post("a third server", S + "createAccount", {"handle": "carol.full.test", "email": "carol@mail.test", "password": "a password"}, None)
+    # As much as one batch may bring, three times
     old, known = {}, set()
     for start in range(0, 390, 130):
         old |= {f"{NOTE}/{i:05}": album(i * 1000, 1000) for i in range(start, start + 130)}
-        await place.post("an import into the crowd", R + "importRepo", file_of(did, old, known)[0], token, kind=CAR)
-    before = {name: cid_of(CBOR, block) for name, block in old.items()}
-    move.check("the crowd", verify(await place.get("its export", Y + "getRepo", None, did=did), did, key), (before, None))
-    data, crowd = place.server.folder / "data", place.server.folder / "crowd"
-    place.server.signal(signal.SIGTERM)
-    move.check("it stops", await place.server.end(), 0)
-    data.rename(crowd)
-
-    # ---- What comes: some of the same, some with another value under the same key that names the same blobs and others, and some new ones
+        await place.post("an import into the crowd", R + "importRepo", file_of(made["did"], old, known)[0], made["accessJwt"], kind=CAR)
+    # Some of the same, some with another value under the same key that names the same blobs and others, and some new ones
     names = list(old)
     new = {name: old[name] for name in names[:200:10]} | {name: album(i * 1000 + 500, 1000, "another") for i, name in enumerate(names) if i % 10 == 5}
     new |= {f"{NOTE}/{i:05}x": album(i * 1000, 2, "new") for i in range(0, 390, 9)}
-    car, root = file_of(did, new)
-    after = {name: cid_of(CBOR, block) for name, block in new.items()}
-    # Those that go, or go and come back with another value, in the order in which they go
-    doomed = [name for name in reversed(names) if after.get(name) != before[name]]
+    await no_batch(move, place, made, "carol", old, new, True)
+
+
+def letter(number):
+    return encode({"$type": NOTE, "text": hashlib.sha256(b"%d" % number).hexdigest() * 80})
+
+
+async def letters(move):
+    """An account that isn't active, and a file that is too large for a batch"""
+    place = move.wide
+    await place.start()
+    made = await place.post("a fourth server", S + "createAccount", {"handle": "dora.wide.test", "email": "dora@mail.test", "password": "a password"}, None)
+    # Some of the same, some with another value, some new ones, and some of hers aren't in it
+    old = {f"{NOTE}/{i:05}": encode(note(i)) for i in range(0, 20_000, 4)}
+    new = {f"{NOTE}/{i:05}": old[f"{NOTE}/{i:05}"] if i % 16 == 0 else letter(i) for i in range(20_000) if i % 16 != 4}
+    await place.post("what she has", R + "importRepo", file_of(made["did"], old)[0], made["accessJwt"], kind=CAR)
+    await place.post("off", S + "deactivateAccount", {}, made["accessJwt"])
+    await no_batch(move, place, made, "dora", old, new, False)
+
+
+async def no_batch(move, place, made, name, old, new, is_active):
+    """The repository `new` comes in the place of `old`, and either is too much for one batch. So it goes into files of the account that nothing names before its end."""
+    did, token = made["did"], made["accessJwt"]
+    key = (await place.get(f"{name}'s key", I + "getRecommendedDidCredentials", token))["verificationMethods"]["atproto"]
+    (car, _), (before, after) = file_of(did, new), ({name: cid_of(CBOR, block) for name, block in some.items()} for some in (old, new))
+    data, saved = place.server.folder / "data", place.server.folder / "saved"
 
     async def look():
-        """What there is now, and how many of the old records are gone. Her account is active, so whoever reads the firehose has to know the same."""
-        records, wrong = verify((await place.client.get(Y + "getRepo", None, did=did)).body, did, key)
+        """Which of the two there is, and whether all that the server says of it agrees."""
+        records, wrong = verify((await place.client.get(Y + "getRepo", token, did=did)).body, did, key)
         status = await place.status(token)
         if wrong or status["indexedRecords"] != len(records):
-            return wrong or f"a repository of {len(records)} records, and a status of {status['indexedRecords']}", 0
-        if not await place.is_told(did):
-            return f"a repository of {len(records)} records, and the firehose has another", 0
-        if records == after:
-            return "new", 0
-        gone = [name for name in doomed if name not in records]
-        if gone != doomed[: len(gone)] or records != {name: cid for name, cid in before.items() if name not in gone}:
-            return f"another repository of {len(records)} records", 0
-        return "between" if gone else "old", len(gone)
+            return wrong or f"a repository of {len(records)} records, and a status of {status['indexedRecords']}"
+        if is_active and not await place.is_told(did):
+            return f"a repository of {len(records)} records, and the firehose has another"
+        return "old" if records == before else "new" if records == after else f"another repository of {len(records)} records"
 
     async def end():
         """All that the account says of itself, but for what no two runs have in common."""
@@ -643,169 +648,16 @@ async def crowded(move):
         missing = [blob["cid"] for blob in (await place.client.get(R + "listMissingBlobs", token, limit=1000)).json()["blobs"]]
         return {name: value for name, value in status.items() if name not in ("repoCommit", "repoRev")}, missing
 
-    async def crowd_again():
-        shutil.rmtree(data, ignore_errors=True)
-        shutil.copytree(crowd, data)
-        await place.start()
-
-    async def kill():
-        place.stop()
-        await place.server.end()
-        place.client.close()
-
-    await crowd_again()
-    began = time.monotonic()
-    await place.post("an import that makes room", R + "importRepo", car, token, kind=CAR)
-    took = time.monotonic() - began
-    move.check("what it leaves", (await look())[0], "new")
-    uncut = await end()
-    move.check("how many", (uncut[0]["indexedRecords"], uncut[0]["importedBlobs"]), (len(new), 0))
-    await kill()
-
-    # ---- A client that doesn't wait for the answer, as behind a proxy that gives up. The import goes on, and the account's status says how far it is.
-    for _ in range(5):
-        await crowd_again()
-        latest = await place.client.get(Y + "getLatestCommit", None, did=did)
-        leaver = Client(place.server.port, "10.1.0.2")
-        asked = asyncio.create_task(leaver.post(R + "importRepo", car, token, kind=CAR))
-        # Before its first part the whole file may not be there yet, and one that isn't is given up with its client.
-        while (await place.client.get(Y + "getLatestCommit", None, did=did)).body == latest.body and not asked.done():
-            await asyncio.sleep(0.02)
-        asked.cancel()
-        leaver.close()
-        answer = await place.client.post(R + "importRepo", car, token, kind=CAR)
-        if answer.status != 200:
-            break
-        # The first one was through before this one came, so that says nothing. A server that takes both does it each time.
-        await kill()
-    place.look("the same file while it is under way", answer, (503, "NotEnoughResources: Not Enough Resources"))
-    until, count = time.monotonic() + LONG + 20 * took, 0
-    while time.monotonic() < until and count != len(new):
-        await asyncio.sleep(0.1)
-        count = (await place.status(token)).get("indexedRecords")
-    move.check("it goes through without its client", ((await look())[0], await end() == uncut), ("new", True))
-    await kill()
-
-    # ---- A kill at some moment of it, ever later, and the same file again
-    found, counts, ends = set(), set(), []
-    # One may take much longer or shorter than the first one did, as others use the machine too. So `last` goes by what the kills find, and there are more of
-    # them until they have found all: the old repository, the new one, and three states at least.
-    last = took * 1.1
-    while (number := len(ends)) < KILLS or not ("new" in found and len(counts) > 2) and number < 5 * KILLS:
-        await crowd_again()
-        asked = asyncio.create_task(place.try_to(R + "importRepo", car, token, kind=CAR))
-        wait = last * (number % KILLS) / (KILLS - 1)
-        await asyncio.sleep(wait)
-        await kill()
-        answer = await asked
-        await place.start()
-        state, gone = await look()
-        if state == "new":
-            last = min(last, wait)
-        elif number % KILLS == KILLS - 1:
-            last *= 1.5
-        if answer is not None and answer.status != 200:
-            state = f"an answer: {answer.error}"
-        found.add(state if state == "new" or answer is None else f"{state}, after an answer")
-        counts.add(gone)
-        # Cut once more on the way, if there is a way.
-        asked = asyncio.create_task(place.try_to(R + "importRepo", car, token, kind=CAR))
-        await asyncio.sleep(took / 3)
-        await kill()
-        await asked
-        await place.start()
-        found.add((await look())[0])
-        answer = await place.client.post(R + "importRepo", car, token, kind=CAR)
-        ends.append((answer.status, await end() == uncut, verify((await place.client.get(Y + "getRepo", None, did=did)).body, did, key) == (after, None)))
-        await kill()
-    print(f"an import that makes room for {len(new)} records takes {took:.1f} s, and after the kills so many had gone: {sorted(counts)}")
-    move.check("each kill leaves a whole repository", found, {"old", "between", "new"})
-    move.check("not always the same one between", len(counts) > 2, True)
-    move.check("and the same end", ends, [(200, True, True)] * len(ends))
-
-    # ---- An orderly end, which gives a request 7 s, when it takes longer than that
-    await crowd_again()
-    for start in range(390, 390 + 130 * LONGER, 130):
-        old |= {f"{NOTE}/{i:05}": album(i * 1000, 1000) for i in range(start, start + 130)}
-        await place.post("more into the crowd", R + "importRepo", file_of(did, old, known)[0], token, kind=CAR)
-    before = {name: cid_of(CBOR, block) for name, block in old.items()}
-    doomed = [name for name in reversed(list(old)) if after.get(name) != before[name]]
-    move.check("the larger crowd", await look(), ("old", 0))
-    latest = await place.client.get(Y + "getLatestCommit", None, did=did)
-    asked = asyncio.create_task(leaver.post(R + "importRepo", car, token, kind=CAR))
-    while (await place.client.get(Y + "getLatestCommit", None, did=did)).body == latest.body:
-        await asyncio.sleep(0.02)
-    place.server.said()
-    place.server.signal(signal.SIGTERM)
-    move.check("it ends", await place.server.end(), 0)
-    move.check("and says what it gave up", [line for line in place.server.said() if "given up" in line], ["1 requests were given up"])
-    move.check("nobody has an answer", type((await asyncio.gather(asked, return_exceptions=True))[0]), NoAnswer)
-    place.client.close()
-    await place.start()
-    state, gone = await look()
-    print(f"after the orderly end {gone} of {len(doomed)} had gone")
-    move.check("a whole repository, and the firehose has it", state, "between")
-    await place.post("the file once more", R + "importRepo", car, token, kind=CAR)
-    move.check("the same end again", ((await look())[0], await end() == uncut), ("new", True))
-
-
-# ---- An import that comes in parts
-
-
-def letter(number):
-    return encode({"$type": NOTE, "text": hashlib.sha256(b"%d" % number).hexdigest() * 80})
-
-
-async def in_parts(move):
-    place, password = move.wide, "the password of dora"
-    await place.start()
-    made = await place.post("a fourth server", S + "createAccount", {"handle": "dora.wide.test", "email": "dora@mail.test", "password": password}, None)
-    did, token = made["did"], made["accessJwt"]
-    key = (await place.get("dora's key", I + "getRecommendedDidCredentials", token))["verificationMethods"]["atproto"]
-
-    # What she has, and what comes: some of the same, some with another value, some new ones, and some of hers aren't in it
-    old = {f"{NOTE}/{i:05}": encode(note(i)) for i in range(0, 20_000, 4)}
-    new = {f"{NOTE}/{i:05}": old[f"{NOTE}/{i:05}"] if i % 16 == 0 else letter(i) for i in range(20_000) if i % 16 != 4}
-    (car, root), (first, _) = file_of(did, new), file_of(did, old)
-    before, after = ({name: cid_of(CBOR, block) for name, block in some.items()} for some in (old, new))
-    differs = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
-    # It is sent to an active account first, whose followers would have to fetch a repository that grows.
-    await place.post("what she has", R + "importRepo", first, token, kind=CAR)
-    answer = await place.try_to(R + "importRepo", car, token, kind=CAR)
-    move.check("an active account", answer and (answer.status, "Deactivate the account" in answer.error), (413, True))
-    await place.post("off", S + "deactivateAccount", {}, token)
-
-    async def look():
-        """What there is now, and how many of the changes have been made. They are made in the order of the keys."""
-        records, wrong = verify((await place.client.get(Y + "getRepo", token, did=did)).body, did, key)
-        status = await place.status(token)
-        if wrong or status["indexedRecords"] != len(records):
-            return wrong or f"a repository of {len(records)} records, and a status of {status['indexedRecords']}", 0
-        made = sum(records.get(name) == after.get(name) for name in differs)
-        at = differs[made - 1] if made else ""
-        if records != {name: cid for name, cid in after.items() if name <= at} | {name: cid for name, cid in before.items() if name > at}:
-            return f"another repository of {len(records)} records", made
-        return "old" if made == 0 else "new" if made == len(differs) else "between", made
-
-    async def end():
-        status = await place.status(token)
-        return {name: value for name, value in status.items() if name not in ("repoCommit", "repoRev")}
-
     async def is_the_file():
         """Whether the export has the blocks that the file has, byte for byte, and only its commit is another one."""
         (_, theirs), (roots, ours) = read_car(car), read_car((await place.client.get(Y + "getRepo", token, did=did)).body)
         commits = [cid for cid in theirs if cid not in ours]
         return len(commits) == 1 and commits[0] == read_car(car)[0][0] and {cid: block for cid, block in ours.items() if cid != roots[0]}.items() <= theirs.items()
 
-    async def activate():
-        answer = await place.client.post(S + "activateAccount", None, token)
-        return "on" if answer.status == 200 else "not whole" if answer.status == 400 and "The repository isn't whole" in answer.error else answer.error
-
-    move.check("before", await look(), ("old", 0))
-    data, saved = place.server.folder / "data", place.server.folder / "saved"
-    place.server.signal(signal.SIGTERM)
-    move.check("it stops", await place.server.end(), 0)
-    data.rename(saved)
+    def files():
+        """The files of accounts, and those that are on their way"""
+        passing = data / "blobs/passing"
+        return {file.name for file in (data / "store/accounts").glob("*/*")}, list(passing.iterdir()) if passing.exists() else []
 
     async def again():
         shutil.rmtree(data, ignore_errors=True)
@@ -817,146 +669,145 @@ async def in_parts(move):
         await place.server.end()
         place.client.close()
 
-    async def begins(asked):
-        """Waits until the import has written something, or is over."""
-        now = (await place.status(token))["repoCommit"]
-        while not asked.done() and (await place.status(token))["repoCommit"] == now:
-            await asyncio.sleep(0.002)
+    def send():
+        return asyncio.create_task(place.try_to(R + "importRepo", car, token, kind=CAR))
+
+    async def begins(asked, kind=".base"):
+        """Waits until the import writes into the account's next files, or is over. No other account has any."""
+        while not asked.done() and not {file for file in files()[0] - had if file.endswith(kind)}:
+            await asyncio.sleep(0.001)
+
+    move.check(f"{name} before", await look(), "old")
+    place.server.signal(signal.SIGTERM)
+    move.check("it stops", await place.server.end(), 0)
+    data.rename(saved)
 
     await again()
+    had, told = files()[0], await place.told(did)
     began = time.monotonic()
-    asked = asyncio.create_task(Client(place.server.port, "10.1.0.3").post(R + "importRepo", car, token, kind=CAR))
+    asked = send()
     await begins(asked)
     writes = time.monotonic()
-    move.check("an import in parts", (await asked).status, 200)
+    move.check("an import that no batch has room for", (await asked).status, 200)
     took, writes = time.monotonic() - began, time.monotonic() - writes
-    move.check("all of it", (await look(), await is_the_file()), (("new", len(differs)), True))
+    move.check("all of it", (await look(), await is_the_file()), ("new", True))
+    move.check("whoever follows it hears of it once, if it is active", (await place.told(did))[len(told) :], ["#sync"] if is_active else [])
     uncut = await end()
-    move.check("how many", (uncut["indexedRecords"], uncut["repoBlocks"]), (len(new), len(read_car(car)[1])))
+    move.check("how many", (uncut[0]["indexedRecords"], uncut[0]["repoBlocks"], uncut[0]["importedBlobs"]), (len(new), len(read_car(car)[1]), 0))
     await kill()
 
-    # ---- While it is under way nobody can use the account, or send another file. Its client leaves, as behind a proxy that gives up, and it goes on.
+    # ---- Its client leaves in the middle, as behind a proxy that gives up, and it goes on. Meanwhile there is the old repository, which somebody may activate, and nobody can send another file.
     for _ in range(5):
         await again()
         leaver = Client(place.server.port, "10.1.0.3")
         asked = asyncio.create_task(leaver.post(R + "importRepo", car, token, kind=CAR))
         await begins(asked)
-        allowed = await activate()
         answer = await place.client.post(R + "importRepo", car, token, kind=CAR)
         # If the import was through too early, both may have been taken.
         if answer.status == 503:
             break
         await kill()
-    move.check("activated in the middle", allowed, "not whole")
     place.look("the same file while it is under way", answer, (503, "NotEnoughResources: Not Enough Resources"))
     asked.cancel()
     leaver.close()
+    if not is_active:
+        await place.post("activated in the middle", S + "activateAccount", None, token)
+    else:
+        await place.post("active already", S + "activateAccount", None, token)
     until = time.monotonic() + 20 * took + LONG
     while time.monotonic() < until and (await place.status(token))["indexedRecords"] != len(new):
         await asyncio.sleep(0.1)
-    # The last part takes the mark away that says so.
-    move.check("it goes through without its client", (await look(), await end() == uncut), (("new", len(differs)), True))
-    move.check("and then she can use it", (await activate(), await place.is_told(did)), ("on", True))
+    move.check("it goes through without its client", (await look(), await place.is_told(did)), ("new", True))
     await kill()
 
-    # ---- A new password in the middle, because somebody else sent the file. It ends there, and what the owner does next doesn't wait for anything.
+    # ---- A new password in the middle, because somebody else sent the file. It ends there, and there is what there was.
+    mail, second = f"{name}@mail.test", "another password"
     for _ in range(5):
         await again()
-        token = made["accessJwt"]
         move.world.resets.clear()
-        await place.client.post(S + "requestPasswordReset", {"email": "dora@mail.test"})
-        while "dora@mail.test" not in move.world.resets:
+        await place.client.post(S + "requestPasswordReset", {"email": mail})
+        while mail not in move.world.resets:
             await asyncio.sleep(0.01)
         asked = asyncio.create_task(Client(place.server.port, "10.1.0.3").post(R + "importRepo", car, token, kind=CAR))
         await begins(asked)
-        changed = await place.client.post(S + "resetPassword", {"token": move.world.resets["dora@mail.test"], "password": "another password of dora"})
+        changed = await place.client.post(S + "resetPassword", {"token": move.world.resets[mail], "password": second})
         answer = await asked
         if answer.status != 200:
             break
         await kill()
     move.check("a new password ends an import", (changed.status, answer.status, answer.error.partition(":")[0]), (200, 400, "ExpiredToken"))
-    token = (await place.post("she signs in", S + "createSession", {"identifier": did, "password": "another password of dora"}, None))["accessJwt"]
-    move.check("a whole repository, and only a part of the file", (await look())[0], "between")
-    move.check("nothing is told of it", await place.is_silent(did), True)
-    await kill()
-    await place.start()
-    move.check("she has it as it is", (await activate(), await place.is_told(did)), ("on", True))
-    await place.post("off again", S + "deactivateAccount", {}, token)
-    await place.post("her own file", R + "importRepo", first, token, kind=CAR)
-    move.check("all of hers is back", (await look(), await activate(), await place.is_told(did)), (("old", 0), "on", True))
-    token = made["accessJwt"]
+    old_token, token = token, (await place.post("a sign-in", S + "createSession", {"identifier": did, "password": second}, None))["accessJwt"]
+    move.check("nothing of it is there", (await look(), files()), ("old", (had, [])))
+    await place.post("the owner's own", R + "importRepo", car, token, kind=CAR)
+    move.check("and that is there", (await look(), await end() == uncut), ("new", True))
+    token = old_token
     await kill()
 
     # ---- A kill at some moment of it, ever later, and the same file again
-    found, counts, ends = set(), set(), []
+    found, ends, left, written = set(), [], set(), 0
     # If all take longer than the first one did, no kill comes after the end. Then there are more, until one does.
-    while (number := len(ends)) < KILLS or "new" not in found and number < 5 * KILLS:
+    while (number := len(ends)) < 2 * KILLS or "new" not in found and number < 6 * KILLS:
         await again()
-        asked = asyncio.create_task(place.try_to(R + "importRepo", car, token, kind=CAR))
-        await asyncio.sleep(took * 1.1 * number / KILLS)
+        asked = send()
+        # Each second one while it writes
+        if number % 2:
+            await begins(asked)
+            await asyncio.sleep(writes * 1.2 * number / KILLS / 2)
+        else:
+            await asyncio.sleep(took * 1.2 * number / KILLS / 2)
         await kill()
+        written += bool(files()[0] - had)
         answer = await asked
         await place.start()
-        state, made = await look()
-        if state == "between" and (allowed := await activate()) != "not whole":
-            state = f"between, and activated: {allowed}"
+        state = await look()
         found.add(state if state == "new" or answer is None else f"{state}, after an answer")
-        counts.add(made)
-        # Cut once more, and this time while it writes.
-        asked = asyncio.create_task(Client(place.server.port, "10.1.0.3").post(R + "importRepo", car, token, kind=CAR))
-        await begins(asked)
-        await asyncio.sleep(writes * number / KILLS)
-        await kill()
-        await asyncio.gather(asked, return_exceptions=True)
-        await place.start()
-        state, later = await look()
-        found.add(state if later >= made else f"{state}, and less than before")
-        counts.add(later)
+        # What nothing names goes at the start, and before anybody can begin with another one.
+        until = time.monotonic() + LONG
+        while time.monotonic() < until and (len(files()[0]) > 2 or files()[1]):
+            await asyncio.sleep(0.01)
+        left.add((len(files()[0]) <= 2, len(files()[1])))
         answer = await place.client.post(R + "importRepo", car, token, kind=CAR)
-        ends.append((answer.status, await end() == uncut, await look(), await is_the_file(), await activate()))
+        ends.append((answer.status, await look(), await is_the_file(), await end() == uncut))
         await kill()
-    print(f"an import of {len(new)} records in parts takes {took:.1f} s, {writes:.1f} of which it writes, and after the kills so many of {len(differs)} changes were made: {sorted(counts)}")
-    move.check("each kill leaves a whole repository", found, {"old", "between", "new"})
-    move.check("not always the same one between", len(counts) > 3, True)
-    move.check("and the same end", ends, [(200, True, ("new", len(differs)), True, "on")] * len(ends))
+    print(f"{name}'s import of {len(new)} records takes {took:.1f} s, {writes:.1f} of which it writes. {written} of {len(ends)} kills found files of it")
+    move.check("each kill leaves one of both", found, {"old", "new"})
+    move.check("some came while it wrote", written > KILLS / 2, True)
+    move.check("nothing else is left", left, {(True, 0)})
+    move.check("and the same end", ends, [(200, "new", True, True)] * len(ends))
 
     # ---- An orderly end in the middle
     await again()
-    asked = asyncio.create_task(place.try_to(R + "importRepo", car, token, kind=CAR))
-    await asyncio.sleep(took / 2)
+    asked = send()
+    await begins(asked)
     place.server.signal(signal.SIGTERM)
     move.check("it ends", await place.server.end(), 0)
     answer = await asked
     place.client.close()
     await place.start()
-    state, _ = await look()
-    move.check("whoever has an answer has all of it", state == "new" if answer and answer.status == 200 else state in ("old", "between", "new"), True)
-    blobs = data / "blobs/passing"
-    move.check("no file is left", list(blobs.iterdir()) if blobs.exists() else [], [])
+    state = await look()
+    move.check("whoever has an answer has all of it", state == "new" if answer and answer.status == 200 else state in ("old", "new"), True)
+    move.check("no file is left", files()[1], [])
     await place.post("the file once more", R + "importRepo", car, token, kind=CAR)
-    move.check("the same end again", (await look(), await is_the_file()), (("new", len(differs)), True))
+    move.check("the same end again", (await look(), await is_the_file()), ("new", True))
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=pathlib.Path, default=RIG / "target/debug/diamondback")
     parser.add_argument("--folder", type=pathlib.Path, default=SCRATCH, help="for the state and the logs of all servers")
-    parser.add_argument("--crowd", action="store_true", help="only the import that makes room for itself")
-    parser.add_argument("--parts", action="store_true", help="only the import that comes in parts")
+    parser.add_argument("--large", action="store_true", help="only the imports that no batch has room for")
     arguments = parser.parse_args()
     move = Move(arguments.binary, arguments.folder)
     await move.begin()
     try:
-        if not arguments.crowd and not arguments.parts:
+        if not arguments.large:
             await live(move)
-        if not arguments.parts:
-            await crowded(move)
-        if not arguments.crowd:
-            await in_parts(move)
+        await crowd(move)
+        await letters(move)
     finally:
         for place in (move.old, move.new, move.full, move.wide):
             place.stop()
-    expected = CROWD if arguments.crowd else PARTS if arguments.parts else CHECKS + CROWD + PARTS
+    expected = CROWD + LETTERS + (0 if arguments.large else CHECKS)
     print(f"{move.steps} checks of {expected}, {len(move.wrong)} wrong")
     if move.wrong or move.steps != expected:
         print(f"wrong: {'; '.join(move.wrong) or 'how many there were'}. See {move.folder}")

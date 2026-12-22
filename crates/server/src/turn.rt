@@ -6,7 +6,7 @@
 
 use crate::account::Found;
 use crate::after::Theirs;
-use crate::arrival::{Arrivals, Arrived, PLACES};
+use crate::arrival::{Arrivals, Arrived, FETCHES, Filed, IMPORTS, PULLED, UPLOADS};
 use crate::auth::Who;
 use crate::clock::{self, MINUTE};
 use crate::config::Config;
@@ -16,16 +16,20 @@ use crate::drive;
 use crate::fault::Fault;
 use crate::files::{Files, Pin};
 use crate::holds::{Hold, Holds};
-use crate::import::Left;
 use crate::lanes::{Lane, Memory, Slots};
 use crate::large::{self, Large, Looked};
 use crate::limits::{Limits, Taken};
+use crate::moving::Counting;
 use crate::oauth::Apps;
 use crate::pauses::Pauses;
 use crate::pay::Payer;
+use crate::pieces::{self, Appended, Holding, Turns};
 use crate::plc::{Genesis, Publication, Writer};
 use crate::proxy::{self, Passage};
+use crate::pull::Pulls;
 use crate::refusals::Refusals;
+use crate::restored;
+use crate::rows::Restore;
 use crate::shares::Outgoing;
 use crate::spaces::After;
 use crate::spaces::courier::Courier;
@@ -41,13 +45,14 @@ use mst::{BlockError, MstError};
 use oauth::Set;
 use repo::RepoError;
 use say::say;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use store::{Batch, ReadError, Reads, Store, Ticket, Version, View};
+use store::{Batch, Position, ReadError, Reads, Store, Ticket, Version, View};
 use syntax::{Tid, TidClock, rev_after};
 
 /// What all requests share.
@@ -73,7 +78,14 @@ pub struct Server {
     pub imports: Lane,
     /// The places for repositories that come in a file, from its first byte to the end of the import, and the threads that receive them.
     pub arrivals: Arrivals,
+    /// The same for repositories that this server fetches
+    pub pulled: Arrivals,
     pub receivers: Lane,
+    /// The same for large blobs: for those that people send, and for those that this server fetches. `sniffing`: one of them is in memory with more than its beginning.
+    pub uploads: Arrivals,
+    pub fetches: Arrivals,
+    pub uploaders: Lane,
+    pub sniffing: Mutex<()>,
     /// What the imports that come in parts have together for where their blocks are.
     pub indexes: Memory,
     /// What they have looked at.
@@ -93,11 +105,24 @@ pub struct Server {
     pub refusals: Refusals,
     /// Tells other servers what happens in spaces here.
     pub courier: Courier,
+    /// The accounts whose data this server fetches.
+    pub pulls: Pulls,
+    /// Who has the files of uploads.
+    pub pieces: Turns,
     /// What there is of OAuth beside the rows.
     pub(crate) apps: Apps,
     /// A random name that no other process has, also none that starts with the same data.
     pub process: String,
+    /// Each time that these data were restored from a backup, oldest first.
+    pub(crate) restores: Vec<Restore>,
+    /// Revs that were given out after a restore and that are ahead of every clock.
+    ahead: Mutex<BTreeSet<u64>>,
+    /// What the backups say of themselves. None are set up if it is `None`.
+    pub backups: Mutex<Option<Backups>>,
 }
+
+/// Asks the backups how they are doing.
+pub type Backups = Arc<dyn Fn() -> Json + Send + Sync>;
 
 /// How many streams may be open. The firehose's consumers aren't among them.
 const STREAMS: usize = 256;
@@ -116,6 +141,7 @@ impl Server {
             Err(_) => 1,
         };
         let files = Files::new(config.blobs.clone(), config.keep_free);
+        pieces::find(&store, &files);
         let sweep = files.sweep(&store);
         if !sweep.is_empty()
             && let Err(error) = thread::Builder::new().name("sweep".to_string()).spawn(move || sweep.run())
@@ -124,15 +150,29 @@ impl Server {
         }
         // Two threads are left for others, whatever one account has to do.
         let disk = Lane::start("disk", 8, 1024, 32, 6);
+        let restores = restored::all(&store);
+        let mut tids = Tids::new(clock_id);
+        if let Some(restore) = restores.last() {
+            // The server that these data are from may have had a clock that is ahead of ours, and revs from after them. Each of ours has to be above those, or others take what is new here for old.
+            tids.begin_at(restore.at_ms.saturating_mul(1000));
+        }
         Server {
             files,
+            restores,
+            ahead: Mutex::new(BTreeSet::new()),
+            backups: Mutex::new(None),
             crowds: Crowds::new(disk.clone()),
             disk,
             // Those that wait have their files in memory.
             imports: Lane::start("import", 1, 8, 2, 1),
-            arrivals: Arrivals::new(),
+            arrivals: Arrivals::new(IMPORTS),
+            pulled: Arrivals::new(PULLED),
             // One that has lost its place notices that after `arrival::LOOK`, and whoever has it then waits for so long. `Arrivals` says how many an account may have.
-            receivers: Lane::start("arrival", PLACES, 0, 0, PLACES),
+            receivers: Lane::start("arrival", IMPORTS.all + PULLED.all, 0, 0, IMPORTS.all + PULLED.all),
+            uploads: Arrivals::new(UPLOADS),
+            fetches: Arrivals::new(FETCHES),
+            uploaders: Lane::start("upload", UPLOADS.all + FETCHES.all, 0, 0, UPLOADS.all + FETCHES.all),
+            sniffing: Mutex::new(()),
             indexes: Memory::new(large::INDEXES),
             looked: Looked::new(),
             counts: Lane::start("count", 2, 64, 4, 1),
@@ -153,8 +193,10 @@ impl Server {
             holds: Holds::new(),
             refusals: Refusals::new(),
             courier: Courier::new(),
+            pulls: Pulls::new(),
+            pieces: Turns::new(),
             process: base32_encode(&clock::random(15)),
-            tids: Mutex::new(Tids::new(clock_id)),
+            tids: Mutex::new(tids),
         }
     }
 
@@ -176,6 +218,11 @@ impl Server {
         }
     }
 
+    /// Whether this number of the firehose is from a server that has gone on without these data. Whoever has it knows of things that aren't here.
+    pub fn is_lost(&self, position: Position) -> bool {
+        self.restores.iter().any(|restore: &Restore| restore.from < position.0 && position.0 < restore.to)
+    }
+
     /// Later than every other that this gave, but see `Tids`.
     pub fn next_tid(&self) -> Tid {
         self.tids.lock().unwrap().next(clock::now_micros())
@@ -185,7 +232,17 @@ impl Server {
     /// goes on from there: `tids` isn't told, or one such repository would put the revs and the keys of all others into the future.
     /// Fails if the rev is of the year 2255 or later.
     pub fn next_rev(&self, after: Tid) -> Result<Tid, Fault> {
-        rev_after(after, self.next_tid()).ok_or_else(|| Fault::internal(&format!("no rev comes after {}", after.to_text())))
+        let next = self.next_tid();
+        let none = || Fault::internal(&format!("no rev comes after {}", after.to_text()));
+        if self.restores.is_empty() || after.as_u64() < next.as_u64() {
+            return rev_after(after, next).ok_or_else(none);
+        }
+        // The server that these data are from went on from there microsecond by microsecond too, and others may have some of its revs that are lost here. So this leaves out a second, once.
+        let mut given = self.ahead.lock().unwrap();
+        let from = if given.remove(&after.as_u64()) { after } else { Tid::from_parts(after.micros().saturating_add(1_000_000), 0).unwrap_or(after) };
+        let rev = rev_after(from, next).ok_or_else(none)?;
+        given.insert(rev.as_u64());
+        Ok(rev)
     }
 }
 
@@ -194,11 +251,18 @@ impl Server {
 pub struct Tids {
     clock: TidClock,
     number: u16,
+    /// None is from before this, whatever the clock says.
+    least_micros: u64,
 }
 
 impl Tids {
     pub fn new(number: u16) -> Tids {
-        Tids { clock: TidClock::new(number), number }
+        Tids { clock: TidClock::new(number), number, least_micros: 0 }
+    }
+
+    /// From here on, and for good, none is from before this. After a restore others may have revs from a server whose clock was ahead of ours.
+    pub fn begin_at(&mut self, micros: u64) {
+        self.least_micros = self.least_micros.max(micros);
     }
 
     /// From here on they are later than this one too, as if the clock had been there.
@@ -207,11 +271,12 @@ impl Tids {
     }
 
     pub fn next(&mut self, now_micros: u64) -> Tid {
+        let now_micros = now_micros.max(self.least_micros);
         let next = self.clock.next(now_micros);
         if next.micros() <= now_micros.saturating_add(MINUTE * 1000) {
             return next;
         }
-        *self = Tids::new((self.number + 1) % 1024);
+        *self = Tids { least_micros: self.least_micros, ..Tids::new((self.number + 1) % 1024) };
         self.clock.next(now_micros)
     }
 }
@@ -229,9 +294,11 @@ pub enum Stop {
     Late(Fault, Weight),
     /// The rest doesn't fit into one batch with this, so this is written first, and then the job runs again.
     Part(Box<Part>),
-    /// It has looked at some of what it has to look at before it writes anything, and lets others have the thread. In the end it would write so much, by what is known
-    /// up to here.
+    /// It has done some of what it has to do, and lets others have the thread. In the end it will have written so much to the log, by what is known up to here, or ten times as much into the
+    /// account's files (`pay::look`).
     Looked(usize),
+    /// It has done some of what it has to do, which is in `Facts`, and lets others have the thread.
+    Paused,
     /// An import can't go on before others have, or before the store has caught up. It goes behind the others after this time.
     Behind(Duration),
 }
@@ -241,6 +308,8 @@ pub struct Part {
     pub batch: Batch,
     /// As in `Done`
     pub unneeded: Vec<(u32, Cid)>,
+    /// Uploads whose files go at once, whatever a crash leaves of the batch: one without a file is as good as none.
+    pub uploads: Vec<(u32, String)>,
     /// What all parts together take, about, if that is more than one batch can have. It is paid before the first of them.
     pub whole: usize,
 }
@@ -257,19 +326,67 @@ pub enum Need {
     Note(Box<Batch>, Question),
     /// The body goes into the file of this account's blob.
     Keep(u32, Cid),
+    /// Another server has the body.
+    Bring(Box<Bring>),
+    /// The body goes behind what the file of an upload has. Then `Facts::appended` says what became of it.
+    Append(Box<Append>),
     /// The body, which is still to come, goes into a file or into memory. Then `Turn::file` or `Turn::bytes` has it. It is for this account, which has this epoch.
     Receive(u32, u64),
+    /// The same for a blob, which goes into a file of its own. Then `Turn::filed` has it.
+    File(Filing),
 }
 
 impl Need {
     /// Whether it leaves something behind, here or elsewhere, also if nothing comes of the request.
     pub fn is_lasting(&self) -> bool {
         match self {
-            Need::Hash(_) | Need::Join(_) | Need::Receive(..) => false,
+            Need::Hash(_) | Need::Join(_) | Need::Receive(..) | Need::File(_) | Need::Bring(_) | Need::Append(_) => false,
             Need::Fetch(question) => question.is_post,
             Need::Publish(..) | Need::Note(..) | Need::Keep(..) => true,
         }
     }
+}
+
+/// A body for this job, which another server has. If that answers with a 200 the job goes on as if somebody had sent it with the request, and `Facts::brought` says so.
+pub struct Bring {
+    pub question: Question,
+    /// It is a long one that goes into a file, for this account with this epoch (`Need::Receive`, `Need::File`). Else all of it is in memory before the job goes on.
+    pub into: Option<(u32, u64)>,
+}
+
+/// A large blob that is still to come.
+pub struct Filing {
+    /// The account that it is for, which has this epoch
+    pub account: u32,
+    pub epoch: u64,
+    /// How many bytes more the account's blobs may take, if somebody has said how many.
+    pub room: Option<u64>,
+}
+
+/// The next piece of a file (pieces.rt).
+pub struct Append {
+    pub account: u32,
+    pub epoch: u64,
+    pub id: String,
+    /// How long the file has to be. `None`: there is none yet.
+    pub from: Option<u64>,
+    /// The upload that this one takes the place of
+    pub before: Option<String>,
+    /// How long it may get, and how long it will be, if somebody has said so.
+    pub most: u64,
+    pub length: Option<u64>,
+    /// With this piece it is whole, and becomes the request's body.
+    pub is_last: bool,
+}
+
+/// How another server has answered to that.
+pub struct Brought {
+    /// 0 if there was no answer.
+    pub status: u16,
+    /// Why there was none, in the words of the egress proxy.
+    pub failure: Option<String>,
+    /// What an answer says that isn't a 200, if it is one of XRPC's: its error, and its message.
+    pub error: Option<String>,
 }
 
 /// Work with a password, which takes tens of milliseconds and 16 MB.
@@ -355,6 +472,8 @@ pub struct Facts {
     pub publication: Publication,
     /// The file of a blob, once it is on disk. Nobody else removes it until the job ends.
     pub file: Option<(u32, Cid, Pin)>,
+    /// The blob that another server has turned out to be a large one.
+    pub is_large: bool,
     /// Another server's answer, if it may lack something that the account has just written.
     pub theirs: Option<Arc<Theirs>>,
     /// What this job asks others for at the moment is of use to it, and no more: without a place for the question it goes on, and `has_missed` says that there was none.
@@ -362,10 +481,16 @@ pub struct Facts {
     pub has_missed: bool,
     /// This upload was counted as one that an account brings along when it moves here (`pay::BRINGING`).
     pub brings: bool,
-    /// What an import that is written in parts still has to delete.
-    pub left: Option<Left>,
-    /// How far an import is whose new records are written in parts.
+    /// How far an import is that goes into the account's files at once.
     pub large: Option<Large>,
+    /// What came of asking another server for the body.
+    pub brought: Option<Brought>,
+    /// What became of the piece that came with this request.
+    pub appended: Option<Appended>,
+    /// While it has the file of its account's upload.
+    pub holding: Option<Holding>,
+    /// How far this job is with going through all that an account has.
+    pub counting: Option<Counting>,
     /// This job has noted something (`fetch_noted`), and the disk has it.
     pub has_noted: bool,
     /// The same as `large` for one of a repository in a space. In a box, as there are some hashes of 2 KB in it, and every request has these facts.
@@ -384,7 +509,7 @@ pub enum Hashed {
 
 impl Facts {
     pub fn new() -> Facts {
-        Facts { hashes: Vec::new(), fetches: Vec::new(), draws: Vec::new(), leads: Vec::new(), own: None, has_own: false, proof: None, was_newest: false, signer: None, attested: None, sets: Vec::new(), renews_since: None, nonce: None, publication: Publication::None, file: None, theirs: None, left: None, large: None, star: None, signs: None, not_before: None, can_miss: false, has_missed: false, brings: false, has_noted: false }
+        Facts { hashes: Vec::new(), fetches: Vec::new(), draws: Vec::new(), leads: Vec::new(), own: None, has_own: false, proof: None, was_newest: false, signer: None, attested: None, sets: Vec::new(), renews_since: None, nonce: None, publication: Publication::None, file: None, theirs: None, large: None, brought: None, appended: None, holding: None, counting: None, star: None, signs: None, not_before: None, can_miss: false, has_missed: false, is_large: false, brings: false, has_noted: false }
     }
 }
 
@@ -399,17 +524,23 @@ pub struct Done {
     pub gone: Option<u32>,
     /// The account of which the batch ends a password, its own or a program's. What that one has put up and no record names goes then.
     pub ended: Option<u32>,
+    /// The batch also names the files that `Facts::large` has written, of so many bytes.
+    pub files: Option<usize>,
     /// What others have to hear of what was written in a space, and what goes there.
     pub spaces: After,
+    /// The batch begins or ends the pull of an account.
+    pub pulls: bool,
+    /// Uploads whose files go once the batch is durable.
+    pub uploads: Vec<(u32, String)>,
 }
 
 impl Done {
     pub fn read(response: Response) -> Done {
-        Done { response, batch: None, unneeded: Vec::new(), gone: None, ended: None, spaces: After::nothing() }
+        Done { response, batch: None, unneeded: Vec::new(), gone: None, ended: None, spaces: After::nothing(), files: None, pulls: false, uploads: Vec::new() }
     }
 
     pub fn write(response: Response, batch: Batch) -> Done {
-        Done { response, batch: Some(batch), unneeded: Vec::new(), gone: None, ended: None, spaces: After::nothing() }
+        Done { response, batch: Some(batch), unneeded: Vec::new(), gone: None, ended: None, spaces: After::nothing(), files: None, pulls: false, uploads: Vec::new() }
     }
 }
 
@@ -425,7 +556,9 @@ pub struct Turn<'a> {
     pub mime: &'a str,
     /// The same if it is too long for memory.
     pub file: Option<&'a Arrived>,
-    /// Nobody has read the body yet (`Need::Receive`).
+    /// The same if it is a blob's.
+    pub filed: Option<&'a Filed>,
+    /// Nobody has read the body yet (`Need::Receive`, `Need::File`).
     pub is_coming: bool,
     /// Whose limits it counts against: an IPv4 address, or the first half of an IPv6 one.
     pub client: IpAddr,
@@ -736,5 +869,39 @@ impl From<RepoError> for Stop {
                 Stop::Fault(Fault::internal("a repository refused a write"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = 3600 * 1_000_000;
+
+    #[test]
+    fn tids_begin_anew_but_never_in_front_of_a_restore() {
+        let now = 1_800_000_000 * 1_000_000;
+        let mut tids = Tids::new(1023);
+        let far = tids.next(now + HOUR);
+        assert_eq!(far.micros(), now + HOUR);
+        // Set right again. None comes twice, as the clock has another number.
+        let next = tids.next(now);
+        assert_eq!((next.micros(), next.as_u64() % 1024), (now, 0));
+
+        // The server that these data are from was an hour ahead.
+        let mut tids = Tids::new(7);
+        tids.begin_at(now + HOUR);
+        let mut last = tids.next(now);
+        assert_eq!(last.micros(), now + HOUR);
+        for minutes in 1..180 {
+            let next = tids.next(now + minutes * HOUR / 60);
+            assert!(next > last && next.micros() >= now + HOUR, "{minutes}");
+            last = next;
+        }
+        // Far ahead for a moment, and right again.
+        tids.next(now + 9 * HOUR);
+        let next = tids.next(now + HOUR / 2);
+        assert_eq!(next.micros(), now + HOUR);
+        assert!(tids.next(now + 2 * HOUR).micros() == now + 2 * HOUR);
     }
 }

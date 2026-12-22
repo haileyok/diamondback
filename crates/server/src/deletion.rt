@@ -4,7 +4,8 @@ use crate::account::{self, Found};
 use crate::fault::Fault;
 use crate::mail;
 use crate::networks;
-use crate::obj::text_of;
+use crate::obj::{Obj, text_of};
+use crate::restored;
 use crate::rounds;
 use crate::rows;
 use crate::session::LONGEST;
@@ -68,15 +69,24 @@ pub fn delete_account(turn: &mut Turn) -> Result<Done, Stop> {
     let mut batch = batch();
     // Whoever has it now may be somebody else.
     batch.expect.push((found.number, rows::PASSWORD.to_vec(), found.version()));
-    remove(turn, &found, batch)
+    restored::forget(turn, found.number, &mut batch)?;
+    remove(turn, &found, None, batch)
 }
+
+/// What the operator hears who deletes such an account.
+const UNTOLD: &str = "The account is gone here, and no other server was told so: a restore had left it off, and it may come back from an older moment of the backup. \
+    If it is to be gone for good, send this once more, and all others hear that it was deleted.";
 
 /// com.atproto.admin.deleteAccount. Also for one that is taken down.
 pub fn delete_any(turn: &mut Turn) -> Result<Done, Stop> {
     let did = text_of(turn.input, "did").unwrap_or_default();
     if let Some(found) = account::find(turn, &did)? {
         *turn.about = did;
-        return remove(turn, &found, batch());
+        // One that a restore couldn't bring back as a whole has rows that nobody can read, and the operator has to be able to do without it. Nobody was told of it since, and it is to come again from an older moment of the
+        // backup. An AppView that hears of a deletion in between forgets things of it that don't come back with its records.
+        let mut batch = batch();
+        let is_left_off = restored::forget(turn, found.number, &mut batch)?;
+        return remove(turn, &found, if is_left_off { Some(UNTOLD) } else { None }, batch);
     }
     // It may have been here once, and somebody may have missed that it isn't any more.
     let mut batch = batch();
@@ -84,19 +94,30 @@ pub fn delete_any(turn: &mut Turn) -> Result<Done, Stop> {
     Ok(Done::write(Response::new(200, Body::Empty), batch))
 }
 
-/// All of an account goes with this batch, but for its files, which go once the store has that.
-fn remove(turn: &Turn, found: &Found, mut batch: Batch) -> Result<Done, Stop> {
+/// All of an account goes with this batch, but for its files, which go once the store has that. `untold`: a restore has left it off, so some of its rows may be lost. Then nobody else hears of this, and that is the answer.
+fn remove(turn: &Turn, found: &Found, untold: Option<&str>, mut batch: Batch) -> Result<Done, Stop> {
     // Its handle or its state may be changed while this happens.
     batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
     batch.meta.push((0, rows::handle_key(&found.account.handle), None));
     account::move_addresses(turn, found, None, &mut batch)?;
-    mail::forget_names(found, &mut batch)?;
-    staged::forget(turn, &found.view, found.number, &mut batch)?;
+    // What these are about ends by itself after a while.
+    let as_far_as_goes = |done: Result<(), Stop>| match done {
+        Err(Stop::Fault(_)) if untold.is_some() => Ok(()),
+        other => other,
+    };
+    as_far_as_goes(mail::forget_names(found, &mut batch))?;
+    as_far_as_goes(staged::forget(turn, &found.view, found.number, &mut batch))?;
     warnings::forget(found.number, &mut batch);
     rounds::forget(found.number, &mut batch);
     batch.deletions.push(found.number);
-    batch.events.push(status::event(turn, found.number, &found.did, Some("deleted")));
-    let mut done = Done::write(Response::new(200, Body::Empty), batch);
+    let response = match untold {
+        Some(message) => Obj::new().text("message", message).response(),
+        None => {
+            batch.events.push(status::event(turn, found.number, &found.did, Some("deleted")));
+            Response::new(200, Body::Empty)
+        }
+    };
+    let mut done = Done::write(response, batch);
     done.gone = Some(found.number);
     Ok(done)
 }

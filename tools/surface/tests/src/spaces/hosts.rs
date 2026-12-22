@@ -1,11 +1,11 @@
 //! What goes between servers about spaces: who hears of what, what is tried again, and whose word counts.
 
 use super::{AUTHORIZE, Person, Syncer, any_key, members, person};
-use crate::accounts::steps::Stranger;
+use crate::accounts::steps::{Act, Stranger, walk};
 use crate::world::{Ask, Reply, World, dig, now_ms};
 use curve::Curve;
 use json::Json;
-use server::Failure;
+use server::{Failure, Fetched};
 
 pub const SYNCER: &str = "https://syncer.zz";
 pub const UPDATE: &str = "https://syncer.zz/xrpc/com.atproto.space.notifySpaceUpdate";
@@ -583,6 +583,94 @@ fn a_name_that_was_ours() {
     assert!(!net.asked.iter().any(|url| url.contains("notifyRepoUpdate")), "{:?}", net.asked);
     drop(net);
     assert_eq!((count(&world, &alice.did, b"z/w/"), count(&world, &bob.did, b"z/t/")), (1, 0));
+}
+
+/// Its server hears of a write until everybody knows where the authority is now. If it said yes, the space would miss that write.
+#[test]
+fn a_space_that_has_moved_away() {
+    const NAME: &str = "com.atproto.space.notifyRepoUpdate";
+    let (world, alice, _, space) = setup(&members(r#""publicWrite":true"#));
+    let dora = Stranger::new(&world, "dora");
+    let says = |rev: &str| {
+        let body = format!(r#"{{"space":"{space}","repo":"{}","repoRev":"{rev}","data":{{"$bytes":"{}"}}}}"#, dora.did, "A".repeat(43));
+        world.ask(&Ask::post(NAME, &body).bearer(&dora.token_for(&format!("{}#atproto_pds", alice.did), NAME)))
+    };
+    let lives_at = |url: &str| {
+        let mut net = world.net.lock().unwrap();
+        let Json::Object(members) = net.plc.get_mut(&alice.did).unwrap().last_mut().unwrap() else { panic!() };
+        let services = json::parse(format!(r#"{{"atproto_pds":{{"type":"AtprotoPersonalDataServer","endpoint":"{url}"}}}}"#).as_bytes(), &cbor::Limits::RECORD).ok().unwrap();
+        members.iter_mut().find(|one| one.0 == "services").unwrap().1 = services;
+    };
+    let turn = |what: &str| world.ask(&Ask::post(&format!("com.atproto.server.{what}"), "{}").bearer(&alice.token)).ok();
+    // Off and still here, the list goes on.
+    turn("deactivateAccount");
+    says("3kaaaaaaaaa2a").ok();
+    assert_eq!(count(&world, &alice.did, b"z/w/"), 1);
+    world.ask(&Ask::poke("com.atproto.server.activateAccount").bearer(&alice.token)).ok();
+    lives_at("https://other.zz");
+    // As long as the account is on, this is its server, whatever a document says.
+    says("3kaaaaaaaaa2b").ok();
+    turn("deactivateAccount");
+    let before = rows(&world, &alice.did, b"z/w/", |_, row| row.to_vec());
+    says("3kaaaaaaaaa2c").is(503, "SpaceMoved", "The authority of this space lives at another server by now. Its DID says at which");
+    assert!(rows(&world, &alice.did, b"z/w/", |_, row| row.to_vec()) == before);
+}
+
+/// Whoever hears that, or nothing, looks where the space is now.
+#[test]
+fn a_host_that_has_moved_hears_it_at_the_new_place() {
+    let world = World::new();
+    let alice = person(&world, "alice");
+    let dora = host(&world, "dora");
+    let space = format!("at:space/{}/com.example.forum/main", dora.did);
+    let place = |host: &str| format!("https://{host}.zz/xrpc/com.atproto.space.notifyRepoUpdate");
+    world.net.lock().unwrap().pages.insert(place("dora"), Ok((503, r#"{"error":"SpaceMoved"}"#.into())));
+    alice.note(&world, &space, "a", "x");
+    world.deliver();
+    assert_eq!(count(&world, &alice.did, b"z/t/"), 1);
+    let mut net = world.net.lock().unwrap();
+    let (_, page) = net.pages.get(&dora.url()).unwrap().clone().unwrap();
+    net.pages.insert(dora.url(), Ok((200, page.replace("https://dora.zz", "https://flora.zz"))));
+    net.syncers.push("https://flora.zz".to_string());
+    net.told.clear();
+    drop(net);
+    world.deliver_at(now_ms() + 121_000);
+    // Now it knows, also for another write.
+    alice.note(&world, &space, "b", "x");
+    world.deliver();
+    let heard = std::mem::take(&mut world.net.lock().unwrap().told);
+    assert_eq!((count(&world, &alice.did, b"z/t/"), heard.iter().map(|one| one.0.clone()).collect::<Vec<_>>()), (0, vec![place("flora"); 2]));
+}
+
+/// The old server of an authority that has moved may take what isn't for it any more. So nobody goes by a document that is older than ten minutes, but one question in that time is enough.
+#[test]
+fn where_the_authority_was_ten_minutes_ago() {
+    const MINUTE: u64 = 60_000;
+    // The age of the document that we have, whether the directory answers, and how often it was asked then for two writes
+    for (age, is_there, asked) in [(9, true, 0), (11, true, 1), (11, false, 1)] {
+        let world = World::new();
+        let alice = person(&world, "alice");
+        let dora = host(&world, "dora");
+        let space = format!("at:space/{}/com.example.forum/main", dora.did);
+        let look = Ask::get("com.atproto.identity.resolveDid", &format!("did={}", dora.did));
+        let page = world.net.lock().unwrap().pages.get(&dora.url()).unwrap().clone().unwrap().1;
+        let old = Fetched { status: 200, mime: "application/json".to_string(), etag: String::new(), body: page.clone().into_bytes(), at: now_ms() - age * MINUTE };
+        walk(&world, &look, |_, _| Act::Answer(Ok(old.clone()))).reply.ok();
+        let mut net = world.net.lock().unwrap();
+        net.pages.insert(dora.url(), if is_there { Ok((200, page.replace("https://dora.zz", "https://flora.zz"))) } else { Err(Failure::Other) });
+        net.syncers.push("https://flora.zz".to_string());
+        net.told.clear();
+        net.asked.clear();
+        drop(net);
+        for key in ["a", "b"] {
+            alice.note(&world, &space, key, "x");
+            world.deliver();
+        }
+        let net = world.net.lock().unwrap();
+        let heard: Vec<_> = net.told.iter().map(|one| one.0.split('/').nth(2).unwrap().to_string()).collect();
+        let place = if asked == 1 && is_there { "flora.zz" } else { "dora.zz" };
+        assert_eq!((heard, net.asked.iter().filter(|asked| asked.ends_with(&dora.url())).count()), (vec![place.to_string(); 2], asked), "{age} minutes, {is_there}");
+    }
 }
 
 /// While the authority is off, its syncers hear nothing. The list of writers stays right.

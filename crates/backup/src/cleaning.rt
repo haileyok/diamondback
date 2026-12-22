@@ -1,0 +1,328 @@
+//! Which objects are no longer needed, and removing them (DESIGN.md, "How it gets there"). It goes by the names and the lists alone. So it can be done from anywhere, by somebody who may delete.
+
+use crate::history::{History, Life};
+use crate::names::{self, Checkpoint, List, Name, Part, Piece};
+use crate::seal::{Keys, MORE};
+use crate::standing::PIECE;
+use crate::target::{Fault, Found, Hand};
+use crate::texts::{ENTRIES, Needed, read_needs};
+use crate::when::{DAY, HOUR, now_ms};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What has to stay so that each point of the last days can be gone back to, and the newest one in any case.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub pieces: BTreeSet<String>,
+    pub checkpoints: Vec<Checkpoint>,
+    /// Oldest first.
+    pub lists: Vec<(List, u32)>,
+    /// Those of them that say which things are needed. The others were made without some account that couldn't be read, longer ago than somebody wants to go back, and whatever they have is in one of these or came later.
+    pub asked: Vec<(List, u32)>,
+}
+
+/// Of things that came one after the other, by when they say that they came: no later than when each really did. A clock that is behind the times before it is wrong, or that one was, so all that is known of such a
+/// thing is that it came before the next one whose time fits again. `u64::MAX`: there is none yet. `before`: the highest time of what came in front of all these.
+fn latest(times: &[u64], before: u64) -> Vec<u64> {
+    let mut highest = before;
+    let fits: Vec<bool> = times.iter().map(|time| {
+        let does = *time >= highest;
+        highest = highest.max(*time);
+        does
+    }).collect();
+    let mut next = u64::MAX;
+    let mut all: Vec<u64> = times.iter().zip(fits).rev().map(|(time, does)| {
+        if does {
+            next = *time;
+        }
+        next
+    }).collect();
+    all.reverse();
+    all
+}
+
+/// `None`: all of it stays.
+///
+/// The names have the times by the server's clock, and that may have been wrong now and then. So each counts as no earlier than when it came by the other clock, and as `latest` says. A clock that was behind for a while
+/// makes nothing old that isn't, and one that was ahead only has some things stay longer. If it has just gone far ahead, or the server was off for some hours, nothing goes before the next list says the same.
+pub fn plan(history: &History, now_ms: u64, keep_ms: u64) -> Option<Kept> {
+    let since = now_ms.saturating_sub(keep_ms);
+    let mut lists: Vec<(List, u32)> = Vec::new();
+    for life in history.lives.values() {
+        let mut its = life.lists.clone();
+        its.sort_unstable_by_key(|(list, _): &(List, u32)| list.end);
+        lists.extend(its.iter().map(|(list, count)| (List { time_ms: life.at_least(&list.name(Part { number: 0, count: *count }), list.time_ms), ..*list }, *count)));
+    }
+    let times: Vec<u64> = lists.iter().map(|(list, _)| list.time_ms).collect();
+    if let [.., before, last] = times.as_slice()
+        && last.saturating_sub(*before) > DAY + 2 * HOUR
+    {
+        return None;
+    }
+    for ((list, _), time_ms) in lists.iter_mut().zip(latest(&times, 0)) {
+        list.time_ms = time_ms;
+    }
+    // What a server can't read any more is what a backup is for. So nothing goes because a list doesn't have it that was made without some account. Whatever was needed when the last one was made that had all of them stays, and
+    // all that came since, with every point at which those accounts were whole.
+    let usual = lists.partition_point(|(list, _)| list.time_ms <= since).saturating_sub(1);
+    let first = lists.get(..=usual)?.iter().rposition(|(list, _)| list.broken == 0)?;
+    let whole = lists[first].0;
+    let since = if first < usual { whole.time_ms } else { since };
+    // The life that a server would be restored from that is wanted as it was then. One counts only from its first list on.
+    let is_good = |life: u32| history.newest(life).is_some() && lists.iter().find(|(list, _)| list.life == life).is_some_and(|(list, _)| list.time_ms <= since);
+    let (&oldest, _) = history.lives.iter().rev().find(|(life, _)| **life <= whole.life && is_good(**life))?;
+    // As they are called.
+    let called = |some: &[(List, u32)]| -> Vec<(List, u32)> {
+        let names: BTreeSet<(u32, u64, u64)> = some.iter().map(|(list, _)| (list.life, list.start, list.end)).collect();
+        history.lives.values().flat_map(|life| life.lists.iter().copied()).filter(|(list, _)| names.contains(&(list.life, list.start, list.end))).collect()
+    };
+    let mut asked = lists[usual.max(first + 1).min(lists.len())..].to_vec();
+    asked.push(lists[first]);
+    let mut kept = Kept { pieces: BTreeSet::new(), checkpoints: Vec::new(), lists: called(&lists[first..]), asked: called(&asked) };
+    for (&number, life) in history.lives.range(oldest..) {
+        // The position that it had then.
+        let at = if number == oldest { last_before(history, number, since) } else { 0 };
+        // And one more, in case that one can't be read.
+        let behind = life.checkpoints.iter().filter(|(checkpoint, _)| checkpoint.end <= at).count();
+        let its: Vec<Checkpoint> = life.checkpoints.iter().skip(behind.saturating_sub(2)).map(|(checkpoint, _)| *checkpoint).collect();
+        let from = match its.first() {
+            Some(first) if behind > 0 => first.oldest,
+            // What came before the first checkpoint needs the log from its beginning on.
+            _ => history.beginning(number).or(its.first().map(|first| first.oldest)).unwrap_or(0),
+        };
+        for (other, until) in history.line(number) {
+            let Some(other) = history.lives.get(&other) else { continue };
+            // A small one that a larger one has isn't needed. They are in the order of their starts, and the longer comes first.
+            let mut end = 0;
+            for piece in &other.pieces {
+                if piece.end > end {
+                    end = piece.end;
+                    if piece.end > from && piece.start < until {
+                        kept.pieces.insert(piece.name());
+                    }
+                }
+            }
+        }
+        kept.checkpoints.extend(its);
+    }
+    Some(kept)
+}
+
+/// Where the last piece ends of those that are surely from before this time.
+fn last_before(history: &History, number: u32, time_ms: u64) -> u64 {
+    let times_of = |life: &Life| -> Vec<(u64, u64)> { life.pieces.iter().map(|piece| (piece.end, life.at_least(&piece.name(), piece.time_ms))).collect() };
+    let Some(life) = history.lives.get(&number) else { return 0 };
+    let before = history.lives.range(..number).flat_map(|(_, life)| times_of(life)).map(|(_, its_ms)| its_ms).max().unwrap_or(0);
+    let mut by_end = times_of(life);
+    by_end.sort_unstable();
+    let times: Vec<u64> = by_end.iter().map(|(_, its_ms)| *its_ms).collect();
+    by_end.iter().zip(latest(&times, before)).take_while(|(_, its_ms)| *its_ms <= time_ms).last().map_or(0, |((end, _), _)| *end)
+}
+
+/// The entries of a list, one after the other, with one part in memory at a time.
+pub struct Entries {
+    list: List,
+    count: u32,
+    next: u32,
+    part: Vec<Needed>,
+    at: usize,
+}
+
+impl Entries {
+    pub fn new(list: List, count: u32) -> Entries {
+        Entries { list, count, next: 0, part: Vec::new(), at: 0 }
+    }
+
+    /// Inside: this list, as it isn't as it was written, or a part of it has gone.
+    pub fn next(&mut self, hand: &mut Hand, keys: &Keys) -> Result<Result<Option<Needed>, List>, Fault> {
+        while self.at >= self.part.len() {
+            if self.next >= self.count {
+                return Ok(Ok(None));
+            }
+            let name = self.list.name(Part { number: self.next, count: self.count });
+            let object = match hand.get(&name, ENTRIES * 24 + MORE) {
+                Err(Fault::Missing) => return Ok(Err(self.list)),
+                other => other?,
+            };
+            let Some(part) = keys.open(&name, object).and_then(|text| read_needs(&text)) else { return Ok(Err(self.list)) };
+            self.part = part;
+            self.at = 0;
+            self.next += 1;
+        }
+        let entry = self.part.get(self.at).copied();
+        self.at = self.at.saturating_add(1);
+        Ok(Ok(entry))
+    }
+}
+
+/// Several lists together, asked for one name after the other in their order.
+pub struct Union {
+    lists: Vec<(Entries, Option<Needed>)>,
+}
+
+impl Union {
+    pub fn new(hand: &mut Hand, keys: &Keys, lists: &[(List, u32)]) -> Result<Result<Union, List>, Fault> {
+        let mut all = Vec::new();
+        for (list, count) in lists {
+            let mut entries = Entries::new(*list, *count);
+            match entries.next(hand, keys)? {
+                Ok(first) => all.push((entries, first)),
+                Err(spoilt) => return Ok(Err(spoilt)),
+            }
+        }
+        Ok(Ok(Union { lists: all }))
+    }
+
+    pub fn has(&mut self, hand: &mut Hand, keys: &Keys, name: &Name) -> Result<Result<bool, List>, Fault> {
+        let mut found = false;
+        for (entries, next) in &mut self.lists {
+            while next.is_some_and(|(its, _)| its < *name) {
+                *next = match entries.next(hand, keys)? {
+                    Ok(next) => next,
+                    Err(spoilt) => return Ok(Err(spoilt)),
+                };
+            }
+            found |= next.is_some_and(|(its, _)| its == *name);
+        }
+        Ok(Ok(found))
+    }
+}
+
+/// So long a piece of the log stays that a larger one has as well. Within a day of being spoilt the larger one is noticed and sent again (`standing::gap`), and until then these do its work.
+const DOUBLE: u64 = 2 * DAY;
+
+/// How much was removed, or could be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Freed {
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+/// Goes through all objects, and gives each that isn't needed to `remove`. Whatever is younger than a day stays, as somebody may be at it. `goes_on` is asked now and then.
+pub fn each<R, G>(hand: &mut Hand, keys: &Keys, history: &History, keep_ms: u64, remove: R, goes_on: G) -> Result<Freed, Fault>
+where
+    R: FnMut(&mut Hand, &str) -> Result<(), Fault>,
+    G: Fn() -> bool,
+{
+    let mut remove = remove;
+    let mut history = history.clone();
+    let mut freed = Freed { objects: 0, bytes: 0 };
+    loop {
+        // One damaged list mustn't keep all that is old. Without it an earlier one says what is needed, and more stays.
+        let Err(spoilt) = go_through(hand, keys, &history, keep_ms, &mut remove, &goes_on, &mut freed)? else { return Ok(freed) };
+        for life in history.lives.values_mut() {
+            life.lists.retain(|(list, _)| *list != spoilt);
+        }
+    }
+}
+
+/// Inside: a list that doesn't open.
+fn go_through<R, G>(hand: &mut Hand, keys: &Keys, history: &History, keep_ms: u64, remove: &mut R, goes_on: &G, freed: &mut Freed) -> Result<Result<(), List>, Fault>
+where
+    R: FnMut(&mut Hand, &str) -> Result<(), Fault>,
+    G: Fn() -> bool,
+{
+    // Names have the times of our clock, and what is in a list of objects has those of whoever keeps them. If the two don't agree, the earlier one says what is old enough to go, and so more stays.
+    let now = hand.now_ms();
+    let Some(kept) = plan(history, now.min(now_ms()), keep_ms) else { return Ok(Ok(())) };
+    let mut drop = |hand: &mut Hand, found: &Found| -> Result<(), Fault> {
+        remove(hand, &found.name)?;
+        freed.objects = freed.objects.saturating_add(1);
+        freed.bytes = freed.bytes.saturating_add(found.length);
+        Ok(())
+    };
+    // The things first: what says that they are needed goes after them. Whatever came after the oldest list was begun may be needed without being in it. It was begun before it was written, so by the clock of
+    // whoever keeps it that wasn't later, and by ours it was when its name says.
+    let begun_ms = match kept.lists.iter().min_by_key(|(list, _)| (list.life, list.end)) {
+        Some((list, count)) => {
+            let name = list.name(Part { number: 0, count: *count });
+            let written_ms = hand.list_all(&name)?.first().map_or(0, |found| found.time_ms);
+            let theirs_ms = list.time_ms.saturating_add_signed(now as i64 - now_ms() as i64);
+            written_ms.min(theirs_ms)
+        }
+        None => 0,
+    };
+    let before = begun_ms.saturating_sub(DAY);
+    let mut union = match Union::new(hand, keys, &kept.asked)? {
+        Ok(union) => union,
+        Err(spoilt) => return Ok(Err(spoilt)),
+    };
+    let mut after = String::new();
+    loop {
+        if !goes_on() {
+            return Ok(Ok(()));
+        }
+        let (found, has_more) = hand.list(names::THINGS, &after)?;
+        let Some(last) = found.last() else { break };
+        after = last.name.clone();
+        for one in &found {
+            let Some((name, _)) = names::read_thing(&one.name) else { continue };
+            match union.has(hand, keys, &name)? {
+                Ok(false) if one.time_ms < before => drop(hand, one)?,
+                Ok(_) => {}
+                Err(spoilt) => return Ok(Err(spoilt)),
+            }
+        }
+        if !has_more {
+            break;
+        }
+    }
+    let is_old = |one: &Found| one.time_ms < now.saturating_sub(DAY);
+    // Names say what is needed no more because something else has it. Nobody but us can have given them, but somebody may have spoilt what is behind one, or a disk. So what takes the place of others has to open first.
+    let mut opened: BTreeMap<String, bool> = BTreeMap::new();
+    let mut opens = |hand: &mut Hand, name: &str| -> Result<bool, Fault> {
+        if let Some(is_good) = opened.get(name) {
+            return Ok(*is_good);
+        }
+        let is_good = match hand.get(name, PIECE) {
+            Ok(object) => keys.open(name, object).is_some(),
+            Err(Fault::Missing) => false,
+            Err(fault) => return Err(fault),
+        };
+        opened.insert(name.to_string(), is_good);
+        Ok(is_good)
+    };
+    let large: Vec<Piece> = kept.pieces.iter().filter_map(|name| Piece::read(name)).collect();
+    // Page by page, as there may be millions of small ones.
+    let mut after = String::new();
+    loop {
+        if !goes_on() {
+            return Ok(Ok(()));
+        }
+        let (found, has_more) = hand.list("log/", &after)?;
+        let Some(last) = found.last() else { break };
+        after = last.name.clone();
+        for one in &found {
+            let Some(piece) = Piece::read(&one.name).filter(|_| one.time_ms < now.saturating_sub(DOUBLE) && !kept.pieces.contains(&one.name)) else { continue };
+            let over = large.partition_point(|large| (large.life, large.start) <= (piece.life, piece.start)).checked_sub(1).and_then(|at| large.get(at));
+            if let Some(over) = over.filter(|over| over.life == piece.life && over.end >= piece.end)
+                && !opens(hand, &over.name())?
+            {
+                continue;
+            }
+            drop(hand, one)?;
+        }
+        if !has_more {
+            break;
+        }
+    }
+    let gone: Vec<Found> = hand.list_all("index/")?.into_iter().filter(|one| is_old(one) && Checkpoint::read(&one.name).is_some_and(|(its, _)| !kept.checkpoints.contains(&its))).collect();
+    if !gone.is_empty() {
+        // The oldest that stays is the one that the oldest point needs, and what goes would do in its place.
+        let stays = history.lives.values().flat_map(|life| &life.checkpoints).filter(|(its, _)| kept.checkpoints.contains(its)).min_by_key(|(its, _)| (its.life, its.end)).copied();
+        let mut is_good = true;
+        if let Some((its, count)) = stays {
+            for number in 0..count {
+                is_good &= opens(hand, &its.name(Part { number, count }))?;
+            }
+        }
+        for one in gone.iter().filter(|_| is_good) {
+            drop(hand, one)?;
+        }
+    }
+    for one in hand.list_all("lists/")? {
+        if is_old(&one) && List::read(&one.name).is_some_and(|(its, _)| !kept.lists.iter().any(|(list, _)| *list == its)) {
+            drop(hand, &one)?;
+        }
+    }
+    Ok(Ok(()))
+}

@@ -14,7 +14,6 @@ use crate::crawlers::{self, Crawlers};
 use crate::crowds::Joined;
 use crate::fault::Fault;
 use crate::hose::{self, Hose};
-use crate::import;
 use crate::input;
 use crate::job::{Asked, Job, Sent, Step};
 use crate::lanes::{self, Lane};
@@ -25,15 +24,18 @@ use crate::oauth::{self, grants};
 use crate::operator;
 use crate::orphans;
 use crate::pace;
+use crate::pieces;
 use crate::packing::Packer;
 use crate::proxy::{self, Passage};
 use crate::refusals::Why;
+use crate::restored;
 use crate::rounds;
 use crate::spaces::courier;
-use crate::route::{Body as Takes, MISSING, Route, Verb, is_of_spaces, route_for};
+use crate::pull::{self, Task};
+use crate::route::{Body as Takes, Kind, MISSING, Route, Verb, is_of_pulls, is_of_spaces, piece_for, route_for};
 use crate::shares::{Outgoing, Passing};
 use crate::staged;
-use crate::turn::{Failure, Fetched, Hashed, Hashing, Question, Server};
+use crate::turn::{Brought, Failure, Fetched, Hashed, Hashing, Question, Server};
 use crate::warnings;
 use http::{Admit, Body, Client, ClientError, ClientLimits, ClientOptions, ClientRequest};
 use http::{Handler, Head, Headers, Method, Reply, Request, RequestBody, Response};
@@ -62,6 +64,9 @@ const SLACK_MS: u64 = 2000;
 
 /// The longest body for another server that is read before that server is asked.
 const SHORT: u64 = 64 * 1024;
+
+/// How long another server may pause while it sends a repository.
+const PAUSE_MS: u64 = 60_000;
 
 /// How often somebody looks whether refusals are to be logged.
 const LOOK: Duration = Duration::from_secs(10);
@@ -93,7 +98,7 @@ impl Pds {
         // Before the relays, so that whoever is connected hears of an event first.
         let hose = Hose::start(server.clone());
         ask_relays(&server, &client);
-        Pds(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             sweeper: Sweeper::start(server.clone(), client.clone()),
             client,
             questions: Outgoing::questions(),
@@ -104,7 +109,11 @@ impl Pds {
             packer: Arc::new(Packer::new()),
             is_closing: AtomicBool::new(false),
             server,
-        }))
+        });
+        if shared.server.config.has_pulls {
+            start_pulls(&shared);
+        }
+        Pds(shared)
     }
 
     /// For after `http::serve` has returned. Waits up to `most` for the requests that go on without their clients, and closes
@@ -137,8 +146,8 @@ impl Pds {
     /// doesn't get in, and hears it now, or whoever uses it would wait twice. A body that isn't waited for has its job begin at once, and that looks at the proof itself.
     fn greet(&self, route: &Route, head: &Head, admit: &Admit) -> Option<Admit> {
         let server = &self.0.server;
-        let Admit::Body { max } = *admit else { return None };
-        let is_to_come = is_endless(head) || head.content_length().is_some_and(|length| length > 0);
+        let (Admit::Body { max } | Admit::Either { max }) = *admit else { return None };
+        let is_to_come = is_endless(head) || head.content_length().is_some_and(|length| length > 0 && length <= max as u64);
         let (true, Some(token), Some(client)) = (is_to_come, auth::app_token(server, route, head), head.client) else { return None };
         // The job says so, before it looks at any proof.
         if server.limits.is_client_full(client, route, head) {
@@ -173,8 +182,14 @@ impl Handler for Pds {
             Ok(None) => match route_of(&self.0.server, head) {
                 // These are large, so nobody's is read who couldn't have a session. `Job::run` says what is wrong.
                 Ok(Route { body: Takes::Car { .. }, .. }) if !auth::may_have_session(&self.0.server, head) || is_endless(head) && input::is_plain(head) => return Admit::Stream,
+                // What comes of a piece stays, so nobody gathers it first.
+                Ok(Route { kind, body: Takes::Car { .. }, .. }) if *kind == Kind::Piece || pieces::is_first(head) => return Admit::Stream,
                 Ok(route) => {
-                    let admit = if is_unread(route) { admit_unread(head) } else { admit_body(head, input::most_sent(&self.0.server, route, head)) };
+                    let admit = match route.body {
+                        Takes::Unread => admit_unread(head),
+                        Takes::Any if self.0.server.config.blob_limit > input::LARGE => Admit::Either { max: input::LARGE },
+                        _ => admit_body(head, input::most_sent(&self.0.server, route, head)),
+                    };
                     return self.greet(route, head, &admit).unwrap_or(admit);
                 }
                 Err(response) => response,
@@ -202,7 +217,9 @@ impl Handler for Pds {
         let sent = match body {
             RequestBody::Bytes(bytes) => Sent::Whole(bytes),
             RequestBody::Stream(incoming) if is_unread(route) => Sent::Coming(incoming),
-            RequestBody::Stream(incoming) if is_kept(route, &head) => Sent::Coming(incoming),
+            // It goes into a file, once it is clear that it may come. If its head says that it is too long for that, the method says so.
+            RequestBody::Stream(incoming) if matches!(route.body, Takes::Car { .. }) => Sent::Coming(incoming),
+            RequestBody::Stream(incoming) if matches!(route.body, Takes::Any) && head.content_length().is_none_or(|length| length <= self.0.server.config.blob_limit as u64) => Sent::Coming(incoming),
             // `admit_body` asked for this so that it can be left unread.
             RequestBody::Stream(_) => Sent::TooLong,
         };
@@ -211,11 +228,12 @@ impl Handler for Pds {
             due: if route.floor_ms == 0 { None } else { Some(Instant::now() + Duration::from_millis(route.floor_ms)) },
             client,
             job: Box::new(Job::new(Asked { route, head, body: sent, client })),
-            reply,
+            reply: Answers::Client(reply),
             room: None,
             mail: None,
             import: None,
-            token: self.0.runs.begin(),
+            count: None,
+            token: Some(self.0.runs.begin()),
             shared: self.0.clone(),
         };
         run.go(Place::Loop);
@@ -262,12 +280,21 @@ fn route_of(server: &Server, head: &Head) -> Result<&'static Route, Response> {
     if let Some(route) = operator::route_for(head) {
         return route;
     }
+    if pieces::id_in(path).is_some() {
+        return piece_for(head.method).ok_or_else(|| {
+            let mut response = Fault::new(405, "MethodNotAllowed", "Method Not Allowed").response();
+            response.headers.add("Allow", "OPTIONS, GET, HEAD, PATCH, DELETE");
+            response
+        });
+    }
     let Some(name) = answer::method_of(path) else { return Err(Fault::invalid("invalid xrpc path").response()) };
     let is_read = head.method == Method::Get || head.method == Method::Head;
     if !is_read && head.method != Method::Post {
         return Err(Fault::invalid("XRPC requests only supports GET and POST").response());
     }
-    let route = if is_of_spaces(name) && !server.config.has_spaces { &MISSING } else { route_for(name) };
+    let config = &server.config;
+    let is_off = is_of_spaces(name) && !config.has_spaces || is_of_pulls(name) && !config.has_pulls;
+    let route = if is_off { &MISSING } else { route_for(name) };
     match route.verb {
         Verb::Get if !is_read => Err(answer::wrong_verb(head, "GET")),
         Verb::Post if is_read => Err(answer::wrong_verb(head, "POST")),
@@ -295,11 +322,6 @@ fn is_endless(head: &Head) -> bool {
     head.content_length().is_none() && head.headers.bytes("transfer-encoding").is_some()
 }
 
-/// A repository that is too long for memory goes into a file, once it is clear that it may come.
-fn is_kept(route: &Route, head: &Head) -> bool {
-    matches!(route.body, Takes::Car { longest, .. } if head.content_length().is_none_or(|length| length <= longest))
-}
-
 fn is_unread(route: &Route) -> bool {
     matches!(route.body, Takes::Unread)
 }
@@ -323,8 +345,8 @@ fn answer_aside(shared: &Arc<Shared>, head: Head, client: IpAddr, reply: Reply) 
     };
     let server = shared.server.clone();
     let token = shared.runs.begin();
-    let work = move |is_on: bool| {
-        if !is_on {
+    let work = move |room: Option<lanes::Place>| {
+        if room.is_none() {
             server.refusals.add(Why::Disk);
             return reply.answer(asker.finish(Fault::busy().response()));
         }
@@ -345,7 +367,7 @@ struct Run {
     /// In a box, as a run goes from hand to hand, and all of it is copied each time.
     job: Box<Job>,
     asker: Asker,
-    reply: Reply,
+    reply: Answers,
     /// Whose places it takes.
     client: IpAddr,
     /// When its answer may go out at the soonest.
@@ -355,7 +377,46 @@ struct Run {
     mail: Option<lanes::Place>,
     /// Its place in the lane for imports, from the first of its parts to its end.
     import: Option<lanes::Place>,
-    token: Token,
+    /// Its place in the lane for counts, while it is on a thread there.
+    count: Option<lanes::Place>,
+    /// None for one that nobody waits for at the end of the process.
+    token: Option<Token>,
+}
+
+/// Who hears the answer.
+enum Answers {
+    Client(Reply),
+    /// This program itself (pull.rt).
+    Us(Own),
+}
+
+/// Hears of an answer, and of none if the run is dropped without one.
+struct Own(Option<Box<dyn FnOnce(Response) + Send>>);
+
+impl Answers {
+    fn answer(self, later: &Later, response: Response, due: Option<Instant>) {
+        match self {
+            Answers::Client(reply) => later.answer(reply, response, due),
+            Answers::Us(mut own) => own.tell(response),
+        }
+    }
+}
+
+impl Own {
+    fn tell(&mut self, response: Response) {
+        if let Some(tell) = self.0.take() {
+            tell(response);
+        }
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        // As when the process ends
+        if self.0.is_some() {
+            self.tell(Fault::busy().response());
+        }
+    }
 }
 
 /// On what kind of thread a run is.
@@ -366,6 +427,7 @@ enum Place {
     Disk,
     Import,
     Arrival,
+    Upload,
     Count,
     Scrypt,
 }
@@ -375,6 +437,8 @@ enum Work {
     Read,
     Import,
     Receive,
+    Append,
+    File,
     Count,
     Keep,
     Hash(Hashing),
@@ -385,7 +449,8 @@ impl Work {
         match self {
             Work::Read | Work::Keep => Place::Disk,
             Work::Import => Place::Import,
-            Work::Receive => Place::Arrival,
+            Work::Receive | Work::Append => Place::Arrival,
+            Work::File => Place::Upload,
             Work::Count => Place::Count,
             Work::Hash(_) => Place::Scrypt,
         }
@@ -412,6 +477,8 @@ impl Run {
     fn go_on(self, place: Place, first: Step) {
         let mut run = self;
         let mut step = first;
+        // Free again when this ends, unless it is needed for the next run.
+        let mut count = run.count.take();
         loop {
             let work = match step {
                 Step::Answer(response) => return run.answer(response),
@@ -460,8 +527,12 @@ impl Run {
                     }
                     None => return,
                 },
+                // Others may have waited for long.
                 Step::Again => {
-                    // Others may have waited for long.
+                    if let Some(room) = count.take() {
+                        let lane = run.shared.server.counts.clone();
+                        return run.run_in(&lane, room, Work::Count, Why::Counts);
+                    }
                     let (lane, client, account) = (run.shared.server.imports.clone(), run.client, run.account());
                     return lane.go_on(client, account.as_deref(), Box::new(move || run.go(place)));
                 }
@@ -472,11 +543,14 @@ impl Run {
                     }
                     end("the store is closed")
                 }
-                Step::Cold if matches!(run.job.asked().route.body, Takes::Car { .. }) => Work::Import,
+                Step::Cold if run.job.is_import() => Work::Import,
                 Step::Cold if moving::COUNTS.contains(&run.job.asked().route.nsid) => Work::Count,
                 Step::Cold => Work::Read,
                 Step::Keep => Work::Keep,
                 Step::Receive => Work::Receive,
+                Step::Append => Work::Append,
+                Step::File => Work::File,
+                Step::Bring(question, is_long) => return run.bring(question, is_long),
                 Step::Hash(question) => Work::Hash(question),
             };
             // A thread that is right for it goes on. If each part of a job took a place of its own, one that still has its
@@ -491,6 +565,19 @@ impl Run {
                 // Nobody is refused who has sent so much, and there are few of them.
                 return server.imports.go_on(client, account.as_deref(), Box::new(move || run.go(Place::Import)));
             }
+            // The same for a large blob: it is here as a whole, and waits only for its name.
+            if work.place() == Place::Disk && run.job.has_blob() {
+                return server.disk.go_on(client, account.as_deref(), Box::new(move || {
+                    let step = run.work(work);
+                    run.go_on(Place::Disk, step);
+                }));
+            }
+            if work.place() == Place::Upload {
+                return server.uploaders.go_on(client, account.as_deref(), Box::new(move || {
+                    let step = run.work(work);
+                    run.go_on(Place::Upload, step);
+                }));
+            }
             if work.place() == Place::Arrival {
                 // While it comes in, which can take long, others may have the place among the imports.
                 run.import = None;
@@ -503,7 +590,7 @@ impl Run {
                 Place::Scrypt => (&server.scrypt, Why::Passwords),
                 Place::Import => (&server.imports, Why::Imports),
                 Place::Count => (&server.counts, Why::Counts),
-                Place::Loop | Place::Disk | Place::Arrival => (&server.disk, Why::Disk),
+                Place::Loop | Place::Disk | Place::Arrival | Place::Upload => (&server.disk, Why::Disk),
             };
             let room = match work {
                 Work::Hash(_) => room_to_hash(&server, client, run.job.trusted()),
@@ -515,20 +602,7 @@ impl Run {
                         run.import = Some(room);
                         return lane.go_on(client, account.as_deref(), Box::new(move || run.go(Place::Import)));
                     }
-                    let since = Instant::now();
-                    let there = move |is_on: bool| {
-                        // Nobody waits so long for an answer to their password, and those who came later still do.
-                        if !is_on || matches!(work, Work::Hash(_)) && since.elapsed() > TOO_LATE {
-                            let server = run.shared.server.clone();
-                            server.refusals.add(why);
-                            let step = run.job.refuse(&server);
-                            return run.go_on(Place::Loop, step);
-                        }
-                        let place = work.place();
-                        let step = run.work(work);
-                        run.go_on(place, step);
-                    };
-                    return lane.run(room, Box::new(there));
+                    return run.run_in(lane, room, work, why);
                 }
                 None => {
                     server.refusals.add(why);
@@ -536,6 +610,28 @@ impl Run {
                 }
             }
         }
+    }
+
+    /// Goes on in this lane. `why`: what to count if somebody else gets the place before that.
+    fn run_in(self, lane: &Lane, room: lanes::Place, work: Work, why: Why) {
+        let mut run = self;
+        let since = Instant::now();
+        let there = move |room: Option<lanes::Place>| {
+            // Nobody waits so long for an answer to their password, and those who came later still do.
+            if room.is_none() || matches!(work, Work::Hash(_)) && since.elapsed() > TOO_LATE {
+                let server = run.shared.server.clone();
+                server.refusals.add(why);
+                let step = run.job.refuse(&server);
+                return run.go_on(Place::Loop, step);
+            }
+            let place = work.place();
+            // The others are free again at the end of this.
+            let (count, _room) = if place == Place::Count { (room, None) } else { (None, room) };
+            run.count = count;
+            let step = run.work(work);
+            run.go_on(place, step);
+        };
+        lane.run(room, Box::new(there));
     }
 
     /// Runs the job again after a pause. Until then it takes no thread, whether it came from an event loop or a lane, and then it gets one of a lane, behind those who wait there. An
@@ -560,6 +656,18 @@ impl Run {
             Work::Receive => {
                 // What comes next has a thread of its own.
                 return match self.job.receive(server) {
+                    Ok(()) => self.job.run(server, Reads::Cached),
+                    Err(fault) => self.job.give_up(server, fault),
+                };
+            }
+            Work::File => {
+                return match self.job.file(server) {
+                    Ok(()) => self.job.run(server, Reads::Cached),
+                    Err(fault) => self.job.give_up(server, fault),
+                };
+            }
+            Work::Append => {
+                return match self.job.append(server) {
                     Ok(()) => self.job.run(server, Reads::Cached),
                     Err(fault) => self.job.give_up(server, fault),
                 };
@@ -595,6 +703,22 @@ impl Run {
         };
         client.send(request, limits, Box::new(done));
         None
+    }
+
+    /// Asks another server for the body of this request, which only our own ask for (pull.rt): `Pulls` says how many there are at once.
+    fn bring(self, question: Question, is_long: bool) {
+        let mut run = self;
+        let (request, limits) = request_of(&question);
+        // All of a short one is in memory, and there are few places for that. So it may take a minute, and one more second for each 32 KiB that it may have.
+        let whole_ms = 60_000 + (question.most as u64 >> 15) * 1000;
+        let limits = if is_long { ClientLimits { gather: None, pause_ms: PAUSE_MS, ..limits } } else { ClientLimits { whole_ms: Some(whole_ms), ..limits } };
+        let client = run.shared.client.clone();
+        let done = move |result| {
+            let (answer, body, headers) = read_brought(result);
+            run.job.brought(answer, body, &headers);
+            run.go(Place::Loop);
+        };
+        client.send(request, limits, Box::new(done));
     }
 
     /// Waits until somebody else has found something out. Gives the run back if it can't.
@@ -641,9 +765,9 @@ impl Run {
                 (result, _) => result,
             };
             // Nothing here waits for the disk: what the other server says was never ours to keep.
-            let Run { job, asker, reply, token, .. } = run;
+            let Run { job, asker, reply, token, shared, .. } = run;
             let response = asker.pass_on(job.passed(proxy::answer_of(result, is_silent)));
-            reply.answer(proxy::keep(place, response));
+            reply.answer(&shared.later, proxy::keep(place, response), None);
             drop(token);
         };
         client.send(request, limits, Box::new(done));
@@ -719,7 +843,7 @@ impl Run {
         // Before the answer: whoever has that may ask for the same name again, and must find it free.
         drop((room, mail));
         drop(job);
-        shared.later.answer(reply, response, due);
+        reply.answer(&shared.later, response, due);
         drop(token);
     }
 
@@ -743,7 +867,7 @@ impl Run {
             if let Err(error) = result {
                 end(&format!("a sync failed: {}", error));
             }
-            shared.later.answer(reply, response, due);
+            reply.answer(&shared.later, response, due);
             let Some(mut job) = unclean else { return drop(token) };
             let server = shared.server.clone();
             let work = move || {
@@ -760,7 +884,7 @@ impl Run {
 /// that it is done, though the write that did it may still be under way. For com.atproto.sync: a relay must not see a commit that
 /// then never was.
 fn is_lasting(asked: &Asked) -> bool {
-    asked.head.method == Method::Post || ["com.atproto.sync.", "com.atproto.space."].iter().any(|start| asked.route.nsid.starts_with(start))
+    matches!(asked.head.method, Method::Post | Method::Patch | Method::Delete) || ["com.atproto.sync.", "com.atproto.space."].iter().any(|start| asked.route.nsid.starts_with(start))
 }
 
 /// A place among those who wait for a thread that hashes. Whoever is known has one of theirs, or else one that a stranger would have too.
@@ -806,6 +930,24 @@ fn request_of(question: &Question) -> (ClientRequest, ClientLimits) {
         gather: Some(question.most),
     };
     (ClientRequest { method, url: question.url.clone(), headers, body }, limits)
+}
+
+/// The same of an answer that is to be a job's body.
+fn read_brought(result: Result<Response, ClientError>) -> (Brought, Body, Headers) {
+    let none = |why: &str| (Brought { status: 0, failure: Some(why.to_string()), error: None }, Body::Empty, Headers::new());
+    let response = match result {
+        Ok(response) => response,
+        Err(ClientError::TooLarge) => return none("too-large"),
+        Err(_) => return none("broken"),
+    };
+    if let Some(why) = response.headers.get("egress-error") {
+        return none(why);
+    }
+    let error = match &response.body {
+        Body::Bytes(bytes) if response.status != 200 => proxy::error_in(bytes),
+        _ => None,
+    };
+    (Brought { status: response.status, failure: None, error }, response.body, response.headers)
 }
 
 fn read_answer(server: &Server, result: Result<Response, ClientError>) -> Result<Fetched, Failure> {
@@ -860,8 +1002,27 @@ fn ask_relays(server: &Server, client: &Client) {
     }));
 }
 
-/// Four threads. One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what was refused. Another sends
-/// warnings, and says once more which accounts have become active (again.rt), and both must not wait for the PLC directory. The third goes through all accounts if the operator says so (rounds.rt), which can take hours. The fourth is the courier's (spaces/courier.rt).
+/// One more thread, which says what is fetched next of the accounts that move here (pull.rt).
+fn start_pulls(shared: &Arc<Shared>) {
+    let shared = shared.clone();
+    let work = move || {
+        let begin = |task: Task| {
+            let (job, client) = (task.job(), task.client());
+            let (asker, back) = (Asker::of(&job.asked().head), shared.server.clone());
+            let own = Own(Some(Box::new(move |response| back.pulls.back(task, response))));
+            let run = Run { asker, due: None, client, job: Box::new(job), reply: Answers::Us(own), room: None, mail: None, import: None, count: None, token: None, shared: shared.clone() };
+            run.go(Place::Loop);
+        };
+        pull::run(&shared.server, &begin);
+    };
+    if let Err(error) = thread::Builder::new().name("pulls".to_string()).spawn(work) {
+        panic!("can't start a thread: {}", error);
+    }
+}
+
+/// Four threads, and after a restore a fifth one, which looks at each account once (restored.rt). One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what
+/// was refused. Another sends warnings, and says once more which accounts have become active (again.rt), and both must not wait for the PLC directory. The third goes through all accounts if the operator says so
+/// (rounds.rt), which can take hours. The fourth is the courier's (spaces/courier.rt).
 struct Sweeper(Arc<Closing>, Arc<Server>);
 
 struct Closing {
@@ -879,6 +1040,12 @@ impl Sweeper {
         }
         let (courier_server, courier_client, stopped) = (server.clone(), client.clone(), server.clone());
         let shared = closing.clone();
+        let (restored_server, restored_client, restored_closing) = (server.clone(), client.clone(), closing.clone());
+        if !server.restores.is_empty()
+            && let Err(error) = thread::Builder::new().name("restored".to_string()).spawn(move || tell_restored(&restored_server, &restored_client, &restored_closing))
+        {
+            panic!("can't start a thread: {}", error);
+        }
         if let Err(error) = thread::Builder::new().name("orphans".to_string()).spawn(move || sweep(&server, &client, &shared)) {
             panic!("can't start a thread: {}", error);
         }
@@ -895,8 +1062,30 @@ impl Sweeper {
     fn stop(&self) {
         *self.0.is_closing.lock().unwrap() = true;
         self.1.courier.stop();
+        self.1.pulls.stop();
         self.0.changed.notify_all();
     }
+}
+
+fn tell_restored(server: &Server, client: &Client, closing: &Closing) {
+    restored::say_unwhole(&server.store);
+    let ask = |question: Question| {
+        let (request, limits) = request_of(&question);
+        read_answer(server, client.send_and_wait(request, limits))
+    };
+    let pause = |ms: u64| {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut is_closing = closing.is_closing.lock().unwrap();
+        while !*is_closing {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            is_closing = closing.changed.wait_timeout(is_closing, left).unwrap().0;
+        }
+        !*is_closing
+    };
+    restored::tell(server, &ask, &|ticket: Ticket| server.wait_for_disk(ticket), &pause);
 }
 
 fn go_round(server: &Server, client: &Client, closing: &Closing) {
@@ -1057,6 +1246,7 @@ fn sweep(server: &Server, client: &Client, closing: &Closing) {
         staged::clear_all(server, &sync);
         staged::sweep(server, clock::now_ms(), &sync);
         grants::sweep(server, clock::now_ms());
+        pieces::sweep(server, clock::now_ms(), &sync);
         // This one may wait for the directory.
         orphans::sweep(server, clock::now_ms(), is_first, &ask, &sync);
         is_first = false;

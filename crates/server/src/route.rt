@@ -7,8 +7,9 @@ use crate::oauth::{authorize, exchange, list, par};
 use crate::spaces::{self, credentials, hosts, manage, preparing, records};
 use crate::tokens::Scope;
 use crate::turn::{Done, Stop, Turn};
-use crate::{address, admin, after, apps, appview, blob, deletion, directory, identities, identity, import, invites, keys, mail, moving, operator, prefs, proxy, read, resets};
+use crate::{address, admin, after, apps, appview, blob, deletion, directory, identities, identity, import, invites, keys, mail, moving, operator, pieces, prefs, proxy, pull, read, resets};
 use crate::{rounds, service, session, signup, status, subject, sync, write};
+use http::Method;
 use std::sync::OnceLock;
 
 pub type Handler = fn(&mut Turn) -> Result<Done, Stop>;
@@ -32,8 +33,8 @@ pub enum Body {
     /// Anything, up to the limit for uploads.
     Any,
     /// A repository as a file, which one thread for all of them looks at.
-    /// `longest`: what is longer than `most` comes into a file, up to this.
-    Car { most: usize, longest: u64, mime: &'static str },
+    /// `longest`: what is longer than `most` comes into a file, up to this. `None`: as long as the operator says (`Config::account_data`).
+    Car { most: usize, longest: Option<u64>, mime: &'static str },
 }
 
 /// By whose rules a body is read and an error is written.
@@ -45,6 +46,10 @@ pub enum Kind {
     Endpoint,
     /// OAuth's, for a person's browser. Every answer is a page, or sends the browser on.
     Page,
+    /// XRPC's, but this project's own, which no lexicon knows (pull.rt).
+    Own,
+    /// About an upload whose file comes in pieces, by its own path (pieces.rt).
+    Piece,
     /// The operator's own, which no lexicon knows (operator.rt). JSON goes in and comes out, and the errors are XRPC's.
     Operator,
 }
@@ -126,8 +131,8 @@ const SYNC: Auth = Auth::AccessOrAdmin { extra: None };
 const LEAVING: Auth = Auth::AccessOrAdmin { extra: Some(Scope::Takendown) };
 
 /// A repository in a space, or a space's state.
-const ARCHIVE: Body = Body::Car { most: import::MOST, longest: import::MOST_FILE, mime: spaces::sync::STAR };
-const STATE: Body = Body::Car { most: spaces::moving::MOST_STATE, longest: spaces::moving::MOST_STATE as u64, mime: spaces::sync::STAR };
+const ARCHIVE: Body = Body::Car { most: import::MOST, longest: Some(spaces::moving::MOST_FILE), mime: spaces::sync::STAR };
+const STATE: Body = Body::Car { most: spaces::moving::MOST_STATE, longest: Some(spaces::moving::MOST_STATE as u64), mime: spaces::sync::STAR };
 
 /// The account's own password or an app, whatever state the account is in.
 const FULL: Auth = Auth::Owner { extra: None, is_checked: false };
@@ -176,14 +181,39 @@ pub static OAUTH: [Route; 8] = [
     Route { kind: Kind::Page, ..secret(post(list::END, Auth::None, FORM, Limit::Client { most: 300, window: FIVE_MINUTES }, list::end)) },
 ];
 /// The operator's own, by their paths, for whoever asks `operator::route_for`. All of them take the operator's password.
-pub static OPERATOR: [Route; 6] = [
+pub static OPERATOR: [Route; 7] = [
     Route { kind: Kind::Operator, ..secret(get(operator::ALL, Auth::Admin, operator::list)) },
+    Route { kind: Kind::Operator, ..secret(get("/operator/backup", Auth::Admin, operator::backup)) },
     Route { kind: Kind::Operator, ..secret(get("/operator/identities", Auth::Admin, rounds::show)) },
     Route { kind: Kind::Operator, ..secret(post("/operator/identities", Auth::Admin, SMALL, Limit::None, rounds::begin)) },
     Route { kind: Kind::Operator, ..secret(post("/operator/identities/go-on", Auth::Admin, SMALL, Limit::None, rounds::go_on)) },
     Route { kind: Kind::Operator, ..secret(post("/operator/identities/stop", Auth::Admin, SMALL, Limit::None, rounds::stop)) },
     Route { kind: Kind::Operator, ..secret(post("/operator/identity", Auth::Admin, SMALL, Limit::None, identities::one)) },
 ];
+
+/// For a file that comes in pieces, by the path that importRepo has given. They are of that method, so an app needs what it needs for that, and a piece costs the points that it would.
+pub static PIECES: [Route; 3] = [
+    Route { kind: Kind::Piece, ..get(IMPORT, OWNER, pieces::show) },
+    Route {
+        kind: Kind::Piece,
+        verb: Verb::Either,
+        ..post(IMPORT, OWNER, Body::Car { most: import::MOST, longest: None, mime: pieces::MIME }, Limit::Sized { points: 1, most: None }, pieces::append)
+    },
+    Route { kind: Kind::Piece, verb: Verb::Either, ..post(IMPORT, OWNER, Body::Unread, Limit::Sized { points: 1, most: None }, pieces::end) },
+];
+
+const IMPORT: &str = "com.atproto.repo.importRepo";
+const OWNER: Auth = Auth::Owner { extra: None, is_checked: true };
+
+/// `None`: such a place has nothing for this method.
+pub fn piece_for(method: Method) -> Option<&'static Route> {
+    match method {
+        Method::Get | Method::Head => Some(&PIECES[0]),
+        Method::Patch => Some(&PIECES[1]),
+        Method::Delete => Some(&PIECES[2]),
+        _ => None,
+    }
+}
 
 /// What a page of ours sends.
 const FORM: Body = Body::Json { most: 16 * 1024, items: FEW, is_record: None };
@@ -192,7 +222,7 @@ const FIVE_MINUTES: u64 = 5 * MINUTE;
 /// No answer to a password goes out sooner than this.
 const SIGN_IN_MS: u64 = 350;
 
-pub static ROUTES: [Route; 115] = [
+pub static ROUTES: [Route; 118] = [
     get(after::PROFILE, ACCESS, after::get_profile),
     loose(get(after::PROFILES, ACCESS, after::get_profiles)),
     get(prefs::GET, Auth::AccessOrModerator { extra: Some(Scope::Takendown) }, prefs::get),
@@ -255,7 +285,7 @@ pub static ROUTES: [Route; 115] = [
     post(
         "com.atproto.repo.importRepo",
         Auth::Owner { extra: None, is_checked: true },
-        Body::Car { most: import::MOST, longest: import::MOST_FILE, mime: "application/vnd.ipld.car" },
+        Body::Car { most: import::MOST, longest: None, mime: "application/vnd.ipld.car" },
         Limit::Sized { points: 1, most: Some(20) },
         import::import_repo,
     ),
@@ -392,6 +422,10 @@ pub static ROUTES: [Route; 115] = [
         limit: Limit::Account { most: 100, window: FIVE_MINUTES },
         ..get("com.atproto.temp.checkSignupQueue", Auth::Access { extra: Some(Scope::SignupQueued) }, signup::check_queue)
     },
+    // An account that is fetched, where a setting allows that (`is_of_pulls`).
+    Route { kind: Kind::Own, ..get(pull::SHOW, FULL, pull::show) },
+    Route { kind: Kind::Own, ..post(pull::START, Auth::Owner { extra: None, is_checked: true }, Body::None, Limit::Sized { points: 1, most: Some(20) }, pull::start) },
+    Route { kind: Kind::Own, ..post(pull::STOP, FULL, Body::None, Limit::Sized { points: 1, most: Some(20) }, pull::stop) },
     // For the operator, with or without spaces on.
     post("internal.pds.checkSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::check),
     post("internal.pds.completeSpacesMigration", Auth::Admin, SMALL, Limit::None, preparing::complete),
@@ -408,7 +442,7 @@ pub static MISSING: Route = Route { verb: Verb::Either, body: Body::Unread, ..ge
 
 /// What is below these is for the server that has the account, with passwords, codes and keys in it. So nobody else gets any of it, not
 /// even what we have never heard of: it may be a method that the reference gained since.
-const KEPT: [&str; 2] = ["com.atproto.", "internal.pds."];
+const KEPT: [&str; 3] = ["com.atproto.", "internal.pds.", pull::OURS];
 /// Of that, what others are asked for.
 const LABELS: &str = "com.atproto.label.";
 
@@ -458,6 +492,11 @@ pub fn route_for(nsid: &str) -> &'static Route {
         return route;
     }
     if is_kept(nsid) { &MISSING } else { &ELSEWHERE }
+}
+
+/// Whether a method is about accounts that are fetched, which a setting turns on (`Config::has_pulls`).
+pub fn is_of_pulls(nsid: &str) -> bool {
+    nsid.to_ascii_lowercase().starts_with(pull::OURS)
 }
 
 #[cfg(test)]

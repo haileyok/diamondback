@@ -18,6 +18,7 @@ use crate::names::{self, AGAIN, FOLDERS, LOG, NEXT, SPARE};
 use crate::pair::{self, Block, Fault, State, Written};
 use crate::policy::{self, Need, Plan, Rules};
 use crate::recovery::write_zeros;
+use crate::spill::Maker;
 use crate::types::{Head, ReadError, Reads, SubmitError, Ticket};
 use crate::view::{Merged, Placed, Source, View};
 use cbor::Cid;
@@ -25,6 +26,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
 
 /// After the disk didn't take something, it is tried again this much later.
 const SOON: u64 = 5_000;
@@ -37,6 +41,10 @@ const HOUR: u64 = 60 * MINUTE;
 
 /// After a new base couldn't be written, the next attempt is this much later.
 const DAY: u64 = 24 * HOUR;
+
+/// So long the log's new names of files wait until these are copied, and so often somebody looks whether they are.
+const COPIED: u64 = 60_000;
+const LOOK: u64 = 5;
 
 /// How many blocks are read, or accounts written to a checkpoint, between two looks at the chores.
 const OFTEN: u32 = 256;
@@ -165,6 +173,7 @@ impl<D: Disk> Housekeeper<D> {
         if !self.is_swept {
             self.sweep();
             self.is_swept = true;
+            self.chores.shared.is_swept.store(true, Ordering::Release);
         }
         let shared = self.chores.shared.clone();
         if policy::wants_segment(&shared.segments(), shared.now_ms(), &self.rules) {
@@ -205,7 +214,7 @@ impl<D: Disk> Housekeeper<D> {
             let there = match shared.disk().list(&folder) {
                 Ok(there) => there,
                 Err(error) => {
-                    // They only take room. A new file replaces one that has its name.
+                    // They only take room. No new file is called like one of them, but for what is put aside, and that replaces it.
                     shared.report(&format!("{folder} can't be listed: {error}"));
                     continue;
                 }
@@ -239,6 +248,9 @@ impl<D: Disk> Housekeeper<D> {
             return Outcome::Refused;
         }
         let mut needs = shared.needs();
+        // For these a repository comes as a whole, with files of its own. So they are left alone, unless their memory is needed.
+        let is_tight = tail >= self.rules.tail_bytes;
+        let loading = shared.loading.lock().unwrap().clone();
         if needs.iter().all(|need| need.from >= horizon) {
             self.cleared = self.cleared.max(horizon);
         }
@@ -252,7 +264,7 @@ impl<D: Disk> Housekeeper<D> {
                 need.forget = 0;
             }
             let attempts = self.faults.get(&need.account);
-            attempts.is_none_or(|attempts| attempts.next_ms <= steady)
+            (is_tight || !loading.contains_key(&need.account)) && attempts.is_none_or(|attempts| attempts.next_ms <= steady)
         });
         let mut due = policy::due(&needs, horizon, tail, now, &self.rules);
         if due.is_empty() {
@@ -451,6 +463,16 @@ impl<D: Disk> Housekeeper<D> {
                 self.chores.trouble(FILES, &error);
                 is_fine = false;
                 lost.insert(folder);
+            }
+        }
+        if let Some(copier) = &shared.options().copier {
+            let paths: Vec<String> = synced.iter().flat_map(|pair| pair.files.iter().map(|(path, _)| path.clone())).collect();
+            copier.begin(&paths);
+            let mut left_ms = COPIED;
+            // It waits as long as nobody else has to.
+            while left_ms > 0 && !copier.is_there(&paths) && shared.figures().tail < self.rules.tail_bytes && self.chores.look() {
+                thread::sleep(Duration::from_millis(LOOK));
+                left_ms = left_ms.saturating_sub(LOOK);
             }
         }
         let mut last = None;
@@ -785,24 +807,24 @@ impl<D: Disk> Work<'_, D> {
         let secret = self.seen.view.shared.secret();
         match plan {
             Plan::Whole(limit) => {
-                let write = |file: &D::File, stamp| pair::write_whole(&self.seen, file, secret, stamp, limit, true);
+                let write = |file: &D::File, room, stamp| pair::write_whole(&self.seen, file, room, secret, stamp, limit, true);
                 let (top, _) = self.write_one(Kind::Top, 0, write)?;
                 Ok(self.pair(0, 0, vec![top]))
             }
             Plan::Top(limit) => {
-                let write = |file: &D::File, stamp| pair::write_top(&self.seen, file, secret, stamp, limit);
+                let write = |file: &D::File, room, stamp| pair::write_top(&self.seen, file, room, secret, stamp, limit);
                 let (top, written) = self.write_one(Kind::Top, self.base(), write)?;
                 Ok(self.pair(self.base(), self.forget(written.is_stale), vec![top]))
             }
             Plan::Base => {
-                let write = |file: &D::File, stamp| pair::write_whole(&self.seen, file, secret, stamp, u64::MAX, false);
+                let write = |file: &D::File, room, stamp| pair::write_whole(&self.seen, file, room, secret, stamp, u64::MAX, false);
                 let (base, written) = self.write_one(Kind::Base, 0, write)?;
                 if !policy::is_large(written.repo, self.rules) {
                     // It has become smaller.
                     self.remove(base);
                     return self.write(Plan::Whole(u64::MAX));
                 }
-                let write = |file: &D::File, stamp| pair::write_rows_only(&self.seen, file, secret, stamp);
+                let write = |file: &D::File, room, stamp| pair::write_rows_only(&self.seen, file, room, secret, stamp);
                 match self.write_one(Kind::Top, position, write) {
                     Ok((top, _)) => Ok(self.pair(position, 0, vec![base, top])),
                     Err(fault) => {
@@ -818,7 +840,7 @@ impl<D: Disk> Work<'_, D> {
     fn write_as_is(&self) -> Result<(Pair<D::File>, usize), Fault> {
         let secret = self.seen.view.shared.secret();
         let kind = if pair::is_holed(&self.seen) { Kind::Holed } else { Kind::AsIs };
-        let write = |file: &D::File, stamp| pair::write_as_is(&self.seen, file, secret, stamp);
+        let write = |file: &D::File, room, stamp| pair::write_as_is(&self.seen, file, room, secret, stamp);
         let (top, written) = self.write_one(kind, self.base(), write)?;
         Ok((self.pair(self.base(), self.forget(written.is_stale), vec![top]), written.lost))
     }
@@ -841,7 +863,7 @@ impl<D: Disk> Work<'_, D> {
         &self,
         kind: Kind,
         base: u64,
-        write: impl FnOnce(&D::File, Stamp) -> Result<Written, Fault>,
+        write: impl FnOnce(&D::File, Option<Maker<D::File>>, Stamp) -> Result<Written, Fault>,
     ) -> Result<((String, D::File), Written), Fault> {
         let view = self.seen.view;
         let disk = view.shared.disk();
@@ -853,7 +875,7 @@ impl<D: Disk> Work<'_, D> {
         }
         let path = if kind == Kind::Base { names::base(account, view.version) } else { names::top(account, view.version) };
         let file = checkpoints::create(disk, &path)?;
-        match write(&file, Stamp { kind, account, position: view.version, base, head: view.head }) {
+        match write(&file, Some(view.shared.room_for(account)), Stamp { kind, account, position: view.version, base, head: view.head }) {
             Ok(written) => {
                 file.begin_sync();
                 Ok(((path, file), written))

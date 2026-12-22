@@ -52,6 +52,19 @@ relay_limits() {
 	if (($1 > 7000)); then relay_memory=$(($1 * 420 / 1024 / 1024 * 3 / 2 + 1))g; elif (($1 > 4000)); then relay_memory=3g; fi
 }
 
+# relay_run: the relay, for a server that takes as many connections as the settings say. It has the network that the server joins: loopback and nothing else. --dns: without it the file /etc/resolv.conf would
+# name the home's name servers and the tailnet.
+relay_run() {
+	relay_limits "$(relay_most)"
+	docker run --detach --name "$NAME-relay" "${walls[@]}" --network none --hostname diamondback --dns 127.0.0.1 --dns-search . \
+		--memory "$relay_memory" --memory-swap "$relay_memory" --cpus 2 --pids-limit 128 --ulimit nofile=65536 \
+		--mount "type=volume,src=$NAME-in,dst=/in" --mount "type=volume,src=$NAME-out,dst=/out" --group-add 10013 \
+		"$IMAGES-relay:$TAG" \
+		-cpus "$CPU_LIST" -filter go -sockets /in -listen 2584 -connect 2583 \
+		-- /relay -in /in/http.sock=127.0.0.1:2583 "${relay_switches[@]}" -out 127.0.0.1:2584=/out/egress.sock >/dev/null
+	wait_for "$NAME-relay" "relay: ready"
+}
+
 # most_of PART: how many connections the relay or the door that runs lets in.
 most_of() {
 	local words
@@ -81,6 +94,10 @@ fit_relay() {
 # If they do (`deploy/quick plc --write`), the egress proxy lets out reading there, and as writing the one request that is about one DID, PLC_WRITES_AN_HOUR of them in an hour.
 # Sets the switches of the egress proxy, and what the server gets to hear about others.
 check_plc() {
+	check_others
+	check_backups
+}
+check_others() {
 	local host=${PLC_URL#https://} real=1
 	[[ $PLC_URL != https://* || ! ${host%%/*} =~ ^[a-z0-9.-]+\.(invalid|test)$ ]] || real=
 	egress_switches=() server_writes=false server_others=()
@@ -203,6 +220,46 @@ apps_let_out() {
 	[[ -z $OAUTH_REFUSED ]] || server_others+=(-e "DIAMONDBACK_OAUTH_REFUSED=$OAUTH_REFUSED")
 }
 
+# check_backups: where the server's backups go (docs/BACKUPS.md): what it hears of that, the folder that it gets, and what the egress proxy lets out. For a bucket at an address, $storage_at is the way through the
+# proxy's fence, which otherwise lets nothing go to a private address or to another port than 443.
+backup_settings=() backup_mounts=() backup_walls=() storage_at=
+check_backups() {
+	local scheme host port
+	backup_settings=() backup_mounts=() backup_walls=() storage_at=
+	[[ -n $BACKUP_BUCKET || -n $BACKUP_FOLDER ]] || return 0
+	backup_settings=(-e DIAMONDBACK_BACKUP_KEY_FILE=/secrets/backup-key)
+	[[ $BACKUP_PREFIX =~ ^[A-Za-z0-9._/-]*$ ]] || die "BACKUP_PREFIX is made of letters, digits, dots, dashes and slashes, and it is $BACKUP_PREFIX"
+	[[ -z $BACKUP_PREFIX ]] || backup_settings+=(-e "DIAMONDBACK_BACKUP_PREFIX=$BACKUP_PREFIX")
+	if [[ -n $BACKUP_BUCKET ]]; then
+		[[ $BACKUP_BUCKET =~ ^(https?)://([A-Za-z0-9.-]+)(:([1-9][0-9]{0,4}))?(/[A-Za-z0-9._/-]*)?$ ]] || die "BACKUP_BUCKET has to be a URL such as https://s3.example.com/my-bucket, and it is $BACKUP_BUCKET"
+		scheme=${BASH_REMATCH[1]} host=${BASH_REMATCH[2]} port=${BASH_REMATCH[4]}
+		[[ -n $port ]] || { [[ $scheme == https ]] && port=443 || port=80; }
+		if [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+			storage_at="$host . $port"
+		elif [[ $scheme != https || $port != 443 ]]; then
+			die "BACKUP_BUCKET is without TLS or at another port than 443. The fence lets the proxy go to such a place by its address alone, so the URL needs that in the place of $host"
+		fi
+		[[ -n $BACKUP_ACCESS_KEY ]] || die "BACKUP_BUCKET wants BACKUP_ACCESS_KEY, the name of the key for it"
+		egress_switches+=(-storage "$BACKUP_BUCKET")
+		backup_settings+=(-e "DIAMONDBACK_BACKUP_BUCKET=$BACKUP_BUCKET" -e "DIAMONDBACK_BACKUP_REGION=$BACKUP_REGION" -e "DIAMONDBACK_BACKUP_ACCESS_KEY=$BACKUP_ACCESS_KEY" -e DIAMONDBACK_BACKUP_SECRET_KEY_FILE=/secrets/bucket-secret)
+	fi
+	if [[ -n $BACKUP_FOLDER ]]; then
+		[[ $BACKUP_FOLDER == /* && $BACKUP_FOLDER != *[,[:cntrl:]]* ]] || die "BACKUP_FOLDER has to be a whole path, and it is $BACKUP_FOLDER"
+		[[ -d $BACKUP_FOLDER ]] || die "there is no folder $BACKUP_FOLDER, where the backups go. Perhaps its disk isn't there"
+		backup_settings+=(-e DIAMONDBACK_BACKUP_FOLDER=/backup)
+		backup_mounts=(--mount "type=volume,src=$NAME-backup,dst=/backup") backup_walls=(-rw /backup)
+	fi
+}
+# backup_volume: the folder as a volume, since Docker gives an empty one to the user of the image. To remove such a volume removes nothing in the folder.
+backup_volume() {
+	local where
+	[[ ${#backup_mounts[@]} != 0 ]] || return 0
+	where=$(docker volume inspect -f '{{index .Options "device"}}' "$NAME-backup" 2>/dev/null) || where=
+	[[ $where != "$(realpath "$BACKUP_FOLDER")" ]] || return 0
+	docker volume rm "$NAME-backup" >/dev/null 2>&1 || [[ -z $where ]] || die "the volume $NAME-backup is for $where, and something still has it"
+	docker volume create --opt type=none --opt o=bind --opt "device=$(realpath "$BACKUP_FOLDER")" "$NAME-backup" >/dev/null
+}
+
 # With one of these the server hands requests on to others, and their answers back, or tells others of itself (docs/PUBLIC.md, section 3). For an AppView and for relays
 # there are APPVIEW and CRAWLERS, which the egress proxy goes by as well. The other three are for nobody yet. For OAuth there are OAUTH_APPS and OAUTH_REFUSED, so that the
 # proxy has the rules that go with it.
@@ -296,9 +353,9 @@ egress_run() {
 		--memory 2g --memory-swap 2g --cpus 2 --pids-limit 128 --ulimit nofile=16384 \
 		--mount "type=volume,src=$NAME-out,dst=/out" \
 		"$IMAGES-egress:$TAG" \
-		-wait -cpus "$CPU_LIST" -filter go -sockets /out -ro /etc -connect 443 -connect 53 \
+		-wait -cpus "$CPU_LIST" -filter go -sockets /out -ro /etc -connect 443 -connect 53 ${storage_at:+-connect "${storage_at##* }"} \
 		-- /egress "${egress_switches[@]}" /out/egress.sock >/dev/null
-	fence "$NAME-egress" fence-egress.nft
+	fence "$NAME-egress" fence-egress.nft "$storage_at"
 	# What stays of it in the background may not keep the locks of whoever starts it (exchange.sh, only_one, and quick, alone).
 	! others_stand_in || "$EDGE_STANDIN/world" "$NAME-egress" 8>&- 9>&-
 	docker kill --signal USR1 "$NAME-egress" >/dev/null
@@ -315,15 +372,16 @@ egress_fits() {
 server_run() {
 	local kind=$1
 	shift
+	backup_volume
 	docker run "${server_mode[@]}" --name "$NAME-server" "${walls[@]}" \
 		--network "container:$NAME-relay" --user 10001:10001 \
 		--memory "$MEMORY" --memory-swap "$MEMORY" --cpus "$CPUS" --cpu-shares 256 --pids-limit "$PIDS" \
 		--ulimit "nofile=$DESCRIPTORS" --ulimit "fsize=$FILE_LIMIT" \
 		--mount "type=volume,src=$(data_volume),dst=/data" \
-		--mount "type=volume,src=$NAME-secrets,dst=/secrets,readonly" \
+		--mount "type=volume,src=$NAME-secrets,dst=/secrets,readonly" "${backup_mounts[@]}" \
 		"${server_environment[@]}" \
 		"$IMAGES-$kind:$TAG" \
-		-cpus "$CPU_LIST" -filter server -rw /data -ro /secrets -listen 2583 -connect 2584 \
+		-cpus "$CPU_LIST" -filter server -rw /data "${backup_walls[@]}" -ro /secrets -listen 2583 -connect 2584 \
 		-watch /data -most "$DATA_LIMIT" -files "$FILES_LIMIT" -floor "$DISK_FLOOR" -floor-files "$DISK_FLOOR_FILES" \
 		-- /diamondback "$@"
 }
@@ -344,11 +402,17 @@ server_settings() {
 	)
 	# For whoever asks it how long a round through all accounts takes. It goes without if it doesn't know this (only_known_settings).
 	[[ $server_writes != true ]] || server_environment+=(-e "DIAMONDBACK_PLC_OPERATIONS_AN_HOUR=$PLC_WRITES_AN_HOUR")
-	server_environment+=("${server_others[@]}")
+	server_environment+=("${server_others[@]}" "${backup_settings[@]}")
 	# deploy/new-rotation-key has put it there.
 	[[ -z ${KEYS_BEFORE:-} && ! -e $STATE/keys-before ]] || server_environment+=(-e DIAMONDBACK_ROTATION_KEYS_BEFORE_FILE=/secrets/rotation-keys-before)
 	# confine ends the server when only DISK_FLOOR is left. Before that, uploads are refused: with 10 GB to go.
 	server_environment+=(-e "DIAMONDBACK_KEEP_FREE=$((DISK_FLOOR + 10000000000))")
+	# Nothing refuses anything when DATA_LIMIT comes near. So one account can have a twenty-fifth of it at the most beside its blobs, however that got there. An import may take four times
+	# as much for a moment, a sixth of all: the file, the old repository, the new one, and what is sorted. SERVER_ENV may say something else.
+	local data=$((DATA_LIMIT / 25))
+	((data <= 10000000000)) || data=10000000000
+	((data >= 200000000)) || data=200000000
+	server_environment+=(-e "DIAMONDBACK_ACCOUNT_DATA=$data")
 	# glibc keeps what is freed, and nobody can name a limit. Under many large sign-ins the server held 3.7 GB at most without these two, and 2.3 GB with them; about 1 GB
 	# stays even so (docs/PUBLIC.md). An answer takes about a quarter more CPU (conformance/CRASH.md). Rattle's program doesn't look at them, and an image from before
 	# them doesn't say who has compiled it.
@@ -433,14 +497,43 @@ only_known_settings() {
 	done
 }
 
-# fence CONTAINER RULES: puts a firewall into a container's own network. The container has no right to change it.
+# fence CONTAINER RULES [ADDRESS . PORT]: puts a firewall into a container's own network. The container has no right to change it. With the third one it may go there too, wherever that is.
 # As the user who owns the rootless Docker's user namespace, nsenter needs no sudo.
 fence() {
 	local pid
 	pid=$(docker inspect -f '{{.State.Pid}}' "$1")
 	[[ $pid -gt 1 ]] || die "$1 has no process"
 	nsenter --preserve-credentials -U -n -t "$pid" nft -f "$here/$2" || die "no fence for $1"
+	[[ -z ${3:-} ]] || nsenter --preserve-credentials -U -n -t "$pid" nft add element inet fence storage "{ $3 }" || die "no way through the fence of $1 to $3"
 	[[ $(nsenter --preserve-credentials -U -n -t "$pid" nft list table inet fence) == *"policy drop"* ]] || die "the fence of $1 isn't there"
+}
+
+# program_run [SWITCHES OF DOCKER.. SWITCHES OF confine..] COMMAND..: one of the program's own commands about backups (docs/BACKUPS.md), in the server's place: behind the relay, with its walls, its secrets and its
+# settings for them, after check_plc. $command_mounts and $command_walls are for what else it may touch.
+command_mounts=() command_walls=()
+program_run() {
+	local one more=()
+	for one in $SERVER_ENV; do [[ $one != DIAMONDBACK_BACKUP_* ]] || more+=(-e "$one"); done
+	backup_volume
+	docker rm -f "$NAME-command" >/dev/null 2>&1 || true
+	docker run --rm --name "$NAME-command" "${walls[@]}" --network "container:$NAME-relay" --user 10001:10001 \
+		--memory "$MEMORY" --memory-swap "$MEMORY" --cpus "$CPUS" --pids-limit "$PIDS" --ulimit "nofile=$DESCRIPTORS" --ulimit "fsize=$FILE_LIMIT" \
+		--mount "type=volume,src=$NAME-secrets,dst=/secrets,readonly" "${backup_mounts[@]}" "${command_mounts[@]}" \
+		-e DIAMONDBACK_EGRESS=127.0.0.1:2584 -e DIAMONDBACK_ROTATION_KEY_FILE=/secrets/rotation-key -e DIAMONDBACK_SESSION_SECRET_FILE=/secrets/session-secret \
+		-e DIAMONDBACK_ADMIN_PASSWORD_FILE=/secrets/admin-password "${backup_settings[@]}" "${more[@]}" \
+		"$IMAGES-server:$TAG" -cpus "$CPU_LIST" -filter server "${command_walls[@]}" "${backup_walls[@]}" -ro /secrets -connect 2584 -- /diamondback "$@"
+}
+
+# backup_state: a line for each backup of the server that runs, by what it says itself, and one more after a restore. The status is 1 if something needs somebody.
+backup_state() {
+	local said
+	said=$(ask -admin /secrets/admin-password GET http://127.0.0.1:2583/operator/backup | tail -1) || { echo "nobody can say how the backups are: the server doesn't answer" && return 1; }
+	jq -r '(.backups | if length == 0 then "THERE IS NO BACKUP: docs/BACKUPS.md" else empty end),
+		(.backups[] | "backup to \(.to): " + if .state == "well" then "well. All from before \(.safeAt) is safe, \(.secondsAtRisk) s ago"
+			else "\(.state | ascii_upcase). " + (if .safeAt then "All from before \(.safeAt) is safe, \(.secondsAtRisk) s ago" else "Nothing is safe yet" end) + (if .why // .trouble then ". " + (.why // .trouble) else "" end) + (if .damages then ". Its own disk no longer gives \(.damaged) of its things, and the backup has them, such as \(.damages[0] | .file // .blob // "account \(.account)"): docs/BACKUPS.md" else "" end) + (if .lacks then ". Its own disk does not give \(.lacking) of its things, and the backup lacks them too, such as \(.lacks[0] | .file // .blob // .checkpoint // "account \(.account)"): docs/BACKUPS.md" else "" end) end),
+		(.restored | if . and .accountsLeft > 0 then "restored from a backup: \(.accountsLeft) of \(.accounts) accounts are still to be looked at"
+			elif . and (.found | length) > 0 then "restored from a backup: \(.found | length) accounts have left or changed since that moment: deploy/ask --admin GET /operator/backup" else empty end)' <<<"$said" || return 1
+	jq -e '.backups | length > 0 and all(.state == "well")' <<<"$said" >/dev/null
 }
 
 # ask ARGUMENTS OF tools ask: from this machine to the server, without any port. The server wants to hear from whoever is in

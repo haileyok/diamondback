@@ -71,7 +71,7 @@ fn refused(site: &Site, head: &Head) -> Option<Reply> {
         }
         Admit::Answer(_) => panic!("the connection of a slow app would break before it has read why"),
         Admit::Body { .. } => None,
-        Admit::Stream => panic!("it wants the body as it comes"),
+        Admit::Stream | Admit::Either { .. } => panic!("it wants the body as it comes"),
     }
 }
 

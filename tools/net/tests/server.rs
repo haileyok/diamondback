@@ -1853,6 +1853,62 @@ fn uploads_that_end_as_the_queue_fills() {
     });
 }
 
+/// A body that turns out to be longer than what is gathered is read as it comes, from its first byte on. One that isn't is there at once, as is one that says how long it is.
+#[test]
+fn bodies_that_turn_out_to_be_long() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| options.pause_ms = 5_000);
+    thread::scope(|scope| for max in [1usize, 1000, 300_000] {
+        for size in [max - 1, max, max + 1, max + 70_000, max + 400_000, 3 * max + 1_000_000] {
+            for (chunk, wait, late) in [(size, 0, 0), (size, 0, 200), (max, 0, 0), (max, 20, 0), (max + 1, 20, 100), (777_777, 0, 50), (0, 0, 0)] {
+                let server = &server;
+                // Those are many, and each has a thread here.
+                if chunk > 0 && size / chunk > 100 {
+                    continue;
+                }
+                scope.spawn(move || {
+                    let what = format!("{size} bytes in chunks of {chunk}, after {wait} ms each and read {late} ms later, of which {max} are gathered");
+                    let (body, said) = upload(size);
+                    let field = if chunk == 0 { format!("Content-Length: {size}") } else { "Transfer-Encoding: chunked".to_string() };
+                    let mut bytes = Vec::new();
+                    if chunk == 0 {
+                        bytes.extend_from_slice(&body);
+                    }
+                    let mut stream = connect(server);
+                    write!(stream, "POST /either?max={max}&late={late} HTTP/1.1\r\nHost: a\r\n{field}\r\n\r\n").unwrap();
+                    for piece in body.chunks(chunk.max(1)).filter(|_| chunk > 0) {
+                        bytes.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+                        bytes.extend_from_slice(piece);
+                        bytes.extend_from_slice(b"\r\n");
+                        if wait > 0 {
+                            stream.write_all(&bytes).unwrap();
+                            bytes.clear();
+                            thread::sleep(Duration::from_millis(wait));
+                        }
+                    }
+                    if chunk > 0 {
+                        bytes.extend_from_slice(b"0\r\n\r\n");
+                    }
+                    // The next request may stand right behind it.
+                    bytes.extend_from_slice(b"GET /hello HTTP/1.1\r\nHost: a\r\n\r\n");
+                    stream.write_all(&bytes).unwrap();
+                    let (head, answer) = read_response(&mut stream);
+                    let answer = String::from_utf8(answer).unwrap();
+                    let wanted = if size <= max { format!("at once: {said}") } else { said };
+                    assert!(head.starts_with("HTTP/1.1 200 ") && answer == wanted, "{what}: {head}{answer}, and not {wanted}");
+                    assert!(read_response(&mut stream).0.starts_with("HTTP/1.1 200 "), "{what}");
+                });
+            }
+        }
+    });
+    // One that is cut short after it has been handed on
+    let mut stream = connect(&server);
+    stream.write_all(format!("POST /either?max=1000 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n7d0\r\n{}", "x".repeat(1500)).as_bytes()).unwrap();
+    assert!(eventually(5, || server.demo.streamed.load(Ordering::SeqCst) >= 1500));
+    let before = server.demo.failed_reads.load(Ordering::SeqCst);
+    drop(stream);
+    assert!(eventually(5, || server.demo.failed_reads.load(Ordering::SeqCst) == before + 1));
+}
+
 /// The same for what the client reads.
 #[test]
 fn responses_that_end_as_the_queue_fills() {

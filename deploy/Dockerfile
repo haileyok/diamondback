@@ -9,6 +9,8 @@
 FROM scratch AS base
 COPY --chown=10001:10001 --chmod=0700 empty/ /data/
 COPY --chown=10001:10001 --chmod=0700 empty/ /secrets/
+# Where the backups go if that is a folder of this machine (BACKUP_FOLDER).
+COPY --chown=10001:10001 --chmod=0700 empty/ /backup/
 # The relay listens in the first, and group 10012 may connect; the egress proxy in the second, for 10013.
 COPY --chown=10002:10012 --chmod=0750 empty/ /in/
 COPY --chown=10003:10013 --chmod=0750 empty/ /out/

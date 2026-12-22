@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::ClientError;
 use crate::mailbox::{Parked, Waker};
-use crate::message::{Next, Source};
+use crate::message::{Body, Next, Source};
 use crate::output::BUFFER;
 
 /// A connection reads no further while this many bytes wait to be pulled, and goes on below the second number.
@@ -112,6 +112,15 @@ impl Pipe {
         }
         queue.writer_waits = true;
         Room::Full
+    }
+
+    /// The first of it, which was gathered up to here. The connection waits until that is read.
+    pub fn begin(&self, bytes: Vec<u8>) {
+        let mut queue = self.0.lock().unwrap();
+        queue.size = bytes.len();
+        queue.held = BUFFER + bytes.capacity();
+        queue.pieces.push_back(bytes);
+        queue.writer_waits = true;
     }
 
     /// Wakes whoever pulls if there is something for them. A connection that pulls also counts what waits here for its client,
@@ -222,19 +231,56 @@ impl Incoming {
                 parked
             }
         };
-        // Once the time is over it looks a last time. So neither a wake for nothing nor an empty piece ends this early or late.
-        let mut is_over = false;
-        loop {
-            match self.next(FULL) {
-                Next::Data(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
-                Next::End => return Ok(None),
-                Next::Fail => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                _ if is_over => return Err(io::Error::from(io::ErrorKind::TimedOut)),
-                Next::Data(_) => {}
-                Next::Wait => parked.wait(until),
-            }
-            is_over = until.is_some_and(|until| Instant::now() >= until);
+        next_piece(&mut || self.next(FULL), &parked, until)
+    }
+}
+
+/// The next piece of a source that wakes this thread.
+fn next_piece(next: &mut dyn FnMut() -> Next, parked: &Parked, until: Option<Instant>) -> io::Result<Option<Arc<Vec<u8>>>> {
+    // Once the time is over it looks a last time. So neither a wake for nothing nor an empty piece ends this early or late.
+    let mut is_over = false;
+    loop {
+        match next() {
+            Next::Data(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
+            Next::End => return Ok(None),
+            Next::Fail => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            _ if is_over => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Next::Data(_) => {}
+            Next::Wait => parked.wait(until),
         }
+        is_over = until.is_some_and(|until| Instant::now() >= until);
+    }
+}
+
+/// The body of a response, for a thread that may wait. Dropping it before its end closes the connection that it comes from.
+pub struct Reading {
+    /// What was there with the head
+    first: Option<Vec<u8>>,
+    source: Option<(Box<dyn Source + Send>, Arc<Parked>)>,
+}
+
+impl Reading {
+    /// Not of one that has a file, which no response of another server has.
+    pub fn new(body: Body) -> Reading {
+        match body {
+            Body::Stream(source) => {
+                let (mut source, parked) = (source, Arc::new(Parked::new()));
+                source.start(Waker::thread(parked.clone()));
+                Reading { first: None, source: Some((source, parked)) }
+            }
+            Body::Bytes(bytes) => Reading { first: Some(bytes), source: None },
+            Body::Shared(bytes) => Reading { first: Some(bytes.to_vec()), source: None },
+            Body::Empty | Body::File { .. } => Reading { first: None, source: None },
+        }
+    }
+
+    /// As `Incoming::read_within`.
+    pub fn read_within(&mut self, most: Duration) -> io::Result<Option<Arc<Vec<u8>>>> {
+        if let Some(bytes) = self.first.take() {
+            return Ok(if bytes.is_empty() { None } else { Some(Arc::new(bytes)) });
+        }
+        let Some((source, parked)) = &mut self.source else { return Ok(None) };
+        next_piece(&mut || source.next(FULL), parked, Instant::now().checked_add(most))
     }
 }
 

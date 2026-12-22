@@ -22,6 +22,8 @@
 // request to the proxy itself, and as a client of a proxy always sends a whole
 // URL, it may also be written http://egress/dns/txt?name=N.
 //
+// A request with an Egress-Storage header may go to the one place that Config.Storage names (storage.go).
+//
 // POST /mail, or http://egress/mail, with {"from":..,"to":..,"subject":..,
 // "text":..} sends a mail by the server that Config.Mail names, and answers 204
 // once that has taken it.
@@ -132,6 +134,11 @@ type Config struct {
 	Connect func(ctx context.Context, network, address string) (net.Conn, error)
 	// Mail is the way out for POST /mail. Default: none.
 	Mail *MailServer
+	// Storage is where the server's backups go, if that is no public address or has no TLS, such as a bucket at home.
+	// Only requests that say so get there (storage.go). Default: none, and then backups go out as everything else does.
+	Storage *url.URL
+	// ConnectStorage opens a connection to it, wherever it is.
+	ConnectStorage func(ctx context.Context, network, address string) (net.Conn, error)
 	// ConnectMail opens a connection to it, wherever it is: whoever runs the
 	// proxy has named it.
 	ConnectMail func(ctx context.Context, network, address string) (net.Conn, error)
@@ -143,6 +150,7 @@ type Proxy struct {
 	tls       *tls.Config
 	transport *http.Transport
 	forward   *httputil.ReverseProxy
+	storage   *httputil.ReverseProxy
 	rooms     rooms
 	writes    writes
 	paces     paces
@@ -191,19 +199,12 @@ func New(cfg Config) *Proxy {
 		IdleConnTimeout:        60 * time.Second,
 		MaxResponseHeaderBytes: maxHead,
 	}
+	if cfg.Storage != nil {
+		p.storage = p.storageProxy(cut)
+		p.say("%s", describeStorage(cfg.Storage))
+	}
 	p.forward = &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.Out.Host = r.Out.URL.Host
-			r.Out.URL.RawQuery = r.In.URL.RawQuery // as sent, also where Go can't parse it
-			for name := range r.Out.Header {
-				if strings.HasPrefix(name, "Egress-") {
-					r.Out.Header.Del(name)
-				}
-			}
-			if _, ok := r.Out.Header["User-Agent"]; !ok {
-				r.Out.Header["User-Agent"] = nil // don't add Go's
-			}
-		},
+		Rewrite:       p.rewrite,
 		Transport:     roundTripper{p},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -219,6 +220,20 @@ func New(cfg Config) *Proxy {
 		},
 	}
 	return p
+}
+
+// rewrite takes what is meant for this proxy out of a request.
+func (p *Proxy) rewrite(r *httputil.ProxyRequest) {
+	r.Out.Host = r.Out.URL.Host
+	r.Out.URL.RawQuery = r.In.URL.RawQuery // as sent, also where Go can't parse it
+	for name := range r.Out.Header {
+		if strings.HasPrefix(name, "Egress-") {
+			r.Out.Header.Del(name)
+		}
+	}
+	if _, ok := r.Out.Header["User-Agent"]; !ok {
+		r.Out.Header["User-Agent"] = nil // don't add Go's
+	}
 }
 
 // options are what the Egress-* headers of a request ask for.
@@ -269,6 +284,10 @@ func isForSelf(r *http.Request) bool {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isForSelf(r) {
 		p.local(w, r)
+		return
+	}
+	if p.isForStorage(r) {
+		p.store(w, r)
 		return
 	}
 	if err := p.checkTarget(r.Method, r.URL); err != nil {

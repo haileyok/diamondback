@@ -38,7 +38,7 @@ impl Owner {
         self.meta(world, format!("x/{}\0{record}", cid.to_text()).as_bytes(), Some(rev.to_text().into_bytes()));
     }
 
-    fn row(&self, world: &World, cid: &Cid) -> Option<Value> {
+    pub fn row(&self, world: &World, cid: &Cid) -> Option<Value> {
         let row = self.view(world).meta(&row_key(cid)).unwrap()?;
         Some(cbor::decode(&row, &cbor::Limits::RECORD).unwrap_or_else(|_| panic!("a broken row")))
     }

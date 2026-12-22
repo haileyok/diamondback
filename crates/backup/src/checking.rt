@@ -1,0 +1,366 @@
+//! Whether a backup could be restored now, without restoring it: what the newest point needs is compared with what is there, and all that says so is read. The rest is read only by whoever
+//! asks for that.
+
+use crate::cleaning::{self, Entries, Freed};
+use crate::common::Rows;
+use crate::history::{History, Point, alive, claims};
+use crate::names::{self, List, Name, PART, Part, parts_of};
+use crate::restore::{SPOILT, each, read_with_sign, short_of};
+use crate::seal::{Keys, MORE};
+use crate::standing::PIECE;
+use crate::target::{Fault, Hand, Target};
+use crate::texts::{Alive, Held, Needed, Piece, Unread};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use store::batch::{Part as Says, decode};
+use store::names as paths;
+
+/// What a look at a backup found.
+pub struct Checked {
+    pub host: String,
+    /// The newest point, and the time from which on each moment can be gone back to.
+    pub point: Point,
+    pub oldest_ms: u64,
+    /// `restore::short_of`: a part of the log is gone, or a whole life.
+    pub short: Option<String>,
+    /// What isn't as it was written and was passed by.
+    pub damaged_there: Vec<String>,
+    /// What isn't ours, by its name there.
+    pub strangers: BTreeSet<String>,
+    /// The last sign of the server that writes this life, and how long ago it was by the clock of whoever keeps the objects.
+    pub sign: Option<(Alive, u64)>,
+    /// How many lives there were.
+    pub lives: usize,
+    /// What the server couldn't read any more when it gave that sign, in words, and how many of these there are. So the backup lacks it, and all else is there.
+    pub unread: Vec<String>,
+    pub lacking: u64,
+    /// What it couldn't read any more and the backup has, some of it, and how many of these there are.
+    pub held: Vec<(Unread, Held)>,
+    pub damaged: u64,
+    /// `History::broken`, and how many things aren't there that should have stayed for that reason.
+    pub broken: Option<(u32, Option<u64>)>,
+    pub missing_held: u64,
+    /// How many things the point needs, and what of them isn't there or has another length, in words. With any of the first kind the point can't be restored.
+    pub things: u64,
+    pub missing_files: Vec<String>,
+    /// Accounts' files that the log names and that are still on their way, as far as anybody knows.
+    pub coming: Vec<String>,
+    pub missing_blobs: Vec<String>,
+    pub bytes: u64,
+    /// How many of its objects were read, and which of them don't open or are gone, up to 1000. `None`: nobody has asked for that.
+    pub read: Option<(u64, Vec<String>)>,
+    /// What isn't needed any more.
+    pub freed: Freed,
+}
+
+fn note(damaged: &mut Vec<String>, name: &str) {
+    if !damaged.iter().any(|known| known == name) {
+        damaged.push(name.to_string());
+    }
+}
+
+/// The parts of all things that are there: how many, of how many, and how long they are together.
+fn things(hand: &mut Hand) -> Result<BTreeMap<Name, (u32, u32, u64)>, Fault> {
+    let mut there: BTreeMap<Name, (u32, u32, u64)> = BTreeMap::new();
+    let mut after = String::new();
+    loop {
+        let (found, has_more) = hand.list(names::THINGS, &after)?;
+        let Some(last) = found.last() else { return Ok(there) };
+        after = last.name.clone();
+        for one in &found {
+            let Some((name, part)) = names::read_thing(&one.name) else { continue };
+            let entry = there.entry(name).or_insert((0, part.count, 0));
+            // Of two attempts with other counts the later one counts, and they can't both be whole.
+            if entry.1 == part.count {
+                *entry = (entry.0.saturating_add(1), entry.1, entry.2.saturating_add(one.length.saturating_sub(MORE as u64)));
+            }
+        }
+        if !has_more {
+            return Ok(there);
+        }
+    }
+}
+
+/// What the log says that comes after a list.
+#[derive(Default)]
+struct Named {
+    things: BTreeSet<Name>,
+    /// An account's file that isn't there, and where the piece begins that names it.
+    missing_files: BTreeMap<u32, (u64, String)>,
+    missing_blobs: BTreeMap<Name, String>,
+    /// Up to where all is there that the log names, as its end says. What it names behind that may still be on its way.
+    settled: u64,
+}
+
+/// A list as a whole. Inside: it isn't as it was written.
+fn read_list(hand: &mut Hand, keys: &Keys, list: List, count: u32) -> Result<Option<Vec<Needed>>, String> {
+    let mut entries = Entries::new(list, count);
+    let mut all = Vec::new();
+    loop {
+        match entries.next(hand, keys).map_err(|fault| fault.text())? {
+            Ok(Some(one)) => all.push(one),
+            Ok(None) => return Ok(Some(all)),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// The text of an object, or `None` if it isn't as it was written, or has gone.
+fn text_of(hand: &mut Hand, keys: &Keys, name: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
+    match hand.get(name, most) {
+        Ok(object) => Ok(keys.open(name, object)),
+        Err(Fault::Missing) => Ok(None),
+        // It is longer than any of ours.
+        Err(Fault::Refused(_)) => Ok(None),
+        Err(fault) => Err(format!("{}: {}", name, fault.text())),
+    }
+}
+
+/// `Err`: nothing can be restored, and why. `reads`: whether to read all that the point needs.
+pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: bool) -> Result<Checked, String> {
+    let (mut history, last_sign) = read_with_sign(target, keys)?;
+    let mut hand = target.patient_hand(keys);
+    let there = things(&mut hand).map_err(|fault| fault.text())?;
+    let mut damaged: Vec<String> = Vec::new();
+    let mut avoid: BTreeSet<String> = BTreeSet::new();
+    let is_there = |name: &Name, length: u64| there.get(name).is_some_and(|(found, count, sum)| found == count && *count == parts_of(length) && *sum == length);
+    let is_whole = |name: &Name| there.get(name).is_some_and(|(found, count, _)| found == count);
+
+    // As a restore does it: what is damaged is as if it weren't there, and then another way leads to the same point, or an earlier one is the newest.
+    let (point, sign, listed, needs, ways, its) = loop {
+        let Some(point) = history.lives.keys().rev().find_map(|number| history.newest(*number)).map(|point| history.dated(&point)) else {
+            return Err(match damaged.first() {
+                None => "no point has its log and a checkpoint, so nothing can be restored. If this server has just begun with its backups, wait until it says that the first one is done".to_string(),
+                Some(first) => format!("{} objects are damaged, such as {}, and without them no point has its log and a checkpoint. So nothing can be restored", damaged.len(), first),
+            });
+        };
+        let sign = alive(keys, &mut hand, point.life).map_err(|fault| fault.text())?;
+        // The newest list that opens says what is needed besides what the log has named since.
+        let mut listed: Option<(List, Vec<Needed>)> = None;
+        for (list, count) in history.lives[&point.life].lists.iter().rev().filter(|(list, _)| list.end <= point.at) {
+            match read_list(&mut hand, keys, *list, *count)? {
+                Some(needs) => {
+                    listed = Some((*list, needs));
+                    break;
+                }
+                None => note(&mut damaged, &list.name(Part { number: 0, count: *count })),
+            }
+        }
+        let Some((listed, needs)) = listed else {
+            return Err("the first backup isn't done yet, or its list is damaged, so nobody knows whether all is there. A restore may work all the same, and says what is missing".to_string());
+        };
+        // The first checkpoint that opens, as a restore takes the next one too.
+        let mut way = None;
+        for (checkpoint, cuts) in history.ways(&point) {
+            let mut is_good = true;
+            if let Some((checkpoint, count)) = &checkpoint {
+                for number in 0..*count {
+                    let name = checkpoint.name(Part { number, count: *count });
+                    if text_of(&mut hand, keys, &name, PART + MORE)?.is_none() {
+                        note(&mut damaged, &name);
+                        is_good = false;
+                        break;
+                    }
+                }
+            }
+            if is_good {
+                way = Some((checkpoint, cuts));
+                break;
+            }
+        }
+        let Some((checkpoint, cuts)) = way else { return Err(format!("{} is damaged, and no other checkpoint is there. So nothing can be restored", damaged.last().map_or("", String::as_str))) };
+        // What the log says from here on counts. What is in front of that is only looked at, as a restore brings each of its files from the beginning.
+        let from = checkpoint.map_or(0, |(checkpoint, _)| checkpoint.from).min(listed.start);
+        let unread: BTreeSet<&str> = sign.iter().flat_map(|(sign, _)| &sign.unread).map(|one| one.what.as_str()).collect();
+        let mut its = Named::default();
+        let mut spoilt = None;
+        for cut in &cuts {
+            let name = cut.piece.name();
+            let Some(piece) = text_of(&mut hand, keys, &name, PIECE)?.and_then(|text| Piece::read(&text)) else {
+                spoilt = Some(name);
+                break;
+            };
+            if cut.until <= from {
+                continue;
+            }
+            its.settled = piece.whole;
+            let start = piece.start;
+            each_part(&piece, |part, batch| match part {
+                Says::Files(files) => {
+                    let mut wanted = vec![paths::top(files.account, files.top)];
+                    if files.base != 0 {
+                        wanted.push(paths::base(files.account, files.base));
+                    }
+                    its.missing_files.remove(&files.account);
+                    for path in wanted {
+                        let name = keys.of_file(&path);
+                        its.things.insert(name);
+                        if !is_whole(&name) && !unread.contains(path.as_str()) {
+                            its.missing_files.insert(files.account, (start, path));
+                        }
+                    }
+                }
+                Says::Deletion { account } => {
+                    its.missing_files.remove(&account);
+                }
+                Says::Row { owner, key, at, length, .. } if at != 0 && owner != 0 => {
+                    let value = batch.get(at as usize..at as usize + length as usize).unwrap_or(&[]);
+                    if let Some((cid, _)) = (rows.blob_of)(&key, value) {
+                        let name = keys.of_blob(&cid);
+                        its.things.insert(name);
+                        if !is_whole(&name) && !unread.contains(cid.to_text().as_str()) {
+                            its.missing_blobs.insert(name, format!("the blob {}", cid.to_text()));
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
+        match spoilt {
+            None => break (point, sign, listed, needs, cuts, its),
+            Some(name) => {
+                note(&mut damaged, &name);
+                if avoid.len() >= SPOILT || !avoid.insert(name) {
+                    return Err(format!("{} objects are damaged, such as {}", damaged.len(), damaged[0]));
+                }
+                history = History::read_without(&mut hand, keys, &avoid).map_err(|fault| fault.text())?;
+            }
+        }
+    };
+
+    // What was needed when all accounts could be read the last time stays until they can be read again (cleaning.rt).
+    let broken = history.broken();
+    let mut missing_held = 0u64;
+    if broken.is_some()
+        && let Some((list, count)) = history.lives.values().flat_map(|life| &life.lists).filter(|(list, _)| list.broken == 0).max_by_key(|(list, _)| (list.life, list.end))
+    {
+        match read_list(&mut hand, keys, *list, *count)? {
+            Some(needs) => missing_held = needs.iter().filter(|(name, length)| !is_there(name, *length)).count() as u64,
+            None => note(&mut damaged, &list.name(Part { number: 0, count: *count })),
+        }
+    }
+    // The list, less what the log has replaced since, and with what it has named since.
+    let mut is_missing: BTreeMap<Name, String> = BTreeMap::new();
+    let (things, bytes) = (needs.len() as u64, needs.iter().fold(0, |sum: u64, (_, length)| sum.saturating_add(*length)));
+    for (name, length) in &needs {
+        if !is_there(name, *length) {
+            is_missing.insert(*name, format!("something that the list of {} has, {} bytes", crate::when::iso(listed.time_ms), length));
+        }
+    }
+    let mut all: Vec<Name> = if reads { needs.iter().map(|(name, _)| *name).collect() } else { Vec::new() };
+    drop(needs);
+    let Named { things: named, missing_files, missing_blobs, settled } = its;
+    // The last sign may have been given after the last piece, and then it knows more. It has to be the one from before all these names were read, as a file may have come since.
+    let its_sign = last_sign.as_ref().filter(|_| history.lives.last_key_value().is_some_and(|(life, _)| *life == point.life));
+    let settled = settled.max(its_sign.map_or(0, |sign| sign.whole));
+    let life = &history.lives[&point.life];
+    let read = if reads {
+        // What a list has may have gone out of use since. It is there all the same.
+        all.extend(named.iter().copied());
+        all.sort_unstable();
+        all.dedup();
+        let objects: Vec<String> = all.iter().filter_map(|name| there.get(name).filter(|its| its.0 == its.1).map(|its| (name, its.1))).flat_map(|(name, count)| (0..count).map(move |number| names::thing(name, Part { number, count }))).collect();
+        let objects: Vec<String> = objects.into_iter().chain(ways.iter().map(|cut| cut.piece.name())).collect();
+        let damaged: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        each(target, keys, &objects, |hand, name| {
+            let is_good = match hand.get(name, PIECE) {
+                Ok(object) => keys.open(name, object).is_some(),
+                Err(Fault::Missing) => false,
+                Err(fault) => return Err(format!("{}: {}", name, fault.text())),
+            };
+            let mut damaged = damaged.lock().unwrap();
+            if !is_good && damaged.len() < 1000 {
+                damaged.push(name.clone());
+            }
+            Ok(())
+        })?;
+        Some((objects.len() as u64, std::mem::take(&mut *damaged.lock().unwrap())))
+    } else {
+        None
+    };
+    let freed = cleaning::each(&mut hand, keys, &history, keep_ms, |_, _| Ok(()), || true).map_err(|fault| fault.text())?;
+    let oldest_ms = oldest(&history, &point);
+    // For whatever is there that isn't ours, and what a restore takes from elsewhere without a word.
+    let who = claims(&mut hand, keys).map_err(|fault| fault.text())?;
+    for (life, id) in who.gone {
+        note(&mut damaged, &names::claim(life, id));
+    }
+    for life in history.lives.keys() {
+        if alive(keys, &mut hand, *life).map_err(|fault| fault.text())?.is_none() {
+            note(&mut damaged, &names::alive(*life));
+        }
+    }
+    let mut all: Vec<String> = is_missing.into_values().collect();
+    // Somebody who brings a large repository keeps nobody else waiting. A restore has such an account back off.
+    let (coming, gone): (Vec<(u64, String)>, Vec<(u64, String)>) = missing_files.into_values().partition(|(start, _)| *start >= settled);
+    all.extend(gone.into_iter().map(|(_, path)| path));
+    let (unread, lacking) = sign.as_ref().map_or((Vec::new(), 0), |(sign, _)| (sign.unread.iter().map(Unread::text).collect(), sign.lacking));
+    let (held, unread_here) = sign.as_ref().map_or((Vec::new(), 0), |(sign, _)| (sign.held.clone(), sign.damaged));
+    Ok(Checked {
+        unread,
+        lacking,
+        held,
+        damaged: unread_here,
+        broken,
+        missing_held,
+        host: life.claim.host.clone(),
+        damaged_there: damaged,
+        short: short_of(&history, last_sign.as_ref(), &point),
+        strangers: hand.strangers().clone(),
+        point,
+        oldest_ms,
+        sign,
+        lives: history.lives.len(),
+        things: things + named.len() as u64,
+        missing_files: all,
+        coming: coming.into_iter().map(|(_, path)| path).collect(),
+        missing_blobs: missing_blobs.into_values().collect(),
+        bytes,
+        read,
+        freed,
+    })
+}
+
+/// From when on each moment up to the newest point can be gone back to: the log is there without a gap, a checkpoint is in front of it, and a list says that all else is there.
+fn oldest(history: &History, newest: &Point) -> u64 {
+    let ways = history.ways(newest);
+    // The one that goes back furthest. `None` is the beginning of all.
+    let from = ways.last().map_or(newest.at, |(checkpoint, _)| checkpoint.map_or(0, |(checkpoint, _)| checkpoint.end));
+    let mut listed = newest.at;
+    let mut found: Option<(u64, u64)> = None;
+    let line = history.line(newest.life);
+    for (number, until) in &line {
+        for (list, _) in history.lives.get(number).map_or(&[][..], |life| &life.lists).iter().filter(|(list, _)| list.end <= *until) {
+            listed = listed.min(list.end);
+        }
+    }
+    for (number, until) in &line {
+        for piece in history.lives.get(number).map_or(&[][..], |life| &life.pieces).iter().filter(|piece| piece.end <= *until && piece.end >= from.max(listed)) {
+            if found.is_none_or(|(end, _)| piece.end < end) {
+                found = Some((piece.end, piece.time_ms));
+            }
+        }
+    }
+    found.map_or(newest.time_ms, |(_, time_ms)| time_ms.min(newest.time_ms))
+}
+
+/// What the batches of a piece say, one after the other.
+fn each_part<F: FnMut(Says, &[u8])>(piece: &Piece, work: F) {
+    let mut work = work;
+    let mut from = 0;
+    for length in &piece.groups {
+        let to = from + *length as usize;
+        let group = piece.bytes.get(from..to).unwrap_or(&[]);
+        // Behind the head stand the batches, each behind its length.
+        let mut at = store::group::HEAD;
+        while let Some(head) = group.get(at..at + 4) {
+            let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let Some(batch) = group.get(at + 4..at + 4 + size) else { break };
+            for part in decode(batch).unwrap_or_default() {
+                work(part, batch);
+            }
+            at += 4 + size;
+        }
+        from = to;
+    }
+}

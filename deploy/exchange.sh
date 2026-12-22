@@ -417,6 +417,7 @@ go_back() {
 		stage back
 		at back
 		echo "$copy" | into "$STATE/data"
+		renumber
 	fi
 	server_exchange "$from" --without
 	at returned
@@ -431,13 +432,29 @@ go_back() {
 	done_with "it has $from again${why:+, AND THAT ONE IS NOT WELL EITHER: $why}"
 }
 
+# renumber: for a copy that a server with a backup is to go on with. The backup has what came after that copy, so the server would refuse to start: it would give out the firehose's numbers a second time. With this
+# they jump ahead, as after a restore, and others hear of each account again. The program of $to does it, as the older one may not know how. If neither does, all is as it was before there were backups.
+renumber() {
+	[[ ${#backup_settings[@]} != 0 && $(cat "$STATE/renumbered" 2>/dev/null) != "$copy" && $(image_of server) != "$IMAGES-server:$from" ]] || return 0
+	docker stop --timeout 30 "$NAME-server" >/dev/null 2>&1 || true
+	local said
+	command_mounts=(--mount "type=volume,src=$copy,dst=/data") command_walls=(-rw /data)
+	if said=$(TAG=$to program_run renumber --old-has-ended /data 2>&1); then
+		log "$(tail -1 <<<"$said" | cut -c1-300)"
+		echo "$copy" | into "$STATE/renumbered"
+	else
+		log "THE COPY COULDN'T BE RENUMBERED, so its server may refuse to go on with the backup: $(tail -1 <<<"$said" | cut -c1-300)"
+	fi
+	command_mounts=() command_walls=()
+}
+
 # done_with TEXT: visitors come in again. As long as they don't it isn't done, and the watcher begins again where it was.
 done_with() {
 	! over || exit 1
 	unlock || { log "THE DOOR IS STILL SHUT, as Docker doesn't open it. The watcher tries again" && exit 1; }
 	at open
 	log "$1${began:+. Visitors waited for $(($(uptime_ms) - began)) ms}"
-	rm -f "$STATE/update" "$STATE"/environment-*
+	rm -f "$STATE/update" "$STATE/renumbered" "$STATE"/environment-*
 }
 
 # reopen WHY: the server that `back` had stopped to see who is in the data comes back as it was, and visitors come in again.
@@ -459,6 +476,8 @@ close_update() {
 	good) serves "$to" "$new/context" ;;
 	copied | back)
 		echo "$copy" | into "$STATE/data"
+		# For `start`, once there is a relay again.
+		[[ $(cat "$STATE/renumbered" 2>/dev/null) == "$copy" ]] || echo "$copy $to" | into "$STATE/unnumbered"
 		[[ $(cat "$STATE/tag") == "$from" ]] || { read -r _ _ _ _ context <"$STATE/updated" && serves "$from" "$context"; }
 		rm -f "$STATE/updated"
 		;;

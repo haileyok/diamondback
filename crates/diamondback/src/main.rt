@@ -1,16 +1,18 @@
 //! The program: reads its settings, opens the store, and serves until it gets a SIGTERM.
 //!
 //! All settings are variables of the environment, `settings.rt` has them. The command line takes none, since everybody on the
-//! machine can read that.
+//! machine can read that. It has what isn't secret: `restore`, `renumber`, `check-backup` and `clean-backup` do something with a backup, and no server runs (backups.rt).
 
 #![dialect(Rust)]
 
+mod backups;
 mod settings;
 
+use backup::Backup;
 use http::{ServerOptions, Stop};
 use lexicon::Lexicons;
 use say::say;
-use server::{Pds, Server, steady_ms};
+use server::{Pds, Server, steady_ms, usual_account_data};
 use settings::Settings;
 use std::net::TcpListener;
 use std::process::ExitCode;
@@ -18,16 +20,19 @@ use std::signal::{Signal, Signals};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use store::{Options, Store};
+use store::Options;
 
 /// How long requests may go on after a SIGTERM while their clients wait, and then without them. Docker kills a container
 /// 10 s after its SIGTERM.
 const GRACE_MS: u64 = 5000;
 const REST_MS: u64 = 2000;
 
+/// And so long the backup may take after that for what was written last.
+const SENT_MS: u64 = 2000;
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match start() {
+        Ok(code) => code,
         Err(why) => {
             say!("diamondback: {}", why);
             ExitCode::FAILURE
@@ -35,16 +40,32 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+fn start() -> Result<ExitCode, String> {
     say::prepare()?;
+    let mut words = Vec::new();
+    for word in std::env::args_os().skip(1) {
+        words.push(word.into_string().map_err(|_| "its arguments have to be UTF-8".to_string())?);
+    }
+    if words.is_empty() {
+        return run().map(|()| ExitCode::SUCCESS);
+    }
+    Ok(backups::command(&words).unwrap_or_else(|why| {
+        // Whoever started a command waits for what it says, so nothing of it may be lost.
+        say::tell(&format!("diamondback: {}", why));
+        ExitCode::FAILURE
+    }))
+}
+
+fn run() -> Result<(), String> {
     // Before any thread starts, as each has to leave these signals to the one that waits for them.
     let signals = Signals::new(&[Signal::Terminate, Signal::Interrupt]).map_err(|error| format!("can't wait for signals: {}", error))?;
-    if std::env::args_os().len() > 1 {
-        return Err("it takes no arguments, only variables of the environment".to_string());
-    }
     let settings = settings::read(std::env::vars_os())?;
-    let Settings { listen, client_header, client_connections, connections, data, loops, config } = settings;
+    let Settings { listen, client_header, client_connections, connections, data, loops, files_memory, has_account_data, backup, mut config } = settings;
     settings::make_private(&data)?;
+    if !has_account_data {
+        config.account_data = usual_account_data(&data);
+        say!("diamondback: an account may have {} MB of records and settings, by the size of the disk (DIAMONDBACK_ACCOUNT_DATA)", config.account_data / 1_000_000);
+    }
     let hostname = config.hostname.clone();
     if !config.plc_writes {
         say!("diamondback: writes to the PLC directory are off, so nobody gets a new did:plc (DIAMONDBACK_PLC_WRITES)");
@@ -72,9 +93,15 @@ fn run() -> Result<(), String> {
         say!("diamondback: these apps are refused: {} (DIAMONDBACK_OAUTH_REFUSED)", config.oauth_refused.join(" "));
     }
 
-    let options = Options { keep_events_ms: config.keep_events_ms(), tail_bytes: config.tail_bytes, steady: Arc::new(steady_ms), ..Options::new() };
-    let store = Store::open(&data.join("store"), &options).map_err(|error| format!("the store doesn't open: {}", error))?;
+    let options =
+        Options { keep_events_ms: config.keep_events_ms(), tail_bytes: config.tail_bytes, open_bytes: files_memory, steady: Arc::new(steady_ms), ..Options::new() };
+    backups::begin_restored(&backup, &data)?;
+    let backup = Arc::new(Backup::new(backup));
+    let folder = data.join("store");
+    let store = backup.open_store(&folder, options).map_err(|error| format!("the store doesn't open: {}", error))?;
+    backups::begin(&backup, &store, &folder, &config)?;
     let server = Arc::new(Server::new(config, store, Lexicons::builtin()));
+    *server.backups.lock().unwrap() = Some(backups::reporter(backup.clone()));
     let pds = Arc::new(Pds::new(server));
     let listener = TcpListener::bind(listen).map_err(|error| format!("can't listen on {}: {}", listen, error))?;
 
@@ -104,7 +131,9 @@ fn run() -> Result<(), String> {
     };
     let served = http::serve(listener, pds.clone(), &options);
     // Also if that failed: what was written must be on disk, and the store marked as closed.
-    pds.close(Duration::from_millis(REST_MS)).map_err(|error| format!("the store didn't close well: {}", error))?;
+    let closed = pds.close(Duration::from_millis(REST_MS));
+    backup.close(Duration::from_millis(SENT_MS));
+    closed.map_err(|error| format!("the store didn't close well: {}", error))?;
     served.map_err(|error| format!("the event loop failed: {}", error))?;
     say!("diamondback: stopped");
     Ok(())

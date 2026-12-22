@@ -10,7 +10,9 @@
 
 use crate::disk::DiskFile;
 use crate::files::{Kind, RECORD, ROW, Stamp, Writer};
+use crate::fields::prefix_of;
 use crate::node;
+use crate::spill::Maker;
 use crate::table::HEADER;
 use crate::types::{Head, ReadError};
 use cbor::Cid;
@@ -103,10 +105,41 @@ const DIFFER: Fault = Fault::Damaged("the tree and the table by key differ");
 /// A row that is missing would be missing in silence, so the next top has to say again that some are.
 const HOLED: Fault = Fault::Damaged("keys that were lost earlier");
 
+/// `room`: for what the writer can't keep in memory if the account is large.
+fn writer<F: DiskFile>(file: &F, room: Option<Maker<F>>, secret: u64, stamp: Stamp) -> io::Result<Writer<'_, F>> {
+    match room {
+        Some(room) => Writer::large(file, secret, stamp, room),
+        None => Writer::new(file, secret, stamp),
+    }
+}
+
+/// The digests of a tree's records in the order of their keys: 8 bytes of each. What was read is compared with its whole CID, so this only has to notice that tree and table say
+/// something else, and that isn't anybody's doing who could choose a digest.
+struct Leaves {
+    /// In pieces, so that it never takes twice as much while it grows
+    pieces: Vec<Vec<u64>>,
+    count: usize,
+}
+
+const LEAVES: usize = 1 << 16;
+
+impl Leaves {
+    fn push(&mut self, cid: &Cid) {
+        if self.count % LEAVES == 0 {
+            self.pieces.push(Vec::with_capacity(if self.count == 0 { 0 } else { LEAVES }));
+        }
+        if let Some(last) = self.pieces.last_mut() {
+            last.push(prefix_of(&cid.digest));
+        }
+        self.count += 1;
+    }
+}
+
 /// Writes the whole repo, and with `rows` all rows too: a base, or a top that has none.
 pub fn write_whole<S: State, F: DiskFile>(
     state: &S,
     file: &F,
+    room: Option<Maker<F>>,
     secret: u64,
     stamp: Stamp,
     limit: u64,
@@ -115,8 +148,8 @@ pub fn write_whole<S: State, F: DiskFile>(
     if state.has_holes() {
         return Err(HOLED);
     }
-    let mut writer = Writer::new(file, secret, stamp)?;
-    let mut leaves: Vec<Cid> = Vec::new();
+    let mut writer = writer(file, room, secret, stamp)?;
+    let mut leaves = Leaves { pieces: Vec::new(), count: 0 };
     let mut keys = state.cursor(vec![RECORD], true);
     if let Some(head) = &stamp.head {
         let commit = find(state, &head.commit)?;
@@ -134,7 +167,7 @@ pub fn write_whole<S: State, F: DiskFile>(
                 Ahead::Leaf(key, cid) => {
                     // The table's keys are in order, so the tree's are as well.
                     match next_live(state, &mut keys)? {
-                        Some((other, _, _)) if other[1..] == key => leaves.push(cid),
+                        Some((other, _, _)) if other[1..] == key => leaves.push(&cid),
                         _ => return Err(DIFFER),
                     }
                 }
@@ -147,10 +180,11 @@ pub fn write_whole<S: State, F: DiskFile>(
 
     // Once more through the same keys, now with the values.
     let mut keys = state.cursor(vec![RECORD], true);
-    for cid in leaves {
+    writer.expect(leaves.count);
+    for leaf in leaves.pieces.into_iter().flatten() {
         let Some((key, place, rev)) = next_live(state, &mut keys)? else { return Err(DIFFER) };
-        let (found, bytes) = state.fetch(&place)?;
-        if found != cid {
+        let (cid, bytes) = state.fetch(&place)?;
+        if prefix_of(&cid.digest) != leaf {
             return Err(DIFFER);
         }
         check(&cid, &bytes)?;
@@ -169,6 +203,7 @@ pub fn write_whole<S: State, F: DiskFile>(
 pub fn write_top<S: State, F: DiskFile>(
     state: &S,
     file: &F,
+    room: Option<Maker<F>>,
     secret: u64,
     stamp: Stamp,
     limit: u64,
@@ -176,7 +211,7 @@ pub fn write_top<S: State, F: DiskFile>(
     if state.has_holes() {
         return Err(HOLED);
     }
-    let mut writer = Writer::new(file, secret, stamp)?;
+    let mut writer = writer(file, room, secret, stamp)?;
     // What the new nodes have, in the order of the keys.
     let mut leaves: Vec<(Vec<u8>, Cid)> = Vec::new();
     if let Some(head) = &stamp.head {
@@ -257,13 +292,14 @@ pub fn write_top<S: State, F: DiskFile>(
 pub fn write_rows_only<S: State, F: DiskFile>(
     state: &S,
     file: &F,
+    room: Option<Maker<F>>,
     secret: u64,
     stamp: Stamp,
 ) -> Result<Written, Fault> {
     if state.has_holes() {
         return Err(HOLED);
     }
-    let mut writer = Writer::new(file, secret, stamp)?;
+    let mut writer = writer(file, room, secret, stamp)?;
     write_rows(state, &mut writer)?;
     writer.finish()?;
     Ok(Written { repo: 0, is_stale: false, lost: 0 })
@@ -287,8 +323,8 @@ pub fn is_holed<S: State>(state: &S) -> bool {
 /// Writes a top of what the log and the old top still have, for an account in which something is damaged: nothing is compared, and the base isn't
 /// read. Each key is there. If its value can't be read, asking for it will give an error. Of the tree it has the nodes that can still be reached
 /// from the root, as no others are of any use.
-pub fn write_as_is<S: State, F: DiskFile>(state: &S, file: &F, secret: u64, stamp: Stamp) -> Result<Written, Fault> {
-    let mut writer = Writer::new(file, secret, stamp)?;
+pub fn write_as_is<S: State, F: DiskFile>(state: &S, file: &F, room: Option<Maker<F>>, secret: u64, stamp: Stamp) -> Result<Written, Fault> {
+    let mut writer = writer(file, room, secret, stamp)?;
     let mut lost = 0;
     if let Some(head) = &stamp.head {
         match find(state, &head.commit) {

@@ -6,13 +6,14 @@ use encoding::{base58_decode, hex_decode};
 use http::ServerOptions;
 use say::say;
 use server::{Config, Service, check_app_name, origin_of};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use syntax::{is_did, is_handle};
 
@@ -48,11 +49,55 @@ pub struct Settings {
     pub data: PathBuf,
     /// `LOOPS`, how many event loops.
     pub loops: usize,
+    /// `FILES_MEMORY`, how much the accounts' files may have in memory for as long as they are open: for each page of 4 KB the beginning of its first key. That is some hundred bytes for most accounts. Whoever
+    /// has much, with long keys, can have some MB, and in files that an older version of this program wrote a quarter of what is in them.
+    pub files_memory: usize,
+    /// Whether `ACCOUNT_DATA` is there. If not, the disk that has `DATA` says it (`server::usual_account_data`).
+    pub has_account_data: bool,
+    /// `BACKUP_FOLDER`, `BACKUP_BUCKET` and what goes with them. Without either there are no backups.
+    pub backup: Option<backup::Settings>,
     pub config: Config,
 }
 
 /// The variables that haven't been read yet, without their prefix.
 struct Rest(BTreeMap<String, String>);
+
+/// What `restore`, `check-backup` and `clean-backup` go by. All else that is set is the server's, and they pass it over.
+pub struct OfBackup {
+    pub backup: backup::Settings,
+    /// Those of the server's secrets that are set, by the names that `secrets` gives them.
+    pub secrets: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// Whether any place for a backup is named.
+pub fn has_backup<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> bool {
+    let mut variables = variables;
+    variables.any(|(name, value)| !value.is_empty() && name.to_str().is_some_and(|name| name == "DIAMONDBACK_BACKUP_FOLDER" || name == "DIAMONDBACK_BACKUP_BUCKET"))
+}
+
+pub fn read_backup<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<OfBackup, String> {
+    let mut rest = Rest::new(variables)?;
+    let egress = if rest.0.contains_key("EGRESS") { Some(rest.loopback("EGRESS", None)?) } else { None };
+    let backup = rest.backup(egress)?.ok_or_else(|| format!("{}BACKUP_FOLDER and {}BACKUP_BUCKET are both missing", PREFIX, PREFIX))?;
+    let _ = rest.take("BACKUP_ANNOUNCE");
+    if let Some(name) = rest.0.keys().find(|name| name.starts_with("BACKUP")) {
+        return Err(format!("there is no setting {}{}", PREFIX, name));
+    }
+    let mut found = Vec::new();
+    for (name, what) in SECRETS {
+        if rest.0.contains_key(name) || rest.0.contains_key(&format!("{}_FILE", name)) {
+            let secret = rest.secret(name)?;
+            // Its digits may be written in two ways.
+            found.push((what, if name == "ROTATION_KEY" { secret.to_ascii_lowercase() } else { secret }.into_bytes()));
+        }
+    }
+    Ok(OfBackup { backup, secrets: found })
+}
+
+/// The secrets that no backup has, by their settings, and what they are called for people.
+pub const SECRETS: [(&str, &str); 3] = [("ROTATION_KEY", "rotation key"), ("SESSION_SECRET", "session secret"), ("ADMIN_PASSWORD", "administrator's password")];
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
 
 pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Settings, String> {
     let mut rest = Rest::new(variables)?;
@@ -69,6 +114,13 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
     let moderation = rest.service("MODERATION")?;
     let reports = rest.service("REPORTS")?.or(moderation.clone());
     let (has_oauth, oauth_apps) = rest.apps("OAUTH")?;
+    let account_data = rest.most("ACCOUNT_DATA")?;
+    // With less than this nobody could write anything.
+    if account_data.is_some_and(|most: u64| most < 1_000_000) {
+        return Err(wrong("ACCOUNT_DATA", "a number of bytes, a million or more"));
+    }
+    let egress = rest.loopback("EGRESS", None)?;
+    let backup = rest.backup(Some(egress))?;
     let mut config = Config {
         did,
         url: format!("https://{}", hostname),
@@ -87,6 +139,7 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
         invite_required: rest.flag("INVITE_REQUIRED", true)?,
         blob_limit: rest.number("BLOB_LIMIT", 5 << 20)?,
         account_blobs: rest.most("ACCOUNT_BLOBS")?,
+        account_data: account_data.unwrap_or(0),
         blobs: data.join("blobs"),
         keep_free: rest.number("KEEP_FREE", 1 << 30)? as u64,
         mail_from: rest.address("MAIL_FROM")?,
@@ -109,10 +162,12 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
             None => Vec::new(),
         },
         has_spaces: rest.flag("SPACES", false)?,
+        has_pulls: rest.flag("PULL", false)?,
         documents_in_sessions: rest.flag("DID_DOC_IN_SESSIONS", false)?,
         backfill_ms: DAY_MS,
         tail_bytes: 192 << 20,
-        egress: rest.loopback("EGRESS", None)?,
+        egress,
+        announce: rest.number("BACKUP_ANNOUNCE", 15_000)? as u64,
         hostname,
     };
     // After a change of the key somebody may have both settings say the new one.
@@ -133,6 +188,9 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
         connections: connections(asked, http::most_descriptors())?,
         data,
         loops,
+        files_memory: rest.number("FILES_MEMORY", 256 << 20)?,
+        has_account_data: account_data.is_some(),
+        backup,
         config,
     };
     // It would refuse everybody.
@@ -390,6 +448,66 @@ impl Rest {
         }
     }
 
+    /// Where backups go. One of the two is enough, and with both there are two of them. The key is the same.
+    fn backup(&mut self, egress: Option<SocketAddr>) -> Result<Option<backup::Settings>, String> {
+        let mut targets = Vec::new();
+        if let Some(folder) = self.take("BACKUP_FOLDER") {
+            if !folder.starts_with('/') {
+                return Err(wrong("BACKUP_FOLDER", "a folder's whole path, from / on"));
+            }
+            targets.push(backup::Target::Folder(PathBuf::from(folder)));
+        }
+        if let Some(url) = self.take("BACKUP_BUCKET") {
+            let url = url.trim_end_matches('/').to_string();
+            if !is_bucket(&url) {
+                return Err(wrong("BACKUP_BUCKET", "a bucket's URL such as https://s3.eu-central-1.amazonaws.com/my-bucket or https://my-bucket.s3.eu-central-1.amazonaws.com"));
+            }
+            let prefix = self.take("BACKUP_PREFIX").unwrap_or_default();
+            let prefix = prefix.trim_matches('/');
+            if !prefix.is_empty() && !is_plain_path(prefix) {
+                return Err(wrong("BACKUP_PREFIX", "a name with letters, digits, dots, hyphens and slashes"));
+            }
+            let place = backup::bucket::Place {
+                url,
+                prefix: if prefix.is_empty() { String::new() } else { format!("{}/", prefix) },
+                region: self.take("BACKUP_REGION").unwrap_or("us-east-1".to_string()),
+                access_key: self.need("BACKUP_ACCESS_KEY")?,
+                secret_key: self.secret("BACKUP_SECRET_KEY")?,
+            };
+            let egress = egress.ok_or_else(|| format!("{}EGRESS is missing", PREFIX))?;
+            targets.push(backup::Target::Bucket { egress, place: Arc::new(place) });
+        }
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let key = hex_decode(self.secret("BACKUP_KEY")?.trim()).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        let key = key.ok_or_else(|| wrong("BACKUP_KEY", "64 hex digits, as `openssl rand -hex 32` makes them"))?;
+        let days = self.number("BACKUP_KEEP", 14)? as u64;
+        let deletes = self.flag("BACKUP_DELETES", true)?;
+        // One that may not remove the small pieces leaves them for somebody else, so it makes fewer.
+        let every = self.number("BACKUP_EVERY", if deletes { 1 } else { 10 })? as u64;
+        if !(1..=3650).contains(&days) {
+            return Err(wrong("BACKUP_KEEP", "a number of days, 1 at least"));
+        }
+        let mut let_go = BTreeSet::new();
+        for number in self.take("BACKUP_LET_GO").unwrap_or_default().split([',', ' ']).filter(|number| !number.is_empty()) {
+            let number = number.parse::<u32>().ok().filter(|number| *number > 0);
+            let_go.insert(number.ok_or_else(|| wrong("BACKUP_LET_GO", "the numbers of accounts as the log has them, such as 7,12"))?);
+        }
+        if !(1..=3600).contains(&every) {
+            return Err(wrong("BACKUP_EVERY", "a number of seconds from 1 to 3600"));
+        }
+        Ok(Some(backup::Settings {
+            targets,
+            key,
+            every_ms: every * 1000,
+            keep_ms: days * 24 * HOUR_MS,
+            deletes,
+            rate: self.number("BACKUP_RATE", 0)? as u64,
+            let_go,
+        }))
+    }
+
     /// The name of a header.
     fn header(&mut self, name: &str) -> Result<Option<String>, String> {
         match self.take(name) {
@@ -427,6 +545,24 @@ impl Rest {
         }
         Ok(())
     }
+}
+
+/// Letters, digits and a few signs that no signature and no server reads in two ways.
+fn is_plain_path(text: &str) -> bool {
+    text.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte)))
+}
+
+/// `https://`, or `http://` for one that the egress proxy knows by name, a host, a port if it isn't the usual one, and perhaps the bucket's name.
+fn is_bucket(url: &str) -> bool {
+    let (rest, usual) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (rest, ":443"),
+        (None, Some(rest)) => (rest, ":80"),
+        (None, None) => return false,
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, "bucket"));
+    let (name, port) = host.split_once(':').unwrap_or((host, "1"));
+    let is_name = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-.".contains(&byte));
+    is_name && !host.ends_with(usual) && port.parse::<u16>().is_ok_and(|port| port > 0) && is_plain_path(path)
 }
 
 /// Whether only its owner may do anything with a file of this mode.
@@ -761,6 +897,17 @@ mod tests {
         }
         for value in ["0", "-1", "2GB", "2_000_000_000", "2e9", "18446744073709551616", " 1"] {
             assert!(read_with("ACCOUNT_BLOBS", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn how_much_an_account_may_have() {
+        let Ok(none) = read_with("ACCOUNT_DATA", None) else { panic!() };
+        assert!(!none.has_account_data);
+        let Ok(some) = read_with("ACCOUNT_DATA", Some("1000000")) else { panic!() };
+        assert!(some.has_account_data && some.config.account_data == 1_000_000);
+        for wrong in ["0", "999999", "-1", "2 GB", "2e9"] {
+            assert!(read_with("ACCOUNT_DATA", Some(wrong)).is_err(), "{:?}", wrong);
         }
     }
 

@@ -9,6 +9,7 @@ Measurements ran at low priority on the shared cores of a busy machine (ext4 on 
   `fdatasync`. A group is there after a crash entirely or not at all, and so is each batch in it.
 - An account's older data are in one or two files of its own: the **base** (its repo) and the **top** (its private rows, and what the repo has
   gained and lost since the base). Both hold their own index, sorted by key and by digest. A **housekeeper** thread writes them.
+- **A whole repository of any size** can come at once. It is written straight into a new base and top, and one batch makes these the account's. See "A repository that comes as a whole".
 - Memory holds about 200 bytes per account, and an index of what is in the log but in no file yet: the **tail**. The tail has a limit.
 - A **checkpoint** is that memory written to a file. Opening the store reads the newest one and replays the log after it.
 - Files are never changed after they are finished. Only the end of the log is written to. So a reader that holds a file open keeps
@@ -21,11 +22,12 @@ store/LOCK
 store/log/0000000100000000.log         a segment, named by its first position
 store/log/next                         the next one, already full of zeros
 store/log/spare                        as large as a segment: the room that a start needs on a full disk
+store/log/again                        a file of the log that a start writes, until it is whole
 store/log/mark                         how far the log was surely synced: a lower bound
 store/index/00000001a2b4e000.index     a checkpoint, named by the position from which to replay
 store/accounts/2a/0000002a-00000001a2b4d1c8.base     account 42's base as of that position
 store/accounts/2a/0000002a-00000001a2f00c10.top      its top, which continues that base
-store/blobs/2a/0000002a/<cid>          a blob
+store/accounts/2a/0000002a-0000000000000007.aside    what is sorted while a large one is written. It has this name for a moment only
 ```
 
 ## What cocoon learned, and what this does with it
@@ -76,7 +78,7 @@ Damage to synced data (bit rot, a bug, another program) isn't a crash. That theo
 
 A position is an offset in one endless string of bytes. An event's position, the firehose's `seq`, is where its payload starts. Positions grow by what is written, so one log never repeats a number that a consumer saw.
 
-They have to stay below 2^53, as JavaScript reads `seq` as a double. Nothing in the store looks at that. A store that is made in December 2026 has 8.9 * 10^15 left: 28 years at 10 MB/s without a pause, and 280 at 1 MB/s.
+They have to stay below 2^53, as JavaScript reads `seq` as a double. While the log grows nothing in the store looks at that, but no log begins where few are left. A store that is made in December 2026 has 8.9 * 10^15 left: 28 years at 10 MB/s without a pause, and 280 at 1 MB/s.
 
 **A new store begins at 2^32, and 4,096 further for each millisecond since the start of 2026** (`segment::first_position`), or at `Options::first_position` if that is higher, for a server that takes over from another. It's for a host that lost its data
 and starts anew under its old name. If the second log began where the first one did, a relay's cursor would lie ahead of it. The relay would be refused (`FutureCursor`), and once the log had passed that cursor it would get the events behind it and
@@ -95,7 +97,7 @@ A store that exists goes on as it is. It doesn't matter to an older program wher
 What this doesn't mend:
 
 - a clock that was far ahead in the first life, or is behind in the second, but not before 2026. Nobody notices, and it's as described above;
-- **a copy of older data that is put back.** Its log goes on where the copy ends, and gives numbers a second time that consumers have seen with other events. See "Backups".
+- **a copy of older data that somebody puts back by hand.** Its log goes on where the copy ends, and gives numbers a second time that consumers have seen with other events. `diamondback restore` jumps ahead of them, see "Backups".
 
 A batch that a crash undoes frees its positions, and they are used again. No consumer ever saw them, as events are given out only when durable.
 
@@ -225,7 +227,7 @@ u32 length, then parts: u8 kind, fields
   deletion  u32 account
   event     u64 time, u32 account, u32 seq_at, u32 length, u64 sum, bytes
   blocks    u32 length, [36 CID, bytes]                          what no event contains
-  files     u32 account, u64 top, u64 base, u64 forget           written by the housekeeper only
+  files     u32 account, u64 top, u64 base, u64 forget           by the housekeeper, and by `load` beside its commit
 ```
 
 `at` counts from the first byte behind the batch's length. In front of a block's bytes there is always its CID, in the log and in every file, and `sum` is that of both.
@@ -268,10 +270,11 @@ says `#![dialect(Rattle)]`.
 |---|---|---|
 | `types` | pure | what INTERFACES.md names |
 | `sum`, `group` | pure | the checksum; a group's bytes, `recover` |
+| `walk`, `pen` | pure, but for the writes | going from file to file of the log at a start; who may write at its end |
 | `batch` | pure | a batch as bytes, unless something is longer than its field can say, and back as `Part`s |
 | `fields` | pure | numbers and bytes one after the other |
 | `segment`, `names` | pure | a segment's first page and the mark; what files are called |
-| `tail` | pure | `Map`: what the log has of one account, by key and by digest |
+| `tail`, `apply` | pure | `Map`: what the log has of one account, by key and by digest; what a commit and a row do to it |
 | `shared`, `tails` | pure, but for the locks | a `Map` behind its lock, with an end for the one who writes and one for each who reads (`Own`, `Shown`); all maps of an account, for the index (`Tail`) and for a view (`TailAt`) |
 | `events` | pure | `Notes`: 24 bytes for each event that is kept: position, time, account, length. `Feed`: what consumers may see |
 | `accounts` | pure | which accounts there are, their numbers, whom a DID leads to; whether a batch may use them as it does; which parts from the log are news to a start |
@@ -281,13 +284,19 @@ says `#![dialect(Rattle)]`.
 | `checkpoint` | pure | the index as bytes, and back: an `Outline`, and an `Image` of each account |
 | `disk`, `linux` | IO | `Disk` and `DiskFile`, and Linux's |
 | `files` | IO | `Writer` and `Table`: a base or a top on a `DiskFile` |
+| `spill` | IO | room on the disk for what a large file's writer would otherwise have in memory, and sorting there |
+| `load` | IO | a repository that comes as a whole |
 | `log` | IO | segments, the queue of groups, writing and syncing one, `read` |
 | `kept` | IO | the files that the index names, opened when somebody reads them, and closed when too many are open |
 | `index` | IO | what is in memory of each account: its head, its files, its map; checking what a batch expects of that, applying one |
 | `recovery` | IO | opening a store; the mark |
 | `engine` | IO | `submit`, the sync thread, events, what the housekeeper needs |
 | `view`, `export` | IO | `View`, `ViewBlocks`, `Export` |
+| `many`, `stream`, `gathered` | IO | several values with few reads; the nodes of a file one after the other; what an export needs of a log in which it stands far apart |
+| `rows`, `nodes` | memory only | small rows and nodes that were read or written lately |
 | `policy`, `pair`, `checkpoints`, `losses`, `housekeeper` | IO but for the first | one thread: tops and bases, checkpoints, events that can't be read, the next segment, the mark, what is to be removed |
+| `ship`, `jump` | IO | what a backup reads of a store that is running; the log of a store that was put back goes on further ahead |
+| `options` | | what the owner can choose, and what it is by default |
 
 Everything that touches a file is generic in `D: Disk`. `pub type Store = Engine<Linux>` and `pub type View = view::View<Linux>`.
 
@@ -303,13 +312,20 @@ pub enum Kind { Top, Base, AsIs, Holed }              // AsIs: written without a
 pub struct Stamp { pub kind: Kind, pub account: u32, pub position: u64, pub base: u64, pub head: Option<Head> }   // base: a top's, or 0
 
 impl<'a, F: DiskFile> Writer<'a, F> {                 // buffers, and writes the file from front to back
-    pub fn new(file: &'a F, secret: u64, stamp: Stamp) -> io::Result<Self>;   // begins the CAR, if there is a head
+    pub fn new(file: &'a F, secret: u64, stamp: Stamp) -> io::Result<Self>;   // begins the CAR, if there is a head. Its tables are in memory until the end
+    pub fn large(file: Whose<'a, F>, secret: u64, stamp: Stamp, room: Maker<F>) -> io::Result<Self>;   // the same, but the tables are sorted on the disk once they are more than 8 MB
+    pub fn expect(&mut self, keys: usize);            // how many come, about, so that there is room for their places at once
     pub fn block(&mut self, cid: &Cid, rev: u64, bytes: &[u8]) -> io::Result<()>;                  // the commit, then nodes in preorder
     pub fn record(&mut self, key: &[u8], cid: &Cid, rev: u64, bytes: &[u8]) -> io::Result<()>;     // keys in order, after all blocks
     pub fn gone(&mut self, key: &[u8]);               // in a top: the base's record is deleted. In order with the records
     pub fn row(&mut self, key: &[u8], value: &[u8]) -> io::Result<()>;        // in order, after all records
     pub fn lost(&mut self, key: &[u8], rev: u64) -> io::Result<()>;           // the key is there, and asking for its value gives Failed
     pub fn finish(self) -> io::Result<u64>;           // the tables and the header. The file's length. Doesn't sync
+    pub fn end_here(self) -> io::Result<Ending<'a, F>>;   // the same in steps: `go_on(room)` until it says true
+    // For load.rt, which looks for the records that are there twice by itself
+    pub fn first(&mut self, key: &[u8], cid: &Cid, rev: u64, bytes: &[u8]) -> io::Result<u64>;            // a record that isn't there yet: its place
+    pub fn again(&mut self, key: &[u8], cid: &Cid, rev: u64, bytes: &[u8], at: u64) -> io::Result<()>;    // another key of the one there
+    pub fn read(&self, at: u64, length: usize) -> io::Result<Vec<u8>>;                                    // of what was written so far
 }
 impl<F: DiskFile> Table<F> {
     pub fn open(file: F, secret: u64, reads: Reads) -> Result<Table<F>, ReadError>;    // reads and checks the header and the fences
@@ -339,8 +355,8 @@ gives `Failed`, never another answer.
 pub(crate) enum Source { Log, Top, Base }
 pub(crate) struct Placed { pub source: Source, pub at: u64, pub length: u32, pub rev: u64, pub sum: u64 }
 impl<D: Disk> View<D> {
-    pub(crate) fn merged(&self, from: Vec<u8>, reverse: bool) -> Merged;               // tail, top and base as one sorted map, deleted keys included
-    pub(crate) fn step(&self, merged: &mut Merged) -> Result<Option<(Vec<u8>, Option<Placed>)>, ReadError>;     // None: deleted, by the tail or the top
+    pub(crate) fn merged(&self, from: Vec<u8>, reverse: bool, with_base: bool, count: usize) -> Merged<D>;      // tail, top and base as one sorted map, deleted keys included. count: how many are wanted, if few
+    pub(crate) fn step(&self, merged: &mut Merged<D>) -> Result<Option<(Vec<u8>, Option<Placed>)>, ReadError>;  // None: deleted, by the tail or the top
     pub(crate) fn find_block(&self, cid: &Cid) -> Result<Option<(Placed, Vec<u8>)>, ReadError>;
     pub(crate) fn fetch(&self, placed: &Placed) -> Result<(Cid, Vec<u8>), ReadError>;  // of a record or a node
     pub(crate) fn fetch_row(&self, placed: &Placed) -> Result<Vec<u8>, ReadError>;
@@ -359,6 +375,7 @@ impl<D: Disk> View<D> {
 | an account's `Map` | its entries in the log | `submit`, reads of a view |
 | `Rows::halves` | the rows that were read lately | reads of a row |
 | `OpenFiles::list`, a `Kept`'s | open files | reads of a view, the housekeeper |
+| `Shared::loading` | the accounts for which a repository comes as a whole, and how often the housekeeper has named files of theirs since | `load`, `submit` of such a one, the housekeeper |
 | `Shared::waiting`, `wakes`, `calls` | who waits for what; whom to wake; whether the housekeeper has something to do | whoever waits, the sync thread |
 | `Shared::mark` | `log/mark` | the housekeeper, `close` |
 
@@ -366,7 +383,7 @@ impl<D: Disk> View<D> {
 and `close` take. A group becomes durable first, then the sync thread takes `state` for a moment: `submit` holds that from giving a batch its place until the index and the feed have it, so after that every event of the group is there.
 **No callback runs under a lock** (`when_durable`, `on_events`, `Options::report`), so they may call the store.
 
-### `engine`, for the housekeeper
+### `engine`, for the housekeeper and for `load`
 
 ```rust
 impl<D: Disk> Shared<D> {
@@ -380,14 +397,18 @@ impl<D: Disk> Shared<D> {
     pub(crate) fn forget_events(&self, before_ms: u64) -> Option<u64>;    // the position of the oldest that is left
     pub(crate) fn touch(&self) -> Result<Ticket, SubmitError>;            // an empty batch
     pub(crate) fn begin_files(&self, account: u32) -> Option<View<D>>;    // starts a new map for the account. The view's version is the position P
-    pub(crate) fn submit_files(&self, files: Files) -> Result<Ticket, SubmitError>;    // Files { account, top, base, forget }
+    pub(crate) fn submit_files(&self, files: &Files) -> Result<Ticket, SubmitError>;   // Files { account, top, base, forget }
     pub(crate) fn wait(&self, ticket: Ticket) -> io::Result<()>;          // until it is durable
-    pub(crate) fn outline(&self) -> Outline;                              // what a checkpoint has besides accounts, and the figures that decide what to do next
+    pub(crate) fn outline(&self) -> Unsynced;                             // what a checkpoint has besides accounts. It becomes an Outline once the log is synced up to its end
     pub(crate) fn image(&self, after: Option<u32>) -> Option<Image>;      // the next account, as a checkpoint has it, under one short lock
     pub(crate) fn figures(&self) -> Figures;                              // the durable end, the end of what was applied, the tail's size
     pub(crate) fn needs(&self) -> Vec<Need>;                              // each account with a tail or something to forget: the oldest position that it needs, its size, forget
     pub(crate) fn retired(&self) -> Vec<String>;                          // files that no durable batch names and no view holds any more: remove them
     pub(crate) fn named_at_start(&self) -> Vec<(u32, u64, u64)>;          // what the replayed log named, for the sweep
+    pub(crate) fn room_for(&self, account: u32) -> Maker<D::File>;        // makes a file without a name, for what a large file's writer puts aside
+    // For load.rt: a view at a position that nobody else has, and how often the housekeeper has named files of the account; the batch that names a load's files. Refused::Changed: see "A repository that comes as a whole"
+    pub(crate) fn begin_alone(&self, account: u32) -> Result<(View<D>, u64), SubmitError>;
+    pub(crate) fn submit_loaded(&self, batch: Batch, files: &Files, moment: (usize, u64), watched: &[&[u8]]) -> Result<Ticket, Refused>;
 }
 ```
 
@@ -425,6 +446,9 @@ The store does this, and a model of it has to do the same (`tools/rig/store` doe
     **A record may have the bytes of a node**, also of one of its own repo's tree, and both have the same CID. A batch keeps such a block once. If the first commit of a batch writes the record, and the second one takes it away so that the
     node comes back, the block at that place has two revs. For a walk the node's counts (`View::rev_as_node`). With the record's, which is older, the walk would believe that nothing beneath the node is newer, and leave
     out what came with the second commit. The housekeeper takes the rev for the account's file from the same search. In two batches the block has two places, and the later one has the later rev.
+15. `load`: `Conflict` if there is no such account, or another repository is on its way for it. `NotYet` also in the first moment after a start, until the housekeeper has removed what a crash left. The calls come in one order: `block` for the commit and then each node in
+    preorder, `begin_kind` before the first `row` of that kind, `record` and `again` in the order of the keys, `end_base` until it says true, `begin_rows`, `rows` until it says true, `submit`. Any other order is an `InvalidInput`. That a block has the digest that its CID says, that
+    the nodes are the tree of these records, and that a record comes only once by `record`, is for the caller to see to, as with a batch.
 
 ## The index in memory
 
@@ -463,10 +487,18 @@ header   256 bytes: magic, account, position, commit, rev, MST root, the regions
 car      a complete CAR file: header, commit, nodes in preorder, records in the order of their keys
 rows     values of private rows. Not in the CAR, so that no export can touch them
 keys     pages of up to 4 KB: key (without what it shares with the one before), kind, place, rev, the value's sum
-fences   the first key of each page. Kept in memory while the file is open
+fences   for each page a key that parts it from the page before. Kept in memory while the file is open
 digests  sorted, 40 bytes each: first 8 bytes of the digest, place, rev, the block's sum, and for a record the page that holds its key
 pieces   the sum of each 64 KB of the CAR
 ```
+
+**A fence is no longer than it has to be**: as much of its page's first key as tells that from the last key of the page before (`write_fence`). It comes after every key of that page, and not after any of its own, and more a search doesn't need. It was the whole first key at first. With keys of 900 bytes, four of
+which fill a page, the fences were a quarter of the file then, and all of them are read when somebody opens it: an account whose records name four million blobs took 1 GB of memory each time that somebody looked at it. With fences of some ten bytes it is 50 MB. A program from before reads these files, as it only ever asked that
+the fences ascend, and this one reads the old ones.
+
+**Open files have a budget for their memory** (`kept.rt`, `Options::open_bytes`, 256 MB) besides one for their number. Those that nobody has read for the longest time are closed when they have more together. So neither many accounts that somebody looks at one after another nor old files with long fences can pass it, but for the
+last one that was opened: whoever opened that is about to read it, and to open it anew for each read would take longer than anything else. An account whose fences alone would pass it shouldn't get there. `View::fences` and `Load::fences` say how much they are, and `Engine::most_fences`, half of the budget, is what the server refuses to go beyond.
+Only what a page's first key shares with the key before makes a fence long. To write each as what it adds to the one before wouldn't help: where some twenty keys share 900 bytes and the next twenty share others, a page nearly always begins among such keys, and its fence has 700 bytes of which the one before it has 11. That is a sixth of the file, and no account comes to a hundredth by itself. While one thread opens a file the others wait for it, so that nobody has its fences twice.
 
 A reader looks into the tail, then the top, then the base. A top may say "deleted", which hides the base's record.
 
@@ -477,7 +509,7 @@ A reader looks into the tail, then the top, then the base. A top may say "delete
   then a binary search: at most 12 more reads for that account.
 - `list`: three sorted lists merged. The records lie next to each other in the order of their keys, so one read gives many: see "Reads that are joined".
 - `export`: without a tail and with an empty top, the CAR region as it is, in pieces of 64 KB, each checked first. Otherwise a walk from the root that takes each block from where it is.
-  A whole one goes along the files: their nodes stand in the order of the walk, so the next one is mostly just behind the last one (`stream.rt`). If it isn't, it is looked for by its digest, and the walk goes on from there.
+  A whole one goes along the files: their nodes stand in the order of the walk, so the next one is mostly just behind the last one (`stream.rt`). If it isn't, it is looked for by its digest, and the walk goes on from there. `View::nodes` gives the same to whoever walks through the tree for something else.
   With `since`, a node whose `rev` isn't newer ends the walk there, since nothing beneath it can be newer.
 
 ### Reads that are joined
@@ -561,10 +593,10 @@ The rules, with their reasons:
 
 | Step | If it crashes after this step |
 |---|---|
-| 1. Under the lock: note the position P, and let later entries go to a new map | nothing has happened |
+| 1. Under the lock: note the position P, and let later entries go to a new map. Wait until the log is durable up to P | nothing has happened |
 | 2. Write `account-P.top` (and `.base`) and `fsync` each | files that nothing refers to; removed at the next start |
 | 3. `fsync` the directory | the same |
-| 4. Submit a batch `files {account, P, base}`, and wait until it is durable | before: as above. After: the new files count, and the old ones are the ones that nothing refers to |
+| 4. If somebody copies the store, wait for the copies, a minute at the most ("Backups"). Submit a batch `files {account, P, base}`, and wait until it is durable | before: as above. After: the new files count, and the old ones are the ones that nothing refers to |
 | 5. Remove the old files, once no view holds them | a removal that didn't last is repeated at the next start |
 
 A `files` batch is applied like any other, so replaying the log gives the same state. In step 2 every block's digest is checked, and the walk
@@ -607,6 +639,44 @@ removed, and the housekeeper tries again later.
 A view opens its files without a lock, when it first needs them. **Until it is dropped the pair is held**, so its files aren't removed: the housekeeper removes files only when no view has
 the pair any more. So a view never finds that a file has vanished, and never has to start over.
 
+### A repository that comes as a whole
+
+An account that moves here brings all that it ever wrote. As ordinary batches that goes to the log, then into the tail, and from there the housekeeper writes it into the account's files, several times if it comes in several parts: 353 MB of a million records were
+2.2 GB written, and 450 MB of memory. And whoever is cut off halfway has half a repository.
+
+`Store::load` writes the account's next base and top straight away, and nothing of it goes through the log but one small batch at the end. That one has the commit, without its changes, and the part `files` that names the two files, together with whatever else the caller wants to happen
+at that moment. So the repository is there entirely or not at all, for everybody, and after a crash too: it is one batch.
+
+| Step | If it ends after this step, by a crash or as the caller drops it |
+|---|---|
+| 1. An empty batch, so that a position P1 is this load's alone, and another behind it. Wait until they are durable | nothing has happened |
+| 2. Write the base for P1: the commit, the nodes, the records, the tables. Put the rows that come with them aside and sort them | files that nothing names, removed at once or at the next start |
+| 3. The same for P2, now that the base is whole. Write the top for it: the account's rows as they are at P2, each as the caller says that it is to be, and the new ones in between | the same |
+| 4. `fsync` both, and the directory | the same |
+| 5. Submit the batch, under the lock and with a look at what has changed since P2 | it is there or not, as any batch |
+
+**Rows that change meanwhile.** The account may go on: its sessions, its moderators and its owner write rows. All that comes behind P2 stays in the tail when the files are named, as `forget` drops only what is up to the top's position, and so it counts and not what the top says. That is right
+for a row that has nothing to do with the repository. The caller names the beginnings of those that have (`watched`): what the caller made of them would be wrong if one changed. Then the batch isn't taken, and says `Changed`: the caller makes the top again, from the rows as they are now, and
+keeps the base, which has most of the bytes. What the caller expects by `Batch::expect` is looked at too, as always, and another commit that came first makes it a `Conflict`.
+
+**An account that has lost rows gets no repository this way.** If a page of an account's keys was damaged, its top says so (`Kind::Holed`), and asking for any key that isn't there is an error. A new top would say that these rows were never there. So `load` and `begin_rows` refuse, with an error that says why. If one
+row can't be read, but its key is known, the load ends when it comes to that. Whoever has such an account puts its file back from a backup, or deletes the account.
+
+**The housekeeper and a load.** While a load lasts he leaves the account's files alone, or they would have a top with a position above the load's own. If the tail is at its limit he can't, or a large account could stop everybody. So `Shared::loading` counts how often he has
+named files for it, and a load that finds another number than at P2 begins with its top again. The other way round, his own files may be written from a state in front of the load's batch, and be ready behind it. If he named them then, the old repository would be back. So the
+index remembers where the last load of an account ended (`renewed`), and a `files` part with an older top is a `Conflict`. A test found that: a file of rows was lost under threads.
+
+**Memory.** The records and nodes only pass through. What grows with their number is an entry for each in the table by digest, the pages of keys, and the rows. All of these go to a file without a name: the pages 257 at a time, and with them their fences, and the rest sorted in runs of 8 MB, or of 16 after a thousand of them, which are joined at the end with
+16 MB in memory for all runs together, and never less than 4 KB for each. So nothing in memory grows with what comes, but for 2 bytes for each page of 4 KB. Which records are there already is for the caller to know, who has a place for each block anyway. The housekeeper, who writes large accounts with the same `Writer`, has 11 bytes for
+each record for that, and 8 more on his walk. Whatever was put aside is checked against a keyed sum when it is read again: a damaged run ends the load, and nothing comes of it.
+
+**Room.** What is written begins to go to the disk every 16 MB (`begin_sync`), so that the `fsync` at the end is short and others' syncs don't wait for it. A full disk ends a load with that error, and what it has written goes. The old files stay until nobody has them open, so for a while the disk has both.
+
+**What an older program does with it.** The batch has only parts that there always were, and the files are like all others. So a program from before `load` opens the store.
+
+**Tested.** The loads take part in the tests of crashes: with a random life, and a crash, an error or a full disk at every operation, the account has the old repository or the new one, and what the model has of its rows, and no other account sees a difference. With threads, writers of the same account go on
+beside loads that take long, and at the end all agree with the model. And `tools/rig/tests/tests/store.rs` asks this store and the model of the rig the same.
+
 ### Does the housekeeper keep up?
 
 It is one thread, and a commit costs it more than it costs `submit`. **Measured** with `bin/load`: two threads that submit creates as fast as they can, accounts drawn evenly, and everything at a tenth of the usual size, a tail of 26 MB. So 10,000 accounts
@@ -620,7 +690,7 @@ stand for 100,000. (Nice 19 on a busy machine, so the housekeeper waited for a C
 | 10,000 with 270 records, at 1,500/s for a minute | nothing was refused, and the tail stayed at its limit | 8 to 14% |
 
 What comes beyond that goes into the tail, up to twice its limit, and then `submit` says `Full`. Nothing is lost, and the tail shrinks again as soon as less comes. With the usual limit, 550,000 creates beyond the pace fit in before the first `Full`. A server
-with 100,000 accounts has about one create a second, so this is a matter of imports and attacks. If it's ever too little: the work splits by account, so a second thread would do, or a higher limit.
+with 100,000 accounts has about one create a second, so this is a matter of attacks, and of many imports at once that each fit into a batch. If it's ever too little: the work splits by account, so a second thread would do, or a higher limit.
 
 ### Which clock
 
@@ -636,8 +706,8 @@ five seconds, he waited once more, though nothing was wrong, and whoever needed 
 
 ### Removing a segment
 
-A segment goes when all of these hold: no account needs a position in it, both kept checkpoints start after it, its last event is older than
-`Options::keep_events_ms` (25 hours by default), and no backup holds it. Nothing needs to be written for that. If the removal doesn't last, the
+A segment goes when all of these hold: no account needs a position in it, both kept checkpoints start after it, and its last event is older than
+`Options::keep_events_ms` (25 hours by default). A backup holds none ("Backups"). Nothing needs to be written for that. If the removal doesn't last, the
 segment is there again after a crash, and goes again.
 
 - **Nothing is removed on the word of a batch that isn't durable**, a segment or an account's file. A crash could undo the deletion or the new pair, and then the old files are needed.
@@ -730,7 +800,7 @@ So it adds at most a quarter to the log's bytes.
 
 The number of records in the accounts' files doesn't matter, since a start opens none of them. It reads the newest checkpoint and replays at most 128 MB of log or 4 times the
 checkpoint's size, and writes the last segment again (64 MB) if the store wasn't closed. It reads each segment as a whole, first page and all. That is just what Rattle's heap gives back to the system when it's freed, and a
-smaller buffer it would keep for as long as the server runs. While a start lasts, it needs those 64 MB. The second row is about as bad as it gets: an import, or some days' writes in an hour.
+smaller buffer it would keep for as long as the server runs. While a start lasts, it needs those 64 MB. The second row is about as bad as it gets: some days' writes in an hour.
 
 By calculation, for more accounts than were measured:
 
@@ -738,7 +808,7 @@ By calculation, for more accounts than were measured:
 |---|---|---|---|
 | accounts and DIDs | 30 MB | 150 MB | their number |
 | tail at 0.8 commits an account and day | 65 MB | 256 MB, the limit, after 19 hours | 256 MB, and twice that if the housekeeper can't keep up |
-| open files: fences, handles | about 5 MB, 1.4 MB for one large account whose keys are all long | the same | `Options::open_files`, 4,096 |
+| open files: fences, handles | about 5 MB | the same | `Options::open_files`, 4,096 of them, and `Options::open_bytes`, 256 MB |
 | events for consumers | 32 MB | the same | 32 MB |
 | rows that were read lately | 16 MB | the same | `Options::row_bytes`, 16 MB |
 | nodes that were written or read lately | 8 MB | the same | `Options::node_bytes`, 8 MB |
@@ -848,7 +918,7 @@ at most 1,000 until the next start. **"Not there" is an answer too**: if a page 
 account's number and the block's CID, or the record's key: once for each, however often somebody asks. An export finds that, and `block(cid)` on its way from the root. A search that is `Cold` anywhere says nothing, as it hasn't looked
 everywhere. `blocks()` answers `Missing` and tells nobody, since an import asks it for blocks that needn't be there: the server knows which of them it needs, and says so.
 
-**What the owner can do.** If a file was hit, the same file from a backup puts it right: files never change, so one of the same name is the same. "Writing one, safe at every step" says how long the housekeeper waits for it. If a block isn't
+**What the owner can do.** If a file was hit, the same file from a backup puts it right: files never change, so one of the same name is the same. `diamondback restore` into another folder has it. "Writing one, safe at every step" says how long the housekeeper waits for it. If a block isn't
 there although every file can be read, the store or its caller has left it out, and the same files won't help: only a backup from before that has the whole repo. Until then its records can still be read one by one and in lists, and what
 needs the missing block fails: exports, and commits whose way leads through it.
 
@@ -917,10 +987,8 @@ With the options as they are by default. A round of the housekeeper is a few min
 | a deleted account's files | gone when the batch is durable | 32 h | 44 h: its DID, its record keys |
 | a deleted record | 32 h in a top, **7 days** in a base | 32 h | its key 44 h |
 
-**Backups come on top, and the store has no say in them.** A backup has what the store had when it was made, so a deleted password hash is in every
-backup from before the deletion, and in those of the 32 hours after it. It is gone when the last of them is deleted. So the honest figure for an
-operator is *how long backups are kept, and 32 hours* (44 for keys). Hard links are the same. Encrypting backups with a key per day would allow
-forgetting them by the key. That is for the backup's owner to decide.
+**Backups come on top, and the store has no say in them.** A backup has whatever the store had at any point that can still be restored, so a deleted password hash stays there until that is so of no point from before the deletion or the 32 hours after it. The honest figure for an
+operator is *how long backups are kept, and 32 hours* (44 for keys). With crates/backup that is `BACKUP_KEEP` days and a day or so, until it has cleaned up. Everything there is encrypted, so without its key nothing can be read.
 
 **In memory** a row that was read lately stays until 8 MB of others have been read after it, though nobody is given it any more. The process never wrote zeros over what it freed anyway, so whoever can read its memory finds more than this.
 
@@ -982,51 +1050,46 @@ groups, or those and whole later ones.
 
 ## Blobs
 
-Separate files, one per blob: written, synced, renamed to its CID, directory synced, and then its row in the account's top by an ordinary batch.
+They aren't in the store. The server has each in a file of its own beside it, and a row in the account's top says that it's there (crates/server/DESIGN.md, "Blobs").
 
 - A video has up to 100 MB. In the log it would cost three copies (zeros, log, file), and stand in the way of every small commit in its group.
 - Serving one is a `sendfile`. Deleting one is an unlink.
-- cocoon ruled files out because its backup is one SQLite file. Here a backup is files anyway.
-
-A crash between the rename and the row leaves a file that nothing refers to, and the housekeeper removes those older than an hour.
-Small blobs would be cheaper inside the top. Not now: uploads are rare beside posts.
+- Small blobs would be cheaper inside the top. But uploads are rare beside posts.
 
 ## Backups
 
-A backup is **the state at one position L**: the files that the index names at L, and the log up to L. Copying files first and the log afterwards would be
-wrong, as the log could name a new top that wasn't copied. The housekeeper makes the list, between two of its rounds:
+crates/backup copies a store while it runs, and makes one again of the copy. [Its DESIGN.md](../backup/DESIGN.md) says how, and why that is right. What it needs of the store is in `ship.rt` and `jump.rt`, and rests on what holds here anyway:
 
-1. From now on nothing is removed (`Store::hold`, for at most a few hours).
-2. List the newest checkpoint, and for each account the pair that the index names. Only the housekeeper changes pairs, and it is busy with this. An account
-   deleted meanwhile is listed for nothing.
-3. Wait until everything submitted by now is durable. **L is then the durable position**, which is always the end of a group. (The end of the last batch wouldn't do: later batches may
-   have joined its group, and a copy that ends inside a group loses all of it.) The list has the segments from the checkpoint on, and for the last one its length up to L.
-   What was submitted after step 2 may be in it, but no `files` batch, as only the housekeeper submits those.
-4. Give the list to whoever copies. Rounds go on, as they only add files.
+- **A copy at L is what a crash at L would leave**, for each L where a durable group ends: the log up to L, a checkpoint from before it, and the files that the index names at L. So to open it is the recovery that the theorem is about. The end of a batch wouldn't do, as a copy that ends inside a group
+  loses all of it. `log/mark` isn't in a copy, since it could be above L.
+- **What has a name doesn't change**, but for the newest file of the log, which only grows. And no two files of accounts ever have the same name ("Writing one, safe at every step"). So each is copied once: at 79,000 commits a day these are about 2 GB a day (simulated, "Why two files, and not one"), and not all 36 GB each time.
+- **The log names a file only when that is whole and synced.** So whoever reads a group can copy what it names, unless it is gone by then.
 
-`log/mark` isn't in the list, since it could be above L. The copied log ends at the end of a group, so **a backup is what a crash at L would leave**, and opening
-it is the recovery that the theorem is about.
+`Shipping::read_log` gives durable groups from the files of the log, each after a look at its sum. `Options::copier` hears of an account's new files as soon as they are synced, and then the housekeeper lets the log name them only once they are copied. But he waits for a minute at the most, and not at all when
+the tail is at its limit. **A repository that comes as a whole doesn't wait**: whoever sent it would have to, as long as its copy takes, and it is done once it is on this disk, as a post is. So the log can name files that aren't in the copy yet. How long the copy of the log stands still for that, and what it says of the account meanwhile, is for the backup to know (crates/backup/DESIGN.md). So what a lost disk costs is a second or so of writes, and more only after a large file or if the copies come nowhere.
 
-**Whoever puts back a copy goes back in the numbers of the firehose, too.** A consumer who is further on gets `FutureCursor`, and later misses all events up to its cursor without a word, as above. Neither the store nor the server can tell that this
-happened. What an operator can do is in docs/PUBLIC.md, section 5, and what the store could do is in "What isn't in this version".
+**A copy holds nothing back.** A segment goes when its time has come, whether it was copied or not, as a full disk would be worse than a gap in the copy. `read_log` says so (`Shipped::Gone`), and so does `Shipping::open` of an account's file. Points in front of the gap stay good.
 
-The next backup copies only names that it doesn't have. At cocoon's size and 79,000 commits a day, that is about 2 GB a day instead of 36 GB each time. Hard
-links make a frozen copy in seconds on the same file system.
+**Older data that are put back go back in the firehose's numbers.** Their log would go on where the copy ends, and give positions a second time that consumers have seen with other events. One that is further on would get `FutureCursor`, and later miss all events up to its cursor without a word. So `jump` makes the log go on at a
+position J that is ahead of them all. That is for a folder that no server has open:
+
+| Step | If it is cut off after this step |
+|---|---|
+| 1. The usual start, up to the log's end | nothing has happened |
+| 2. A new file of the log without a group, whose first position is J. J has to be behind the last file's room, or nobody could tell this from a file that lost its end | `settle` removes that file. Until then the store doesn't open, as the file in front of it ends too early |
+| 3. A checkpoint of the same state, from which the replay begins at J | `settle` finds it, and then all is done |
+
+After that a start needs what every start needs, the newest checkpoint and the log from there on. Recovery knows nothing of gaps, and no start goes over one. The files in front of it are still read for consumers who are behind. **Until the next checkpoint the one at J is the only one**, and if it's damaged the store doesn't open. Which J is
+far enough is in crates/backup/DESIGN.md, "Numbers, and what the network has seen". `jump` refuses one with too few positions behind it (`LAST`).
+
+**Whoever copies an older folder back by hand gets no jump**, and the store can't tell that this happened. A server with a backup notices that its data are older than their copy, and doesn't start. `diamondback renumber` makes the jump for whoever means these data all the same. Without a backup nobody notices, and docs/PUBLIC.md, section 5, says what an operator does.
 
 ## What isn't in this version
 
-- Importing a repo of any size. Up to 32 MB it goes into one batch, see "Measured". A larger one, and there are some of 100 MB, must not go through the log: it would write a base directly, then a `files` batch with a
-  `#sync` event. The steps are those of a new top, so it needs only a call in the interface.
-- `Options::salvage`, erasing from the log at once, hard-link backups, blobs.
-- **Jumping ahead after older data were put back.** Thought through and not built: it would put a new way to begin into recovery, bring a state in which the store refuses to open, and mend only half, as the repositories still wouldn't fit on
-  what others have of them. The case is rare, and docs/PUBLIC.md, section 5, says what an operator does. For whoever builds it:
-  - The log of such a copy ends at E, and would go on at J and not at E. J is what `first_position` gives for now, or E if that is higher. Under the two conditions of a new store that is above every number the host has given (`BeginsBehind`).
-  - The sign that it is a copy: **`log/mark` is missing, though the log is there.** The list for a backup leaves it out already. A copy made with `cp -a` has it, so it would have to be removed first. If it's missing for another reason, a jump costs only numbers. deploy/exchange.sh copies
-    it too, so going back to that copy wouldn't jump, which is right: nobody has reached the new server by then.
-  - After the usual recovery up to E: write a new, empty file of the log that begins at J; then a checkpoint with the same state whose `from` and `end` are J; then the mark. The next start takes the last file that begins at or before `from`, which is the new one, and the older files stay readable.
-    `recover`'s contract stays as it is.
-  - Two weak places. The file before J doesn't end where the next one begins, and `recover_finished` calls that damage. So until a second checkpoint is written, the store refuses to open if the first one is damaged. And a crash after the first step leaves an empty file at J without a checkpoint,
-    which the start has to know and remove; as the mark is still missing then, it can tell.
+- `Options::salvage`, which would skip a damaged group ("Torn tail or damage?").
+- Erasing deleted bytes from the log at once ("How long do deleted bytes stay?").
+- A word to the server when events are lost, so that it can say anew how the accounts are ("An event that can't be read").
+- A second thread for the housekeeper's work, if one is ever too slow ("Does the housekeeper keep up?").
 
 ## What is proved, and what is tested
 
@@ -1078,9 +1141,9 @@ image there, `Start::apply` does with a batch what `apply` does, less the parts 
 still has, and all that somebody was told are durable are among these. The bytes for them are in the log at that place, with the right sum, and they are in the files that the crash left. It has the premises of both, and one more: that the log has each
 batch as `encode` wrote it and `fill_in` filled it in (`IsBatch`). It says nothing of what the housekeeper has moved into `accounts/`.
 
-**A file in `accounts/`, for whoever reads it.** `Finds`, `Lists` and `Names` in `specs/Keys.antt`: a file has its keys in pages, and the fences lead to a page by its first key. If the writer was given the keys in their order, then a lookup finds what it was given for that
+**A file in `accounts/`, for whoever reads it.** `Finds`, `Lists` and `Names` in `specs/Keys.antt`: a file has its keys in pages, and the fences lead to them, each by a key that comes after all of the page before and not after the first one of its own (`Fits`). If the writer was given the keys in their order, then a lookup finds what it was given for that
 key, or nothing if it wasn't given the key; a list from a key on gives each key once, in order, with what stands with it, and a list in reverse those before it; and the place by which an entry by digest names a key leads to that key, however many keys come behind it.
-`Leads` says that the fences' bytes lead to these pages and can't be read as leading elsewhere, and the contract of `read_header` says the same of the header. `gives-all` in `specs/Lemmas/Copies.antt` is for the entries by digest: a caller that asks again until there is no more has
+`Leads` says that the bytes of such fences are read as these and as no others, `Parts` that those which `write_fence` cuts are such, and also the whole first keys that an older writer put there, and the contract of `read_header` says the same of the header. `gives-all` in `specs/Lemmas/Copies.antt` is for the entries by digest: a caller that asks again until there is no more has
 each entry with these 8 bytes, wherever they are.
 
 No theorem can say what a disk gives. So each answer says what it rests on: these pages came for it, each from its place and with its sum, and if they are the ones that were written, the answer holds (`Rests`). `Answers` draws the conclusion: from a disk that keeps the pages, or damages
@@ -1160,7 +1223,9 @@ The others are about the code: that nobody claims more than was synced, that a c
   places it is called with are those that `encode` gave. That a position fits into 8 bytes is looked at while the server runs: the sum in front of the call ends the process if it doesn't;
 - of a view, what comes after the log's maps: that it asks the top and then the base, that `scan` and `Merged` put maps and files together in the order of their keys, that a block is found by its digest, and that `meta` keeps a row under the place that it came from. And that what `log.read` gives
   is what `log.add` wrote there: the bytes have the right sum, and nothing says more;
-- that the new files have what `TakesOver` asks for: the state at `position`, whole;
+- that the new files have what `TakesOver` asks for: the state at `position`, whole. **With `load` they don't, and shouldn't**: its top has the state that the account gets, and no batch in the log has ever said that. `ReadsWhatWasWritten` still says what the log answers for a key, and that the files answer for the
+  others. But what `files_through` says of these files isn't true for an account that had a repository by `load`, until the log names the key again. That these files have what the caller gave is tested, and in no theorem;
+- that a `files` part with a top older than the last load is refused (`renewed` in `index.rt`), and that `submit` sees every row that was written since the top was begun;
 - of the files in `accounts/`, these:
   - **what `files.rt`'s `Writer` puts into the file**. It calls `Pages::add`, `write_fence`, `write_copy` and `write_header`, whose contracts say what the bytes are, but `disk.rt`'s `write` promises nothing, so nothing can be said of what stands in the file. The tests read
     back what it wrote, and have a file that another program made;
@@ -1180,7 +1245,8 @@ The others are about the code: that nobody claims more than was synced, that a c
   - that `open` in `recovery.rt` calls `again` for every file from the checkpoint on, in order, and announces the feed only after the last one;
   - that `make_first` there asks `first_position` with the clock's time. `BeginsBehind` holds for what that gives;
   - what `last_event` gives. The feed's `last` isn't in the model;
-- that `check` refuses only what it has to. Its contract says what it lets through.
+- that `check` refuses only what it has to. Its contract says what it lets through;
+- of backups anything. A jump is no step of a life in `Opens`, so of a start after one that theorem says nothing. That a copy is what a crash would leave is an argument, and `copies` tests it.
 
 **What is behind a lock.** A plain `Mutex` promises only the invariants of the type in it. `KeyedMutex` in Rattle's std also keeps a key of the value, and with an `Element` of `core::algebra`, which takes no room, whoever owns the other half knows what is behind the lock. An account's maps
 are behind such locks (`shared.rt`), which is why a view can say what they had when it was made. The feed, the log's queue and the index itself are behind plain ones. For the index that is enough: whoever locks it has a `&mut` of it, and the contracts say what a call does to
@@ -1201,9 +1267,9 @@ shows depends on the function:
 
 | | |
 |---|---|
-| 340 have a contract: 285 in the modules in the Rattle dialect, and 55 outside them, of which 20 in `index`, 18 in `files` and 10 in `view` | they do what it says, and for nearly all of them that is what they return: see the list above. `node` has only what a caller needs to stay inside of its numbers and indexes |
-| 64 more in the modules in the Rattle dialect | no number overflows and no index is out of range, whatever bytes they get, and each that is `#[total]` ends. What they return isn't said. 23 of them only print a value for whoever looks for a mistake. `Map::forget` has a contract, but can't be `#[total]`, as the library doesn't promise that `retain` ends |
-| 298 in the modules in the Rust dialect | much less: what `unsafe` code needs is there, and so is what the functions that they call ask for. An overflow or a wrong index isn't ruled out there. It panics |
+| 341 have a contract: 285 in the modules in the Rattle dialect, and 56 outside them, of which 21 in `index`, 18 in `files` and 10 in `view` | they do what it says, and for nearly all of them that is what they return: see the list above. `node` has only what a caller needs to stay inside of its numbers and indexes |
+| 66 more in the modules in the Rattle dialect | no number overflows and no index is out of range, whatever bytes they get, and each that is `#[total]` ends. What they return isn't said. 23 of them only print a value for whoever looks for a mistake. `Map::forget` has a contract, but can't be `#[total]`, as the library doesn't promise that `retain` ends |
+| 479 in the modules in the Rust dialect | much less: what `unsafe` code needs is there, and so is what the functions that they call ask for. An overflow or a wrong index isn't ruled out there. It panics |
 
 **Planted bugs.** The prover refused each of more than 400 bugs, which were planted in functions with a contract, or in ones of `table`, `checkpoint` and `events` with a number, an index or a loop to get wrong. That alone says little: of 36 changes that do no harm it refused 19 too. An answer in `proofs/` names the steps of
 the code, and doesn't fit any more when one is another. So a bug counts as caught by a contract only if the function's own contract is false with it, for values that show it, and what the tests notice is counted apart. `tools/contracts/` has the contracts of `accounts.rt` and `events.rt` in Rust for that, and
@@ -1293,6 +1359,7 @@ Next would come: a new base and top have what every key had at their position.
 | | |
 |---|---|
 | `folders` | a first start in folders that aren't there yet, cut off at each operation, and then a power cut. The spare file: a crash at each operation that makes it, and then a start without any room |
+| `copies` | a copy that is made while the store lives, late, or with some of it failing: at each point it opens as the store was then, with the same files. Then the log jumps ahead, cut off at any step, and the life goes on with the next copy |
 | `group` | `group.rt` against its spec written out in Rust; every length and every changed byte of small logs |
 | `sim` | a disk in memory that crashes, tears, reorders, fails and is full, and tests of that disk |
 | `crashes`, `model`, `world` | the whole store on that disk against a model: a crash, a failure and a full disk at every operation, a start that crashes |
@@ -1302,6 +1369,8 @@ Next would come: a new base and top have what every key had at their position.
 | `accounts` | the rules for accounts, their numbers and DIDs written down once more, one part of a batch after the other, against random batches; a start from images of different times against the history without one |
 | `old_events`, `readers` | events that a start brings back, and readers that are behind: each has every event that it can have, once, or is told of a gap |
 | `files`, `node`, `batch`, `tail`, `sum`, `limits` | the formats, damaged bytes, many equal digest prefixes, the largest groups |
+| `aside` | what a large file's writer puts on the disk comes back in order and whole |
+| `positions` | an event's position, written at any place of it, never changes a block that a commit names |
 | `lives` | a host that lost its data and starts anew, and relays that still have a cursor from before; files from two times |
 | `revs` | records with the bytes of a node of the same tree that come and go, with one batch, several, files, a start or a checkpoint between any two commits: every block, and what came after each rev |
 | `names` | an attempt that came to nothing, and a crash in the middle of one: the next file has another name |
@@ -1310,6 +1379,7 @@ Next would come: a new base and top have what every key had at their position.
 | `shared`, `tails` | a reader's end gives what a copy of the map gives that was made then, whatever is written since, also by another thread; all maps of an account beside the plain ones that it had before, with new files, checkpoints and views in any order |
 | `heads` | several commits of one account in one batch, each of which has to follow the one before it, and wrong ones that a batch may not have |
 | `many`, `rows` | lists, exports and rows give what single reads give, for every layout and every old view, with one value damaged and with a read that fails |
+| `nodes` | nodes that stay in memory after a commit has made them or a write has read them |
 | `again` | an account that goes back and forth: what is read doesn't get dearer |
 | `review`, one changed bit | 3,000 bits, anywhere in a base, a top, a checkpoint, the mark or the log, and then every kind of question: no answer is wrong |
 | `bin/kill` | real files and threads: a writer is killed again and again, and what it was told is there afterwards |
@@ -1406,7 +1476,7 @@ CPU and 115 MB, both times.
 | 20,000 records of 200 bytes, as many rows, 5,222 nodes | 10 MB | 0.1 s, 80 ms of CPU | 42 ms | 0.3 s of CPU |
 | 60,000 of each, 15,974 nodes | 30 MB | 0.2 to 0.4 s, 170 to 290 ms of CPU | 120 to 130 ms, once 263 | 0.6 s of CPU |
 
-More than about 60,000 such records with a row each don't fit: a batch takes at most 32 MB, and each record costs about 100 bytes beside its own, with its key, its CID and its places.
+More than about 60,000 such records with a row each don't fit: a batch takes at most 32 MB, and each record costs about 100 bytes beside its own, with its key, its CID and its places. A larger one comes by `load`.
 
 **The firehose** (`bin/hose`, 100 repos, creates of one record as above, each durable before the next one). All consumers are one thread there, so waking a thread for each and the sockets aren't in it:
 

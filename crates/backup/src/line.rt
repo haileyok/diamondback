@@ -1,0 +1,212 @@
+//! A connection to the egress proxy, for one request after another. It waits, so it is for threads of their own and not for an event loop.
+
+use http_wire::head::may_end;
+use http_wire::{BodyReader, HeadLimits, Part, ResponseStart, parse_response};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+const LIMITS: HeadLimits = HeadLimits { bytes: 64 * 1024, fields: 200 };
+
+/// How long it may take to reach the proxy, which is on this machine.
+const CONNECT: Duration = Duration::from_secs(5);
+
+/// The proxy keeps the time. This much longer we wait for it.
+const SLACK: Duration = Duration::from_secs(2);
+
+/// So many bytes a second is the slowest that somebody's line may be.
+const SLOWEST: u64 = 100 * 1000;
+
+/// If nothing moves for so long, nothing will. After a failure it is twice that, and after the next one twice as long again. Most requests that take three seconds never get an answer, and the
+/// log waits for each of them.
+const QUIET: u64 = 3_000;
+
+const WRITE: usize = 64 << 10;
+
+pub struct Line {
+    egress: SocketAddr,
+    stream: Option<TcpStream>,
+    /// How many requests have failed, one after the other, up to 2.
+    failures: u32,
+}
+
+pub struct Asked<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a [(&'a str, String)],
+    pub body: &'a [u8],
+    /// The longest answer that is taken.
+    pub most: usize,
+}
+
+pub struct Answer {
+    pub status: u16,
+    /// Their names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|header| header.0 == name).map(|header| header.1.as_str())
+    }
+}
+
+/// Why there is no answer. `is_early`: nothing of one had come, so perhaps only this connection was at its end.
+struct Broken {
+    why: String,
+    is_early: bool,
+}
+
+fn broken(why: &str, error: io::Error, is_early: bool) -> Broken {
+    Broken { why: format!("{}: {}", why, error), is_early }
+}
+
+/// How long something may take in which so many bytes go over the line. The proxy takes all of a request at once, so while the bucket gets it, nothing moves here.
+fn time_for(least: u64, bytes: usize, failures: u32) -> Duration {
+    Duration::from_millis(((least + bytes as u64 * 1000 / SLOWEST) << failures).min(290_000))
+}
+
+impl Line {
+    pub fn new(egress: SocketAddr) -> Line {
+        Line { egress, stream: None, failures: 0 }
+    }
+
+    /// Asks, and gives the answer or says in words why there is none. Whoever calls this may ask the same twice, as the proxy may have closed a connection that nobody has used for a while.
+    pub fn ask(&mut self, asked: &Asked) -> Result<Answer, String> {
+        let answer = self.ask_twice(asked);
+        self.failures = if answer.is_ok() { 0 } else { (self.failures + 1).min(2) };
+        answer
+    }
+
+    fn ask_twice(&mut self, asked: &Asked) -> Result<Answer, String> {
+        if let Some(stream) = self.stream.take() {
+            match self.ask_on(stream, asked) {
+                Err(broken) if broken.is_early => {}
+                other => return other.map_err(|broken| broken.why),
+            }
+        }
+        let stream = TcpStream::connect_timeout(&self.egress, CONNECT).map_err(|error| format!("can't reach the egress proxy: {}", error))?;
+        let _ = stream.set_nodelay(true);
+        self.ask_on(stream, asked).map_err(|broken| broken.why)
+    }
+
+    fn ask_on(&mut self, stream: TcpStream, asked: &Asked) -> Result<Answer, Broken> {
+        let mut stream = stream;
+        let time = time_for(10_000, asked.body.len().max(asked.most.min(8 << 20)), self.failures);
+        let until = Until { all: Instant::now() + time + SLACK, quiet: time_for(QUIET, asked.body.len(), self.failures) };
+        let Some(host) = asked.url.split('/').nth(2) else { return Err(Broken { why: "no URL".to_string(), is_early: false }) };
+        let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nEgress-Timeout-Ms: {}\r\nEgress-Storage: true\r\nContent-Length: {}\r\n", asked.method, asked.url, host, time.as_millis(), asked.body.len());
+        for (name, value) in asked.headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        write(&mut stream, head.as_bytes(), until).map_err(|error| broken("the egress proxy takes no request", error, true))?;
+        // If it takes no more it may have answered already, and then the answer says why.
+        let unsent = write(&mut stream, asked.body, until).err();
+
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut buffer = vec![0; WRITE];
+        let mut scanned = 0;
+        let head = loop {
+            if bytes.is_empty() || bytes.len() >= LIMITS.bytes || may_end(&bytes, scanned) {
+                match parse_response(&bytes, &LIMITS, asked.method == "HEAD") {
+                    ResponseStart::More => {}
+                    ResponseStart::Refused(_) => return Err(Broken { why: "the answer isn't HTTP".to_string(), is_early: false }),
+                    // An interim answer comes before the real one.
+                    ResponseStart::Whole(head) if head.status < 200 => {
+                        bytes.drain(..head.size);
+                        scanned = 0;
+                        continue;
+                    }
+                    ResponseStart::Whole(head) => break head,
+                }
+            }
+            scanned = bytes.len();
+            match read(&mut stream, &mut buffer, until) {
+                Ok(0) => {
+                    let why = match unsent {
+                        Some(error) => format!("the connection was lost: {}", error),
+                        None => "the connection was closed before the answer".to_string(),
+                    };
+                    return Err(Broken { why, is_early: bytes.is_empty() });
+                }
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error) => return Err(broken("no answer", error, false)),
+            }
+        };
+        let text = |from: usize, to: usize| String::from_utf8_lossy(&bytes[from..to]).into_owned();
+        let headers = head.fields.iter().map(|field| (text(field.name.start, field.name.end).to_ascii_lowercase(), text(field.value.start, field.value.end))).collect();
+        let mut reader = BodyReader::new(head.framing);
+        let mut body = Vec::new();
+        bytes.drain(..head.size);
+        loop {
+            let mut at = 0;
+            let is_done = loop {
+                match reader.part(&bytes, &mut at) {
+                    Part::More => break false,
+                    Part::Data(data) => {
+                        if body.len() + data.len() > asked.most {
+                            return Err(Broken { why: "the answer is too long".to_string(), is_early: false });
+                        }
+                        body.extend_from_slice(data);
+                    }
+                    Part::Done => break true,
+                    Part::Refused => return Err(Broken { why: "the answer isn't HTTP".to_string(), is_early: false }),
+                }
+            };
+            bytes.drain(..at);
+            if is_done {
+                break;
+            }
+            match read(&mut stream, &mut buffer, until) {
+                Ok(0) if reader.may_end() => break,
+                Ok(0) => return Err(Broken { why: "the answer was cut off".to_string(), is_early: false }),
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error) => return Err(broken("the answer was cut off", error, false)),
+            }
+        }
+        // The next request needs a connection on which nothing is left of this one.
+        if head.keeps_alive && unsent.is_none() && bytes.is_empty() {
+            self.stream = Some(stream);
+        }
+        Ok(Answer { status: head.status, headers, body })
+    }
+}
+
+/// When all has to be done, and how long it may be quiet before that.
+#[derive(Clone, Copy)]
+struct Until {
+    all: Instant,
+    quiet: Duration,
+}
+
+/// How long one call of the system may take.
+fn left(until: Until) -> io::Result<Duration> {
+    match until.all.checked_duration_since(Instant::now()) {
+        Some(left) if left > Duration::from_millis(1) => Ok(left.min(until.quiet)),
+        _ => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    }
+}
+
+fn write(stream: &mut TcpStream, bytes: &[u8], until: Until) -> io::Result<()> {
+    for piece in bytes.chunks(WRITE) {
+        stream.set_write_timeout(Some(left(until)?))?;
+        stream.write_all(piece)?;
+    }
+    Ok(())
+}
+
+fn read(stream: &mut TcpStream, buffer: &mut [u8], until: Until) -> io::Result<usize> {
+    loop {
+        stream.set_read_timeout(Some(left(until)?))?;
+        match stream.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+            other => return other,
+        }
+    }
+}

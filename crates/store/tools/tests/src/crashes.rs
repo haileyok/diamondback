@@ -11,6 +11,9 @@
 //! - `a_start_on_a_full_disk`: crashes at each of its operations too.
 //! - `a_start_that_crashes`: at each of its operations, and so does the next one, and the one after that.
 //! - `any_crash`: long lives with many crashes.
+//!
+//! In all of them repositories come as a whole now and then (`Run::come`), a little at a time and with all else in between.
+//!
 //! - `agrees_with_the_model`: no crash.
 //! - `the_mark_tells_the_truth`: `log/mark` read from the disk, with its two places.
 //! - `a_group_that_was_synced_is_gone`: the floor covers what the mark and the checkpoints promised.
@@ -19,15 +22,19 @@
 //! - `a_damaged_checkpoint`: the older one does as well.
 //! - `with_threads`: the store as the server runs it, and somebody who reads meanwhile.
 
+#[path = "copies.rs"]
+mod copies;
+
 use crate::model::{Depth, Event, Events, Owner, Same, State, compare_store, compare_views};
 use crate::sim::{Piece, Random, Sim, What, is_full};
-use crate::world::{Seen, Taste, World, may_answer};
+use crate::world::{Repository, Seen, Taste, World, may_answer};
 use cbor::Cid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::names;
+use store::load::{Load, Refused};
 use store::segment::{HEADER, Mark, MARK_SIZE, read_header, read_mark};
 use store::view::View;
 use store::{Engine, Options, Reads, SubmitError, Ticket};
@@ -69,11 +76,42 @@ struct Run {
     is_short: bool,
     /// What the test does to it, for who reads that it failed.
     case: String,
+    /// A repository that comes as a whole.
+    coming: Option<Coming>,
     counts: Counts,
+}
+
+struct Coming {
+    load: Load<Sim>,
+    account: u32,
+    repository: Repository,
+    /// What the keys of its rows go on with
+    rows: Vec<Vec<u8>>,
+    /// After how many batches its top was begun, and whether that is whole.
+    begun: Option<(usize, bool)>,
+}
+
+/// The rows that come with a repository begin like this, and have this value.
+const KIND: &[u8] = b"h/";
+const VALUE: &[u8] = b"it came";
+/// And some of those are about rows that begin like this.
+const ABOUT: &[u8] = b"token/";
+
+/// What becomes of a row that was there: of those that `ABOUT` names another one if a new row is about it, and else some go.
+fn changed(key: &[u8], value: &[u8], is_used: bool) -> Option<Vec<u8>> {
+    match key.strip_prefix(ABOUT) {
+        Some(_) if is_used => Some([b"used ", value].concat()),
+        Some(rest) if rest.len() == 2 => None,
+        _ => Some(value.to_vec()),
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
 struct Counts {
+    /// Repositories that came as a whole, those of which nothing came, and how often a top was begun anew.
+    came: usize,
+    vain: usize,
+    anew: usize,
     batches: usize,
     refused: usize,
     full: usize,
@@ -133,10 +171,12 @@ fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, steady: &Arc
         patience_ms: busy(100_000),
         round: 3,
         open_files: *random.pick(&[2, 5, 100]),
+        open_bytes: *random.pick(&[0, 2000, 1 << 20]),
         by_hand: true,
         clock: Arc::new(move || clock.load(Ordering::Relaxed)),
         steady: Arc::new(move || steady.load(Ordering::Relaxed)),
         report,
+        copier: None,
     }
 }
 
@@ -180,6 +220,7 @@ impl Run {
             is_failing: false,
             is_short: false,
             case: String::new(),
+            coming: None,
             counts: Counts::default(),
         }
     }
@@ -196,7 +237,7 @@ impl Run {
             while run.engine().sync() {}
             run.seen.clear();
             let after = run.sim.crash(run.random.next());
-            run.engine = None;
+            (run.coming, run.engine) = (None, None);
             run.sim = after;
         }
         run
@@ -235,6 +276,7 @@ impl Run {
             is_failing: false,
             is_short: false,
             case: String::new(),
+            coming: None,
             counts: Counts::default(),
         }
     }
@@ -302,7 +344,8 @@ impl Run {
         self.counts.full += (answer == Err(SubmitError::Full)) as usize;
         self.counts.not_yet += (answer == Err(SubmitError::NotYet)) as usize;
         let mut not_yet = 0;
-        for _ in 0..if self.options.by_hand { 4 } else { 0 } {
+        let mut left = if self.options.by_hand { 4 } else { 0 };
+        while left > 0 {
             if !answer.is_err_and(crate::is_for_later) {
                 return answer;
             }
@@ -319,6 +362,8 @@ impl Run {
             // There is a file now, or the disk hasn't taken it. An old segment may have ended with that one meanwhile, and these are so small that a large batch doesn't fit behind its empty batch.
             not_yet = if answer == Err(SubmitError::NotYet) { not_yet + 1 } else { 0 };
             self.must(if not_yet > 1 { Err("there is still no next file".into()) } else { Ok(()) }, "submit");
+            // It may have been full until just now, as the disk didn't take the accounts' files. Then this one is the first that hears of it.
+            left -= (not_yet == 0) as usize;
             self.pass(6000);
         }
         for _ in 0..if self.options.by_hand { 0 } else { 20_000 } {
@@ -377,8 +422,13 @@ impl Run {
             self.counts.refused += 1;
             return;
         };
+        self.took(ticket, &plan.batch);
+    }
+
+    /// The store took this.
+    fn took(&mut self, ticket: Ticket, batch: &store::Batch) {
         self.last = Some(ticket);
-        self.world.took(&plan.batch);
+        self.world.took(batch);
         self.counts.batches += 1;
         let (told, batches, by_hand) = (self.told.clone(), self.world.state().batches, self.options.by_hand);
         told.waiting.fetch_add(1, Ordering::Relaxed);
@@ -393,6 +443,177 @@ impl Run {
                 }
             }),
         );
+    }
+
+    // ---- A repository that comes as a whole
+
+    /// Until there may be room again. With threads nobody else may do their work: the one that syncs ends if somebody has its pen.
+    fn wait_a_little(&mut self) {
+        if self.options.by_hand {
+            while self.engine().sync() {}
+            self.engine().keep();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+            self.pass(10);
+        }
+    }
+
+    /// Goes on with it, or begins with one.
+    fn come(&mut self) {
+        let Some(mut coming) = self.coming.take() else { return self.begin_to_come() };
+        let ended = match coming.begun {
+            None => match coming.load.end_base(1 + self.random.below(20_000)) {
+                Ok(is_whole) if !is_whole || self.random.one_in(3) => Ok(false),
+                Ok(_) => coming.load.begin_rows(Some((ABOUT, KIND))).map(|view| {
+                    let owner = self.world.state().owners.get(&coming.account);
+                    self.must(if owner.is_some_and(|owner| owner.head == view.head()) { Ok(()) } else { Err("another head".into()) }, "the view of a load");
+                    coming.begun = Some((self.world.state().batches, false));
+                    false
+                }),
+                Err(error) => Err(error.into()),
+            },
+            Some((since, false)) => {
+                let answer = coming.load.rows(1 + self.random.below(4000), &mut |old| changed(old.key, &old.value, old.is_used));
+                answer.map_err(Refused::from).map(|is_whole| {
+                    coming.begun = Some((since, is_whole));
+                    false
+                })
+            }
+            Some((since, true)) => self.name(&mut coming, since),
+        };
+        match ended {
+            Ok(false) => self.coming = Some(coming),
+            Ok(true) => {}
+            // There is an answer to that, later.
+            Err(Refused::Store(error)) if crate::is_for_later(error) => {
+                self.wait_a_little();
+                self.coming = Some(coming);
+            }
+            Err(refused) => {
+                self.may_refuse(&refused, Some(coming.account));
+                self.counts.vain += 1;
+            }
+        }
+    }
+
+    /// Whether the store may give up a repository for this account, or begin with none.
+    fn may_refuse(&self, refused: &Refused, account: Option<u32>) {
+        let is_gone = account.is_some_and(|account| !self.world.state().owners.contains_key(&account));
+        let (what, is_right) = match refused {
+            Refused::Disk(error) => (error.to_string(), self.is_failing || self.is_short || self.sim.is_dead()),
+            Refused::Store(SubmitError::Conflict) => ("Conflict".into(), is_gone),
+            Refused::Store(SubmitError::Closed) => ("Closed".into(), self.is_failing || self.sim.is_dead()),
+            Refused::Store(error) => (format!("{error:?}"), false),
+            Refused::Changed => ("Changed".into(), false),
+        };
+        self.must(if is_right { Ok(()) } else { Err(what) }, "a repository that comes");
+    }
+
+    fn begin_to_come(&mut self) {
+        let accounts = self.world.accounts();
+        if accounts.is_empty() {
+            return;
+        }
+        let account = *self.random.pick(&accounts);
+        let repository = self.world.repository(account, &mut self.random);
+        let commit = &repository.commit;
+        let head = store::Head { commit: commit.cid, rev: commit.rev, data: commit.data };
+        let begun = self.engine().load(account, head).and_then(|mut load| {
+            load.block(&commit.cid, &commit.commit_block)?;
+            for (cid, bytes) in &repository.nodes {
+                load.block(cid, bytes)?;
+            }
+            let mut places: BTreeMap<[u8; 36], u64> = BTreeMap::new();
+            for (key, (cid, bytes)) in &repository.records {
+                if let Some(&at) = places.get(&cid.to_bytes()) {
+                    assert_eq!(load.read(at, 36 + bytes.len())?, [&cid.to_bytes()[..], bytes].concat());
+                    load.again(key, cid, bytes, at)?;
+                } else {
+                    places.insert(cid.to_bytes(), load.record(key, cid, bytes)?);
+                }
+            }
+            load.begin_kind(KIND, VALUE)?;
+            Ok(load)
+        });
+        // As plain numbers they are about nothing, and with a zero and more behind that they are about a row.
+        let numbers = (0..self.random.below(30)).map(|_| self.random.below(12).to_string().into_bytes()).collect::<Vec<_>>();
+        let rows: Vec<Vec<u8>> = numbers.into_iter().map(|number| if self.random.one_in(3) { number } else { [number, b"\0more".to_vec()].concat() }).collect();
+        let begun = begun.and_then(|mut load| rows.iter().try_for_each(|row| load.row(KIND, row)).map(|()| load).map_err(Refused::from));
+        match begun {
+            Ok(load) => {
+                self.coming = Some(Coming { load, account, repository, rows, begun: None });
+                // Nobody else may begin with one for this account, and nobody at all for one that there isn't.
+                for number in [account, self.world.state().unused] {
+                    match self.engine().load(number, head) {
+                        Err(Refused::Store(SubmitError::Conflict | SubmitError::Closed)) => {}
+                        Err(Refused::Disk(error)) => self.may_refuse(&Refused::Disk(error), None),
+                        _ => self.must(Err(format!("account {number}")), "a second repository that comes"),
+                    }
+                }
+            }
+            Err(Refused::Store(error)) if crate::is_for_later(error) => {}
+            Err(refused) => self.may_refuse(&refused, None),
+        }
+    }
+
+    /// The end of it: one batch, with some other things in it. `Ok(false)`: the top was made of rows that changed since, so it isn't over.
+    fn name(&mut self, coming: &mut Coming, since: usize) -> Result<bool, Refused> {
+        let mut batch = store::Batch::empty();
+        batch.commits.push(coming.repository.commit.clone());
+        for _ in 0..self.random.below(3) {
+            let owner = if self.random.one_in(2) { 0 } else { coming.account };
+            batch.meta.push(self.world.row(owner, &mut self.random));
+        }
+        if self.random.one_in(2) {
+            let now = self.clock.load(Ordering::Relaxed);
+            batch.events.push(self.world.any_event(coming.account, now, &mut self.random));
+        }
+        // What it means for the model: a commit that deletes all that isn't in it, and brings the rest, and each row as `changed` says.
+        let mut whole = batch.clone();
+        let is_changed = if let Some(owner) = self.world.state().owners.get(&coming.account) {
+            let commit = &mut whole.commits[0];
+            commit.new_nodes = coming.repository.nodes.clone();
+            let gone = owner.records.keys().filter(|key| !coming.repository.records.contains_key(*key));
+            commit.changes = gone.map(|key| store::Change { key: key.clone(), record: None }).collect();
+            commit.changes.extend(coming.repository.records.iter().map(|(key, record)| store::Change { key: key.clone(), record: Some(record.clone()) }));
+            let mut rows: Vec<(u32, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            for (key, value) in &owner.rows {
+                let is_used = key.strip_prefix(ABOUT).is_some_and(|rest| coming.rows.iter().any(|row| row.starts_with(&[rest, b"\0"].concat())));
+                let next = if key.starts_with(KIND) { None } else { changed(key, value, is_used) };
+                if next.as_ref() != Some(&**value) {
+                    rows.push((coming.account, key.clone(), next));
+                }
+            }
+            rows.extend(coming.rows.iter().map(|row| (coming.account, [KIND, row].concat(), Some(VALUE.to_vec()))));
+            rows.append(&mut whole.meta);
+            whole.meta = rows;
+            owner.written.iter().any(|(key, at)| *at > since && (key.starts_with(KIND) || key.starts_with(ABOUT)))
+        } else {
+            false
+        };
+        let faults = self.world.state().faults(&whole, &[], self.world.state().unused);
+        let answer = coming.load.submit(batch, &[ABOUT, KIND]);
+        match answer {
+            Ok(ticket) => {
+                self.must(if faults.is_empty() && !is_changed { Ok(()) } else { Err(format!("it was taken: {faults:?}, {is_changed}")) }, "the end of a repository that comes");
+                self.took(ticket, &whole);
+                self.counts.came += 1;
+                Ok(true)
+            }
+            Err(Refused::Changed) => {
+                // If the memory was short the housekeeper has written files of this account, and then nobody can tell.
+                self.must(if is_changed || self.house == House::Busy { Ok(()) } else { Err("nothing has changed".into()) }, "the end of a repository that comes");
+                coming.begun = None;
+                self.counts.anew += 1;
+                Ok(false)
+            }
+            // The account has another commit by now, or is gone.
+            Err(Refused::Store(SubmitError::Conflict)) if faults.contains(&SubmitError::Conflict) => {
+                self.counts.vain += 1;
+                Ok(true)
+            }
+            Err(refused) => Err(refused),
+        }
     }
 
     fn look(&mut self) {
@@ -452,7 +673,16 @@ impl Run {
     }
 
     fn step(&mut self) {
-        match self.random.below(40) {
+        match self.random.below(48) {
+            40.. => {
+                // Mostly a few steps at once, or somebody else would write to the account before its end nearly each time.
+                for _ in 0..*self.random.pick(&[1, 4, 40]) {
+                    self.come();
+                    if self.coming.is_none() {
+                        break;
+                    }
+                }
+            }
             0..=20 => self.submit(),
             21..=33 if !self.options.by_hand => std::thread::sleep(Duration::from_micros(self.random.below(200) as u64)),
             21..=29 => drop(self.engine().sync()),
@@ -479,6 +709,7 @@ impl Run {
         self.must(result.map_err(|error| error.to_string()), "close");
         assert_eq!(self.durable(), self.world.state().batches, "{:?}, STORE_SEED={}: somebody wasn't told", self.house, self.seed);
         self.seen.clear();
+        self.coming = None;
         let end = self.engine().figures().durable;
         self.engine = None;
         (self.sim.snapshot(), end)
@@ -540,6 +771,7 @@ impl Run {
 
     /// Once the housekeeper has nothing to do, only files that count are left.
     fn is_tidy(&mut self) {
+        self.coming = None;
         while self.engine().sync() {}
         let rounds = (0..200).take_while(|_| self.engine().keep() == 0).count();
         self.seen.clear();
@@ -561,6 +793,7 @@ impl Run {
     /// The process is over, and `after` is what the next one finds. At least `surely` batches have to be there.
     fn go_on(&mut self, after: Sim, surely: usize) {
         self.seen.clear();
+        self.coming = None;
         self.engine = None;
         self.sim = after;
         if self.random.one_in(3) {
@@ -737,6 +970,9 @@ fn any_crash() {
 impl Counts {
     fn add(&mut self, other: &Counts) {
         self.batches += other.batches;
+        self.came += other.came;
+        self.vain += other.vain;
+        self.anew += other.anew;
         self.refused += other.refused;
         self.full += other.full;
         self.not_yet += other.not_yet;
@@ -946,7 +1182,7 @@ fn a_full_disk_at_every_operation() {
                 let room = if own.one_in(2) { 0 } else { own.below(150_000) };
                 run.seen.clear();
                 let after = if own.one_in(2) { run.sim.kill() } else { run.sim.crash(own.next()) };
-                run.engine = None;
+                (run.coming, run.engine) = (None, None);
                 run.sim = after;
                 run.sim.room(Some(room));
                 let has_spare = run.sim.files().contains_key(names::SPARE);
@@ -1079,7 +1315,7 @@ fn a_start_that_crashes() {
         let surely = run.durable();
         let disk = again(&run.sim, &mut run.random);
         run.seen.clear();
-        run.engine = None;
+        (run.coming, run.engine) = (None, None);
         // Opens it with a crash at this operation, or later if it comes to an end before that. Then what it found is durable. Gives what the next
         // one finds.
         let mut start = |run: &mut Run, disk: &Sim, at: u64, surely: &mut usize| -> (bool, Sim) {
@@ -1153,7 +1389,7 @@ fn a_start_on_a_full_disk() {
         let surely = run.durable();
         let disk = if run.random.one_in(2) { run.sim.kill() } else { run.sim.crash(run.random.next()) };
         run.seen.clear();
-        run.engine = None;
+        (run.coming, run.engine) = (None, None);
         // Opens it on a disk that is as full as before, with a crash at this operation, or later if it comes to an end before that. Then what it found is
         // durable, and the housekeeper gets some time. Gives what the next one finds.
         let mut start = |run: &mut Run, disk: &Sim, at: u64, surely: &mut usize| -> (bool, Sim) {
@@ -1249,7 +1485,7 @@ fn a_damaged_checkpoint() {
             while run.engine().sync() {}
             run.seen.clear();
             let after = run.sim.crash(run.random.next());
-            run.engine = None;
+            (run.coming, run.engine) = (None, None);
             run.sim = after;
         }
     }
@@ -1325,7 +1561,7 @@ fn the_mark_tells_the_truth() {
                     assert!(is_empty, "{house:?}, STORE_SEED={seed}: a clean mark at {at}, and {name} says more\n{}", image.trace());
                 }
                 run.seen.clear();
-                run.engine = None;
+                (run.coming, run.engine) = (None, None);
                 run.sim = image;
                 run.open();
                 run.settle(run.durable());
@@ -1504,7 +1740,8 @@ fn a_header_that_is_not_ours() {
             }
             let foreign = [vec![(0, 0xff), (3, 1), (4, 1)]];
             let header = run.sim.bytes(&path)[..56].to_vec();
-            let zeros = (0..55).map(|from| (from..56).map(|at| (at, header[at])).filter(|it| it.1 != 0).collect());
+            // If the last bytes are zero already, that changes nothing.
+            let zeros = (0..55).map(|from| (from..56).map(|at| (at, header[at])).filter(|it| it.1 != 0).collect()).filter(|changes: &Vec<(usize, u8)>| !changes.is_empty());
             let flipped = (0..56 * 8).map(|bit| vec![(bit / 8, 1 << (bit % 8))]);
             for changes in foreign.into_iter().chain(zeros).chain(flipped) {
                 let (kind, text) = start(&path, &changes);
@@ -1537,7 +1774,7 @@ fn rot_in_a_durable_group_is_damage() {
         assert_eq!(run.durable(), batches);
         run.seen.clear();
         let after = if run.random.one_in(2) { run.sim.kill() } else { run.sim.crash(run.random.next()) };
-        run.engine = None;
+        (run.coming, run.engine) = (None, None);
         run.sim = after;
         let files: Vec<String> = run.sim.files().into_keys().filter(|path| path.starts_with("log/")).collect();
         for _ in 0..40 {

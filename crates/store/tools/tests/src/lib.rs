@@ -5,6 +5,8 @@ mod accounts;
 #[cfg(test)]
 mod again;
 #[cfg(test)]
+mod aside;
+#[cfg(test)]
 mod batch;
 #[cfg(test)]
 mod checkpoint;

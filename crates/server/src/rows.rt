@@ -6,6 +6,7 @@ use cbor::{Cid, Limits, Value};
 use curve::{Curve, SecretKey};
 use encoding::{hex_decode, hex_encode as hex};
 use hash::sha256;
+use store::{ReadError, View};
 use syntax::Tid;
 
 const ROW: Limits = Limits { depth: 8, items: 10_000 };
@@ -67,6 +68,49 @@ pub fn orphan_key(did: &str) -> Vec<u8> {
 /// The DID in such a key.
 pub fn orphan_of(key: &[u8]) -> Option<String> {
     String::from_utf8(key.strip_prefix(ORPHANS)?.to_vec()).ok()
+}
+
+/// Each time that these data were restored from a backup (restored.rt), by the position where the log went on.
+pub const RESTORES: &[u8] = b"s/j/";
+/// Accounts that others are to hear of after that, those that wrote last first.
+pub const UNTOLD: &[u8] = b"s/a/";
+/// What was found out about accounts after that, for the operator.
+pub const NOTED: &[u8] = b"s/f/";
+
+/// Accounts that a restore couldn't bring back as a whole. They are off until the operator has done something about them (restored.rt).
+pub const UNWHOLE: &[u8] = b"s/u/";
+
+pub fn unwhole_key(account: u32) -> Vec<u8> {
+    format!("s/u/{:08x}", account).into_bytes()
+}
+
+/// The account in such a key.
+pub fn unwhole_of(key: &[u8]) -> Option<u32> {
+    u32::from_str_radix(str::from_utf8(key.strip_prefix(UNWHOLE)?).ok()?, 16).ok()
+}
+
+pub fn restore_key(to: u64) -> Vec<u8> {
+    format!("s/j/{:016x}", to).into_bytes()
+}
+
+pub fn untold_key(rev: u64, account: u32) -> Vec<u8> {
+    format!("s/a/{:016x}/{:08x}", u64::MAX - rev, account).into_bytes()
+}
+
+/// The account in such a key.
+pub fn untold_of(key: &[u8]) -> Option<u32> {
+    let text = str::from_utf8(key.strip_prefix(UNTOLD)?).ok()?;
+    u32::from_str_radix(text.split_once('/')?.1, 16).ok()
+}
+
+/// The rev that its repository had when the data were restored, or 0.
+pub fn untold_rev(key: &[u8]) -> Option<u64> {
+    let text = str::from_utf8(key.strip_prefix(UNTOLD)?).ok()?;
+    Some(u64::MAX - u64::from_str_radix(text.split_once('/')?.0, 16).ok()?)
+}
+
+pub fn noted_key(account: u32) -> Vec<u8> {
+    format!("s/f/{:08x}", account).into_bytes()
 }
 
 /// How many notes about reserved keys there are (keys.rt).
@@ -172,6 +216,44 @@ pub const PREFERENCES: &[u8] = b"n/";
 pub const APP_PASSWORDS: &[u8] = b"w/";
 /// There while an import is written in parts, for an account that isn't active (large.rt).
 pub const COMING: &[u8] = b"c/";
+/// How far the account's last pull is, or how it ended (pull.rt).
+pub const PULL: &[u8] = b"i/p";
+
+/// There for as long as the pull goes on that began then.
+pub const PULLS: &[u8] = b"i/g/";
+
+pub fn pull_key(began: u64) -> Vec<u8> {
+    format!("i/g/{:016x}", began).into_bytes()
+}
+
+/// Of owner 0: the accounts whose pull goes on.
+pub const PULLED: &[u8] = b"c/p/";
+
+pub fn pulled_key(account: u32) -> Vec<u8> {
+    format!("c/p/{:08x}", account).into_bytes()
+}
+
+/// The account in such a key.
+pub fn pulled_of(key: &[u8]) -> Option<u32> {
+    u32::from_str_radix(str::from_utf8(key.strip_prefix(PULLED)?).ok()?, 16).ok()
+}
+
+/// The upload whose file comes in pieces (pieces.rt).
+pub const PIECES: &[u8] = b"i/u";
+
+/// Of owner 0: when the time of such an upload is over.
+pub const PIECES_NOTES: &[u8] = b"c/u/";
+
+pub fn pieces_note(ends: u64, account: u32) -> Vec<u8> {
+    format!("c/u/{:016x}/{:08x}", ends, account).into_bytes()
+}
+
+/// The time and the account in such a key.
+pub fn pieces_of(key: &[u8]) -> Option<(u64, u32)> {
+    let (ends, account) = str::from_utf8(key.strip_prefix(PIECES_NOTES)?).ok()?.split_once('/')?;
+    Some((u64::from_str_radix(ends, 16).ok()?, u32::from_str_radix(account, 16).ok()?))
+}
+
 /// The app passwords that sessions here began with, by their marks.
 pub const MARKS: &[u8] = b"q/";
 pub const SESSIONS: &[u8] = b"s/";
@@ -289,8 +371,11 @@ pub fn staged_of(key: &[u8]) -> Option<(u64, u32, Cid)> {
     Some((u64::from_str_radix(created, 16).ok()?, account.parse().ok()?, Cid::from_text(cid)?))
 }
 
+/// What the moderators say of records
+pub const TAKEN: &[u8] = b"t/";
+
 pub fn taken_key(record: &[u8]) -> Vec<u8> {
-    let mut key = b"t/".to_vec();
+    let mut key = TAKEN.to_vec();
     key.extend_from_slice(record);
     key
 }
@@ -1323,6 +1408,85 @@ impl Blob {
     }
 }
 
+/// The blob that a row of an account names, if that has a file, its size, and whether no record has named it so far, as after an upload. Whoever copies the data goes by this.
+pub fn blob_with_file(key: &[u8], value: &[u8]) -> Option<(Cid, u64, bool)> {
+    let cid = Cid::from_text(str::from_utf8(key.strip_prefix(BLOBS)?).ok()?)?;
+    let blob = Blob::read(value)?;
+    if blob.is_gone { None } else { Some((cid, blob.size, blob.is_temporary)) }
+}
+
+/// Some of an account's blobs that have files, with their sizes, and the key to go on behind.
+pub fn blobs_with_files(view: &View, after: Option<&[u8]>) -> Result<(Vec<(Cid, u64)>, Option<Vec<u8>>), ReadError> {
+    let found = view.scan_meta(BLOBS, after, 1000)?;
+    let next = if found.len() == 1000 { found.last().map(|(key, _)| key.clone()) } else { None };
+    Ok((found.iter().filter_map(|(key, value)| blob_with_file(key, value).map(|(cid, size, _)| (cid, size))).collect(), next))
+}
+
+/// Whether an account has this blob, with a file.
+pub fn has_blob_file(view: &View, cid: &Cid) -> Result<bool, ReadError> {
+    let key = blob_key(cid);
+    Ok(view.meta(&key)?.is_some_and(|row| blob_with_file(&key, &row).is_some()))
+}
+
+/// `s/j/`: these data are those that a server had up to a place in the log, and it has gone on without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restore {
+    /// Which life of the backup they are from (crates/backup/DESIGN.md).
+    pub life: u32,
+    /// The log ended here, and goes on at `to`. What a consumer has from in between is from the server that went on.
+    pub from: u64,
+    pub to: u64,
+    /// The time that they are from, and when a server began with them, by the clock that was ahead: its own, or that of the server before. No rev of that one is later.
+    pub of_ms: u64,
+    pub at_ms: u64,
+    /// How many accounts there were to be told of, or `None` as long as not all of them stand in rows.
+    pub accounts: Option<u64>,
+}
+
+impl Restore {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .number("life", self.life as u64)
+            .number("from", self.from)
+            .number("to", self.to)
+            .number("of", self.of_ms)
+            .number("at", self.at_ms)
+            .maybe_number("accounts", self.accounts)
+            .done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Restore> {
+        let map = read_map(bytes)?;
+        Some(Restore {
+            life: u32::try_from(number(&map, "life")?).ok()?,
+            from: number(&map, "from")?,
+            to: number(&map, "to")?,
+            of_ms: number(&map, "of")?,
+            at_ms: number(&map, "at")?,
+            accounts: number(&map, "accounts"),
+        })
+    }
+}
+
+/// `s/f/`: what an operator should know of an account after a restore.
+#[derive(Clone)]
+pub struct Noted {
+    pub did: String,
+    pub what: String,
+    pub at_ms: u64,
+}
+
+impl Noted {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new().text("did", &self.did).text("what", &self.what).number("at", self.at_ms).done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Noted> {
+        let map = read_map(bytes)?;
+        Some(Noted { did: text(&map, "did")?, what: text(&map, "what")?, at_ms: number(&map, "at")? })
+    }
+}
+
 /// `b/` of an account.
 #[derive(Clone)]
 pub struct Staged {
@@ -1534,6 +1698,154 @@ impl Finding {
     }
 }
 
+/// `i/u`: a repository whose file comes in pieces (pieces.rt).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pieces {
+    /// Its name, which nobody can guess, and which its file has too
+    pub id: String,
+    /// The account's epoch when it began. With another one it counts for nothing.
+    pub epoch: u64,
+    pub began: u64,
+    /// How long the whole file is, if its client has said so
+    pub length: Option<u64>,
+    /// When its time is over. Each piece gives it more.
+    pub ends: u64,
+    /// What the import has said once the file was whole: the status, and what an error said.
+    pub status: Option<u16>,
+    pub answer: Option<String>,
+}
+
+impl Pieces {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .text("id", &self.id)
+            .number("epoch", self.epoch)
+            .number("began", self.began)
+            .maybe_number("length", self.length)
+            .number("ends", self.ends)
+            .maybe_number("status", self.status.map(|status| status as u64))
+            .maybe_text("answer", &self.answer)
+            .done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Pieces> {
+        let map = read_map(bytes)?;
+        Some(Pieces {
+            id: text(&map, "id")?,
+            epoch: number(&map, "epoch")?,
+            began: number(&map, "began")?,
+            length: number(&map, "length"),
+            ends: number(&map, "ends")?,
+            status: number(&map, "status").and_then(|status| u16::try_from(status).ok()),
+            answer: text(&map, "answer"),
+        })
+    }
+}
+
+/// `i/p`: an account whose data this server fetches from the server that has it (pull.rt).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pull {
+    /// When it began, which is its name too.
+    pub began: u64,
+    /// The account's epoch then. With another one it ends.
+    pub epoch: u64,
+    /// The URL of the other server
+    pub source: String,
+    /// `repository` or `blobs`
+    pub step: String,
+    /// How it ended, if it has: `done`, `failed` or `stopped`; and when.
+    pub end: Option<String>,
+    pub ended: Option<u64>,
+    /// Why it waits or has ended, for whoever asks; when it goes on, and how often it has waited without getting anywhere.
+    pub problem: Option<String>,
+    pub next: Option<u64>,
+    pub tries: u64,
+    /// The first blob, in the order of their CIDs' texts, that isn't known to be here or not to be had.
+    pub from: Option<String>,
+    /// The blobs that came, and their bytes, and those that the other server doesn't have or doesn't give: all, and since the last one that came.
+    pub fetched: u64,
+    pub bytes: u64,
+    pub missing: u64,
+    pub in_a_row: u64,
+    /// When the day began for which these are: how many blobs were asked for, and how many bytes came.
+    pub day: u64,
+    pub asked: u64,
+    pub day_bytes: u64,
+}
+
+impl Pull {
+    pub fn new(began: u64, epoch: u64) -> Pull {
+        Pull {
+            began,
+            epoch,
+            source: String::new(),
+            step: "repository".to_string(),
+            end: None,
+            ended: None,
+            problem: None,
+            next: None,
+            tries: 0,
+            from: None,
+            fetched: 0,
+            bytes: 0,
+            missing: 0,
+            in_a_row: 0,
+            day: began,
+            asked: 0,
+            day_bytes: 0,
+        }
+    }
+
+    pub fn is_at_repository(&self) -> bool {
+        self.step == "repository"
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .number("began", self.began)
+            .number("epoch", self.epoch)
+            .text("source", &self.source)
+            .text("step", &self.step)
+            .maybe_text("end", &self.end)
+            .maybe_number("ended", self.ended)
+            .maybe_text("problem", &self.problem)
+            .maybe_number("next", self.next)
+            .number("tries", self.tries)
+            .maybe_text("from", &self.from)
+            .number("fetched", self.fetched)
+            .number("bytes", self.bytes)
+            .number("missing", self.missing)
+            .number("inARow", self.in_a_row)
+            .number("day", self.day)
+            .number("asked", self.asked)
+            .number("dayBytes", self.day_bytes)
+            .done()
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Pull> {
+        let map = read_map(bytes)?;
+        Some(Pull {
+            began: number(&map, "began")?,
+            epoch: number(&map, "epoch")?,
+            source: text(&map, "source")?,
+            step: text(&map, "step")?,
+            end: text(&map, "end"),
+            ended: number(&map, "ended"),
+            problem: text(&map, "problem"),
+            next: number(&map, "next"),
+            tries: number(&map, "tries")?,
+            from: text(&map, "from"),
+            fetched: number(&map, "fetched")?,
+            bytes: number(&map, "bytes")?,
+            missing: number(&map, "missing")?,
+            in_a_row: number(&map, "inARow")?,
+            day: number(&map, "day")?,
+            asked: number(&map, "asked")?,
+            day_bytes: number(&map, "dayBytes")?,
+        })
+    }
+}
+
 /// `k/a`: a round through all accounts (rounds.rt).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Round {
@@ -1687,6 +1999,8 @@ pub fn blob_uses(cid: &Cid) -> Vec<u8> {
 }
 
 pub const BLOB_USES: &[u8] = b"x/";
+/// What the keys of all links begin with
+pub const LINKS: &[u8] = b"l/";
 
 /// The CID's text in the key of a use.
 pub fn blob_of_use(key: &[u8]) -> Option<String> {
@@ -1775,6 +2089,11 @@ mod tests {
             (sending_key(0x1f), "k/i/0000001f".to_string()),
             (found_key(0x1f), "k/r/0000001f".to_string()),
             (COMING.to_vec(), "c/".to_string()),
+            (PULL.to_vec(), "i/p".to_string()),
+            (pull_key(0x1f), "i/g/000000000000001f".to_string()),
+            (pulled_key(0x1f), "c/p/0000001f".to_string()),
+            (PIECES.to_vec(), "i/u".to_string()),
+            (pieces_note(0x1f, 7), "c/u/000000000000001f/00000007".to_string()),
             (NETWORKS.to_vec(), "j/".to_string()),
             (blob_key(&cid), format!("f/{}", name)),
             (blob_use_key(&cid, b"com.example.note/a"), format!("x/{}\0com.example.note/a", name)),
@@ -1786,6 +2105,9 @@ mod tests {
             (app_key("https://a.zz/x.json"), "o/a/389ab959bf9748ad280ddfe44f9de19e".to_string()),
             (pending_key(&[0x1f; 16]), format!("o/w/{}", "1f".repeat(16))),
             (grant_key(&[0x1f; 8]), "o/g/1f1f1f1f1f1f1f1f".to_string()),
+            (restore_key(0x1f), "s/j/000000000000001f".to_string()),
+            (untold_key(1, 0x1f), "s/a/fffffffffffffffe/0000001f".to_string()),
+            (noted_key(0x1f), "s/f/0000001f".to_string()),
             (space_key("at:space/did:web:a.zz/com.example.forum/main"), "z/s/did:web:a.zz/com.example.forum/main".to_string()),
             (space_policy_key(0x1f), "z/p/0000001f".to_string()),
             (space_authority_key(0x1f), "z/a/0000001f".to_string()),
@@ -1809,6 +2131,8 @@ mod tests {
         assert_eq!([ACCOUNT, PASSWORD, SIGNING_KEY, KEM_KEY, APP_PASSWORDS, MARKS, SESSIONS], [b"a/" as &[u8], b"p/", b"k/sign", b"k/kem", b"w/", b"q/", b"s/"]);
         assert_eq!([ROUND, NAME, SENDING, FOUND, NEXT_KEYS], [b"k/a" as &[u8], b"k/h", b"k/i/", b"k/r/", b"k/next"]);
         assert_eq!([account_of(&sending_key(7)), account_of(&found_key(u32::MAX)), account_of(b"k/a"), account_of(b"k/r/x")], [Some(7), Some(u32::MAX), None, None]);
+        assert_eq!([pulled_of(&pulled_key(u32::MAX)), pulled_of(b"c/p/"), pulled_of(b"c/p/x"), pulled_of(b"k/r/0000001f")], [Some(u32::MAX), None, None, None]);
+        assert_eq!((pieces_of(&pieces_note(0x1f, 7)), pieces_of(b"c/u/1f"), pieces_of(b"c/p/0000001f")), (Some((0x1f, 7)), None, None));
         assert_eq!([STAGED, STAGED_NOTES, BLOBS, BLOB_USES, ORPHANS], [b"b/" as &[u8], b"b/", b"f/", b"x/", b"g/"]);
         assert_eq!([ALLOWED, APPS, PENDING, GRANTS], [b"o/q/" as &[u8], b"o/a/", b"o/w/", b"o/g/"]);
         assert_eq!((asked_at(&pending_key(&[1; 16])), asked_at(b"o/w/short")), (Some(0x0101_0101_0101), None));
@@ -1818,6 +2142,9 @@ mod tests {
         assert_eq!(orphan_of(&orphan_key(did)).as_deref(), Some(did));
         let (all, one) = (invites_for(did), invite_for_key(did, u64::MAX, "a-code"));
         assert_eq!((one.starts_with(&all), code_for(&one[all.len()..]), code_for(b"x")), (true, Some("a-code"), None));
+        assert_eq!((untold_of(&untold_key(7, u32::MAX)), untold_of(b"s/a/7"), untold_of(b"s/f/0000001f")), (Some(u32::MAX), None, None));
+        assert!(untold_key(8, 1) < untold_key(7, 0), "who wrote last comes first");
+        assert_eq!((untold_rev(&untold_key(8, 1)), untold_rev(&untold_key(0, 1)), untold_rev(b"s/a/7")), (Some(8), Some(0), None));
         assert_eq!((code_of(&invite_key("a-code")), code_of(b"u/a-code")), (Some("a-code"), None));
         assert_eq!((warned(&warning_key(u32::MAX)), warned(b"y/x"), warned(b"g/0000001f")), (Some(u32::MAX), None, None));
         assert_eq!((again_of(&again_key(u32::MAX)), again_of(b"w/x"), again_of(b"y/0000001f")), (Some(u32::MAX), None, None));
@@ -1835,8 +2162,10 @@ mod tests {
     }
 
     /// With what the keys of the server's own rows start, and what in this file writes or reads them.
-    const OF_THE_SERVER: [(&str, &str); 20] = [
+    const OF_THE_SERVER: [(&str, &str); 26] = [
         ("b/", "STAGED_NOTES staged_key staged_of"),
+        ("c/p/", "PULLED pulled_key"),
+        ("c/u/", "PIECES_NOTES pieces_note"),
         ("d/", "RESERVED reserved_key"),
         ("d/t/", "RESERVED_NOTES reserved_note"),
         ("e/", "email_key"),
@@ -1850,6 +2179,10 @@ mod tests {
         ("o/c/", "challenge_key"),
         ("o/q/", "ALLOWED allowed_key"),
         ("r/", "reset_key"),
+        ("s/a/", "UNTOLD untold_key"),
+        ("s/f/", "NOTED noted_key"),
+        ("s/j/", "RESTORES restore_key"),
+        ("s/u/", "UNWHOLE unwhole_key"),
         ("u/", "invite_uses"),
         ("v/", "invites_for"),
         ("w/", "AGAIN again_key"),
@@ -1859,17 +2192,20 @@ mod tests {
     ];
 
     /// The same of an account's.
-    const OF_AN_ACCOUNT: [(&str, &str); 38] = [
+    const OF_AN_ACCOUNT: [(&str, &str); 41] = [
         ("a/", "ACCOUNT"),
         ("b/", "STAGED"),
         ("c/", "COMING"),
         ("f/", "BLOBS blob_key blob_key_of"),
+        ("i/g/", "PULLS pull_key"),
+        ("i/p", "PULL"),
+        ("i/u", "PIECES"),
         ("j/", "NETWORKS"),
         ("k/kem", "KEM_KEY"),
         ("k/next", "NEXT_KEYS"),
         ("k/seen", "KEM_SEEN"),
         ("k/sign", "SIGNING_KEY"),
-        ("l/", "links_to"),
+        ("l/", "LINKS links_to"),
         ("m/", "mailed_key"),
         ("m/reset/", "MAILED_RESETS mailed_reset_key"),
         ("n/", "PREFERENCES"),
@@ -1879,7 +2215,7 @@ mod tests {
         ("p/", "PASSWORD"),
         ("q/", "MARKS mark_key"),
         ("s/", "SESSIONS session_key"),
-        ("t/", "taken_key"),
+        ("t/", "TAKEN"),
         ("w/", "APP_PASSWORDS"),
         ("x/", "BLOB_USES blob_uses"),
         ("z/a/", "space_authority_key"),

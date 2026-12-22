@@ -1,0 +1,84 @@
+//! Making the log of a store go on further ahead (crates/backup/DESIGN.md, "Numbers, and what the network has seen").
+//!
+//! Older data that somebody puts back would give out positions a second time that consumers have seen with other events. So before anybody opens such a store its log gets a new file that
+//! begins behind all of these, and a checkpoint of the same state that says that the replay begins there. A start then needs only what each start needs. If this is cut off, no store opens there before
+//! `settle` has taken back what there is of it.
+
+#![dialect(Rust)]
+
+use crate::checkpoints;
+use crate::disk::Disk;
+use crate::linux::Linux;
+use crate::names::{self, LOG};
+use crate::group::PAGE;
+use crate::options::Options;
+use crate::recovery::{self, write_again};
+use crate::segment::{HEADER, Header};
+use std::io;
+use std::path::Path;
+
+/// `seq` is read as a double by programs in JavaScript, so nothing may come near 2^53. A log that begins here has room for 28 years at 1 MB/s.
+pub const LAST: u64 = (1 << 53) - (1 << 50);
+
+/// Where a jump to there goes on, which is at the next whole page. `None`: so many numbers there aren't.
+pub fn landing(to: u64) -> Option<u64> {
+    to.checked_next_multiple_of(PAGE as u64).filter(|to| *to <= LAST)
+}
+
+/// For whoever can't know whether a jump to there came to its end (`to` is from `landing`). `true`: it did. `false`: there is nothing of it any more, and it can be done again.
+pub fn settle(folder: &Path, to: u64) -> io::Result<bool> {
+    let disk = Linux::new(folder.to_path_buf());
+    disk.lock()?;
+    let done = settle_on(&disk, to);
+    disk.unlock();
+    done
+}
+
+pub fn settle_on<D: Disk>(disk: &D, to: u64) -> io::Result<bool> {
+    // The checkpoint comes last. A later one is of a store that has gone on since. Whoever has written it may have ended before its name was on the disk.
+    if checkpoints::list(disk)?.0.first().is_some_and(|newest| *newest >= to) {
+        disk.sync_folder(names::INDEX)?;
+        return Ok(true);
+    }
+    for name in disk.list(LOG)? {
+        if names::parse_segment(&name).is_some_and(|first| first >= to) {
+            disk.remove(&format!("{LOG}/{name}"))?;
+        }
+    }
+    disk.sync_folder(LOG)?;
+    Ok(false)
+}
+
+/// The log of the store in this folder goes on at `to`, or at the next whole page. Gives where it ended before, and where it goes on.
+pub fn jump(folder: &Path, options: &Options, to: u64) -> io::Result<(u64, u64)> {
+    let disk = Linux::new(folder.to_path_buf());
+    let done = jump_on(&disk, options, to);
+    disk.unlock();
+    done
+}
+
+pub fn jump_on<D: Disk>(disk: &D, options: &Options, to: u64) -> io::Result<(u64, u64)> {
+    let to = landing(to).ok_or_else(|| wrong("the firehose's numbers are used up"))?;
+    let mut opened = recovery::open(disk, options)?;
+    let end = opened.log.durable();
+    let segments = opened.log.segments();
+    let last = segments.last().ok_or_else(|| wrong("there is no log"))?;
+    // Inside the last file nobody could tell the jump from a file that was cut off.
+    if to <= end.max(last.end) {
+        return Err(wrong("the log is there already"));
+    }
+    let now = (options.clock)();
+    let header = Header::new(opened.log.secret, to, last.first, opened.log.origin, now).ok_or_else(|| wrong("the first position is too high"))?;
+    write_again(disk, &header, &[], options.segment_bytes - HEADER as u64)?;
+
+    let synced = opened.log.synced();
+    let outline = opened.feed.outline(opened.index.accounts().next(), opened.index.applied());
+    let image = |after: Option<u32>| opened.index.image(after.map_or(Some(0), |after| after.checked_add(1))?);
+    let durable = |end| synced.back_to(end).ok_or_else(|| wrong("the log isn't durable"));
+    checkpoints::write(disk, opened.log.secret.number(), to, now, image, || outline, durable, &[])?;
+    Ok((end, to))
+}
+
+fn wrong(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}

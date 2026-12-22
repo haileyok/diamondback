@@ -1,10 +1,10 @@
 """Accounts that move in again and again while the server is killed (`--movers`): each is turned off, gets another repository in one file, and is turned on again.
 
-A file of the larger kinds is written in several parts, so a kill leaves an account between two repositories. What has to be so after the next start, whichever of the two
-programs of upgrade.py ran before it or runs now:
+An older program writes a file of the larger kinds in several parts, so a kill leaves an account between two repositories. A newer one never does. What has to be so after the next start,
+whichever of the two programs of upgrade.py ran before it or runs now:
 
 - after a 200 the repository is the file's, and as long as nothing was sent it is what it was
-- a file without an answer leaves the old repository, the new one, or what `is_between` says. It is a whole one each time: the tree, the signature, and checkAccountStatus
+- a file without an answer leaves the old repository, the new one, or, by an older program alone, what `is_between` says. It is a whole one each time: the tree, the signature, and checkAccountStatus
   counts what is there
 - an account between two repositories can't be activated, and one whose file had a 200 can
 - once it is active the last #sync that the firehose has of it is of its head
@@ -24,6 +24,8 @@ NOTE = "com.example.crash.note"
 IMPORT = "com.atproto.repo.importRepo"
 # By this a program says that it knows accounts between two repositories.
 KNOWS = b"an import of it has begun and hasn't come to its end"
+# And by this that it leaves none.
+ENTIRELY = b"This repository is too large to be imported into an account that is active: its file may have"
 # What crash.py and upgrade.py call an import of which only the first parts are there.
 CUT = "imports that were cut off between two parts"
 
@@ -31,6 +33,11 @@ CUT = "imports that were cut off between two parts"
 @functools.cache
 def knows(binary):
     return KNOWS in pathlib.Path(binary).read_bytes()
+
+
+@functools.cache
+def is_entire(binary):
+    return ENTIRELY in pathlib.Path(binary).read_bytes()
 
 
 class Shape:
@@ -156,7 +163,7 @@ class Movers:
             if sent and found == new:
                 checker.counts["imports without an answer that happened"] += 1
                 mover.file = None
-            elif sent and is_between(old, new, found):
+            elif sent and not is_entire(before) and is_between(old, new, found):
                 checker.counts[CUT] += 1
                 mover.is_between, mover.is_marked = True, knows(before)
             else:

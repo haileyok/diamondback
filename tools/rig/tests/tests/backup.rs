@@ -1,0 +1,1635 @@
+//! The parts of crates/backup, each by itself. Where the store is a model, there is only a stand-in for that crate.
+#![cfg(real_store)]
+
+use backup::bucket::{Place, ToSign, authorization};
+
+/// What botocore makes of the same requests (tools/backup/signatures.py).
+#[test]
+fn signs_as_amazons_client_does() {
+    let lines: Vec<_> = include_str!("../../../../vectors/cipher/signatures.txt").lines().collect();
+    assert_eq!(lines.len(), 5);
+    for line in lines {
+        let parts: Vec<&str> = line.split(' ').collect();
+        let [method, url, region, access_key, secret_key, time, digest, signature] = parts[..] else { panic!("{line}") };
+        let place = Place { url: String::new(), prefix: String::new(), region: region.into(), access_key: access_key.into(), secret_key: secret_key.into() };
+        let (_, rest) = url.split_once("://").unwrap();
+        let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (host, path) = target.split_at(target.find('/').unwrap());
+        let made = authorization(&place, &ToSign { method, host, path, query, digest, time });
+        let expected = format!("AWS4-HMAC-SHA256 Credential={access_key}/{}/{region}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}", &time[..8]);
+        assert_eq!(made, expected, "{url}");
+    }
+}
+
+/// Needs crates/store itself: build.py --real store.
+mod whole {
+    use backup::first::{self, Begun, Origin};
+    use backup::restore::{Source, Wish, restore};
+    use backup::names::{self, List, Part};
+    use backup::refetch::refetch;
+    use backup::seal::Keys;
+    use backup::texts::Alive;
+    use backup::{Backup, Held, Jump, Kind, Rows, Settings, Target, checking};
+    use cbor::{Cid, Codec};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use store::{Batch, Options, Position, ReadError, Reads, Store, View};
+
+    const KEY: [u8; 32] = [9; 32];
+
+    /// `+` in front of the length says that it has just been uploaded.
+    fn blob_of(key: &[u8], value: &[u8]) -> Option<(Cid, bool)> {
+        if key.starts_with(b"f/") && value != b"gone" { Some((Cid::from_text(std::str::from_utf8(&key[2..]).ok()?)?, value.starts_with(b"+"))) } else { None }
+    }
+
+    fn blobs_of(view: &View, after: Option<&[u8]>) -> Result<(Vec<(Cid, u64)>, Option<Vec<u8>>), ReadError> {
+        let rows = view.scan_meta(b"f/", after, 10)?;
+        let next = if rows.len() == 10 { rows.last().map(|row| row.0.clone()) } else { None };
+        Ok((rows.iter().filter_map(|(key, value)| Some((blob_of(key, value)?.0, std::str::from_utf8(value).unwrap().parse().unwrap()))).collect(), next))
+    }
+
+    fn has_blob(view: &View, cid: &Cid) -> Result<bool, ReadError> {
+        Ok(view.meta(format!("f/{}", cid.to_text()).as_bytes())?.is_some_and(|value| value != b"gone"))
+    }
+
+    fn jumps_of(view: &View) -> Result<Vec<Jump>, ReadError> {
+        Ok(view.meta(b"jump")?.into_iter().map(|row| {
+            let numbers: Vec<u64> = std::str::from_utf8(&row).unwrap().split(' ').map(|number| number.parse().unwrap()).collect();
+            Jump { life: numbers[0] as u32, from: numbers[1], to: numbers[2] }
+        }).collect())
+    }
+
+    fn rows(folder: &Path) -> Rows {
+        Rows { blobs: folder.join("blobs"), blob_of, blobs_of, has_blob, jumps_of }
+    }
+
+    pub struct Server {
+        pub folder: PathBuf,
+        pub store: Store,
+        pub backup: Backup,
+        /// What was written and called durable, by account and key.
+        pub rows: BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>,
+    }
+
+    fn small() -> Options {
+        Options { segment_bytes: 1 << 20, tail_bytes: 200 << 10, checkpoint_bytes: 1 << 20, base_bytes: 1 << 10, mark_ms: 50, report: std::sync::Arc::new(|text| println!("store: {text}")), ..Options::new() }
+    }
+
+    pub fn settings(target: &Path) -> Settings {
+        Settings { targets: vec![Target::Folder(target.into())], key: KEY, every_ms: 50, keep_ms: 14 * 86_400_000, deletes: true, rate: 0, let_go: Default::default() }
+    }
+
+    pub fn empty() -> Batch {
+        Batch { expect: vec![], accounts: vec![], commits: vec![], meta: vec![], deletions: vec![], events: vec![] }
+    }
+
+    impl Server {
+        pub fn start(folder: &Path, target: &Path) -> Result<Server, String> {
+            // As crates/diamondback does it.
+            if let Some(begun) = with(target, folder, |source| first::begin(folder, &[source]))? {
+                mark(&begun)?;
+            }
+            let backup = Backup::new(Some(settings(target)));
+            let store = backup.open_store(&folder.join("store"), small()).unwrap();
+            backup.start(&store, &folder.join("store"), "pds.test", &[("session", b"secret")], &rows(folder))?;
+            Ok(Server { folder: folder.into(), store, backup, rows: BTreeMap::new() })
+        }
+
+        pub fn write(&mut self, batch: Batch) {
+            let batch_rows = batch.meta.clone();
+            let ticket = loop {
+                match self.store.submit(batch.clone()) {
+                    Ok(ticket) => break ticket,
+                    Err(store::SubmitError::NotYet | store::SubmitError::Full) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("{error:?}"),
+                }
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.store.when_durable(ticket, Box::new(move |done| sender.send(done.is_ok()).unwrap()));
+            assert!(receiver.recv().unwrap());
+            for (owner, key, value) in batch_rows {
+                self.rows.insert((owner, key), value);
+            }
+        }
+
+        pub fn blob(&mut self, account: u32, bytes: &[u8]) -> Cid {
+            let cid = Cid::of(Codec::Raw, bytes);
+            let folder = self.folder.join("blobs").join(account.to_string());
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(cid.to_text()), bytes).unwrap();
+            self.write(Batch { meta: vec![(account, format!("f/{}", cid.to_text()).into_bytes(), Some(bytes.len().to_string().into_bytes()))], ..empty() });
+            cid
+        }
+
+        /// Waits until all that was written is there.
+        pub fn settle(&self) {
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let report = self.backup.status().remove(0);
+                let (durable, status) = (report.durable, report.status);
+                if status.whole >= durable && status.listed.is_some() && status.is_compared && status.is_rooted {
+                    return;
+                }
+                assert!(Instant::now() < until, "{:?} {:?} {} {}", status.standing, status.trouble, status.whole, durable);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        pub fn stop(self) -> BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>> {
+            self.store.close().unwrap();
+            self.backup.close(Duration::from_secs(5));
+            self.rows
+        }
+    }
+
+    pub fn holds(store: &Store, rows: &BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>) {
+        for ((owner, key), value) in rows {
+            let there = store.view(*owner, Reads::Wait).and_then(|view| view.meta(key).unwrap());
+            assert!(there == *value, "account {owner}, {}", String::from_utf8_lossy(key));
+        }
+    }
+
+    pub fn bring_back(target: &Path, folder: &Path, time_ms: Option<u64>) -> Result<backup::restore::Restored, String> {
+        with(target, folder, |source| {
+            let (seen, _) = first::traces(std::slice::from_ref(&source), None)?;
+            let restored = restore(&source, &Wish { folder: folder.into(), time_ms })?;
+            let origin = Origin {
+                host: restored.host.clone(),
+                life: restored.point.life,
+                first: restored.first,
+                from: restored.from,
+                of_ms: restored.point.time_ms,
+                made_ms: 1,
+                there: seen.there,
+                spoken: seen.spoken,
+                seen_ms: seen.seen_ms,
+                seq: 0,
+                ends_sessions: false,
+                broken: vec![],
+                to: 0,
+            };
+            restored.finish(&origin)?;
+            Ok(restored)
+        })
+    }
+
+    fn with<T>(target: &Path, folder: &Path, work: impl FnOnce(Source) -> T) -> T {
+        let (keys, rows) = (Keys::new(&KEY), rows(folder));
+        work(Source { target: &Target::Folder(target.into()), keys: &keys, rows: &rows, say: &|text: &str| println!("restore: {text}") })
+    }
+
+    /// What the server's own rows say of it.
+    fn mark(begun: &Begun) -> Result<(), String> {
+        let jump = begun.jump;
+        begun.store.submit(Batch { meta: vec![(0, b"jump".to_vec(), Some(format!("{} {} {}", jump.life, jump.from, jump.to).into_bytes()))], ..empty() }).unwrap();
+        while begun.store.sync() {}
+        begun.finish()
+    }
+
+    fn renumber(target: &Path, folder: &Path, looks: bool) -> Result<Jump, String> {
+        let begun = with(target, folder, |source| first::renumber(folder, if looks { std::slice::from_ref(&source) } else { &[] }, 0, 0, false, looks, false))?;
+        mark(&begun)?;
+        Ok(begun.jump)
+    }
+
+    fn place(name: &str) -> PathBuf {
+        let path = PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into())).join(format!("backup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn fill(server: &mut Server, accounts: std::ops::Range<u32>, round: u32) {
+        for number in accounts {
+            let mut batch = empty();
+            if round == 0 {
+                let account = server.store.reserve_account();
+                assert_eq!(account, number);
+                batch.accounts.push((number, format!("did:plc:{number:024}")));
+            }
+            for row in 0..5 {
+                batch.meta.push((number, format!("r/{row}/{round}").into_bytes(), Some(vec![(number + row + round) as u8; 2000])));
+            }
+            if round > 0 {
+                batch.meta.push((number, format!("r/1/{}", round - 1).into_bytes(), None));
+            }
+            server.write(batch);
+        }
+    }
+
+    fn objects(folder: &Path) -> std::collections::BTreeSet<PathBuf> {
+        let mut found = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if entry.file_type().unwrap().is_dir() { found.extend(objects(&entry.path())) } else { drop(found.insert(entry.path())) }
+        }
+        found
+    }
+
+    /// Somebody takes a picture away, and weeks later puts up the same one. Meanwhile old objects were removed from elsewhere, as nothing needed it (BACKUP_DELETES=false, `clean-backup`).
+    #[test]
+    fn a_blob_that_comes_again() {
+        let place = place("again");
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..3, 0);
+        server.settle();
+        let before = objects(&target.join("things"));
+        let cid = server.blob(1, &[7; 5000]);
+        server.settle();
+        let its: Vec<PathBuf> = objects(&target.join("things")).difference(&before).cloned().collect();
+        assert_eq!(its.len(), 1);
+        server.write(Batch { meta: vec![(1, format!("f/{}", cid.to_text()).into_bytes(), None)], ..empty() });
+        server.settle();
+        std::fs::remove_file(&its[0]).unwrap();
+        // The row of an upload says that it is one.
+        server.write(Batch { meta: vec![(1, format!("f/{}", cid.to_text()).into_bytes(), Some(b"+5000".to_vec()))], ..empty() });
+        server.settle();
+        server.stop();
+        let checked = checking::check(&Target::Folder(target.clone()), &Keys::new(&KEY), &rows(&first), 0, false).unwrap();
+        assert!(checked.missing_blobs.is_empty(), "the backup says that all is there, and lacks {:?}", checked.missing_blobs);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Whoever may write there and hasn't our key adds objects: pieces, checkpoints, lists, claims and parts of things with names that would change everything if we went by them. Nothing changes, but that everybody hears of it.
+    #[test]
+    fn what_somebody_else_puts_there() {
+        let place = place("others");
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..12 {
+            fill(&mut server, 1..41, round);
+            server.settle();
+        }
+        server.blob(3, &vec![7; 9_000_000]);
+        server.settle();
+        let rows = server.stop();
+        // All of it is a week old.
+        let week = std::time::SystemTime::now() - Duration::from_secs(7 * 86_400);
+        for path in objects(&target) {
+            std::fs::File::open(&path).unwrap().set_modified(week).unwrap();
+        }
+        let keys = Keys::new(&KEY);
+        let its = Target::Folder(target.clone());
+        let clean = |deletes: bool| {
+            let mut hand = its.hand(&keys);
+            let history = backup::history::History::read(&mut hand, &keys).unwrap();
+            let freed = backup::cleaning::each(&mut hand, &keys, &history, 0, |hand, name| if deletes { hand.delete(name) } else { Ok(()) }, || true).unwrap();
+            (freed, history.lives[&1].pieces.clone(), history.newest(1))
+        };
+        let before = clean(false);
+        let mut names: Vec<String> = objects(&target).iter().map(|path| path.strip_prefix(&target).unwrap().to_str().unwrap().to_string()).collect();
+        let piece = names.iter().filter(|name| name.starts_with("log/")).min().unwrap().clone();
+        let large = names.iter().find(|name| name.starts_with("things/") && name.contains("-00000000-00000003-")).unwrap().clone();
+        let start = &piece["log/00000001/".len()..][..16];
+        let most = "f".repeat(16);
+        names.clear();
+        for tag in ["", "-0123456789abcdef", &piece[piece.len() - 17..]] {
+            names.push(format!("log/00000001/0000000000000000-{most}-000000000000-000000000000{tag}"));
+            names.push(format!("log/00000001/{start}-{most}-000000000000-000000000000{tag}"));
+            names.push(format!("log/00000001/0000000000000000-0000000000000001-{0}-000000000000{tag}", "f".repeat(12)));
+            names.push(format!("log/00000002/{start}-{most}-000000000000-000000000000{tag}"));
+            for end in ["1", "2"] {
+                names.push(format!("index/00000001/000000000000000{end}-000000000000000{end}-000000000000000{end}-00000000-00000001{tag}"));
+                names.push(format!("index/00000001/{start}-{most}-{start}-0000000{end}-00000003{tag}"));
+            }
+            names.push(format!("lists/00000001/{start}-{most}-000000000001-00000000-00000000-00000001{tag}"));
+            names.push(format!("claims/00000000-0000000000000000{tag}"));
+            names.push(format!("claims/00000009-0000000000000000{tag}"));
+            names.push(format!("alive/00000009{tag}"));
+            names.push(format!("{}-00000000-00000001{tag}", large.split_once('-').unwrap().0));
+            names.push(format!("things/00/\u{e9}{tag}"));
+        }
+        for name in &names {
+            let path = target.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            assert!(!path.exists());
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::File::open(&path).unwrap().set_modified(week).unwrap();
+        }
+        assert!(clean(false) == before);
+        let checked = checking::check(&its, &keys, &rows_of(&first), 0, true).unwrap();
+        assert!(checked.strangers.len() == names.len() && checked.short.is_none() && checked.missing_files.is_empty() && checked.missing_blobs.is_empty() && checked.read.as_ref().unwrap().1.is_empty(), "{:?} {:?}", checked.short, checked.strangers);
+        let restored = bring_back(&target, &place.join("second"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none() && restored.broken.is_empty() && restored.lacking.is_empty());
+        holds(&Store::open(&place.join("second/store"), &small()).unwrap(), &rows);
+        let earlier = bring_back(&target, &place.join("third"), Some(before.2.unwrap().time_ms - 1)).unwrap();
+        assert!(!earlier.is_newest && earlier.point.at < restored.point.at && earlier.short.is_none());
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..41, 12);
+        server.settle();
+        // The first list of a day looks at all of them, and that is due as the last one is a week old.
+        let until = Instant::now() + Duration::from_secs(20);
+        while server.backup.status().remove(0).strangers.len() < names.len() {
+            assert!(Instant::now() < until, "nobody hears of them");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rows = server.stop();
+        assert!(names.iter().all(|name| target.join(name).exists()), "they are somebody else's");
+        let restored = bring_back(&target, &place.join("fourth"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none());
+        holds(&Store::open(&place.join("fourth/store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    fn place_with_server(name: &str, rounds: u32) -> (PathBuf, PathBuf, PathBuf, Server) {
+        let place = place(name);
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..rounds {
+            fill(&mut server, 1..11, round);
+            server.settle();
+        }
+        (place, target, first, server)
+    }
+
+    /// The pieces of the log, by their ends.
+    fn log_of(target: &Path) -> Vec<(names::Piece, PathBuf)> {
+        let mut all: Vec<_> = objects(&target.join("log")).into_iter().map(|path| (names::Piece::read(&name_of(target, &path)).unwrap(), path)).collect();
+        all.sort_by_key(|(piece, _)| (piece.end, piece.start));
+        all
+    }
+
+    /// Somebody removes the end of the log, or spoils it. Whoever asks hears of it, a restore says that it isn't the newest, and a server that still has that part sends it again.
+    #[test]
+    fn the_end_of_the_log_is_gone() {
+        for is_spoilt in [false, true] {
+            let (place, target, first, server) = place_with_server(&format!("end-{is_spoilt}"), 6);
+            let rows = server.stop();
+            let all = log_of(&target);
+            let kept = all[all.len() - 3].0;
+            for (_, path) in &all[all.len() - 2..] {
+                if is_spoilt { std::fs::write(path, b"spoilt").unwrap() } else { std::fs::remove_file(path).unwrap() }
+            }
+            let its = Target::Folder(target.clone());
+            let checked = checking::check(&its, &Keys::new(&KEY), &rows_of(&first), 0, false);
+            match checked {
+                Ok(checked) => assert!(checked.short.is_some() && checked.point.at == kept.end, "{:?}", checked.short),
+                // One that is there and doesn't open is said to be damaged.
+                Err(why) => assert!(is_spoilt && why.contains("is damaged"), "{why}"),
+            }
+            let restored = bring_back(&target, &place.join("second"), None).unwrap();
+            assert!(!restored.is_newest && restored.short.is_some() && restored.point.at == kept.end, "{:?} {:?}", restored.short, restored.point);
+            let mut server = Server::start(&first, &target).unwrap();
+            server.rows = rows;
+            server.settle();
+            let rows = server.stop();
+            assert!(checking::check(&its, &Keys::new(&KEY), &rows_of(&first), 0, false).unwrap().short.is_none());
+            let restored = bring_back(&target, &place.join("third"), None).unwrap();
+            assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+            holds(&Store::open(&place.join("third/store"), &small()).unwrap(), &rows);
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+    }
+
+    /// The pieces that follow on each other in the file of the log that has the most of them.
+    fn together(target: &Path) -> Vec<(names::Piece, PathBuf, backup::texts::Piece)> {
+        let keys = Keys::new(&KEY);
+        let mut best = Vec::new();
+        let mut now: Vec<(names::Piece, PathBuf, backup::texts::Piece)> = Vec::new();
+        for (piece, path) in log_of(target) {
+            let text = backup::texts::Piece::read(&keys.open(&piece.name(), std::fs::read(&path).unwrap()).unwrap()).unwrap();
+            if now.last().is_some_and(|(before, _, its)| before.end != piece.start || its.first != text.first) {
+                now.clear();
+            }
+            now.push((piece, path, text));
+            if now.len() > best.len() {
+                best = log_of(target).into_iter().filter(|(piece, _)| now.iter().any(|(its, _, _)| its == piece)).map(|(piece, path)| {
+                    let text = backup::texts::Piece::read(&keys.open(&piece.name(), std::fs::read(&path).unwrap()).unwrap()).unwrap();
+                    (piece, path, text)
+                }).collect();
+            }
+        }
+        best
+    }
+
+    /// A larger piece was made of small ones that are still there, as with a key that can't remove them, and then a disk spoils the larger one. The small ones have the same.
+    #[test]
+    fn a_larger_piece_is_spoilt() {
+        let (place, target, _, mut server) = place_with_server("larger", 6);
+        let mut round = 6;
+        while together(&target).len() < 6 {
+            fill(&mut server, 1..11, round);
+            server.settle();
+            round += 1;
+        }
+        let rows = server.stop();
+        let keys = Keys::new(&KEY);
+        let all = together(&target);
+        // All but the first and the last of them.
+        let its = &all[1..all.len() - 1];
+        let (first, last) = (&its[0], &its[its.len() - 1]);
+        let large = names::Piece { start: first.0.start, ..last.0 };
+        let path = there(&target, &large.name());
+        assert!(!path.exists() && its.len() > 3);
+        std::fs::write(&path, b"spoilt").unwrap();
+        let restored = bring_back(&target, &place.join("second"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+        holds(&Store::open(&place.join("second/store"), &small()).unwrap(), &rows);
+        // And what it has as well doesn't go for it.
+        let aged = |hours: u64| {
+            for path in objects(&target) {
+                std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+            }
+        };
+        aged(216);
+        let to = Target::Folder(target.clone());
+        let clean = || {
+            let mut hand = to.hand(&keys);
+            let history = backup::history::History::read(&mut hand, &keys).unwrap();
+            backup::cleaning::each(&mut hand, &keys, &history, 0, |hand, name| hand.delete(name), || true).unwrap().objects
+        };
+        clean();
+        assert!(its.iter().all(|(_, path, _)| path.exists()));
+        // One that is right takes their place.
+        let mut whole = backup::texts::Piece::read(&keys.open(&first.0.name(), std::fs::read(&first.1).unwrap()).unwrap()).unwrap();
+        for (_, _, more) in &its[1..] {
+            whole.bytes.extend_from_slice(&more.bytes);
+            whole.groups.extend_from_slice(&more.groups);
+            (whole.end, whole.whole, whole.length) = (more.end, more.whole, more.length);
+        }
+        std::fs::write(&path, keys.seal(&large.name(), &whole.write()).unwrap()).unwrap();
+        // Not at once, as a disk may still spoil that one before anybody has looked at it.
+        aged(47);
+        clean();
+        assert!(its.iter().all(|(_, path, _)| path.exists()));
+        aged(49);
+        assert!(clean() >= its.len() as u64 && its.iter().all(|(_, path, _)| !path.exists()));
+        let restored = bring_back(&target, &place.join("third"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+        holds(&Store::open(&place.join("third/store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// A disk or somebody spoils one object, or it is gone. Whichever it is, `check-backup` names it, a restore comes to its end without it, and it costs what it had and nothing else.
+    #[test]
+    fn one_object_is_spoilt() {
+        let (place, target, first, mut server) = place_with_server("one", 10);
+        let blobs: Vec<Cid> = (1..6).map(|number| server.blob(number, &vec![number as u8; 2000])).collect();
+        let mut round = 10;
+        while (1..11).filter(|number| !server.store.view(*number, Reads::Wait).unwrap().file_names().is_empty()).count() < 5 {
+            fill(&mut server, 1..11, round);
+            round += 1;
+        }
+        server.settle();
+        let rows = server.stop();
+        let keys = Keys::new(&KEY);
+        let its = Target::Folder(target.clone());
+        let mut counts: BTreeMap<String, [usize; 5]> = BTreeMap::new();
+        // Of whichever account a file or a blob is.
+        let store = Store::open(&first.join("store"), &small()).unwrap();
+        let owners: BTreeMap<names::Name, u32> = (1..11).flat_map(|number| store.view(number, Reads::Wait).unwrap().file_names().into_iter().map(move |path| (number, path))).map(|(number, path)| (keys.of_file(&path), number)).collect();
+        store.close().unwrap();
+        for (number, path) in objects(&target).into_iter().enumerate() {
+            let name = name_of(&target, &path);
+            let kind = name.split('/').next().unwrap().to_string();
+            let good = std::fs::read(&path).unwrap();
+            match number % 3 {
+                0 => std::fs::remove_file(&path).unwrap(),
+                1 => std::fs::write(&path, b"spoilt").unwrap(),
+                _ => {
+                    let mut bytes = good.clone();
+                    let at = bytes.len() / 2;
+                    bytes[at] ^= 1;
+                    std::fs::write(&path, bytes).unwrap();
+                }
+            }
+            let count = counts.entry(kind.clone()).or_default();
+            count[0] += 1;
+            let what = format!("{name}, {}", number % 3);
+            // The log it reads in any case.
+            let checked = checking::check(&its, &keys, &rows_of(&first), 0, kind != "log");
+            let is_named = checked.as_ref().map_or(true, |checked| checked.short.is_some() || !checked.damaged_there.is_empty() || !checked.missing_files.is_empty() || !checked.missing_blobs.is_empty() || checked.read.as_ref().is_some_and(|read| !read.1.is_empty()));
+            let folder = place.join(format!("made-{number}"));
+            let restored = match bring_back(&target, &folder, None) {
+                Ok(restored) => restored,
+                // A piece of the log that each checkpoint needs. There are few on the first day.
+                Err(why) if kind == "log" && why.contains("none of the points") && !checked.as_ref().is_ok_and(|checked| checked.short.is_none()) => {
+                    count[4] += 1;
+                    std::fs::write(&path, good).unwrap();
+                    let _ = std::fs::remove_dir_all(place.join(format!("made-{number}.unfinished")));
+                    continue;
+                }
+                Err(why) => panic!("{what}: {why}"),
+            };
+            count[1] += (restored.short.is_some() || !restored.broken.is_empty() || !restored.lacking.is_empty()) as usize;
+            count[2] += is_named as usize;
+            // All that isn't about the account of that object is as it was, unless a part of the log is gone for all, and then it is said.
+            let owner = names::read_thing(&name).and_then(|(thing, _)| owners.get(&thing).copied());
+            assert!(restored.short.is_none() || kind == "log", "{what}: {:?}", restored.short);
+            assert!(restored.broken.iter().all(|its| Some(its.account) == owner), "{what}: {:?}", restored.broken);
+            assert!(restored.lacking.len() <= blobs.len() && (kind == "things" || restored.lacking.is_empty()), "{what}: {:?}", restored.lacking);
+            if restored.short.is_none() {
+                let others = rows.iter().filter(|((number, _), _)| Some(*number) != owner).map(|(key, value)| (key.clone(), value.clone())).collect();
+                holds(&Store::open(&folder.join("store"), &small()).unwrap(), &others);
+            } else {
+                count[3] += 1;
+            }
+            // What a restore says something of is named by a check too. A small piece of the log that a larger one has as well costs nothing.
+            let has_all = kind == "log" && restored.short.is_none() && restored.broken.is_empty() && restored.lacking.is_empty();
+            assert!(is_named || number % 3 != 0 && kind == "lists" || kind == "index" || has_all, "{what}: nobody hears of it");
+            std::fs::write(&path, good).unwrap();
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        println!("of each kind: how many were spoilt, how often a restore lacked something, how often a check named it, how often the end of the log was lost, or all of it: {counts:?}");
+        assert!(["log", "index", "lists", "claims", "alive", "things"].iter().all(|kind| counts[*kind][0] > 0));
+        // The server sees that once a day, and has a day of its log itself.
+        let log = log_of(&target);
+        for (number, (_, path)) in log.iter().enumerate().skip(1).step_by(2) {
+            if number % 4 == 1 { std::fs::write(path, b"spoilt").unwrap() } else { std::fs::remove_file(path).unwrap() }
+        }
+        for path in objects(&target.join("lists")) {
+            std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+        }
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        server.settle();
+        let until = Instant::now() + Duration::from_secs(60);
+        while !checking::check(&its, &keys, &rows_of(&first), 0, true).is_ok_and(|checked| checked.short.is_none() && checked.damaged_there.is_empty() && checked.read.unwrap().1.is_empty()) {
+            assert!(Instant::now() < until, "it isn't sent once more");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let rows = server.stop();
+        let restored = bring_back(&target, &place.join("healed"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none() && restored.broken.is_empty());
+        holds(&Store::open(&place.join("healed/store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// The claim is one small object that everything hangs on. Whoever removes it while the server runs or is off, or spoils it, takes nothing with it.
+    #[test]
+    fn the_claim_is_gone() {
+        let (place, target, first, server) = place_with_server("claim", 3);
+        let claim = || objects(&target.join("claims")).into_iter().next();
+        let rows = server.stop();
+        let keys = Keys::new(&KEY);
+        for is_spoilt in [false, true] {
+            let path = claim().unwrap();
+            let good = std::fs::read(&path).unwrap();
+            if is_spoilt { std::fs::write(&path, b"spoilt").unwrap() } else { std::fs::remove_file(&path).unwrap() }
+            // The last sign of life has it too.
+            let restored = bring_back(&target, &place.join(format!("second-{is_spoilt}")), None).unwrap();
+            assert!(restored.is_newest && restored.short.is_none());
+            holds(&Store::open(&place.join(format!("second-{is_spoilt}/store")), &small()).unwrap(), &rows);
+            // Without that one a restore says that there is something.
+            let sign = there(&target, "alive/00000001");
+            std::fs::rename(&sign, place.join("sign")).unwrap();
+            assert!(bring_back(&target, &place.join("nothing"), None).is_err());
+            // The server knows which life is its own, whatever is there.
+            let server = Server::start(&first, &target).unwrap();
+            server.settle();
+            assert!(matches!(server.backup.status().remove(0).status.standing, backup::Standing::Life(1)));
+            assert!(claim().unwrap() == path && keys.open(&name_of(&target, &path), std::fs::read(&path).unwrap()) == keys.open(&name_of(&target, &path), good));
+            server.stop();
+        }
+        // Life 2 begins, and then its claim and its sign are gone. Nobody may take life 1 for the newest.
+        let second = place.join("second-true");
+        let mut server = Server::start(&second, &target).unwrap();
+        fill(&mut server, 1..11, 3);
+        server.settle();
+        server.stop();
+        for path in objects(&target.join("claims")).into_iter().chain([there(&target, "alive/00000002")]) {
+            if path.to_str().unwrap().contains("00000002") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let checked = checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap();
+        assert!(checked.short.as_ref().is_some_and(|short| short.contains("life 2")), "{:?}", checked.short);
+        let restored = bring_back(&target, &place.join("third"), None).unwrap();
+        assert!(!restored.is_newest && restored.short.is_some());
+        assert!(Server::start(&first, &target).is_err_and(|why| why.contains("LIFE 2")), "the old server starts beside the new one");
+        // But the one whose life it is goes on.
+        let server = Server::start(&second, &target).unwrap();
+        server.settle();
+        server.stop();
+        assert!(checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap().short.is_none());
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// A restore brings each file of the log from its beginning, also what the checkpoint has already. So a check looks at all of that too, without being asked to read everything.
+    #[test]
+    fn a_piece_in_front_of_the_checkpoint_is_spoilt() {
+        let (place, target, first, server) = place_with_server("front", 6);
+        server.stop();
+        // A day later it makes another list, and another checkpoint when it ends.
+        for path in objects(&target.join("lists")) {
+            std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+        }
+        let mut server = Server::start(&first, &target).unwrap();
+        let keys = Keys::new(&KEY);
+        let mut round = 6;
+        // Once the last checkpoint is in the middle of a file of the log.
+        let front = || -> Vec<(names::Piece, PathBuf)> {
+            let list = objects(&target.join("lists")).into_iter().map(|path| List::read(&name_of(&target, &path)).unwrap().0).max_by_key(|list| list.end).unwrap();
+            let checkpoint = objects(&target.join("index")).into_iter().map(|path| names::Checkpoint::read(&name_of(&target, &path)).unwrap().0).max_by_key(|checkpoint| checkpoint.end);
+            // Small ones that a larger one has are of no use, and stay for two days.
+            let log = log_of(&target);
+            let is_covered = |piece: &names::Piece| log.iter().any(|(other, _)| other != piece && other.life == piece.life && other.start <= piece.start && other.end >= piece.end);
+            log.iter().filter(|(piece, _)| !is_covered(piece)).cloned().filter(|(piece, _)| checkpoint.is_some_and(|checkpoint| piece.end <= checkpoint.from.min(list.start) && piece.start >= checkpoint.oldest)).collect()
+        };
+        loop {
+            fill(&mut server, 1..11, round);
+            server.settle();
+            round += 1;
+            if !front().is_empty() {
+                // It may send another one when it ends.
+                server.stop();
+                if !front().is_empty() {
+                    break;
+                }
+                server = Server::start(&first, &target).unwrap();
+            }
+            assert!(round < 200);
+        }
+        let front = front();
+        let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false);
+        assert!(check().is_ok_and(|checked| checked.short.is_none() && checked.damaged_there.is_empty()));
+        for (piece, path) in front {
+            let good = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"spoilt").unwrap();
+            assert!(check().map_or(true, |checked| checked.damaged_there.contains(&piece.name())), "{piece:?}");
+            std::fs::write(&path, good).unwrap();
+        }
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Each piece of the log says up to where all was there that the log names. If files came after the last one, only the last sign says so. What was there and has gone since isn't on its way.
+    #[test]
+    fn a_file_that_has_gone_isnt_on_its_way() {
+        let (place, target, first, mut server) = place_with_server("gone", 10);
+        for round in 10.. {
+            fill(&mut server, 1..11, round);
+            if (1..11).any(|number| !server.store.view(number, Reads::Wait).unwrap().file_names().is_empty()) {
+                break;
+            }
+        }
+        server.settle();
+        server.stop();
+        let keys = Keys::new(&KEY);
+        let log = log_of(&target);
+        let begin = log[0].0.start;
+        for (name, path) in &log {
+            let mut piece = backup::texts::Piece::read(&keys.open(&name.name(), std::fs::read(path).unwrap()).unwrap()).unwrap();
+            piece.whole = begin;
+            std::fs::write(path, keys.seal(&name.name(), &piece.write()).unwrap()).unwrap();
+        }
+        let store = Store::open(&first.join("store"), &small()).unwrap();
+        let position = |path: &str| store::names::parse_file(path.rsplit_once('/').unwrap().1).unwrap().1;
+        let (number, file) = (1..11).flat_map(|number| store.view(number, Reads::Wait).unwrap().file_names().into_iter().map(move |path| (number, path))).max_by_key(|(_, path)| position(path)).unwrap();
+        store.close().unwrap();
+        std::fs::remove_file(there(&target, &names::thing(&keys.of_file(&file), Part { number: 0, count: 1 }))).unwrap();
+        let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap();
+        let checked = check();
+        assert!(checked.missing_files == [file.clone()] && checked.coming.is_empty(), "{:?} {:?}", checked.missing_files, checked.coming);
+        let restored = bring_back(&target, &place.join("second"), None).unwrap();
+        assert!(restored.broken.len() == 1 && restored.broken[0].account == number && restored.broken[0].whole_ms.is_some(), "{:?}", restored.broken);
+        // The same without that word: nobody knows better than that it was still to come.
+        let path = there(&target, "alive/00000001");
+        let sign = Alive::read(&keys.open("alive/00000001", std::fs::read(&path).unwrap()).unwrap()).unwrap();
+        std::fs::write(&path, keys.seal("alive/00000001", &Alive { whole: begin, ..sign }.write()).unwrap()).unwrap();
+        let checked = check();
+        assert!(checked.missing_files.is_empty() && checked.coming == [file], "{:?} {:?}", checked.missing_files, checked.coming);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Somebody has kept a sign of another server, or of this one from before it was moved, and puts it there again and again. No server is kept from starting by that, and none stops its backup.
+    #[test]
+    fn an_old_sign_that_comes_again() {
+        let (place, target, first, server) = place_with_server("signs", 3);
+        let rows = server.stop();
+        let path = there(&target, "alive/00000001");
+        let keys = Keys::new(&KEY);
+        // As of a server that hasn't ended, in another folder.
+        let sign = Alive::read(&keys.open("alive/00000001", std::fs::read(&path).unwrap()).unwrap()).unwrap();
+        let old = |back: u64| keys.seal("alive/00000001", &Alive { process: "another".into(), folder: "elsewhere".into(), is_over: false, time_ms: sign.time_ms - back, ..sign.clone() }.write()).unwrap();
+        std::fs::write(&path, old(60_000)).unwrap();
+        let begun = Instant::now();
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        assert!(begun.elapsed() < Duration::from_secs(12), "{:?}", begun.elapsed());
+        // It is there, and its backup waits to see whether that server goes on.
+        let status = server.backup.status().remove(0).status;
+        assert!(status.standing == backup::Standing::Unknown && status.waits.is_some_and(|why| why.contains("isn't from this folder")));
+        fill(&mut server, 1..11, 3);
+        // One that does goes on by itself.
+        std::fs::write(&path, old(0)).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !server.backup.status().remove(0).status.waits.is_some_and(|why| why.contains("ANOTHER SERVER")) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // It ends.
+        std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(181)).unwrap();
+        server.settle();
+        // While it runs, all that somebody has kept is older than its start.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for back in (0..1000).rev() {
+                    std::fs::write(&path, old(back * 1000)).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            });
+            for round in 4..70 {
+                fill(&mut server, 1..11, round);
+                std::thread::sleep(Duration::from_secs(1));
+                assert!(matches!(server.backup.status().remove(0).status.standing, backup::Standing::Life(1)), "it has stopped its backup for an old sign");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        server.settle();
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// The first start of restored data is the one that an old server keeps from beginning. It takes a sign that nobody can have had before, and that one only once.
+    #[test]
+    fn a_first_start_and_signs_that_come_again() {
+        let (place, target, _, server) = place_with_server("first-signs", 3);
+        let keys = Keys::new(&KEY);
+        let path = there(&target, "alive/00000001");
+        // It isn't stopped in good order.
+        let killed = std::fs::read(&path).unwrap();
+        let rows = server.stop();
+        std::fs::write(&path, &killed).unwrap();
+        let second = place.join("second");
+        bring_back(&target, &second, None).unwrap();
+        let sign = Alive::read(&keys.open("alive/00000001", killed).unwrap()).unwrap();
+        assert!(!sign.is_over);
+        let at = |later: u64| keys.seal("alive/00000001", &Alive { time_ms: sign.time_ms + later, ..sign.clone() }.write()).unwrap();
+        let begin = || with(&target, &second, |source| first::begin(&second, &[source]).map(|begun| begun.map(|begun| begun.store.close().unwrap()).is_some()));
+        // The old server goes on.
+        let begun = Instant::now();
+        let first_try = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(5));
+                std::fs::write(&path, at(5000)).unwrap();
+            });
+            begin()
+        });
+        assert!(first_try.as_ref().is_err_and(|why| why.contains("is still running")) && begun.elapsed() < Duration::from_secs(30), "{first_try:?} after {:?}", begun.elapsed());
+        // It ends, and somebody who has kept both plays them again and again.
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        let begun = Instant::now();
+        let second_try = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
+                    for later in [0, 1000, 5000] {
+                        std::fs::write(&path, at(later)).unwrap();
+                        std::thread::sleep(Duration::from_millis(700));
+                    }
+                }
+            });
+            let done = begin();
+            is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+            done
+        });
+        assert!(second_try == Ok(true) && begun.elapsed() < Duration::from_secs(200), "{second_try:?} after {:?}", begun.elapsed());
+        holds(&Store::open(&second.join("store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Somebody tries a restore, and the old server goes on. A week later that is lost, and the folder from the trial is still there. It lacks a week that the backup has.
+    #[test]
+    fn a_folder_from_an_old_trial() {
+        let place = place("trial");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..11, 0);
+        server.settle();
+        drop(bring_back(&target, &second, None).unwrap());
+        fill(&mut server, 1..11, 1);
+        fill(&mut server, 11..21, 0);
+        server.settle();
+        server.stop();
+        let highest = first_free(&target);
+        match Server::start(&second, &target) {
+            Err(why) => assert!(why.contains("THE BACKUP HAS MORE"), "{why}"),
+            Ok(server) => {
+                server.settle();
+                let left = server.store.accounts_after(None, 100).len();
+                panic!("it goes on with {left} of 20 accounts, and says nothing");
+            }
+        }
+        // Nor when nobody can look, or when it is another backup.
+        let away = place.join("away");
+        std::fs::rename(&target, &away).unwrap();
+        let Err(why) = Server::start(&second, &target) else { panic!("it goes on, and nobody has looked") };
+        assert!(why.contains("can't be found out") && why.contains("--without-looking"), "{why}");
+        std::fs::create_dir_all(&target).unwrap();
+        let Err(why) = Server::start(&second, &target) else { panic!("it goes on with another backup") };
+        assert!(why.contains("not from the backup that the settings name"), "{why}");
+        let Err(why) = first::begin(&second, &[]).map(|_| ()) else { panic!("it goes on without a backup") };
+        assert!(why.contains("the settings name no backup"), "{why}");
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::rename(&away, &target).unwrap();
+
+        // Whoever means it says so, and then the numbers go on behind all of the old server's. Without a look nobody knows those, and the way is as long.
+        let copy = place.join("copy");
+        copy_all(&second, &copy);
+        assert!(renumber(&target, &copy, false).unwrap().to > highest);
+        let jump = renumber(&target, &second, true).unwrap();
+        assert!(jump.to >= highest + (1 << 40), "{jump:?} {highest}");
+        let server = Server::start(&second, &target).unwrap();
+        server.settle();
+        assert_eq!(server.store.accounts_after(None, 100).len(), 10);
+        assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(2));
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Behind the last position that this backup has.
+    fn first_free(target: &Path) -> u64 {
+        with(target, Path::new("/nowhere"), |source| first::traces(&[source], None)).unwrap().0.there
+    }
+
+    fn copy_all(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() { copy_all(&entry.path(), &to) } else { drop(std::fs::copy(entry.path(), to).unwrap()) }
+        }
+    }
+
+    /// The first start of restored data may be cut off, and the next one goes on with it. It has to be the same server, and no number may come a second time.
+    #[test]
+    fn a_first_start_that_is_cut_off() {
+        let place = place("cut");
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..11, 0);
+        server.settle();
+        let rows = server.stop();
+        for (number, how) in ["before the jump", "in the jump", "behind the jump", "behind the rows"].into_iter().enumerate() {
+            let second = place.join(format!("second{number}"));
+            drop(bring_back(&target, &second, None).unwrap());
+            let whole = place.join(format!("whole{number}"));
+            copy_all(&second, &whole);
+            let begun = with(&target, &second, |source| first::begin(&second, &[source])).unwrap().unwrap();
+            let to = begun.jump.to;
+            if how == "behind the rows" {
+                begun.store.submit(Batch { meta: vec![(0, b"jump".to_vec(), Some(format!("1 {} {to}", begun.jump.from).into_bytes()))], ..empty() }).unwrap();
+                while begun.store.sync() {}
+            }
+            begun.store.close().unwrap();
+            drop(begun);
+            let checkpoint = second.join("store").join(store::names::checkpoint(to));
+            let segment = second.join("store").join(store::names::segment(to));
+            assert!(checkpoint.is_file() && segment.is_file());
+            if how == "before the jump" || how == "in the jump" {
+                // As it was, but for what it wants to do, and the first half of that.
+                let origin = std::fs::read(second.join(first::FILE)).unwrap();
+                let file = std::fs::read(&segment).unwrap();
+                std::fs::remove_dir_all(&second).unwrap();
+                copy_all(&whole, &second);
+                std::fs::write(second.join(first::FILE), origin).unwrap();
+                if how == "in the jump" {
+                    std::fs::write(&segment, file).unwrap();
+                    assert!(Store::open(&second.join("store"), &small()).is_err());
+                }
+            }
+            let target_now = place.join(format!("target{number}"));
+            copy_all(&target, &target_now);
+            let mut server = Server::start(&second, &target_now).unwrap_or_else(|why| panic!("{how}: {why}"));
+            holds(&server.store, &rows);
+            assert_eq!(server.store.view(0, Reads::Wait).unwrap().meta(b"jump").unwrap().unwrap().split(|byte| *byte == b' ').count(), 3);
+            assert!(server.store.shipping().durable() >= to, "{how}");
+            assert!(!second.join(first::FILE).exists());
+            fill(&mut server, 11..13, 0);
+            server.settle();
+            let more = server.stop();
+            let third = place.join(format!("third{number}"));
+            drop(bring_back(&target_now, &third, None).unwrap());
+            let store = Store::open(&third.join("store"), &small()).unwrap();
+            holds(&store, &rows);
+            holds(&store, &more);
+        }
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// The old server's clock was a quarter of an hour ahead of ours. What comes after the restore has to look later than all that it wrote.
+    #[test]
+    fn a_clock_that_was_ahead() {
+        let place = place("ahead");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..3 {
+            fill(&mut server, 1..3, round);
+            server.settle();
+        }
+        server.stop();
+        let quarter = 15 * 60_000;
+        let write = |ahead: u64| {
+            let keys = Keys::new(&KEY);
+            let path = there(&target, "alive/00000001");
+            let object = std::fs::read(&path).unwrap();
+            let sign = Alive::read(&keys.open("alive/00000001", object).unwrap()).unwrap();
+            let ours = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let time_ms = ours.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + ahead;
+            std::fs::write(&path, keys.seal("alive/00000001", &Alive { time_ms, ..sign }.write()).unwrap()).unwrap();
+        };
+        write(quarter);
+        drop(bring_back(&target, &second, None).unwrap());
+        let begun = with(&target, &second, |source| first::begin(&second, &[source])).unwrap().unwrap();
+        let now = backup::when::now_ms();
+        assert!((quarter - 5000..=quarter + 1000).contains(&(begun.now_ms - now)), "{}", begun.now_ms - now);
+        begun.store.close().unwrap();
+        drop(begun);
+        // A piece from when the clock was days ahead for a while, long before the end, says nothing of what it is now.
+        let (piece, path) = log_of(&target).remove(0);
+        assert!(log_of(&target).len() > 1);
+        let keys = Keys::new(&KEY);
+        let its = keys.open(&piece.name(), std::fs::read(&path).unwrap()).unwrap();
+        let ahead = names::Piece { time_ms: piece.time_ms + 3 * 86_400_000, ..piece };
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(there(&target, &ahead.name()), keys.seal(&ahead.name(), &its).unwrap()).unwrap();
+        let again = place.join("again");
+        drop(bring_back(&target, &again, None).unwrap());
+        let begun = with(&target, &again, |source| first::begin(&again, &[source])).unwrap().unwrap();
+        assert!(begun.now_ms < backup::when::now_ms() + quarter + 1000);
+        begun.store.close().unwrap();
+        drop(begun);
+        // A date far ahead is nothing that a server takes on by itself.
+        write(3 * 86_400_000);
+        let third = place.join("third");
+        drop(bring_back(&target, &third, None).unwrap());
+        let Err(why) = with(&target, &third, |source| first::begin(&third, &[source])).map(|_| ()) else { panic!("it goes on three days ahead") };
+        assert!(why.contains("Set the clock that is wrong"), "{why}");
+        assert!(renumber(&target, &third, false).is_ok());
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Where an object is that has this name.
+    fn there(target: &Path, name: &str) -> PathBuf {
+        target.join(names::tagged(&Keys::new(&KEY).tags(), name))
+    }
+
+    /// And the other way round.
+    fn name_of(target: &Path, object: &Path) -> String {
+        names::untagged(&Keys::new(&KEY).tags(), object.strip_prefix(target).unwrap().to_str().unwrap()).unwrap().to_string()
+    }
+
+    /// The object of this thing's first parts, put together.
+    fn text_of(target: &Path, path: &str) -> Vec<u8> {
+        let keys = Keys::new(&KEY);
+        let mut all: Vec<PathBuf> = objects(&target.join(backup::names::parts(&keys.of_file(path)).rsplit_once('/').unwrap().0)).into_iter().collect();
+        all.retain(|one| one.to_str().unwrap().contains(&backup::names::parts(&keys.of_file(path))));
+        all.sort();
+        all.iter().flat_map(|one| keys.open(&name_of(target, one), std::fs::read(one).unwrap()).unwrap()).collect()
+    }
+
+    /// The housekeeper throws a file away, as the log didn't take it, or a crash undoes what it had. Then there may be another one with its name. What the log names is always the last one, so that has to be there.
+    #[test]
+    fn a_name_that_comes_again() {
+        let place = place("name");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..14 {
+            fill(&mut server, 1..41, round);
+        }
+        server.settle();
+        let path = store::names::top(7, 0xfff);
+        let file = first.join("store").join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let copier = server.backup.copier();
+        // The second time with as many bytes, and in two parts, so that no length tells it.
+        for (round, length) in [5000, 5000, 7000, 5_000_000, 5_000_000].into_iter().enumerate() {
+            std::fs::write(&file, vec![round as u8; length]).unwrap();
+            copier.begin(&[path.clone()]);
+            if round % 2 == 0 {
+                // Right behind it comes another one.
+                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file, vec![round as u8 + 100; length]).unwrap();
+                copier.begin(&[path.clone()]);
+            }
+            let until = Instant::now() + Duration::from_secs(20);
+            while !copier.is_there(&[path.clone()]) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let last = if round % 2 == 0 { round as u8 + 100 } else { round as u8 };
+            let there = text_of(&target, &path);
+            assert!(there.ends_with(&vec![last; length.min(4 << 20)]), "round {round}: {:?} and not {last}", there.last());
+        }
+        std::fs::remove_file(&file).unwrap();
+        server.settle();
+        let rows = server.stop();
+
+        // A process before this one has sent others with these names, as long as those that the log names now, and ended before the log was there.
+        let keys = Keys::new(&KEY);
+        for object in objects(&target.join("things")) {
+            let name = name_of(&target, &object);
+            let length = std::fs::metadata(&object).unwrap().len() as usize - backup::seal::MORE;
+            std::fs::write(&object, keys.seal(&name, &vec![0xab; length]).unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(target.join("log")).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..41, 14);
+        server.settle();
+        let rows = server.stop();
+        let restored = bring_back(&target, &second, None).unwrap();
+        assert!(restored.files > 0 && restored.faults.is_empty(), "{} files, {:?}", restored.files, restored.faults);
+        holds(&Store::open(&second.join("store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// What the process before thought to be there may not be: it couldn't send something for a day, and the log that named it is gone, or somebody has removed it. So nothing is called safe before the bucket's own list was looked at.
+    #[test]
+    fn what_is_safe_after_a_start() {
+        let place = place("safe");
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..11, 0);
+        let blobs: Vec<Cid> = (0..60).map(|number| server.blob(1 + number % 10, &vec![number as u8; 100_000 + number as usize])).collect();
+        server.settle();
+        let keys = Keys::new(&KEY);
+        let objects: Vec<PathBuf> = blobs.iter().map(|cid| there(&target, &names::thing(&keys.of_blob(cid), Part { number: 0, count: 1 }))).collect();
+        for _ in 0..3 {
+            server.stop();
+            for path in objects.iter().step_by(2) {
+                std::fs::remove_file(path).unwrap();
+            }
+            server = Server::start(&first, &target).unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let is_safe = server.backup.status().remove(0).safe_for.is_some();
+                if is_safe {
+                    assert_eq!(objects.iter().filter(|path| !path.exists()).count(), 0, "it calls something safe that isn't there");
+                    break;
+                }
+                assert!(Instant::now() < until, "nothing is ever safe");
+            }
+            server.settle();
+        }
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Bad {
+        Blob,
+        Top,
+        Checkpoint,
+    }
+
+    /// (An account has a second file, its base, only with a repository. tools/backup/unread.py has that one.)
+    ///
+    /// The disk has a bad spot, or somebody has taken a right away. That one thing isn't in the backup, everybody is told which it is, and all else goes on. Once it can be read it is there too.
+    fn cant_be_read(bad: Bad, is_first: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let place = place(&format!("bad-{bad:?}-{is_first}"));
+        let (target, first) = (place.join("target"), place.join("first"));
+        for folder in [&target, &first, &place.join("other")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut server = Server::start(&first, &place.join("other")).unwrap();
+        let (rounds, whose) = (14, 7);
+        for round in 0..rounds {
+            fill(&mut server, 1..41, round);
+        }
+        let blobs: Vec<Cid> = (0..6).map(|number| server.blob(whose + number % 2, &vec![number as u8; 1000 + number as usize])).collect();
+        server.settle();
+        // Which one: a blob of six, a file of that account, or the store's newest checkpoint.
+        let files = server.store.view(whose, Reads::Wait).unwrap().file_names();
+        let (what, path) = match bad {
+            Bad::Blob => (blobs[2].to_text(), first.join("blobs").join(whose.to_string()).join(blobs[2].to_text())),
+            Bad::Top => files.iter().find(|path| path.ends_with(".top")).map(|path| (path.clone(), first.join("store").join(path))).unwrap(),
+            Bad::Checkpoint => {
+                let path = store::names::checkpoint(server.store.shipping().checkpoints().unwrap()[0]);
+                (path.clone(), first.join("store").join(path))
+            }
+        };
+        let rows = server.stop();
+        let keys = Keys::new(&KEY);
+        let rights = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let newest = |server: &Server| store::names::checkpoint(server.store.shipping().checkpoints().unwrap()[0]);
+        let (mut what, mut path) = (what, path);
+        // From the start, or from a moment on at which the server runs and the backup is away.
+        let mut server = if is_first {
+            rights(&path, 0);
+            Server::start(&first, &target).unwrap()
+        } else {
+            std::fs::rename(&target, place.join("away")).unwrap();
+            let server = Server::start(&first, &target).unwrap();
+            if bad == Bad::Checkpoint {
+                // The store may have written another one since.
+                (what, path) = (newest(&server), first.join("store").join(newest(&server)));
+            }
+            rights(&path, 0);
+            std::fs::rename(place.join("away"), &target).unwrap();
+            server
+        };
+        server.rows = rows;
+        let begun = Instant::now();
+        server.settle();
+        // Everybody else writes on, and all of that gets there.
+        fill(&mut server, 22..41, rounds);
+        server.settle();
+        assert!(begun.elapsed() < Duration::from_secs(20), "{bad:?}: all others waited for {:?}", begun.elapsed());
+        let lacks = |server: &Server| -> Vec<String> { server.backup.status().remove(0).lacks.iter().filter(|lack| lack.it.kind != Kind::Rows).map(|lack| lack.it.what.clone()).collect() };
+        if bad == Bad::Checkpoint && is_first {
+            // At its start the store throws away one that it can't read, and goes on from the one before.
+            assert!(lacks(&server).is_empty());
+            let restored = bring_back(&target, &place.join("lost"), None).unwrap();
+            assert!(restored.is_newest && restored.lacking.is_empty() && restored.faults.is_empty());
+            holds(&Store::open(&place.join("lost/store"), &small()).unwrap(), &server.stop());
+            return std::fs::remove_dir_all(&place).unwrap();
+        }
+        // A checkpoint is looked for beside all of that, now and then.
+        let until = Instant::now() + Duration::from_secs(15);
+        while bad == Bad::Checkpoint && lacks(&server).is_empty() && Instant::now() < until {
+            // As long as the store writes others, this one is of no use to anybody.
+            if newest(&server) != what {
+                (what, path) = (newest(&server), first.join("store").join(newest(&server)));
+                rights(&path, 0);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(lacks(&server), std::slice::from_ref(&what), "{bad:?}");
+        // The next sign says it, and that comes within some seconds.
+        let until = Instant::now() + Duration::from_secs(20);
+        let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap();
+        while check().lacking == 0 {
+            assert!(Instant::now() < until, "{bad:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let checked = check();
+        // Without that file nobody knows which blobs the account has either.
+        assert!(checked.unread.len() == 1 + (bad == Bad::Top) as usize && checked.unread[0].contains(&what), "{:?}", checked.unread);
+        assert!(checked.missing_blobs.is_empty() && checked.missing_files.is_empty(), "{bad:?}: {:?} {:?}", checked.missing_blobs, checked.missing_files);
+
+        let others = |rows: &BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>| -> BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>> {
+            rows.iter().filter(|((owner, _), _)| *owner != whose || matches!(bad, Bad::Blob | Bad::Checkpoint)).map(|(key, value)| (key.clone(), value.clone())).collect()
+        };
+        let lost = place.join("lost");
+        let restored = bring_back(&target, &lost, None).unwrap();
+        assert!(restored.is_newest && restored.faults.is_empty(), "{bad:?}: {:?}", restored.faults);
+        match bad {
+            Bad::Blob => assert!(restored.lacking.len() == 1 && restored.lacking[0].contains(&what) && restored.broken.is_empty()),
+            Bad::Checkpoint => assert!(restored.lacking.is_empty() && restored.broken.is_empty()),
+            // This backup began after that, so it never had more.
+            _ => assert!(restored.broken.len() == 1 && restored.broken[0].path.as_deref() == Some(what.as_str()) && restored.broken[0].whole_ms.is_none(), "{:?}", restored.broken),
+        }
+        holds(&Store::open(&lost.join("store"), &small()).unwrap(), &others(&server.rows));
+
+        if path.exists() {
+            rights(&path, 0o600);
+        }
+        let until = Instant::now() + Duration::from_secs(30);
+        while !lacks(&server).is_empty() {
+            assert!(Instant::now() < until, "{bad:?} isn't tried again: {:?}", lacks(&server));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        server.settle();
+        let rows = server.stop();
+        let back = place.join("back");
+        let restored = bring_back(&target, &back, None).unwrap();
+        assert!(restored.lacking.is_empty() && restored.broken.is_empty() && restored.faults.is_empty(), "{bad:?}: {:?} {:?} {:?}", restored.lacking, restored.broken, restored.faults);
+        holds(&Store::open(&back.join("store"), &small()).unwrap(), &rows);
+        assert_eq!(check().lacking, 0);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    fn rows_of(folder: &Path) -> Rows {
+        rows(folder)
+    }
+
+    #[test]
+    fn a_blob_that_cant_be_read() {
+        cant_be_read(Bad::Blob, true);
+        cant_be_read(Bad::Blob, false);
+    }
+
+    #[test]
+    fn a_top_that_cant_be_read() {
+        cant_be_read(Bad::Top, true);
+        cant_be_read(Bad::Top, false);
+    }
+
+    #[test]
+    fn a_checkpoint_that_cant_be_read() {
+        cant_be_read(Bad::Checkpoint, true);
+        cant_be_read(Bad::Checkpoint, false);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Harm {
+        /// Nobody may open it any more.
+        Rights,
+        /// Its end is gone, as after a repair of the disk's own tables.
+        Short,
+        /// It is as long as it was, with other bytes.
+        Other,
+        Gone,
+    }
+
+    /// Something that was sent long ago isn't here any more as it was. The good one in the backup stays, whatever is sent again. Everybody hears that it is there, a restore has it, and `refetch` brings it back.
+    fn what_only_the_backup_has(bad: Bad, harm: Harm) {
+        use std::os::unix::fs::PermissionsExt;
+        let place = place(&format!("held-{bad:?}-{harm:?}"));
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..14 {
+            fill(&mut server, 1..41, round);
+        }
+        let blobs: Vec<Cid> = (0..6).map(|number| server.blob(7 + number % 2, &vec![number as u8; 1000 + number as usize])).collect();
+        server.settle();
+        let keys = Keys::new(&KEY);
+        let top = server.store.view(7, Reads::Wait).unwrap().file_names().into_iter().find(|path| path.ends_with(".top")).unwrap();
+        let (name, path) = match bad {
+            Bad::Blob => (keys.of_blob(&blobs[2]), first.join("blobs/7").join(blobs[2].to_text())),
+            _ => (keys.of_file(&top), first.join("store").join(&top)),
+        };
+        let rows = server.stop();
+        let object = there(&target, &names::thing(&name, Part { number: 0, count: 1 }));
+        let good = std::fs::read(&object).unwrap();
+        let ours = std::fs::read(&path).unwrap();
+        match harm {
+            Harm::Rights => std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap(),
+            Harm::Short => std::fs::write(&path, &ours[..ours.len() / 2]).unwrap(),
+            Harm::Other => std::fs::write(&path, vec![3; ours.len()]).unwrap(),
+            Harm::Gone => std::fs::remove_file(&path).unwrap(),
+        }
+        // A day later it makes another list.
+        let lists = || -> Vec<(List, PathBuf)> {
+            let mut all: Vec<_> = std::fs::read_dir(target.join("lists/00000001")).unwrap().map(|entry| entry.unwrap().path()).map(|path| (List::read(&name_of(&target, &path)).unwrap().0, path)).collect();
+            all.sort_by_key(|(list, _)| list.time_ms);
+            all
+        };
+        let a_day_later = || {
+            for (_, path) in lists() {
+                std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+            }
+        };
+        a_day_later();
+        assert_eq!(lists().iter().map(|(list, _)| list.broken).collect::<Vec<_>>(), [0]);
+
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        server.settle();
+        fill(&mut server, 22..41, 14);
+        server.settle();
+        // One that is as long as it was looks like it as long as nobody reads it, and nobody reads all blobs each day.
+        let seen = match (bad, harm) {
+            (Bad::Blob, Harm::Other) => 0,
+            // Without that file nobody can read the account's rows. One that is as long as it was isn't said to be the reason.
+            (Bad::Top, Harm::Rights | Harm::Short | Harm::Gone) => 2,
+            _ => 1,
+        };
+        let lacks = server.backup.status().remove(0).lacks;
+        assert!(lacks.len() == seen && lacks.iter().all(|lack| lack.it.account == 7 && lack.held == Held::All), "{bad:?} {harm:?}: {:?}", lacks.iter().map(|lack| (&lack.it, lack.held, &lack.why)).collect::<Vec<_>>());
+        assert!(std::fs::read(&object).unwrap() == good, "{bad:?} {harm:?}: the good one was written over");
+        // A blob is known by its row, so nothing that is needed can be missing in the list.
+        assert_eq!(lists().iter().map(|(list, _)| list.broken).collect::<Vec<_>>(), [0, (bad == Bad::Top) as u32], "{bad:?} {harm:?}");
+        let until = Instant::now() + Duration::from_secs(20);
+        let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap();
+        while check().damaged != seen as u64 {
+            assert!(Instant::now() < until, "{bad:?} {harm:?}: no sign says it");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let checked = check();
+        assert!(checked.lacking == 0 && checked.missing_held == 0 && checked.missing_blobs.is_empty() && checked.missing_files.is_empty(), "{bad:?} {harm:?}: {:?} {:?}", checked.missing_blobs, checked.missing_files);
+
+        let rows = server.stop();
+        let back = place.join("back");
+        let restored = bring_back(&target, &back, None).unwrap();
+        assert!(restored.is_newest && restored.lacking.is_empty() && restored.broken.is_empty() && restored.faults.is_empty(), "{bad:?} {harm:?}: {:?} {:?} {:?}", restored.lacking, restored.broken, restored.faults);
+        holds(&Store::open(&back.join("store"), &small()).unwrap(), &rows);
+
+        for expected in [1, 0] {
+            let done = with(&target, &first, |source| refetch(&source, &first, &Default::default())).unwrap();
+            assert!(done.back.len() == expected && done.lacking.is_empty() && done.lost.is_empty() && done.looked > 40, "{bad:?} {harm:?}: {:?} {:?} {}", done.back, done.lacking, done.looked);
+        }
+        assert!(std::fs::read(&path).unwrap() == ours);
+        a_day_later();
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        server.settle();
+        assert!(server.backup.status().remove(0).lacks.is_empty());
+        assert_eq!(lists().last().unwrap().0.broken, 0);
+        holds(&server.store, &server.rows);
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn a_blob_that_only_the_backup_has() {
+        for harm in [Harm::Rights, Harm::Short, Harm::Other, Harm::Gone] {
+            what_only_the_backup_has(Bad::Blob, harm);
+        }
+    }
+
+    #[test]
+    fn a_top_that_only_the_backup_has() {
+        for harm in [Harm::Rights, Harm::Short, Harm::Other, Harm::Gone] {
+            what_only_the_backup_has(Bad::Top, harm);
+        }
+    }
+
+    /// Whoever begins again with another time finds what the attempt before has left, and must not get it.
+    #[test]
+    fn an_attempt_for_another_point() {
+        let place = place("attempt");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..11, 0);
+        let cid = server.blob(3, &[1; 100]);
+        server.settle();
+        server.stop();
+        let unfinished = place.join("second.unfinished");
+        let left = [format!("store/{}", store::names::top(3, 77)), format!("store/{}", store::names::base(9, 12)), "blobs/3/another".to_string(), "blobs/12/whose".to_string(), "blobs/3/half.unfinished".to_string()];
+        for path in &left {
+            std::fs::create_dir_all(unfinished.join(path).parent().unwrap()).unwrap();
+            std::fs::write(unfinished.join(path), b"left").unwrap();
+        }
+        drop(bring_back(&target, &second, None).unwrap());
+        for path in &left {
+            assert!(!second.join(path).exists(), "{path} is still there");
+        }
+        assert!(second.join("blobs/3").join(cid.to_text()).is_file());
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Nothing is wrong with the backup if this machine is in the way. Whoever took an older point for that would lose what came after it.
+    #[test]
+    fn a_disk_that_takes_nothing() {
+        let place = place("full");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        fill(&mut server, 1..11, 0);
+        server.settle();
+        let rows = server.stop();
+        let its = place.join("second.unfinished/store");
+        std::fs::create_dir_all(&its).unwrap();
+        // Somebody else has it, for one. A full disk is the same.
+        let lock = std::fs::File::create(its.join("LOCK")).unwrap();
+        lock.lock().unwrap();
+        let Err(why) = bring_back(&target, &second, None) else { panic!("it has made a folder that somebody else has open") };
+        assert!(why.contains("Nothing is decided"), "{why}");
+        drop(lock);
+        drop(bring_back(&target, &second, None).unwrap());
+        holds(&Store::open(&second.join("store"), &small()).unwrap(), &rows);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// How many threads of a backup have ended by a mistake. Here only the thread ends, and in the program all of it.
+    static ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count_ends() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let before = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if std::thread::current().name().is_some_and(|name| name.starts_with("backup")) {
+                    ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                before(info);
+            }));
+        });
+    }
+
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ (mixed >> 31)) % end as u64) as usize
+        }
+
+        fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())].clone()
+        }
+    }
+
+    /// Puts an object there that nobody of us would write: a name with numbers that can't be, or one of ours with something else in it, from any time.
+    fn put_a_strange_one(random: &mut Random, target: &Path, ours: &[(String, Vec<u8>)]) -> String {
+        use backup::names::{Checkpoint, Piece, claim, thing};
+        let mut numbers = vec![0, 1, 2, 4096, u64::MAX, u64::MAX - 1, u64::MAX - 4095, 1 << 63, 1 << 53];
+        for (name, _) in ours {
+            if let Some(piece) = Piece::read(name) {
+                numbers.extend([piece.start, piece.end, piece.end + 1, piece.end + 4096]);
+            }
+        }
+        let times = [0, 1, backup::when::now_ms(), backup::when::now_ms() + 400 * 86_400_000, (1 << 48) - 1];
+        let life = random.pick(&[1u32, 1, 2, 2, 3, 4, 0, u32::MAX, u32::MAX - 1]);
+        let count = random.pick(&[1u32, 1, 1, 2, 3, u32::MAX]);
+        let its = Part { number: random.pick(&[0, 0, 1, count - 1]).min(count - 1), count };
+        let (mut a, b, c) = (random.pick(&numbers), random.pick(&numbers), random.pick(&numbers));
+        let (time_ms, sure_ms) = (random.pick(&times), random.pick(&times));
+        let (name, its_own) = random.pick(ours);
+        let name = match random.below(8) {
+            0 | 1 => {
+                a = a.min(b.max(1) - 1);
+                Piece { life, start: a, end: b.max(1), time_ms, sure_ms }.name()
+            }
+            2 => Checkpoint { life, from: a, end: b, oldest: c }.name(its),
+            3 => List { life, start: a, end: b, time_ms, broken: 0 }.name(its),
+            4 => thing(&[random.below(256) as u8; 16], its),
+            // A second claim is a contest that never ends, so there are few.
+            5 if random.below(20) == 0 => claim(life, a),
+            6 => format!("{name}{}", random.pick(&["", "x", "-", "/", "/é"])),
+            _ => name,
+        };
+        let object = match random.below(6) {
+            0 => Vec::new(),
+            1 => its_own[..random.below(its_own.len() + 1)].to_vec(),
+            2 => {
+                let mut its = its_own;
+                let at = random.below(its.len());
+                its[at] ^= 1 << random.below(8);
+                its
+            }
+            3 => vec![random.below(256) as u8; random.pick(&[1, 51, 52, 53, 4 << 20, 9 << 20])],
+            _ => random.pick(ours).1,
+        };
+        // Mostly as if we had named it ourselves, since nothing goes by the others.
+        let path = if random.below(4) == 0 { target.join(&name) } else { there(target, &name) };
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        if std::fs::write(&path, object).is_ok() {
+            let time = std::time::UNIX_EPOCH + Duration::from_millis(random.pick(&[0, 1, backup::when::now_ms(), backup::when::now_ms(), 200_000_000_000_000]));
+            std::fs::File::open(&path).unwrap().set_modified(time).unwrap();
+        }
+        name
+    }
+
+    const SEEDS: usize = 60;
+
+    /// The bucket is somebody else's: whatever is in it, and whatever it is called, a server that runs goes on, and whoever restores gets data or a reason.
+    #[test]
+    fn a_bucket_of_a_stranger() {
+        count_ends();
+        let place = place("stranger");
+        let (target, first) = (place.join("target"), place.join("first"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..4 {
+            fill(&mut server, 1..11, round);
+        }
+        let large = server.blob(2, &[5; 6_000_000]);
+        server.settle();
+        server.stop();
+        let second = place.join("second");
+        drop(bring_back(&target, &second, None).unwrap());
+        let mut server = Server::start(&second, &target).unwrap();
+        fill(&mut server, 1..11, 4);
+        server.settle();
+        server.stop();
+        let ours: Vec<(String, Vec<u8>)> = objects(&target).into_iter().map(|path| (name_of(&target, &path), std::fs::read(path).unwrap())).collect();
+        let keys = Keys::new(&KEY);
+        let (seeds, sums) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new([0; 4]));
+        let work = || loop {
+            let seed = seeds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seed >= SEEDS {
+                return;
+            }
+            let mut random = Random(seed as u64);
+            let place = place.join(seed.to_string());
+            let (its, now, made) = (place.join("its"), place.join("now"), place.join("made"));
+            copy_all(&target, &its);
+            copy_all(&second, &now);
+            let few = random.pick(&[1, 3, 10, 60]);
+            let names: Vec<String> = (0..few).map(|_| put_a_strange_one(&mut random, &its, &ours)).collect();
+            let what = format!("seed {seed}: {names:?}");
+            let mut counts = [0; 4];
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let keep_ms = random.pick(&[0, 1, 14 * 86_400_000, u64::MAX]);
+                counts[0] += checking::check(&Target::Folder(its.clone()), &keys, &rows(&now), keep_ms, true).is_ok() as usize;
+                let time_ms = random.pick(&[None, None, Some(backup::when::now_ms()), Some(u64::MAX), Some(1)]);
+                if bring_back(&its, &made, time_ms).is_ok() {
+                    counts[1] += 1;
+                    let _ = with(&its, &made, |source| first::begin(&made, &[source]).map(|_| ()));
+                }
+                if let Ok(mut server) = Server::start(&now, &its) {
+                    counts[2] += 1;
+                    // More of them come while it runs.
+                    for round in 5..8 {
+                        put_a_strange_one(&mut random, &its, &ours);
+                        // And something that the log names once more has another length by now.
+                        let part = backup::names::thing(&keys.of_blob(&large), Part { number: random.below(2) as u32, count: 2 });
+                        let _ = std::fs::write(there(&its, &part), vec![0; random.pick(&[0, 1, 51, 100])]);
+                        server.blob(2, &[5; 6_000_000]);
+                        fill(&mut server, 1..11, round);
+                    }
+                    std::thread::sleep(Duration::from_millis(random.pick(&[10, 300, 1000])));
+                    counts[3] += matches!(server.backup.status().remove(0).status.standing, backup::Standing::Life(_)) as usize;
+                    server.store.close().unwrap();
+                    server.backup.close(Duration::from_millis(500));
+                }
+            }));
+            assert!(done.is_ok(), "{what}");
+            assert_eq!(ENDED.load(std::sync::atomic::Ordering::SeqCst), 0, "{what}");
+            for (sum, count) in sums.lock().unwrap().iter_mut().zip(counts) {
+                *sum += count;
+            }
+            std::fs::remove_dir_all(&place).unwrap();
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(work);
+            }
+        });
+        let [checked, restored, started, living] = *sums.lock().unwrap();
+        println!("of {SEEDS} buckets {checked} were checked, {restored} gave data, {started} let a server start, and with {living} it went on");
+        assert!([checked, restored, started, living].iter().all(|count| *count > SEEDS / 10));
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn a_server_comes_back() {
+        let place = place("back");
+        let (target, first, second) = (place.join("target"), place.join("first"), place.join("second"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        let mut server = Server::start(&first, &target).unwrap();
+        for round in 0..12 {
+            fill(&mut server, 1..41, round);
+        }
+        for number in 1..20 {
+            server.blob(number, &vec![number as u8; number as usize * 1000]);
+        }
+        // It takes three parts.
+        let large: Vec<u8> = (0..9_000_000u32).map(|n| (n * 7 / 3) as u8).collect();
+        server.blob(3, &large);
+        server.settle();
+        let status = server.backup.status().remove(0).status;
+        println!("{} objects, {} bytes for {} of log", status.objects, status.bytes, status.logged);
+        // A second look finds nothing to do, and a start goes on where the last one ended.
+        let rows = server.stop();
+        // Also from another folder, as when somebody moves it, and at once.
+        std::fs::rename(&first, place.join("before")).unwrap();
+        copy_all(&place.join("before"), &first);
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..41, 12);
+        server.settle();
+        let rows = server.stop();
+
+        let keys = Keys::new(&KEY);
+        let checked = checking::check(&Target::Folder(target.clone()), &keys, &super::whole::rows(&first), 0, false).unwrap();
+        assert!(checked.missing_files.is_empty() && checked.missing_blobs.is_empty(), "{:?} {:?}", checked.missing_files, checked.missing_blobs);
+        assert!(checked.sign.unwrap().0.is_over);
+
+        let restored = bring_back(&target, &second, None).unwrap();
+        assert!(restored.lacking.is_empty() && restored.faults.is_empty() && restored.is_newest, "{:?}", restored.faults);
+        assert_eq!((restored.accounts, restored.blobs), (40, 20));
+        let from = restored.from;
+        drop(restored);
+        assert!(Store::open(&second.join("store"), &small()).is_ok(), "it is a store like any other, for whoever wants to look");
+        let mut server = Server::start(&second, &target).unwrap();
+        assert!(server.store.shipping().durable() >= from + (1 << 40));
+        holds(&server.store, &rows);
+        assert!(std::fs::read(second.join("blobs/3").join(Cid::of(Codec::Raw, &large).to_text())).unwrap() == large);
+        let before = server.store.shipping().durable();
+        fill(&mut server, 41..45, 0);
+        server.settle();
+        assert!(server.store.shipping().durable() > before && server.store.last_event().is_none());
+        assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(2));
+
+        // The old one must not go on now.
+        let Err(why) = Server::start(&first, &target) else { panic!("the old server goes on") };
+        assert!(why.contains("restored elsewhere"), "{why}");
+        let new = server.stop();
+
+        // And from the second life once more.
+        let third = place.join("third");
+        let restored = bring_back(&target, &third, None).unwrap();
+        assert_eq!((restored.point.life, restored.accounts), (2, 44));
+        drop(restored);
+        let store = Store::open(&third.join("store"), &small()).unwrap();
+        holds(&store, &rows);
+        holds(&store, &new);
+        let _ = Position(0);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+}

@@ -5,7 +5,7 @@
 //! car        a complete CAR file: the commit, nodes, records
 //! rows       the rows' values
 //! keys       pages of up to PAGE bytes, each with its sum behind it. The rows' first, then the records'
-//! fences     for each page of keys: the length of its first key, its own length, that key. Then their sum
+//! fences     for each page of keys: how long a key is, the page's own length, that key: as much of the page's first one as tells it from the last one of the page before. Then their sum
 //! digests    pages of COPIES entries, each with its sum behind it
 //! pieces     the sum of every PIECE bytes of the CAR, in pages of up to PAGE bytes, each with its sum behind it
 //! ```
@@ -184,6 +184,19 @@ impl Seal {
             sum.add(&last);
         }
         sum.finish()
+    }
+
+    /// The same for so many bytes that come one piece after the other: each `add` but the last has whole words, and that one is filled up with zeros.
+    pub fn begin(&self, at: u64, length: u64) -> Sum {
+        let mut start = [0; 32];
+        start[..4].copy_from_slice(&self.kind.to_le_bytes());
+        start[4..8].copy_from_slice(&self.account.to_le_bytes());
+        start[8..16].copy_from_slice(&self.position.to_le_bytes());
+        start[16..24].copy_from_slice(&at.to_le_bytes());
+        start[24..].copy_from_slice(&length.to_le_bytes());
+        let mut sum = Sum::new(&self.secret);
+        sum.add(&start);
+        sum
     }
 
     /// What `bytes`, read at `at`, have before their sum, if it is theirs.
@@ -763,33 +776,36 @@ pub fn entry(regions: &Regions, page: &[u8], number: u32) -> Result<(Vec<u8>, Fo
 
 // ---- Fences
 
-/// Appends a page's fence.
+/// Appends a page's fence. `before`: the key before its first one, which is the last one of the page before.
 #[total]
-pub fn write_fence(page: &[u8], out: &mut Vec<u8>) -> Option<()>
+pub fn write_fence(before: &[u8], page: &[u8], out: &mut Vec<u8>) -> Option<()>
     ensures {
         (them : List keys.Entry)
         → page.now ≡ keys.page them
         → keys.Some_in them
         → keys.Short them
         → Each keys.Sized them
-        → elim result [ | Some _ ↦ out.new ≡ out.old ++ keys.fence them | None ↦ ⊥ ]
+        → text_cmp before.now (keys.first_key them) ≡ Less
+        → elim result [ | Some _ ↦ out.new ≡ out.old ++ keys.fence_bytes (length page.now) (keys.parted before.now (keys.first_key them)) | None ↦ ⊥ ]
     }
 {
     let mut rest = page;
     take_u16(&mut rest)?;
     let length = take_u16(&mut rest)?;
     take(&mut rest, HEAD - 4)?;
-    let key = take(&mut rest, length as usize)?;
+    let mut first = take(&mut rest, length as usize)?;
     if page.len() > PAGE {
         return None;
     }
-    out.extend_from_slice(&length.to_le_bytes());
+    let least = shared(before, first) + 1;
+    let key = take(&mut first, least)?;
+    out.extend_from_slice(&(key.len() as u16).to_le_bytes());
     out.extend_from_slice(&(page.len() as u16).to_le_bytes());
     out.extend_from_slice(key);
     Some(())
 }
 
-/// The first key of each page, and where the pages are.
+/// For each page a key that comes after all of the page before it and not after its own first one, and where the pages are.
 #[derive(Drop)]
 pub struct Fences {
     /// As they are in the file.
@@ -803,7 +819,7 @@ pub struct Fences {
 struct Fence {
     /// Where the page stands in the file.
     at: u64,
-    /// Where its first key starts and ends in `Fences::bytes`.
+    /// Where that key starts and ends in `Fences::bytes`.
     start: usize,
     end: usize,
     /// The page's, without its sum.
@@ -871,7 +887,7 @@ impl Fences {
         Some((fence.at, fence.length))
     }
 
-    /// How many pages start before `key`, or, with `or_there`, before it or with it.
+    /// How many pages have a key here that comes before `key`, or, with `or_there`, before it or is it.
     #[total]
     pub fn starting_before(&self, key: &[u8], or_there: bool) -> usize
         ensures { result ≡ keys.starting_before key.now or_there (fences_data self.now.bytes self.now.pages) }

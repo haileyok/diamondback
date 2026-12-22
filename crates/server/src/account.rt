@@ -9,6 +9,7 @@ use crate::rows::{self, Account, Held};
 use crate::turn::{Done, Server, Stop, Turn};
 use curve::{PublicKey, SecretKey};
 use http::Response;
+use say::say;
 use store::{Batch, ReadError, Reads, Version, View};
 
 /// An account, and everything of it as it was at one moment.
@@ -55,6 +56,53 @@ pub fn find(turn: &Turn, name: &str) -> Result<Option<Found>, Stop> {
     match turn.server.store.account(name) {
         Some(number) => open(turn, number, name.to_string()),
         None => Ok(None),
+    }
+}
+
+impl Found {
+    /// Whether the account may have so many bytes more in the store. For whatever a client writes there that it can have any amount of: records, also those of spaces, and settings. With each come the rows
+    /// that the server notes, which can be many times as much.
+    ///
+    /// Nobody asks before a delete, a sign-in or a new password: an account that is full has to be able to make room, and to be used.
+    pub fn has_room(&self, server: &Server, more: usize) -> Result<(), Stop> {
+        self.has_room_beside(server, more, server.files.uploaded(self.number))
+    }
+
+    /// The same beside so many bytes of a file that comes in pieces, which waits here and counts with the rest (pieces.rt).
+    pub fn has_room_beside(&self, server: &Server, more: usize, waiting: u64) -> Result<(), Stop> {
+        let size = match self.view.size() {
+            Ok(size) => size,
+            // Something of it is damaged. This isn't where anybody should hear of that.
+            Err(ReadError::Failed) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let most = server.config.account_data;
+        // The same for what of its files has to be in memory. Only keys that were made for it come there first.
+        let is_alike = matches!(self.view.fences(), Ok(fences) if fences > server.store.most_fences());
+        if size.saturating_add(more as u64).saturating_add(waiting) <= most && !is_alike {
+            return Ok(());
+        }
+        let (why, message) = if is_alike {
+            (
+                "too many of its records have long keys that differ only at their ends, and what all open files have in memory for such is DIAMONDBACK_FILES_MEMORY".to_string(),
+                "Too many of this account's records have long keys that differ only at their ends. Delete some to make room: it is there when the server has written the account's file anew, within a week.".to_string(),
+            )
+        } else if size.saturating_add(more as u64) <= most {
+            (
+                format!("with {} MB of a file that comes in pieces it would have more than the {} that an account may have (DIAMONDBACK_ACCOUNT_DATA)", waiting / 1_000_000, most / 1_000_000),
+                format!("This account may have {} MB here, and the repository that it sends in pieces counts in that until it is imported. End that upload, or wait for it", most / 1_000_000),
+            )
+        } else {
+            (
+                format!("its records and settings have {} MB, and an account may have {} (DIAMONDBACK_ACCOUNT_DATA)", size / 1_000_000, most / 1_000_000),
+                format!("This account's records and settings may take {} MB here, and they do. Delete some to make room: it is there when the server has written the account's file anew, within a week.", most / 1_000_000),
+            )
+        };
+        // Whoever runs this server may want to know, above all if it is new here that there is a limit.
+        if server.limits.is_first(&format!("{} is full", self.did), clock::steady_ms()) {
+            say!("{} may write no more: {why}", self.did);
+        }
+        Err(Fault::named("AccountDataFull", &message).into())
     }
 }
 

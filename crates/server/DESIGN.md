@@ -14,12 +14,11 @@ one `Batch` to submit before it goes out. `Stop` is what `?` passes on:
 - `Fault`: the answer is this error.
 - `Cold`: something is only on disk, and this run may not wait.
 - `Need(..)`: something slow has to be done first: a scrypt hash, a request to another server, or an upload written to its file.
-- `Part(..)`: all of it is more than one batch can hold. This batch goes first, and has to leave a state that can stay, as the rest may never come. Only importRepo does that.
 - `Behind(..)`: it has to wait until others are done, such as the store with what it has to write. It runs again after this time, and at the end of the lane's queue.
 - `Looked(..)`: an import has looked at so much of its file as may go at once. The next stride is paid for first, and comes when the others who wait for the lane had their turn. What it knows by then stays with the request, so that isn't done again.
 - `Late(..)`: the answer is this error, but a tree was made before that was clear, so it costs the points that the write would have cost ("What an account writes", under "Blobs").
 
-After `Cold`, `Need`, `Part`, `Behind` and `Looked` the handler is **run again from the start**. So it is written straight down, as if everything were at hand, and has no callbacks. Most requests run
+After `Cold`, `Need`, `Behind` and `Looked` the handler is **run again from the start**. So it is written straight down, as if everything were at hand, and has no callbacks. Most requests run
 once: a warm createRecord or getRecord needs nothing. A test supplies the needs from a table and never opens a socket.
 
 Rules that make this safe:
@@ -115,7 +114,7 @@ so on can show a write that isn't durable yet, and that is gone after a crash.**
 
 **A request that waits has its text, and nothing parsed.** A thousand may wait for the disk, and http counts what came over the network, until the answer is out. A parsed body can take a hundred times that: 48 MB for a createRecord of 1
 MB with 262,144 numbers. So `Job::run` lets go of it at the end of each run, whatever comes next, and the next run parses the text again. For the few methods that write a record or preferences that's up to 262,144 values, and 4,096 or
-16,384 for all others (`Body` in route.rs). Only what a thread works on now is parsed, on 8 disk threads and the event loops. An import of several runs keeps more than its file: where each block is in it, or which old records still have to go. Both have bounds of their own ("An account that moves here"), and none of it is what `Job::input` had. JSON that came packed or is long needs the disk's lane in each run, also after another server's answer. If
+16,384 for all others (`Body` in route.rs). Only what a thread works on now is parsed, on 8 disk threads and the event loops. An import of several runs keeps more than its file: where each block is in it, and what its new files are at. Both have bounds of their own ("An account that moves here"), and none of it is what `Job::input` had. JSON that came packed or is long needs the disk's lane in each run, also after another server's answer. If
 that is full by then the request ends as it would with any cold read there. No client that we know packs JSON. A body that came packed and isn't JSON stays unpacked, and http knows only its packed size. The disk's thread that unpacks an
 upload also writes its file, so that is 8 at a time, and in the lane `import` it is 256 MiB together. If files have to go after the answer, the job lets go of the text too (`Job::let_go`), as http has stopped counting it by then.
 
@@ -132,20 +131,21 @@ If `when_durable` reports a failure the process exits at once and answers nobody
 
 **A write waits for the log's next file.** For a fraction of a second after a start, and now and then under heavy imports, the log's last file is full and the next one isn't there yet (`SubmitError::NotYet`). Whatever the job wanted to write, it runs again after 25 ms, and then after as long
 again as it has waited, up to half a second at a time (`Step::Later`). In between it is with the timer's thread, and takes none of an event loop or of a lane: there can be hundreds of them, and the imports have a single thread. Then it goes to the end of the lane `disk`, or `import`, whose places it doesn't need, as it has begun.
-Each time the handler runs from its start, so it sees what others have written meanwhile, and a token that has ended meanwhile is refused. After 5 s it is a 503, as it is at once if the disk doesn't take the file (`Full`). A job that has written a part waits for up to 30 s, for either of them. Only the time in a row counts: as soon as a run ends in anything else, such as a part that is written or a wait for others, the next wait has all of its own. What nobody asked for
+Each time the handler runs from its start, so it sees what others have written meanwhile, and a token that has ended meanwhile is refused. After 5 s it is a 503, as it is at once if the disk doesn't take the file (`Full`). A large import whose files are written waits for up to 30 s with their batch, for either of them. Only the time in a row counts: as soon as a run ends in anything else, such as a wait for others, the next wait has all of its own. What nobody asked for
 (the sweeps) doesn't wait, and tries again the next time.
 Before this a createRecord got that 503 in 40 of 40 starts after a kill with a file that was almost full, until 0.33 s after the server took requests at the latest, and so did 4 of 148 imports while four accounts sent 25 MB each all the time.
 
 ### The lanes (lanes.rt)
 
-Work that would keep an event loop from its other clients goes to threads. Five lanes, so that a flood of sign-ins can't stop cold reads, nor the other way round, and imports and those who count what they have neither:
+Work that would keep an event loop from its other clients goes to threads. Six lanes, so that a flood of sign-ins can't stop cold reads, nor the other way round, and imports and those who count what they have neither:
 
 | Lane | What | Threads | For one of them | Queue | From one client, and of one account |
 |---|---|---|---|---|---|
 | scrypt | hashing a password: about 50 ms of CPU and 16 MB each | half the cores, 1 to 4 | all | 64 | 4 |
 | disk | cold runs, bodies that are long or packed, pieces of cold exports and old events, blob files | 8: they mostly wait | 6 | 1,024 | 32 |
 | import | importRepo, all of it but a look at the file's head | 1 | 1 | 8 | 2 |
-| arrival | an importRepo's body that comes slowly or is long, into its file. A thread waits for its sender | 8 | all | none: whoever comes when all are busy gets a 503, or the place of one that is too slow ("An import in parts") | 2, and one of an account |
+| arrival | an importRepo's body that comes slowly or is long, into its file. A thread waits for its sender | 8 | all | none: whoever comes when all are busy gets a 503, or the place of one that is too slow ("A repository that no batch has room for") | 2, and one of an account |
+| upload | a blob of more than 8 MiB, into its file ("A blob that is too long for memory") | 10: 8 for uploads and 2 for blobs that this server fetches | all | none, as at arrival. One that this server fetches waits before it asks for it | 4, and two of an account. Of those that are fetched one |
 | count | checkAccountStatus and listMissingBlobs, once they have taken 2,000 steps or something is cold | 2 | 1 | 64 | 4 |
 
 **A lane has as few threads as its work needs**, up to the number above: whichever thread rested last gets the next piece, another one comes only if none rests, and one that nobody has called for 10 s ends, but for the last. Work never waits while a thread rests or one more may be had. A thread
@@ -256,6 +256,10 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `g/<did>` | operation, sent, claimed, tries, next, said | a DID that we made, which the PLC directory may have and no account has yet, or ever will. See "PLC operations" |
 | `w/<account>` | when, did | the account has just become active, and others hear so once more at that time (again.rt). See "Who leaves goes without a word" |
 | `y/<account>` | did, handle, tries, next, refused, waited, said | a warning that is due: the account has another address without a code from the one before, which has to hear of it. See "An address that changes without a code". `account` has 8 hex digits |
+| `s/j/<to>` | life, from, to, of, at, accounts | these data were restored from a backup, and the log goes on at `to`. "After a restore" has the rest |
+| `s/a/<order>/<account>` | when its document was looked at, or empty | an account that others are to hear of after a restore. `order` puts those first that wrote last, and `account` has 8 hex digits |
+| `s/f/<account>` | did, what, at | what was found out about it then, for the operator |
+| `s/u/<account>` | did, what, at | a restore has brought it back without something that it had, so it is off. `at` says when the backup last had all of it, or 0, and `what` is empty. The row goes when the account is deleted or active again |
 | `r/<name>` | as `h/` | which account a code for a new password is for. "Codes in mails" says what `name` is |
 | `b/<created>/<account>/<cid>` | empty | a note to look at this upload 6 hours after it came. `created` has 16 hex digits, so they are in that order |
 | `d/s/<sha256>`, `d/k/<sha256>` | curve (1 byte), secret (32 bytes) | a signing key and a KEM key that were reserved before there is an account. The hash is of the DID that it is for, or else of the key itself |
@@ -263,6 +267,8 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `k/r/<account>` | did, is, answer, round, next, tries | what that round has found at an account that isn't as it should be, or has changed. `account` has 8 hex digits, here and in the next |
 | `k/i/<account>` | did, at, operation, handle, epoch, moves | an operation for this account's DID went out, or was about to, and its own rows don't say so yet. `operation` is its CID |
 | `k/h` | names | the names under which this server has run with these data, the present one last |
+| `c/u/<ends>/<account>` | empty | a note to look whether this account's upload is over by then ("A file that comes in pieces"). `ends` has 16 hex digits and `account` 8 |
+| `c/p/<account>` | empty | this account's data are being fetched ("An account that is fetched"). `account` has 8 hex digits |
 | `d/` | count | how many notes there are. Whoever adds one expects this row to be as they read it |
 | `d/t/<created>/<s or k>/<sha256>` | empty | a note for each, in the order in which they came. The oldest goes when there are 10,000. A key that was used leaves its note until then |
 
@@ -281,8 +287,11 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `q/<mark>` | empty | a session here began with the app password that has this `mark`, and nobody has revoked it. Its access tokens say the mark, and count only while this row is there |
 | `n/` | a JSON array | what it has set for app.bsky, in that order (prefs.rt). It is JSON as clients sent it, since a number in it may be one that CBOR of ours can't have. No row: nothing |
 | `f/<cid>` | mime, size, temporary, by, created, takedown, gone | a blob. The bytes are in the file `blobs/<account>/<cid>`, unless the row says `gone`: then there is only its takedown. `by`: which password it came with, as long as no record names it. It is the account's `epoch`, and for a program also the key of its row `q/<mark>` or `o/g/<id>` (`staged::password`). `created` is 0 if it was taken down without a file |
-| `c/` | commit, began, epoch, at | an import that writes in parts has begun and isn't at its end: the CID of the commit in its file, when, the account's `epoch` then, and the commit that its last part made. As long as this is there nobody can activate the account, unless its password has changed since, or its repository's commit is another one |
+| `c/` | commit, began, epoch, at | **nobody writes this one any more.** An older program brought large repositories in parts, and this one says that such an import isn't at its end: the CID of the commit in its file, when, the account's `epoch` then, and the commit that its last part made. As long as this is there nobody can activate the account, unless its password has changed since, or its repository's commit is another one |
 | `j/` | password, seen | from where somebody has signed in with the password, so that they go before strangers ("The lanes"). `seen` has for each network 64 bits of a MAC of it and the day, counted from 1970, the last one last. `password` is 64 bits of the SHA-256 of the row `p/`: with another one all of this counts for nothing. |
+| `i/u` | id, epoch, began, length, ends, status, answer | the repository that comes in pieces, or what its import has said: `status`, and `answer` if that is an error. How much of it is here says its file, `blobs/<account>/upload-<id>` |
+| `i/p` | began, epoch, source, step, end, ended, problem, next, tries, from, fetched, bytes, missing, inARow, day, asked, dayBytes | how far this account's last pull is, or how it ended. `from` is the first blob that isn't known to be here or not to be had; the numbers after that are for all that comes before it, and `day`, `asked` and `dayBytes` for one day |
+| `i/g/<began>` | empty | that pull goes on. `began` has 16 hex digits |
 | `b/` | by, count, bytes, all | `by`: for each password how many of its uploads no record names yet, and what they take. Those that count for none are at an empty name. `all` is what all blobs of the account take. `count` and `bytes` are the sums of `by`, which only older programs read. Whoever changes one of these expects this row to be as they read it |
 | `x/<cid>\0<collection>/<rkey>` | the commit's rev (13 bytes) | this record refers to this blob. listBlobs reads these in order; `since` compares the rev |
 | `l/<collection>\0<subject>\0<rkey>` | empty | what a like, repost, follow or block points at. A subject over 128 bytes stands there as `#` and its SHA-256 in hex, since a key may have 1,024 bytes |
@@ -299,6 +308,8 @@ tests in rows.rs have the older readers and writers, word for word. This is all 
 | `f/` | `by` | It ends no uploads with their password, but only after 6 hours. A row that it writes has no `by`, so that upload counts for no password here, and stays for its 6 hours. It leaves `b/` as it is if an upload comes that waits already. Then more count for a password here than its rows say, until one of those goes: this one doesn't find it in `b/`, and counts anew |
 | `f/` | `gone` | It says that the blob is taken down, and refuses an upload of it. **If it ends the takedown, a row stays that says that the blob is here, without its file.** But `created` is still 0 there, so the next upload here takes it for a new one, and until then it counts for nothing (`Blob::is_counted`). An upload there brings the file and leaves the row as it is. If that is never named, and never uploaded here, the file stays. If the takedown came before the blob, its size there stays 0, and getBlob is a 500 until it is uploaded once more here. Somebody who names the blob without an upload has a record with a picture that nobody gets, until they upload it. It counts these rows in checkAccountStatus, and in `all` if it has to add that up |
 | `q/<mark>` | the row | It doesn't look at the mark in an access token, and leaves the row when somebody revokes an app password. So a token that this program had made before still works there for the rest of its two hours, and here too if the operator comes back within them. It can't be refreshed, and a new password ends it |
+| `c/u/`, `i/u` | the rows | It doesn't look at them. Its start removes the file, as no blob's row names it. So a newer program says 404 to whoever goes on with that upload, and the rows go when its time is over |
+| `c/p/`, `i/p`, `i/g/` | the rows | It doesn't look at them, so a pull stands still there. A newer program goes on with it. If the account was activated meanwhile, one that had no repository yet has failed; if its password has changed, it is stopped |
 | `c/` | the row | It doesn't know it. The repository that a part of an import has left is a whole one for it too: it exports it, and checkAccountStatus counts it. **It activates such an account, and says nothing.** It can end the import only with a file that fits into one batch, and answers a larger one with 413. Whatever it writes there makes another commit, and then the row counts for nothing here. If it has only activated the account, then activateAccount here says with a 400 that the repository isn't whole, until something is written or a file has come. `tools/rig/halves.py` does all of this with two programs |
 | `j/` | the row | It doesn't look at it, and there are no ranks: whoever wants a password hashed waits with all others. Nor does it write it, so a sign-in there brings no network in. If the password changes there the row counts for nothing here, as it names the one that it is for |
 | `w/<name>` | `hash` begins with `hmac-sha256:` | It takes such an app password for a wrong one. It lists and revokes it, and its sessions go on. One that is made there has a slow hash, so nobody signs in with it here; it is listed and revoked too, and its sessions go on ("App passwords") |
@@ -307,6 +318,7 @@ tests in rows.rs have the older readers and writers, word for word. This is all 
 | `m/<purpose>` | `seed`, `first` | It leaves them out, so the next mail has another code |
 | `a/` | `epoch` begins with a time if the owner brought the DID | It is a number there too |
 | `a/` | `invite` | It leaves that out when it writes the row. Then getAccountInfo has no `invitedBy` here, but `uses` in getInviteCodes still has it |
+| `s/j/`, `s/a/`, `s/f/`, `s/u/` | the rows | It doesn't know them. The accounts of `s/u/` stay taken down there, and nobody is told of them. A cursor from the range that was lost is one from the future there, or gets events and no word. It tells nobody of the accounts, and this one goes on with that when it's back |
 | `k/a`, `k/h`, `k/i/`, `k/r/`, `k/next` | the rows | It doesn't know them, and leaves them. An operation that the directory has got and our rows know nothing of stays so until this program is back: `finish` takes it up at its start. Until then such an account has the old key or handle there, as it always had with that program |
 | `k/sign` | may be another key than at the sign-up | It reads it each time, so it signs with that |
 | `v/` | the rows | It writes none for the codes that it makes, so getAccountInviteCodes leaves those out here. disableInviteCodes finds them all the same |
@@ -336,6 +348,7 @@ No row gets another time because of a doubt. It would be the time of a clock tha
 | a sign-up's DID that has no account (`g/`) | its end goes out ten minutes after that was noticed | nothing, for ten minutes: the sign-up may be under way. One of an earlier process isn't, and goes on at once |
 | an operation that was sent (`k/i/`) | asked at once what became of it | the same. Whoever is still at it holds the DID, and that keeps others away |
 | an upload that no record names (`b/`) | stays until the process has seen six hours go by | stays. Its post can still come |
+| a repository that comes in pieces (`i/u`, `c/u/`) | goes on, and stays until the process has seen a day go by | the same |
 | a credential that was revoked (`z/x/`) | the same, for an hour | stays. And as long as there is a row the credential is refused, whatever time the row says |
 | a writer who was removed, a space that was deleted (`z/w/`, `z/s/`) | the same, for three days and for seven | stays, and its syncers can still hear of it |
 | an import into a space (`z/g/`) | what is left of one that never ended goes after six hours | goes on |
@@ -564,7 +577,7 @@ leaves nothing half done (tests/src/accounts/operator.rs). None of them costs th
 | **updateAccountEmail** | an account that is held isn't any more: `readdressed` is `None`, so the address from before is free, and with it goes the code from the warning. A warning that is due isn't sent (`warnings::forget`): it would name an address of which the operator has said whose it is. All codes that are out (`mail::forget_all`), and the code at sign-in | the sessions, app passwords, apps and the password. The address isn't confirmed. The same address once more does all of this too, so it is also the way to let an account go before its 72 hours are over. No mail goes out about it |
 | **updateAccountPassword** | all sessions with their access tokens and all that apps were let in for by OAuth (both have the `epoch`), all app passwords, all codes for a new password, also one in a mail that is just on its way, and what was uploaded with these and no record names: what a new password by mail ends. No network is known any more from which somebody signed in with the old one, and that of the operator isn't either | the address as it was, confirmed or not, as nobody has read a mail there. If the account is held it stays so. Codes for something else, which take a session or the new password |
 | **updateAccountHandle** | | everything. The operation at the PLC directory is as for the owner, with the same holds. The operator may give a name that is reserved, or that we would call an insult |
-| **deleteAccount** | everything that the owner's deleteAccount takes: the rows, the files, the handle's and the address's rows, codes, sessions, app passwords, what apps were let in for, a warning that is due. In any state, also of an account that is taken down | the events of the account's end. The invite codes that it could give to others, and who used them: they say who came by whom, and are the operator's to turn off |
+| **deleteAccount** | everything that the owner's deleteAccount takes: the rows, the files, the handle's and the address's rows, codes, sessions, app passwords, what apps were let in for, a warning that is due. In any state, also of an account that is taken down. If a restore has left it off (`s/u/`) nobody else hears of it, as nobody has heard of that account since and it may come back from an older moment of the backup: the answer says so, and that a second request tells everybody | the events of the account's end. The invite codes that it could give to others, and who used them: they say who came by whom, and are the operator's to turn off |
 | **disableAccountInvites**, **enableAccountInvites**, **disableInviteCodes** | whether an account gets codes to give away, and the codes themselves, 5,000 with one request at most | accounts that came with such a code |
 
 **sendEmail** takes a text from a moderation service and mails it to the owner. Only the subject and the text are made of that. A line end in the subject would begin another header, so every control character becomes a space, and the egress proxy
@@ -679,7 +692,7 @@ updateHandle, signPlcOperation and submitPlcOperation (directory.rt; the operati
 
 updateHandle for any other DID (did:web) asks for its document afresh, and that has to have the handle already.
 
-`tools/surface/move.py` kills the process at those places, and at twelve moments of each of two imports.
+`tools/surface/move.py` kills the process at those places, and at moments all over an import.
 
 ### Another address, and other keys
 
@@ -793,6 +806,42 @@ missing events. **What was lost isn't sent again.** A lost #commit shows at the 
 The store keeps events for an hour longer than that (`Config::keep_events_ms`, which main.rt gives it). If both were 24 hours, whoever had been away for longer would begin with the very event that is forgotten next. If that happens before its next read, the stream ends with
 ConsumerTooSlow, and it has to come back and has the same luck again: 13 of 276 replays in a build with a minute for both, and none of 280 in one that forgets after 70 seconds. Now it has an hour for what it begins with. One that needs longer is still told so.
 
+### After a restore
+
+A server that was restored from a backup has lost what came after it, a second or a week, and others have it ([backup/DESIGN.md](../backup/DESIGN.md), "Numbers, and what the network has seen"). `diamondback restore` writes the row `s/j/`, and one `s/a/` for each account. Then restored.rt has a thread that goes through these. It sleeps between two
+documents and waits for the disk like `orphans`:
+
+1. **It asks for the document of each account's DID**, ten a second. If that names another server or another signing key, or if the DID has ended, the account is deactivated here, a row `s/f/` says why, and nobody hears of it. If nobody can say, it is asked again after ten minutes, and nobody hears of it before.
+2. **It tells others of those that are here**: `#account`, and for an active one a new commit of the same tree with its `#sync`. The new `rev` is later than any that the lost server gave out, and without that consumers would take the `#sync` for old. An account that has written since the restore needs none of it.
+
+`Pace` holds that to `BACKUP_ANNOUNCE` events a day, a sixteenth of them at once. The batch that tells of an account removes its row, so each is told of once, whenever the process ends. Mind that a deactivated account may be on again with `activateAccount`, which looks at the document itself.
+
+`mark` runs in the program of the restore, when no server has the store. It also ends sessions, if that is wanted: the `epoch` becomes the time, and a thousand more than before at the least, since the lost server may have given out tokens with one or two more.
+
+**What is from before.** All that is there when `mark` runs is from before the restore, and all else is from after it. A time in a row doesn't say which, as the old server's clock may have been ahead by days when it wrote it, and right again at the end. So where it matters something else says it:
+
+| | What says that it is from before |
+|---|---|
+| a DID without an account, `g/` | `mark` writes it into the row (`orphans::mark_restored`). **Nobody may be told how to end one of these**, as the account may have been made right after the point. `DIAMONDBACK_END_DIDS` doesn't end them either: the setting may be left from the old server's days |
+| whether an account has written since, and so needs no word to others | the rev that it had then, in the key `s/a/` |
+| an account that lacks something | the row `s/u/`, which goes when it is deleted or on again |
+| what was to be said once more, `w/` | `mark` takes all of it |
+| sessions, app passwords and grants, if they are to end | the `epoch`, or their rows are gone |
+| a rev | nothing asks. Each new one is above the one before it, above the later of the two clocks by the old server's last word, and above what a server that was restored itself had to give (`begins_at`). One that is ahead of all of them leaves out a second |
+| a cursor of the firehose | the range in `s/j/`, which nobody else gives out |
+| an operation that was on its way for a DID, `k/i/`, and a round, `k/a` | the directory is asked what the DID has now, and the process in the row isn't this one |
+
+And these go by a time all the same, as with any server whose clock was wrong ("Which clock"), and nothing worse comes of it:
+
+| | |
+|---|---|
+| sessions and grants, if they stay | what ended after the point is good again until its own time is over, and the restore says so |
+| codes from mails, `m/` | 15 minutes. One that was used after the point is good once more in that time, for whoever has the mailbox |
+| an address that changed without a code | the 72 hours count from the change. If that came after the point there was none, and the old address is back |
+| an upload that no record names, `b/` | it goes six hours after it came, or later in doubt. If its record is lost, so is what it was for |
+| a warning, `y/`, and what a space's host or a syncer is to hear, `z/t/` and `z/y/` | it is sent once more, and says the same |
+| invite codes, `i/`, reserved keys, `d/` | they have no time that counts. A code that was used after the point can be used again |
+
 ### Asking relays to come
 
 A relay reads the firehose of whom it knows, and it knows whom somebody has asked it to crawl. crawlers.rt does that for the relays in `Config::crawlers`, after an event is durable and at most once in 20 minutes. `on_events` calls it on the sync thread, after
@@ -840,8 +889,7 @@ a try that was cut off gets on too, and that takes no room. The repository has t
 an app that has used up the day may still get a 429 `RateLimitExceeded` for up to 24 hours, for a picture as for a post. They can't begin anew with a revocation: whoever holds the owner's session could make and revoke app passwords for ever, and have a whole day
 with each. **The way out at once is a new password.** It begins all of them anew, and there is as much as before for the owner, as all that the account has had together may be twice as much.
 
-An import in parts may take a blob's last record away that a later part brings again. Such a blob waits too, but it was here before, so it has no `by`, takes none of the room, and doesn't end with a password: or an import that stops halfway because there is a new one would
-lose pictures, and the next try would have to send them again. The same goes for what waited when this server didn't write down yet for whom.
+An import in parts, by an older program, may have taken a blob's last record away that a later part would have brought again. Such a blob waits too, but it was here before, so it has no `by`, takes none of the room, and doesn't end with a password. The same goes for what waited when this server didn't write down yet for whom.
 
 The owner may upload all the while that they go. Each upload changes `b/`, as each of these batches does, so a batch that takes long would never get its turn: with 16 uploads at once, 8 of 25 revokes gave up and left files for up to 6 hours. So `clear` looks once for what has
 to go, and the more often others come first the fewer go at a time. With that, 125 of 125 left nothing. The other way round, uploads at once keep each other waiting, and 8 tries were too few for 18 of 22,500 on a busy machine. They have 40 now, and none of 90,000 was a 503.
@@ -853,6 +901,29 @@ The row `b/` of the account counts them. Every batch that adds a blob, names one
 upload that then isn't taken after all, for that reason or another, removes its file. The driver's sweeper goes through the notes `b/<created>/..` every 5 minutes and at the start. A note only says when to look: the blob's row says whether it is still
 temporary, and from when. An account that is deleted takes its notes along. An import may bring a record between the look of an upload at what names its blob and its batch. Then the blob counts as waiting although a record names it, until the
 sweeper looks or the record goes. The other way round the only record that names it may go in that moment, and at a blob without a row it leaves no sign. So the batch of the upload expects the `x/` row that it found, or the blob would be there for good and nobody would name it.
+
+**What an account may have in the store** is one number, `DIAMONDBACK_ACCOUNT_DATA`: the bytes of its files, and of what the log says and they don't have yet (`View::size`). It is asked before whatever a client can write any amount of: records, also those of spaces, settings, and imports, which come to the
+same limit by their own way (below). An account that is full gets a 400, `AccountDataFull` (`Found::has_room`), and still can sign in, delete, and import something smaller. What it deletes counts until the housekeeper has written its files anew, within a week. Points say how fast
+somebody can write, and this says how much there can be in the end. Without it an account could have 5 GB more each week.
+
+- **If the operator says nothing it is a twenty-fifth of the disk** that has the data, 500 MB at the least and 10 GB at the most (`files::usual_account_data`), and the log says at the start how much that is. A disk of 40 GB gives 1.6 GB, which is some 2.8 million records. An import may take four times as much for a moment, a sixth of the disk. So it takes
+  25 accounts to fill it with records, or seven whose imports are all at their largest at the same moment. What uploads take is another matter: that has only the limit of `DIAMONDBACK_ACCOUNT_BLOBS`, which nobody has set who hasn't said so. `deploy/` takes a twenty-fifth of `DATA_LIMIT` instead, as its folder isn't a disk of its own.
+- **An account that has more already**, since it was here before the limit or since the operator has set a lower one, keeps all of it, and is full: nothing of it goes, everybody can read it, and it can do whatever a full account can. The first time in a day that it is refused something the server's log says who it is, how much it has and how much it may have.
+  The operator can set a higher number, which counts from the next start on. There is none for a single account.
+
+**A blob that is too long for memory** goes into a file as it comes (`Filed` in arrival.rt), and that file becomes the blob's. A post may have a video of 300 MB, so whoever moves here may bring some, if the operator lets them (`DIAMONDBACK_BLOB_LIMIT`). Before this each was in memory as a whole. A video of 300 MB took 260 MB and was
+a 503 in the end, as http has room for 512 MB on each event loop, and from 64 MB on it was one as soon as its sender had anything else under way. Now it takes 12 MB, coming and going (`tools/surface/large_blobs.py`).
+
+- **Up to 8 MiB nothing is different** (`input::LARGE`): the body is there as a whole when the handler runs. With the usual limit of 5 MB there is no other blob. A body in chunks, which doesn't say how long it is, is gathered up to there, and goes on into a file if it is longer (`Admit::Either`).
+- **What is asked before the first byte is read:** who sends it, whether its length is within `DIAMONDBACK_BLOB_LIMIT` and within what is left of `DIAMONDBACK_ACCOUNT_BLOBS`, and whether there is a place for it and room on the disk beside `DIAMONDBACK_KEEP_FREE` and all that others are writing just now (`Promise`). Without a length the two limits end it as it grows, and
+  the disk is asked for the next 32 MiB each time.
+- **The hash, the length and the type are worked out as it comes.** The first megabyte mostly says what a file is (`sniff_start`). For those where it takes more, such as a song with a large picture before it, up to 34 MiB of the file are read again, by one upload at a time. A test compares what beginnings of every length say with what the whole file says.
+- **Nothing is copied.** The file is in `blobs/passing` under a random name until it is whole and on the disk. Then it is renamed to its CID, and the row is written after that, as with every blob. So a kill leaves the blob or nothing: the next start empties `blobs/passing`, and removes a file that has its name but no row. 32 kills at any moment and right after the
+  last byte left nothing else.
+- **Eight may come at once**, two for an account and four from one client. They have places and threads of their own, so slow videos keep out neither imports nor pictures, and imports keep out no video. Who waits takes the place of the slowest that brings less than 256 KiB in a second, by the same rules as at imports, and a new password ends within two seconds what comes with the old one.
+  *What can still be done:* whoever has some accounts here can hold all eight for as long as their uploads of the day last, of which each that begins to come costs one. Then nobody else brings a blob of more than 8 MiB.
+- **One that this server fetches** (pull.rt) is asked for as one of up to 8 MiB at first. If the answer is that it is longer, it is asked for once more, and goes the same way into a file. There are two places for these, and a job without one waits, before it has asked.
+- *A packed one* (`Content-Encoding`) is refused above 8 MiB, with a 413: nobody unpacks a file here.
 
 **What all blobs of an account take** has a limit if an operator sets one: `DIAMONDBACK_ACCOUNT_BLOBS`, in bytes. The setting and the error's name are ours. Without the setting there is no limit, and only that of requests holds an account back, which is 1,000 uploads or 5 GB a day (`BLOB_LIMIT` is 5 MiB), and for one that moves here what its records name, 50,000 or 260 GB a day. An upload that doesn't
 fit gets a 400, `AccountBlobsFull`, whose message says how much there may be and what to do. Bluesky's app shows an upload's message as it is, and it tries a 5xx again, which would be of no use here.
@@ -874,11 +945,11 @@ them: what is ordinary costs what it costs at the reference, and each 20 KB (20,
 | deleteRecord | 1 | 50 KB of all that it writes |
 | applyWrites | the same for each write | the first 20 KB of each record by itself, and 50 KB of all else for each write, added up. One without any write makes a commit too, and costs 1 |
 | putPreferences | 2 | the first 20 KB |
-| importRepo into an active account | 1, and at most 20 an hour | the first 20 KB, and 200 KB of a file that is larger than 32 MiB or comes slowly |
+| importRepo into an active account | 1, and at most 20 an hour | the first 20 KB, and 200 KB of a file that is larger than 32 MiB or comes slowly, or of what goes into the account's files and not through the log. And 20 points for each stride of the look (below) |
 | importRepo while the account isn't active | the same, from points of its own (below) | the same |
 | every other method, if it writes anything | 1 | the first 20 KB |
 
-No post, like or profile comes near 20 KB. Who writes long documents pays 7 points instead of 3 for one of 100 KB. A repository of 30 MB comes in for 1,500, so an hour has three of them beside the posts, and a file of 32 MiB, the largest that an active account can send, costs 1,680.
+No post, like or profile comes near 20 KB. Who writes long documents pays 7 points instead of 3 for one of 100 KB. A repository of 30 MB comes in for 1,500, so an hour has three of them beside the posts. One of a million records, 353 MB, goes straight into the account's files, and costs some 4,000.
 
 **Every batch costs its account points, whatever method made it**, since a method without a limit could fill the disk by itself: an account that was turned off again and again took 14 to 19 GB an hour. `pay::submit` (pay.rt) is the only place where a batch goes
 to the store, and a test looks for others. A method that somebody adds costs points without an entry anywhere. What differs from that has its name in a list there, with the reason:
@@ -899,7 +970,7 @@ to the store, and a test looks for others. A method that somebody adds costs poi
   | revokeAppPassword | 300 | 300 | the account's. Never reached: it has 100 at most, and makes 100 in a day |
   | createAppPassword | 100 | 100 | the account's. The method's own limit lets no more through |
   | resetPassword | 5 | 10 | the account's. Each takes a code from a mail |
-  | importRepo, while the account isn't active | 30,000 | 60,000 | the password's ("An import in parts"). Whoever moves here with a million records takes some 27,000 |
+  | importRepo, while the account isn't active | 100,000 | 200,000 | the password's ("A repository that no batch has room for"): a point an hour for each 100 KB that an account may have (`DIAMONDBACK_ACCOUNT_DATA`), and 5,000 at the least. Whoever moves here with a million records takes some 4,000, and with 14 million, or 5 GB, some 50,000 |
   | each of the eleven for mails, codes, the address, the handle, the account's end, and turning it on | 100 | 1,000 | the account's: an owner who tries a few times. A mail has a limit of its own, of 5 an hour, or one in two minutes for a new password, and a new handle has 50 a day |
 
   All sessions together have three times as much as one, and so have all app passwords, and all apps that have tokens, since there can be any number of the first and a hundred or two of the others (`TOGETHER`).
@@ -916,14 +987,14 @@ it says what a thief would do with it. What stays:
 
 - Three stolen sessions together, or three rogue app passwords or apps, can use up what all of their kind have in an hour. The owner still signs in, and a new password ends it.
 - With 10 new passwords in a day somebody could have all of these eleven times. That is what the 10 are for: it is part of the most that one account can write, below. Whoever has the owner's mailbox can use them up too, but then the account is theirs.
-- A thief with a session of an account that isn't active can replace its repository, or leave it with a part of the old records and a part of others. A new password ends that at once, and doesn't take back what is written: the owner sends a file, with points that nobody else has used,
-  or activates the account as it is ("An import in parts").
+- A thief with a session of an account that isn't active can replace its repository. A new password ends an import that isn't at its end at once, and nothing of it stays, but it doesn't take back one that is: the owner sends a file, with points that nobody else has used,
+  or activates the account as it is.
 - A thief who gets the second password of a day too has used up the writing of that day.
 
 **What changes nothing isn't written, and costs nothing** (`Found::write`): an account that is off is turned off again, the address is the one that it has, a token is used a second time, a blob is here already. Nobody hears of it either. It goes by what the handler has read, and
 not by what is there once the batch comes: of two requests with one code, the second would then find the code's row gone, as its own batch leaves it, and pass for the first.
 
-**What fails because of us costs nothing**: after any 5xx the points are there again, and so is the import or the upload among those that the account may send. There are five exceptions. Tries at something that isn't ours stay counted (a password, a mail, another handle). So does the file of an import that came so slowly that another got its place, and what an import has looked at ("An import in parts"). So do requests that lost to
+**What fails because of us costs nothing**: after any 5xx the points are there again, and so is the import or the upload among those that the account may send. There are five exceptions. Tries at something that isn't ours stay counted (a password, a mail, another handle). So does the file of an import that came so slowly that another got its place, and what an import has looked at ("A repository that no batch has room for"). So do requests that lost to
 others of the same account 8 times, as each run may have made a large tree. Of these an import costs what its file costs, and what it would have written goes back (`Limits::give_unwritten`): it would be up to a third of an hour's points each time,
 and a program that writes once a second is enough to keep a long one from its end. And nothing goes back once a batch is written.
 
@@ -999,16 +1070,14 @@ with a new password twice a day for three days the bold row takes 3.99 GB at any
 | somebody puts 3,000 accounts into a list | in an hour, with one wait | 5,000 points an hour | the reference's |
 | somebody moves here with 28 MB of records and 3,000 pictures | 16 times | 50,000 files a day that its records name | **ours alone**. By the reference's 1,000 uploads a day it takes 48 hours, with three waits |
 
-So nobody who behaves hears a no from us that the reference wouldn't say, but for `DIAMONDBACK_ACCOUNT_BLOBS`, where it is set. With 2 GB an account is full after 2,000 pictures of 1 MB, which is one a day for five and a half years, and **whoever has more than that
+So nobody who behaves hears a no from us that the reference wouldn't say, but for `DIAMONDBACK_ACCOUNT_BLOBS`, where it is set, and `DIAMONDBACK_ACCOUNT_DATA`, which nobody comes near who doesn't mean to. With 2 GB an account is full after 2,000 pictures of 1 MB, which is one a day for five and a half years, and **whoever has more than that
 elsewhere can't bring all of it here.** The two uses that don't fit are those of programs that sign in anew for each post. The reference refuses them too, so whoever writes such a program has met that already; a session that is renewed is what they need. A sign-in that
 gets a 503 since all places for hashing are taken counts for the 300 too.
 
-**An account that isn't active has the points for moving in besides**, 60,000 a day for each password and 120,000 for all. A thief and an owner who both used all of theirs had 2.7 GB on the disk at the most on the first day, measured with life-like records, with tiny ones and with some of 1.9 MB. Of that
-nearly all is the log, which stays for 25 hours whatever comes of the import: it has everybody's events, goes in whole segments, and the oldest first. So what an ended import has written can't be given back sooner. If each file replaces the last one that is all there ever is, 2.8 GB on the second day.
-A file may also name records that are here and bring only new ones, and then up to 2.2 GB a day stay until they are deleted, and 3.6 with what the same account writes while it is active (`fill.py`, `moves` and `turns`). docs/PUBLIC.md has the numbers.
+**An account that isn't active has the points for moving in besides**: with the usual setting 200,000 a day for each password and 400,000 for all. "What the largest import can cost" says what that comes to.
 
-Under all of it is `DIAMONDBACK_KEEP_FREE`: an upload that would leave less than this on the disk gets a 503, and so does an import whose file would, or all that it would write, before its first part. That goes for one that makes the repository smaller too, as the store writes first and
-makes room a day later. The store needs room there too. It takes no writes when there is none, and after a crash it doesn't even open.
+Under all of it is `DIAMONDBACK_KEEP_FREE`: an upload that would leave less than this on the disk gets a 503, and so does an import whose file would, or all that it would write. That goes for one that makes the repository smaller too, as the store writes first and
+makes room later. The store needs room there too. It takes no writes when there is none, and after a crash it doesn't even open.
 
 ## An account that moves here
 
@@ -1023,128 +1092,120 @@ account. `tools/surface/move.py` does all of that between two servers of ours.
 - **What comes out**: a commit of our own over the same tree, signed with the account's key here. Its `rev` comes after the old server's, so that whoever knows the repository from there takes the new one, but not if that is more than 5 minutes ahead of
   our clock: one file could else keep the account from ever writing with a sane `rev`. Rows for blobs and links are written as if a client had made the records. Blobs may be missing.
 - **How large.** What comes with a file of up to 32 MiB and weighs less than 32,000,000 bytes with all its rows goes in at once, as one batch: the store takes none from 32 MiB on. That is counted on the way, so no file makes us build one that is
-  much larger. In numbers: 60,000 likes (20.4 MB), 42,000 replies (27.4 MB) and 80,000 follows (19.0 MB) fit, and 65,000, 45,000 and 85,000 don't. A larger repository comes in parts ("An import in parts"), but only while the account isn't active. Records have
-  2,000,000 bytes at most, keys 830, and a file 900 MB and 3,500,000 blocks: a million records take some 330 MB and 1.2 million blocks. What is over a limit gets a 413 that names it.
+  much larger. In numbers: 60,000 likes (20.4 MB), 42,000 replies (27.4 MB) and 80,000 follows (19.0 MB) fit, and 65,000, 45,000 and 85,000 don't. A larger repository goes straight into the account's files, and nobody but the operator's disk sees a difference ("A repository that no batch has room for"). Records have
+  2,000,000 bytes at most, and keys 830. A file may be as long as an account may be large, and have 23 million blocks, for which there is memory. What is over a limit gets a 413 that names it.
 - **One at a time for each account and password** (the hold `import/<did>/<epoch>`, by the epoch of the session that asks and not by what the account has a moment later): the second is a 503. Of two at once one would undo what the other did. One of an older password can write nothing more, so it isn't waited for.
 - **What it costs others.** Without a session of ours the body isn't read (`auth::may_have_session` looks at the head, before the body). The event loop looks at the account and the CAR's head only; the rest is in the lane `import`, one at a time.
   While the store takes the batch in nobody gets a View. The memory is the file, a map of its blocks, and a copy of what changes. Eight more may wait with their files in memory, 256 MiB together. A body that doesn't come at once goes to a file on the disk
   (below). An account may send 20 files an hour with one password, and 40 with all that it had. Each costs points by its length.
 - **Who hears of it**: nobody, as long as the account isn't active; activateAccount sends its events later. For an active account #sync, which tells relays to fetch the repository again.
-- **What stays behind** if the process is killed: the old repository, the new one, or, if the new or the old one was too large to go with one batch, a part of the way between them. A client finds that out from checkAccountStatus: `indexedRecords` is
-  the old number, the file's, or one in between, and `repoCommit` has changed if anything has. In each case it can send the file again, and the end is the same. What was imported already doesn't change then, but for a new commit. If only the client
+- **What stays behind** if the process is killed: the old repository or the new one, whatever their size. A client finds out which from checkAccountStatus: `indexedRecords`, and `repoCommit` has changed. It can send the file again in any case, and the end is the same, but for a new commit. If only the client
   leaves, the import goes on.
 
-**An import that has to make room for itself.** An account can have more than one batch can delete, as it may have imported again and again, or written for years. Then the old records that go don't fit into the batch with the new ones, and some of
-them go first, in as many batches as it takes, about 8 MB each (`Plan::part`). So an account can always have an empty repository, and any other that would fit into an empty one.
+**A repository that no batch has room for** (large.rt), as more comes than 32 MB, or as more goes. An older program brought it in parts of 8 MB, each a batch with a whole and signed repository, one behind the other. That took six times the file's length in writes, and half a gigabyte of memory; a kill
+left the account with a part of the way; and an account in use could have none, as each part was a #sync for all who follow it. Now the store writes what comes straight into the account's next files (`Store::load`, store/DESIGN.md, "A repository that comes as a whole"), and one small batch at the end makes them the
+account's: with its #sync if the account is active, its rows, and all that an import changes beside the repository. **So nobody ever sees a part of it, and whatever ends it on the way, the account has what it had.**
 
-- **Nothing changes before it is clear that all of it can be done**: the whole file has been checked, what comes has been weighed (`Plan::whole`), all of its nodes are in the file, and the points are paid. What is refused leaves the old repository.
-- **Each part leaves a whole repository**: the old one without some of its last records, in a commit that is signed, with rows that say what its records name. Whoever is cut off has that, and can send the file again. The end is the same then.
-- **The last records go first.** A node loses its last key at little cost, and its first one only after all others have moved.
-- **Each part has its own #sync if the account is active**, in its batch, so whoever follows the account can always know what is there: wherever an import ends, by a kill, a restart, or an error, the last #sync of the account has the commit that
-  getLatestCommit gives. The other way would be one #sync at the end, and a mark for the case that the end never comes, which the next start would look for. That has more that can go wrong (it also has to work without a restart, and for an account that
-  is turned off or deleted meanwhile), and what it saves is little: only records go that the new repository doesn't have, or has with another value, so nobody sees one go that stays. What it costs is that a relay may fetch the repository once for each 8 MB that are deleted, some 15
-  times for a million records, each time a smaller one. To bring those records it took ten imports, with a #sync each. An account that isn't active has no events, as always.
-- **A new password, a takedown and its end stop it where it is**, as they do with all that a session does ("Access tokens from before"): each part expects the account's row to be as it was. What is there then is a whole repository with fewer of the old records.
-- **It isn't given up halfway for want of room.** If the store is full after the first part, the import waits for up to 30 s for each of the others (`Job::not_written`), and others have the lane meanwhile. Only the first part is refused with a 503 at once, when nothing has changed yet, or after 5 s if only the log's next file is missing. In an orderly end requests have 7 s, and
-  an import that takes longer is given up like by a kill.
-- **Blobs that the old and the new records name** wait in between like uploads that nobody has named yet, for 6 hours, and then go. If the import was cut off and is sent again later than that, listMissingBlobs has them.
-- **The walk through the old repository is done once** and not for each part: a run leaves the next one the keys that are left (`Left`), up to 32 MB of them, and which commit that is good for. So it is done again for every 300,000 records or so,
-  or if somebody else wrote.
-- **The points** for as much as the largest batch, 1,678, are paid before the first part, and nothing more later (`pay::submit_part`). Otherwise an import could be refused halfway, and an account with a million records could never have fewer. If the first part can't be written they go back.
-- `move.py` has an account that names 390,000 files, and kills the process at twelve moments of such an import, and once more in each repetition. What getRepo gives after each has to be a whole tree of the right shape with a right signature, with a part
-  of the old records and none of the new, or the new ones and no others; the last #sync has to have that commit; and the file that is sent again has to give what an import without a kill gave. The same with a SIGTERM once the first part is there, for 1.4 million names,
-  which takes much longer than the 7 s. Without the parts' #sync both fail.
-
-**An import in parts** (large.rt). Whoever moves in with some years of posts has more than 60,000 records. As long as the account isn't active nobody follows it, and only its owner can read it. So what doesn't fit into one batch comes in many, and each
-leaves a whole and signed repository.
-
-- **The body goes to the disk** as it comes (arrival.rt), into a file without a name, so nothing of it is left when the request ends or the process dies. None is taken that would leave less than `DIAMONDBACK_KEEP_FREE`, and that is looked at again for every 32 MiB. A length over 900 MB is
-  refused before the first byte is read.
+- **The body goes to the disk** as it comes (arrival.rt), into a file without a name, so nothing of it is left when the request ends or the process dies. A length over the limit is refused before the first byte is read, and so is one for which the disk has no room: the file, and two and a half times as much
+  for what comes of it, beside `DIAMONDBACK_KEEP_FREE`. The answer says how much is missing. Without a length that is looked at again for every 32 MiB. Two and a half is right for life-like records, which take twice their file while they are written, and is a guess for others.
 - **Eight such files may be there at once** (`Arrivals`), from the first byte to the end of their import, two of them from one client, and one for each account. A sender can take hours, so a place can be lost. One that somebody sends with an older password ends within two seconds after the
   new one, with a 400 `ExpiredToken`, and doesn't count if the owner comes before that. One that comes from an app ends as soon after the app's access, with a 401 as at any method, but it counts until then, so the owner's own may get a 503 for two seconds. And if all eight are taken and another one comes, then the slowest of those that bring less than 256 KiB in a second loses its place to it, with a 503 that says so. That goes by the last minute, and not before
   the first 30 seconds are over. As long as nobody waits, anybody may be as slow as http lets them (16 KiB in a second). Why 256: on a line that sends 2 Mbit/s the most that comes through Cloudflare's tunnel, 100 MB or 300,000 records, takes six and a half minutes, and a million records 21. Whoever has less
   can be put out again and again while others wait. Whoever gives a place up before the end, or loses it, is judged after 5 s instead of 30 for an hour, by the address and by the account.
   Or eight accounts that begin anew every 27 s and send nothing would have all places. So without sending an account holds one for 125 s in an hour at the most, as it has 20 imports, and all eight for an hour take some 230 accounts. **What can still be done:** somebody who sends
-  17 Mbit/s all the time, with eight accounts and four addresses, holds all eight. Then nobody else brings a file over 32 MiB, or slowly, for up to an hour with each of theirs; each such file costs its account 4,500 points, by what came if the head doesn't say how long it is, so there are at most 13 in a
-  day for one password. Small files that come fast aren't concerned: they wait in memory for the lane.
-- **Nothing is written before all of the file is known to be right**: each block against its CID, the tree, its order, each record that is new, what everything will weigh, and the points and the room on the disk for it. A file that is broken at its last byte changes nothing.
-  All of the tree has to be in the file, and each record that isn't here yet. The smaller kind of import takes a tree too that lacks nodes which the repository has, as the reference does. Here some of those would go with the parts before the last one needs them.
+  17 Mbit/s all the time, with eight accounts and four addresses, holds all eight. Then nobody else brings a file over 32 MiB, or slowly, for as long as that goes on: the largest file takes five and a half hours at that pace, and costs its account 25,000 points, of which a day has 200,000. An operator who sees that takes the accounts down, which ends their files within two seconds.
+  Small files that come fast aren't concerned: they wait in memory for the lane.
+- **The file is looked at once, from its beginning to its end**, and each block is hashed. In memory stays where each of them is: 12 bytes, and up to 14 while they are gathered (`Index`). Then the tree is walked through, which gives its nodes in the order in which an export has them, and they go into the new file.
+  Then the records in the order of their keys, 4,096 at a time, which are read in the order in which they stand in the file. Then the store writes its tables, and the account's rows between those that come with the records.
+  So a file that is broken at its end may have made us write nearly all of it, and nothing of that is ever anybody's. It has cost its points.
+- **The room on the disk is looked for beforehand, and kept** (`files::Promise`). An account of 10 GB can need 40 GB for a moment, and there may be several imports at once, so each says how much it is still going to write: at first the rest of its file and two and a half times all of it, then what its `Weight` says, and less and less while it writes. Whoever comes with another import hears
+  a 503 before their file is read if there isn't room for both. Uploads and all else don't count what is promised, only what is really taken, or somebody who sends a large file slowly could keep all pictures out. So if others fill the disk meanwhile, an import finds that out within the next 32 MB that it writes, ends with the same 503, and all that it
+  has written goes at once. What `DIAMONDBACK_KEEP_FREE` keeps for the store is never touched by any of them.
+- **What all of it will take is known before the first record is written** (`Weight`). A small file can say much: a record of 40 KB may name a thousand blobs, and for each there is a row with the record's whole key, up to 900 bytes. A file of 700 MB with nothing but such references makes an account of 9.8 GB, and 28 GB are on the
+  disk while its rows are sorted. So the first look counts the blobs that each block names, and the walk through the tree the bytes that each key shares with the one before it. From that `Weight` says what the account's files will have and what stands aside meanwhile, by how the store writes its pages. For all shapes that `tools/import` makes that was right to 3 of 100.
+  It decides whether the account may have as much, whether the disk has room for it, and whether there are the points. A file that is made to mislead it can have a third more, and ends where it comes to that.
+- **A file may leave out what is here.** Nodes and records that it lacks are taken from the account's repository, as the reference does. The answer is a 400 if they aren't there either.
 - **The look costs what it does** and not what the file's length says, and others have their turn in between. Without that, a file of 1.8 MB with 10,000 keys that all name one record of 1 MB was hashed 10,000 times: 50 s in which nobody else's import went on, for the price of 1.8 MB. And one of half a
   megabyte with 590 keys and a record of 480,000 tiny values took 27 s to read again and again. Now
-  - each block is hashed once, when its place in the file is noted. Whatever is read of the file later goes by that place, and is compared with the CID that stands before it;
-  - the look goes in strides of 40 MB. Each byte that is read or hashed counts as one, each key as 1,000 beside its record, each value in a record as 25, and each block as 200, which is about how the times compare. Before each stride its 20 points are paid, a hundredth of what as many bytes cost that are
-    written, and nothing gives them back. After each the import goes behind the others that wait for the thread;
-  - it ends as soon as what the file would write is more than the account has points for. So a small file whose keys name large records many times costs what a large one does.
+  - each block is hashed once, when its place is noted. Whatever is read of the file later goes by that place, and is compared with the CID that stands before it;
+  - all of it goes in strides of 40 MB. Each byte that is read, hashed or written counts as one, each key as 1,000 beside its record and a quarter of that when the tree is walked through for the first time, each value in a record as 25, and each block as 200, which is about how the times compare. Before each stride its 20 points are paid, and
+    nothing gives them back. After each the import goes behind the others that wait for the thread;
+  - it ends as soon as what the account's files would take is more than the account has points for. So a small file whose keys name large records many times costs what a large one does.
 
-  A million life-like records take some 60 strides. Measured with the real store on a busy machine: the first file is a 413 after 0.1 s. The second takes 5 s, as a record is looked at without making its values (`values_of_record`), and costs 3,000 points. An
-  ordinary import of 30 MB that takes 1.1 s alone took 1.6 s beside it, and 1.7 s beside four of them, and before 30 and 115 s. The smaller kind of import, which is one batch, is one run and no strides. It holds 32 MB of what comes at most, and looks once at each block that is longer than 4 KB: 31 MB of
-  nothing but tiny values took 0.6 s, and 1.7 s before.
-- **Then the repository becomes the file's in the order of the keys.** A part has about 8 MB of records, which others don't notice, and leaves a repository that is as the file says up to some key and as it was behind that. The last one has the tree whose root the file
-  names, or the answer is a 500 and that part isn't written.
-- **After a kill the same file goes on from there.** It is looked at again from its beginning, but what is here already isn't written again. Another file may come instead, and then the end is that one's. checkAccountStatus counts what there is: `indexedRecords` rises to
-  the number of the file's records, and `repoCommit` changes with each part.
-- **Half of a repository isn't activated unless its owner asks for it.** The first part writes the row `c/` and the last one removes it, each in its batch. While it is there activateAccount answers with a 400 that says to send the file again, and its batch expects that there is none. So of an
-  activateAccount and an import at the same moment one comes first: either the account is active and nothing of the import was written, or it isn't active before the import's end. An older program
-  doesn't know the row. If an operator goes back to one, and an import ends there, then the row stays. So each part writes into it which commit it made, and the row counts only as long as that is the repository's (`Coming::is_under_way`).
-- **A new password ends an import that was begun before it.** The next part would expect the account's row as it was, so nothing more of it is written, its file goes, and its row `c/` keeps nobody any more: it has the `epoch` that the account had, and only one of the same is minded. Before, a thief could begin an
-  import, cut it off, and have the owner locked out for as long as the points of the day were gone. Now the owner has the choice at once: to import a file, with points of their own, or to activate what is there. **That is a whole and signed repository, but not the old one**: up to some key it is the thief's file.
-  Nothing is taken back, as whoever has a session can do as much with applyWrites, and keeping the old contents until the end would take the room for them twice. And ending an import doesn't activate anything. The account stays off until the owner turns it on, so if they import first
-  nobody ever hears of the half one: no #commit or #sync of it goes out (`a_new_password_ends_an_import`, and move.py with the real store and a kill in between). A takedown and its end count like a new password.
-- **An app that is put out ends its import too**, but that has the account's present `epoch`. So it is as if the owner's own had been cut off: they send a file, or set a new password, before they can turn the account on.
-- **checkAccountStatus can't say that an import was ended.** The reference's answer has nine fields and none for this. What it says is true all the same: how many records and blocks are there, and which commit. Whoever knows what they had sees that it isn't that.
-- **An account that is active** gets a 413 for such a file, before it is read if the head says how long it is. It says to deactivate the account first. Each part would be a #sync for all who follow the account, and some would fetch a repository that has grown a little, forty times.
-- **What would write more than 600 MB** gets a 413 too, since no hour has the points for that. 1.1 million life-like records still went in, and 1.2 million didn't. Of long ones it is half a gigabyte. What goes counts too: 700,000 records in the place of as many others went in at once,
-  800,000 were a 429, and a million a 413. Whoever has so many sends an empty repository first and then theirs, and both fit into an hour if none of those refusals came before. It can come as two files in two hours, the second of which has all of the tree and leaves out the records that are here.
-- **Who may stop it.** The token may run out on the way: one that was good when the request came is good to its end. A takedown, a new password, and an account that is deleted or activated all change the account's row, and each part expects that as it was. After another write to the repository, the
-  import compares again and goes on, and after the fourth time it is a 503. When it loses to somebody it goes to the end of the lane's queue, as one run may take seconds.
-- **It waits for the store.** One import can hand over more than the store gets into the accounts' files in the same time. What waits there is in memory, and from 384 MB on the store refuses everybody's writes. So an import doesn't go on while there are more than 192 MB (`Config::tail_bytes`, which says why not less)
-  (`Stop::Behind`): it looks again after 20 ms, behind those who wait for the same thread, and becomes a 503 after ten minutes of that. Those are for each wait and not for all of them together: with every part that is written, and every look at the file, they begin anew (job.rt, `behind = None`). With four files of a million records at once others had 11,000 answers and no 503. Without the wait 277 of 5,375 were refused.
-- **Memory.** An import keeps where each block is in the file, 17 bytes for each place of a table that is a power of two: 9 MB for a file of 98 MB, 36 MB for a million records, 71 MB at the most and half as much again while it grows. All imports have
-  330 MB for that together (`large::INDEXES`), booked by the file's length before it is read, and whoever finds none waits as above. Then there is one part, with one thread for all imports, and what the store has to write. So the sum is bounded, and not the number.
-- **Points** (`Payer::of_import`). While the account isn't active its imports have 30,000 an hour and 60,000 a day of their own, enough for a million records, which cost some 27,000 with the look at their file. All that an import writes is paid before its first part. **Each password has these points for itself, and all that the account has had
-  together twice as many**, as everywhere: an owner whose thief has emptied the repository can bring it back right after the new password. What that means for the disk is below. Turning the account off and on doesn't bring new ones: an active account pays for its imports with what it writes with. The file costs a tenth
-  of what it would as records, if that is more than what it writes, as it takes the disk's work and no room that stays.
-- `move.py` has an account with 18,750 records of 5 KB, and kills the process at 24 moments of its import, 12 of them while it writes. Each time there is a whole tree with a right signature that has the file's records up to some key, activateAccount refuses it, and
-  the file that is sent again ends with an export that has the file's blocks, byte for byte. The same after a SIGTERM, and if the client leaves. And once somebody sets a new password in the middle.
+  A million life-like records take some 60 strides of a tenth of a second.
+- **What changes meanwhile stays.** Only the repository has to be the one from the beginning: after another commit the import begins anew with the same file, which it needn't hash again, and after the fourth time it is a 503. All other rows of the account may change while it goes on: a session, an upload, a takedown. If it is one of those that
+  the import has to do with, those of blobs and their uses, of links and of records that are taken down, the account's rows are gone through again, and the repository stays as it is written. The others are none of its business. Uploads that wait for a record that comes lose their password and their time, as with any record that names them. The
+  files of blobs that no record names any more go right after the batch.
+- **Who may stop it.** The token may run out on the way: one that was good when the request came is good to its end. A takedown, a new password, and an account that is deleted or activated all change the account's row, and the batch expects that as it was. So an import that somebody began with an older password writes nothing any more, and it is over within two seconds.
+  An app that is put out ends its import too. When an import loses to somebody it goes to the end of the lane's queue. Whoever activates the account in the middle has the old repository, and then the new one, with a #sync.
+- **An import that an older program has left in parts** may have a row `c/`, which says that the account has a half. As long as that is there, with the repository's commit in it and the account's `epoch`, activateAccount answers with a 400 that says to send the file again (`Coming::is_under_way`). Any import ends it. **A new password ends it too**: the owner has the choice at once, to
+  import a file or to activate what is there, and a thief who began one and cut it off can't lock them out.
+- **An account that is active** pays with the points that it has for writing, 5,000 an hour. So its file may have 400 MB, which cost some 4,500, and else it is a 413 that says to deactivate the account first. Whoever follows it hears of it once.
+- **It waits for nobody.** Next to nothing of it goes through the log, so it needn't wait until the store has written what others gave it. An import that is one batch does: what waits there is in memory, and from 384 MB on the store refuses everybody's writes. So it doesn't begin while there are more than 192 MB (`Config::tail_bytes`, which says why not less)
+  (`Stop::Behind`): it looks again after 20 ms, behind those who wait for the same thread, and becomes a 503 after ten minutes of that.
+- **What an import has in memory.** Whatever its file holds, an import never has more than 200 MB beside 24 bytes for each block of the file, and for each record that the account has and the file leaves out. All that are larger than a batch have 400 MB together (`large::INDEXES`): each books 70 MB, 14 bytes for each block, and 10 more for one that names blobs,
+  so 88 MB for a million records, and all of it for the 23 million blocks that there may be at the most. It books by the file's length before that is read, and again when it is known. Whoever finds none waits as above. So the sum is bounded, and not the number. One that is a batch books nothing, but there is only one of these at a time: up to 160 MB for a file of some MB with 110,000 keys.
+  *How this is known:* `tools/import search` makes files by chance, with records of any size under any number of keys, copies of blocks, long keys, blobs, blocks that are left out, and gaps, much of it at the edges of `RECORDS`, `BYTES`, `AT_ONCE` and `GAP`. It sends each to a server that has just started, measures what that has in memory, and compares the export. It is a search and no proof.
+  *What makes it so:* what a batch of records reads goes by the places in the file, each of which is read once, however many keys name it (`take_records`). A block that stands in the file many times has four places in the index at the most. A mark in the index comes from a secret of the import, so nobody can make two blocks alike. What the store sorts is in memory 16 MB at a time, however much it is.
+  And the beginnings of its pages, which are in memory whenever its files are open, may take half of `DIAMONDBACK_FILES_MEMORY`: a repository whose keys are long, and differ only at their ends, gets a 413. The same goes for whoever writes into such an account (`Found::has_room`).
+- **Points** (`Payer::of_import`). While the account isn't active its imports have points of their own, as many as all that an account may have takes, with its file. **Each password has these for itself, and all that the account has had together twice as many**, as everywhere: an owner whose thief has emptied the repository can bring it back right after the new password. Turning the account off and on doesn't bring new ones: an active
+  account pays for its imports with what it writes with. A byte of the account's files costs a tenth of what one in the log costs, as that one is written twice or more often and stays for 25 hours, and this one takes the place of what was there. The file that comes costs as much, if that is more than what it writes.
+- `move.py` has an account whose repository takes many strides, and kills the process at moments all over its import. Each time getRepo gives the old repository or the new one, whole and signed, and the file that is sent again ends with an export that has the file's blocks, byte for byte. The same after a SIGTERM, and if the client leaves. And once somebody sets a new password in the middle.
 
-Measured with the real store, as a release, in a box without a network, on 48 threads with a load of 70 to 1,000. A client read and one wrote at the same time:
+**What the largest import can cost.** On a large disk, where an account may have 10 GB, somebody with one account that isn't active can cost the operator this at the most, and with less all of it goes down in proportion:
 
-| What comes | File | It took | Longest read or write of others | Memory of the process | The same file again |
-|---|---|---|---|---|---|
-| 100,000 records in the proportions of a real account | 32.7 MB | 1.7 s | 52 ms | 177 MB | 0.1 s |
-| 300,000 | 97.9 MB | 6.7 s | 126 ms | 248 MB | 1.6 s |
-| 1,000,000 | 326.1 MB | 24.2 s | 304 ms | 551 MB | 5.5 s |
-| four of 1,000,000 at once, for four accounts | 1.3 GB | 118 to 155 s | 755 ms | 861 MB | |
+| | one password in an hour | in a day | the account in a day, with new passwords |
+|---|---|---|---|
+| files that come, 10 GB each (50,000 points before they are looked at) | 20 GB | 40 GB | 80 GB |
+| written into the account's files, and besides, while rows are sorted, up to twice as much again | 20 GB | 40 GB | 80 GB |
+| processor time of the one thread, if all points go into strides | 500 s | 1,000 s | 2,000 s |
+| what stays until it is deleted | 10 GB, and never more, however often and in whatever way it writes | the same | the same |
+| on the disk at the same time | the file, the old repository, the new one, and what is sorted: 40 GB | the same | the same |
+| memory | the 400 MB that all large imports have together, and up to 160 MB for the one that is a batch | | |
 
-The exports of the first three had all blocks of the file, byte for byte, and no other but the commit.
+2 GB, as on a disk of 50 GB and with `deploy/`, are enough for three million records, which few accounts have. `DIAMONDBACK_KEEP_FREE` holds whatever the setting is.
 
-And for those that are one batch, or make room first, with a load of 80 to 100. Two clients read and one wrote at the same time:
+Measured with `tools/import`: Rattle's program with its checks, the real store, on a machine that others used, with a load of 60 to 130, while one client read and one wrote all the time. The processor time is the whole server's and says more than the clock here:
 
-| What comes | What was there | File | It took | Longest read or write of others | Memory of the process |
-|---|---|---|---|---|---|
-| 60,000 likes | nothing | 20.4 MB | 1.2 s | 150 ms | |
-| 42,000 replies | nothing | 27.4 MB | 0.4 s | 72 ms | |
-| 140,000 of the smallest records | nothing | 12.1 MB | 0.8 s | 183 ms | 198 MB |
-| 35 records of 900 kB | nothing | 31.5 MB | 0.3 s | 42 ms | |
-| 130 records that name 1,000 files each | as many, up to three times | 10.7 MB | 1.1 to 2.5 s | 180 to 330 ms, once 1.0 s | 309 MB |
-| nothing | 520,000 names of files | 329 bytes | 4.3 to 5.1 s | 304 to 372 ms | 420 MB |
-| one small record more | 500,000 small records | 1 kB | 0.9 to 1.1 s | 64 to 117 ms | 308 MB |
-| nothing | 500,001 small records | 329 bytes | 4.0 to 7.5 s | 193 to 247 ms | 649 MB, from 308 MB |
-| 100,000 others | 1,000,000 small records | 17.1 MB | 22 to 26 s | 223 to 248 ms | 842 MB, from 525 MB |
-| more than fits | anything | | 0.2 to 0.8 s, refused | 50 ms | |
+| What comes | File | It took | Processor time | Memory of the process | Written | Longest read or write of others |
+|---|---|---|---|---|---|---|
+| 1,000,000 life-like records, 353 bytes each with their share of the tree | 353 MB | 23 s | 8 s | 123 MB | 1.1 GB | 89 ms |
+| 3,000,000 | 1,059 MB | 47 s | 26 s | 173 MB | 3.5 GB | 238 ms |
+| 6,000,000 | 2,117 MB | 50 to 109 s | 48 to 59 s | 233 MB | 6.9 GB | 190 ms |
+| 14,000,000 | 4,936 MB | 369 s | 152 s | 406 MB | 16.2 GB | 442 ms |
+| 450 records of 1 to 2 MB | 670 MB | 5 s | 4 s | 74 MB | 1.3 GB | 93 ms |
+| 1,000,000 of the smallest records | 87 MB | 3 s | 2 s | 75 MB | 0.4 GB | 11 ms |
+| 7,300 records that name 9,490,000 blobs, and say nothing else | 698 MB | 130 s | 50 s | 141 MB | 27.6 GB | 564 ms |
+| the first file again | 353 MB | 4 s | 2 s | 127 MB | 0.4 GB | 15 ms |
 
-**How long a client waits.** A first import that is one batch takes one or two seconds, and one of a million records half a minute. Beyond that it goes with what the account had: 22 to 26 s for a million of old records, and on a day when the machine was
-busier 88 s for 1.2 million (measured at a load of 120). A tunnel or a proxy in front of us may give up on an answer before that (Cloudflare after 100 s). The import goes on then, a second one is a 503 until it is through, and checkAccountStatus shows how far it is: `indexedRecords` falls, and is the number of the file's records at the end.
+Of the 14 million records 7.6 GB stay, and 9.8 GB of those that name so many blobs, which is all that an account may have. With 5 GB of these the answer is a 413 after 56 s, most of which is the upload: "it would take 33509 MB with all that belongs to it".
+
+The program from before took 22 s of processor time for the first of these on the same day, 465 MB of memory, and 2.3 GB of writes. Each export had all blocks of the file, byte for byte, and no other but the commit.
+
+And for those that are one batch, by an earlier version, with a load of 80 to 100. Two clients read and one wrote at the same time:
+
+| What comes | What was there | File | It took | Longest read or write of others |
+|---|---|---|---|---|
+| 60,000 likes | nothing | 20.4 MB | 1.2 s | 150 ms |
+| 42,000 replies | nothing | 27.4 MB | 0.4 s | 72 ms |
+| 140,000 of the smallest records | nothing | 12.1 MB | 0.8 s | 183 ms |
+| 35 records of 900 kB | nothing | 31.5 MB | 0.3 s | 42 ms |
+
+**How long a client waits.** An import that is one batch takes one or two seconds, and one of a million records seven with a processor for itself. A tunnel or a proxy in front of us may give up on an answer before a larger one is through (Cloudflare after 100 s). The import goes on then, a second one is a 503 until it is through, and
+checkAccountStatus shows the old repository until it shows the new one. With a file that comes in pieces (below) whoever didn't hear the answer asks for it again, and an account that is fetched has nobody waiting.
 
 **checkAccountStatus** walks through the whole tree, and **listMissingBlobs** through the rows `x/`, from a page to the next. An account that lacks nothing has all of its rows read each time. Both begin on the event loop and go to a lane of their own after
-2,000 steps, so nobody's upload waits for them. checkAccountStatus takes 0.15 s for 90,000 records and 0.5 s for 500,000. An account can only ask each of them once at a time there, else 503. So whoever sends many has them refused as soon as one of its own is
-under way, and doesn't keep others waiting behind them. Beside 18 requests at a time for three accounts with 200,000 records an upload took 2.5 ms, and 25 ms at the most (1.9 and 66 ms without them).
+2,000 steps, so nobody's upload waits for them. There they let others go first after each stride of 20,000 (`Stop::Paused`), with the place in the lane that they have, and what they know is in `Facts` until the next one. All of it goes by the view of the first, so the answer says how the account was at one
+moment. An account can only ask each of them once at a time there, else 503. So whoever sends many has them refused as soon as one of its own is under way, and doesn't keep others waiting behind them. Beside 18 requests at a time for three accounts with 200,000 records an upload took 2.5 ms, and 25 ms at the most (1.9 and 66 ms without them).
+
+The walk goes along the account's files, as an export does (`View::nodes`): their nodes stand there in its order. Looking for each by its digest took 9 s of processor time for a million of the smallest records, and now it is 0.2 s; for the six million records of 2 GB it was 20 s, and now it is 1.5 s. Counting each block once takes 6 bytes for each, and at most 15 MB: with more than that some of them say how many of all came twice (`Distinct`).
 
 **What the tests notice.** 41 mistakes were planted into what importRepo, checkAccountStatus, listMissingBlobs and the reserved keys do (import.rt, moving.rt, keys.rt, and four in write.rt, links.rt and signup.rt), and
 tools/surface/tests/src/moving.rs ran against each. 36 were noticed at once and four more by tests that were written for them. The last changes nothing that anybody could see: without its `expect` for the key's own row, `reserve` still can't give two keys to one DID, since
 every batch that writes such a row where there is none writes the count too, and expects it. In directory.rt and plc.rt it was 34 mistakes: 31 were noticed at once and one more after a test was corrected. The other two change nothing
-either, since a second check catches the same. All of this ran with stand-ins for the store and http. The kills between the parts of an import (move.py) run with the real store, and there nobody has planted anything.
-For imports in parts (moving/large.rs) it was 62 mistakes in large.rt and what belongs to it: 44 were noticed, and one more made the tests go on for ever. 14 of the other 17 are noticed by tests written since, and 3 change nothing that a test could see.
+either, since a second check catches the same. All of this ran with stand-ins for the store and http.
+Of 86 more in large repositories (large.rt, and what import.rt, pay.rt, job.rt, files.rt, account.rt and moving.rt do for them, spaces too) the tests notice 82, eleven of these by tests that were written since. Two of the others only have another check say the same a little later: without the first question whether the disk has room, and without the look at the codec in a record's CID. The last two are in what `Weight` says of keys and of links.
+That has nothing real beside it in the tests. It was compared by hand, for each shape that `tools/import` makes: 536 MB where it came to 530, 53 and 53, 1,320 and 1,311, 179 and 178, 230 and 227.
 
 **Who leaves goes without a word.** goat and the scripts turn the account on at the new server and off here right after that. Events of two servers reach whoever listens in no order, and nobody hears of the account's state again until it changes. So our "deactivated" must not come behind the
 new server's "active". Nobody needs it: what a server says of an account counts for nothing once the DID names another. `status::has_moved` asks for the DID's document first, and if that names another server the batch has no event. That question must not be what stops somebody from turning
@@ -1153,6 +1214,63 @@ their account off: it takes 3 s at the most, and a job whose question finds no p
 **Who comes is announced twice.** The old server may be one that does send its "deactivated" at that moment. So whatever activateAccount has turned on has a row `w/<account>` in the same batch, and a minute later `again::sweep` sends #account, #identity and #sync once more, if the account is still active
 then, and takes the row away. By then the DID has named this server for long enough that nobody takes the old one's word. It also helps a new server whose first account moves in: a relay that has just been asked to come has no cursor of ours and begins with what happens from then on, so it
 misses the events for which it was asked. Whoever has the repository sees by the rev that it's the same.
+
+### A file that comes in pieces
+
+A tunnel or a proxy in front of us may let only so much through at once (Cloudflare's 100 MB are some 300,000 records), and a line that breaks at the end of 5 GB would have to carry them again. So importRepo also takes its file in several requests (pieces.rt), by the IETF's draft for that. docs/SURFACE.md has the requests.
+
+**An upload is a file and a row.** `blobs/<account>/upload-<id>` has what came, and `i/u` whose it is and until when. How much has come says the file alone, so no row can disagree with it, and a piece costs one batch whatever its length. Each piece is on the disk before anybody hears of it, also the part of one that broke off: `HEAD` never says more than a crash
+would leave, and never less than it said before. An account has one upload at a time, as it has one import, and a new one ends the one before, whose file goes before a byte of the new one is written: there may be no room for both. A file that comes at once ends an upload too (`give_up`). A start removes files that no row names. A new upload has its file before its row, so the file is pinned until then, as a
+blob's is (`Files::pin_upload`).
+
+**It waits for six hours after something has come, also after a piece that broke off, and for three days in all.** A piece that brings nothing doesn't make that longer. `sweep` removes what is over, by `c/u/<ends>`, which is in that order, and leaves alone what somebody is at: a piece may take longer than six hours. Before the import begins, which may have to wait for others, the row gets its time anew if less than half of it is left.
+
+**The last piece is an importRepo.** Its job finds the file complete, and runs the same handler with it that a body in one request gets. So there is one set of checks, prices and limits. The batch that makes the repository the account's also writes into `i/u` that it is done, so whoever asks again hears that, and a crash can't come between the two. An import that is refused because of its file ends the upload
+as well, and its answer is kept. What another try may change (429 and 5xx) leaves everything as it was.
+
+**One request at a time has the file** (`Turns`). The draft wants the next one to end the one before: whoever sends it has given that one up, but we may still wait for its bytes. The one before looks at that with each piece of its body, and four times a second when nothing comes, and lets go. Whoever came last gets the file. While it is imported nobody does.
+
+**What a stranger with an account can do with it.** It costs what the same file costs at once, by the bytes that came, and a point for each request at the least. **These are paid before the bytes are written** (`Meter`): all of `Content-Length`, or if there is none, 200 KB at a time. What was written stays, so its points don't go back whatever becomes of the request, and the last piece doesn't pay for it again. Its body has one of the eight places for these and can lose it if it comes slowly.
+Between two pieces it has none. That is no sign of somebody who holds places and sends nothing, unless the piece was slower than the floor and took five seconds or more (`Arriving::is_done`).
+
+What is new is that a file stays without an import. So it has two bounds that a file which comes at once doesn't have:
+
+- **It counts in what the account may have**, beside its records and settings, for a piece as for a write (`Found::has_room`). Whatever a client says of the length, no file gets longer than that.
+- **The files of all accounts together leave as much of the disk free as they take**, beside `DIAMONDBACK_KEEP_FREE` (`Files::upload_grows`). However many accounts somebody has, others have room for blobs and imports. How long each file is stands in memory and is counted at a start.
+
+Before each 32 MB the disk is also asked for the rest of the file and for what will come of it, as with one that comes at once. The path has 128 bits that nobody can guess, and it is worth nothing without the account's own session, with the password with which it began.
+
+`tools/surface/pieces.py` sends 41 MB through a proxy that takes 8, kills the server 26 times while the pieces come and while they are imported, breaks 20 requests off, and has one hang.
+`moving/any_order.rs` sends requests in any order, right ones and wrong ones, of which one may be half done while another comes, with a store and a disk that refuse now and then, starts, new passwords and time in between. After each the disk has what the rows say and nothing else, what is counted is what is there, and somebody has paid for it. 300,000 of these steps found one mistake: two requests at the same time, of which one says a length and the other brings more, left an upload that could never end.
+Of 72 mistakes that were planted into all this the tests notice 68, five of them only by never coming to their end. With two of the others something else says the same. The last two are about what a power cut or a disk that takes half of a write leaves.
+
+### An account that is fetched
+
+A file of 5 GB takes six minutes here once it has come, and Cloudflare's tunnel lets through 100 MB and waits for 125 s. So with `DIAMONDBACK_PULL` whoever moves an account here can have this server fetch it from the server that has it (pull.rt). docs/SURFACE.md has the three methods.
+
+**Each file is a job, as if somebody had sent it.** The repository's job has the route of importRepo with another handler: it asks for the DID's document, and then for the body (`Need::Bring`). The body comes from the egress proxy's answer and not from a client's request, and from there on nothing is different: it goes into a file, has a
+place for that, costs what an import costs, and ends in the same batch, to which the handler adds that the blobs are next. So a crash finds either no repository or all of it, and the next process knows which. A blob's job has the route of uploadBlob. It gets the body into memory, or into a file if it is a large one, compares it with the CID that the record names, and
+then does what an upload does. The account's own purse for uploads isn't touched, nor the 1,000 a day.
+
+**`Pulls` says what is next**, on one thread, which does nothing itself but read rows and note, every five seconds, how far each pull is. It gives jobs to the driver and hears of their answers. There are 16 blobs on their way at once at the most, or 11 with a `DIAMONDBACK_BLOB_LIMIT` of 8 MiB or more, as each may have so much in memory, and an account has eight at the most, and no more than half of what others leave.
+Accounts take turns. **Two repositories are fetched at a time** (`arrival::PULLED`), with places of their own, so that neither these keep out who sends theirs nor all who move here fill the disk at once. Whoever waits for one has had no failure, and gets the place of one that comes too slowly.
+
+**Whose job it is** says the row `i/g/<began>`, which is there as long as the pull goes on, together with the account's epoch when it began. Each run looks at both, and each batch expects both to be as they were, as with a session and the app password that it began with (`Turn::grant`). So stopPull, a new password and a takedown end all of it within two seconds, also a file
+that is still coming. An account that is activated keeps the repository that it has, and still gets its blobs.
+
+**What a stranger with an account can do with it**, and why the setting is off unless somebody turns it on:
+
+- *Choose whom we ask.* Whoever has a DID writes its document. So the URL may only be `https://` and a public name, nothing behind it, and the egress proxy refuses every address that isn't public, as for a did:web. All that goes wrong before there is an answer has one and the same message, or this would say what our network looks like from inside.
+  Blobs are only asked for at a server that has just sent a whole repository of this very DID. That is no victim that knows nothing of it. It gets 200,000 questions a day at the most, eight at a time, and none any more after 1,000 blobs in a row that it doesn't have, or eight failures in a row, between which there are up to 12 hours.
+- *Let us fetch much.* **An answer can be anything, and never end.** If it says that it is longer than the account may have, nothing of it is read. If it doesn't begin as a CAR of one repository does, it ends after 4 KB (`Beginning`). What begins right is let onto the disk as far as an account may have, once it is clear that there is room for that, and is gone when the job ends. A repository costs its points before it is written, 200 KB at a time, whatever comes of it, so an account has some 40 GB of them in a day, and none if it is active. Blobs have 20 GB a day beside that, and `DIAMONDBACK_ACCOUNT_BLOBS` and `DIAMONDBACK_KEEP_FREE` count for these as for any.
+- *Name millions of blobs that nobody has.* The walk through the rows goes on from where it was, 4,000 rows at a time, and the bounds above end it.
+- *Send slowly.* A repository that comes more slowly than 256 KB in a second loses its place when others want one ("A repository that no batch has room for"). **Two accounts whose old servers send just above that can hold both places for as long as 10 GB take, half a day, and all others who want theirs fetched wait for so long.** They can still send it themselves, as those places are others. What would mend it is that whoever has waited longest gets the place of
+  whoever has had one longest, after an hour for example. But a repository that loses its place comes again from its beginning, so an honest one from a slow server would never be through on a server where many move. Two such accounts have so far seemed the smaller harm. A blob has a minute, and one more second for each 32 KiB that it may have, and holds one place of 16. A large one may take longer, in one of the two places for those, and the slowest loses its place when another one waits.
+
+**After a restart** the thread reads `c/p/`. A repository that wasn't here yet comes again from its beginning: no server says how to go on in the middle of getRepo. Blobs go on at the first one that may be missing.
+The row counts only those before that one. The next process walks through the others anyway, and counts those that came since the pull began. So `fetched` and `missing` are right whenever the process ends, though the row is written every five seconds.
+
+`tools/surface/pull.py` has two servers and a proxy between them that breaks off, is away, or slows down, and kills the new server again and again while a repository of 41 MB and 60 pictures come. Of 56 mistakes that were planted into this tools/surface/tests/src/moving/pulling.rs notices all.
 
 ## The way through to other servers
 

@@ -62,14 +62,26 @@ try {
   await left
   await (await page.waitForSelector('input[type=password]', { visible: true })).type(given.password)
   found = { asked: new URL(page.url()).origin, words: given.old === 'ours' ? await page.$$eval('li', (all) => all.map((one) => one.textContent)) : [] }
+  const field = 'input[autocomplete=one-time-code]'
+  const signInCode = async () => (await page.waitForSelector(field, { visible: true })).type(execFileSync(given.signInCode[0], given.signInCode.slice(1)).toString().trim())
   if (given.old === 'theirs') {
     await button('Sign in')
+    if (given.signInCode) {
+      await signInCode()
+      await button('Confirm')
+    }
     await page.waitForFunction(() => /Authorize/.test(document.title))
     // What can lose the account has a box to tick before the button works.
     for (const box of await page.$$('form [role=checkbox], form input[type=checkbox]:not([role=switch])')) await box.evaluate((one) => one.click())
   }
   const back = page.waitForFunction((origin) => location.origin === origin && typeof window.move === 'function', {}, new URL(given.page).origin)
   back.catch(() => {})
+  if (given.old === 'ours' && given.signInCode) {
+    // The same page comes again, with a field more and without the password.
+    await button('Allow')
+    await signInCode()
+    await (await page.$('input[type=password]')).type(given.password)
+  }
   await button(given.old === 'theirs' ? 'Authorize' : 'Allow')
   await back
   page.setDefaultTimeout(600_000)

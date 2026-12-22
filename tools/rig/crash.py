@@ -356,7 +356,7 @@ def options():
     parser.add_argument("--seconds", type=float, default=4, help="the longest that a round lasts")
     parser.add_argument("--clients", type=int, default=24)
     parser.add_argument("--accounts", type=int, default=40, help="the most that are made")
-    parser.add_argument("--movers", type=int, default=0, metavar="N", help="so many accounts besides that get another repository again and again, most of them in several parts")
+    parser.add_argument("--movers", type=int, default=0, metavar="N", help="so many accounts besides that get another repository again and again, most of which no batch has room for")
     parser.add_argument("--big", type=float, default=0.01, help="the share of records that are up to 900 KB")
     parser.add_argument("--sync-ms", type=float, default=0, help="each sync takes up to so much longer")
     parser.add_argument("--start-kills", type=float, default=0.15, help="how often a start is cut short")

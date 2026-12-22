@@ -11,9 +11,7 @@ use crate::turn::{Done, Stop, Turn};
 use cbor::Cid;
 use json::Json;
 use mst::{Step, Walk};
-use std::collections::HashSet;
-use std::collections::hash_map::RandomState;
-use store::{Reads, View};
+use store::{Head, Nodes, Reads, View};
 
 /// These go through all that an account has. So they have threads of their own, and nobody else's reads and uploads wait for them.
 pub const COUNTS: [&str; 2] = ["com.atproto.repo.listMissingBlobs", "com.atproto.server.checkAccountStatus"];
@@ -22,6 +20,8 @@ pub const COUNTS: [&str; 2] = ["com.atproto.repo.listMissingBlobs", "com.atproto
 pub const PAGE: usize = 500;
 /// How many records and rows an event loop goes through. Over that, the work moves to another thread.
 const MOST_ON_LOOP: usize = 2_000;
+/// How many one run goes through there. Then others have their turn. That is a few hundredths of a second.
+const STRIDE: usize = 20_000;
 /// No CID's text is longer.
 const LONGEST_CURSOR: usize = 200;
 
@@ -55,6 +55,17 @@ impl Work {
         self.done += count;
         if self.done > MOST_ON_LOOP && self.reads == Reads::Cached { Err(Stop::Cold) } else { Ok(()) }
     }
+
+    /// It is time that others have their turn, if there is a way to go on later.
+    fn is_tired(&self) -> bool {
+        self.done >= STRIDE
+    }
+}
+
+/// How far a count has come that goes on in the job's next run. It has the account as it was when it began.
+pub enum Counting {
+    Status(Box<Status>),
+    Missing(Box<Missing>),
 }
 
 /// com.atproto.server.checkAccountStatus
@@ -64,65 +75,180 @@ pub fn check_status(turn: &mut Turn) -> Result<Done, Stop> {
     let is_at_home = status::is_at_home(turn, &found)?;
     let Some(head) = found.view.head() else { return Err(Fault::named("NotFound", "Repo not found").into()) };
     wait_for_turn(turn, &found, "status")?;
-    let mut work = Work::of(turn);
-    // The same block may stand in several places. Half of a digest is enough to tell two apart, and a wrong count would only be this account's.
-    let mut blocks: HashSet<u64, RandomState> = HashSet::with_hasher(RandomState::new());
-    let start_of = |digest: &[u8; 32]| u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
-    blocks.insert(start_of(&head.commit.digest));
-    let mut records = 0u64;
-    let mut walk = Walk::new(head.data);
-    let tree = found.view.blocks();
-    while let Some(step) = walk.next(&tree)? {
-        match step {
-            Step::Node { cid, .. } => blocks.insert(start_of(&cid.digest)),
-            Step::Record { value, .. } => {
-                records += 1;
-                blocks.insert(start_of(&value.digest))
-            }
-        };
-        work.add(1)?;
+    let mut status = match turn.facts.counting.take() {
+        Some(Counting::Status(status)) if status.account == found.number => status,
+        _ => Box::new(Status::new(&found, head)?),
+    };
+    if !status.go_on(&mut Work::of(turn))? {
+        turn.facts.counting = Some(Counting::Status(status));
+        return Err(Stop::Paused);
     }
-    let mut expected = 0;
-    let mut place = Place::start(None);
-    while !place.next(&found.view, &mut work)?.is_empty() {
-        expected += place.named.len() as u64;
-    }
-    let imported = count_blobs(&found.view, &mut work)?;
+    let head = status.head;
     let answer = Obj::new()
         .flag("activated", found.account.status().is_none())
         .flag("validDid", is_at_home)
         .text("repoCommit", &head.commit.to_text())
         .text("repoRev", &head.rev.to_text())
-        .number("repoBlocks", blocks.len() as u64)
-        .number("indexedRecords", records)
+        .number("repoBlocks", status.blocks.count())
+        .number("indexedRecords", status.records)
         .number("privateStateValues", 0)
-        .number("expectedBlobs", expected)
-        .number("importedBlobs", imported);
+        .number("expectedBlobs", status.expected)
+        .number("importedBlobs", status.blobs.count);
     Ok(Done::read(answer.response()))
 }
 
-/// How many blobs there are. One that has only a takedown left is none, unless a record names it: then it is expected, and nobody can bring it.
-fn count_blobs(view: &View, work: &mut Work) -> Result<u64, Stop> {
-    let mut count = 0;
-    let has_spaces = !view.scan_meta(rows::BLOBS_IN_SPACES, None, 1)?.is_empty();
-    let mut last: Option<Vec<u8>> = None;
-    loop {
-        let found = view.scan_meta(rows::BLOBS, last.as_deref(), PAGE)?;
+/// What there is of an account.
+pub struct Status {
+    account: u32,
+    head: Head,
+    nodes: Nodes,
+    walk: Walk,
+    blocks: Distinct,
+    records: u64,
+    place: Place,
+    expected: u64,
+    blobs: Blobs,
+}
+
+impl Status {
+    fn new(found: &Found, head: Head) -> Result<Status, Stop> {
+        let mut blocks = Distinct::new(MOST_SHELVED);
+        blocks.add(&head.commit.digest);
+        let blobs = Blobs::of(&found.view)?;
+        Ok(Status { account: found.number, head, nodes: found.view.nodes(), walk: Walk::new(head.data), blocks, records: 0, place: Place::start(None), expected: 0, blobs })
+    }
+
+    /// Whether that was all.
+    fn go_on(&mut self, work: &mut Work) -> Result<bool, Stop> {
+        while let Some(step) = self.walk.next(&self.nodes)? {
+            match step {
+                Step::Node { cid, .. } => self.blocks.add(&cid.digest),
+                Step::Record { value, .. } => {
+                    self.records += 1;
+                    self.blocks.add(&value.digest)
+                }
+            };
+            work.add(1)?;
+            if work.is_tired() {
+                return Ok(false);
+            }
+        }
+        let view = self.nodes.view();
+        while !self.place.next(view, work)?.is_empty() {
+            self.expected += self.place.named.len() as u64;
+            if work.is_tired() {
+                return Ok(false);
+            }
+        }
+        while self.blobs.next(view, work)? {
+            if work.is_tired() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Counts blocks, of which the same may stand in several places. The first 60 bits of a digest are enough to tell two apart, and a wrong count would only be this account's. 12 of them say on which
+/// shelf the rest stands, which takes 6 bytes and some room to grow. A hash table has up to 18 for each, and an account can have millions.
+///
+/// If more than `most` have no room even with each of them once, half of the shelves go, and so on. Digests are as good as random, so among those that are left as many of a hundred came again as among all.
+struct Distinct {
+    shelves: Vec<Shelf>,
+    /// How many there are on all shelves.
+    shelved: usize,
+    most: usize,
+    added: u64,
+}
+
+#[derive(Clone)]
+struct Shelf {
+    /// How many came here.
+    came: u64,
+    there: Vec<[u8; 6]>,
+}
+
+/// 2 million, which is up to 15 MB. As many counts can wait as the lane for them has places.
+const MOST_SHELVED: usize = 2 << 20;
+
+impl Distinct {
+    fn new(most: usize) -> Distinct {
+        Distinct { shelves: vec![Shelf { came: 0, there: Vec::new() }; SHELVES], shelved: 0, most, added: 0 }
+    }
+
+    fn add(&mut self, digest: &[u8; 32]) {
+        self.added += 1;
+        let [a, b, c, d, e, f, g, ..] = *digest;
+        let Some(shelf) = self.shelves.get_mut(usize::from(a) << 4 | usize::from(b >> 4)) else { return };
+        shelf.came += 1;
+        if shelf.there.len() == shelf.there.capacity() {
+            shelf.there.reserve_exact(shelf.there.len() / 4 + 1);
+        }
+        shelf.there.push([b, c, d, e, f, g]);
+        self.shelved += 1;
+        if self.shelved > self.most {
+            self.tidy();
+            // Or it would tidy up again and again.
+            while self.shelved > self.most / 2 && self.shelves.len() > 1 {
+                self.shelves.truncate(self.shelves.len() / 2);
+                self.shelved = self.shelves.iter().map(|shelf| shelf.there.len()).sum();
+            }
+        }
+    }
+
+    /// Leaves each of them once.
+    fn tidy(&mut self) {
+        self.shelved = 0;
+        for shelf in &mut self.shelves {
+            shelf.there.sort_unstable();
+            shelf.there.dedup();
+            self.shelved += shelf.there.len();
+        }
+    }
+
+    /// Exact if no shelf had to go, or if no block came twice.
+    fn count(&mut self) -> u64 {
+        self.tidy();
+        let came: u64 = self.shelves.iter().map(|shelf| shelf.came).sum();
+        if came == 0 { self.added } else { self.added * self.shelved as u64 / came }
+    }
+}
+
+const SHELVES: usize = 4096;
+
+/// Counts the blobs that there are. One that has only a takedown left is none, unless a record names it: then it is expected, and nobody can bring it.
+struct Blobs {
+    has_spaces: bool,
+    last: Option<Vec<u8>>,
+    is_over: bool,
+    count: u64,
+}
+
+impl Blobs {
+    fn of(view: &View) -> Result<Blobs, Stop> {
+        Ok(Blobs { has_spaces: !view.scan_meta(rows::BLOBS_IN_SPACES, None, 1)?.is_empty(), last: None, is_over: false, count: 0 })
+    }
+
+    /// Goes through another page of them, if there is one.
+    fn next(&mut self, view: &View, work: &mut Work) -> Result<bool, Stop> {
+        if self.is_over {
+            return Ok(false);
+        }
+        let found = view.scan_meta(rows::BLOBS, self.last.as_deref(), PAGE)?;
         for (key, row) in &found {
             let is_gone = Blob::read(row).is_some_and(|blob: Blob| blob.is_gone);
             // One that only a space names is counted by nobody else either. An app that knows nothing of spaces would wonder.
-            let is_in_spaces = |cid: &Cid| if has_spaces { spaces::blobs::is_named(view, cid) } else { Ok(false) };
+            let is_in_spaces = |cid: &Cid| if self.has_spaces { spaces::blobs::is_named(view, cid) } else { Ok(false) };
             if let Some(cid) = rows::blob_of(key)
                 && (!is_gone && !is_in_spaces(&cid)? || blob::is_used(view, &cid)?)
             {
-                count += 1;
+                self.count += 1;
             }
         }
         work.add(found.len())?;
-        match found.last() {
-            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
-            _ => return Ok(count),
-        }
+        self.is_over = found.len() < PAGE;
+        self.last = found.into_iter().last().map(|(key, _)| key);
+        Ok(true)
     }
 }
 
@@ -169,28 +295,119 @@ impl Place {
     }
 }
 
+/// The same for whoever may take their time, and wants to go on later.
+pub struct Uses(Place);
+
+impl Uses {
+    /// From this blob on, or from the first one
+    pub fn from(cid: Option<&str>) -> Uses {
+        let after = cid.map(|cid: &str| [rows::BLOB_USES, &cid.as_bytes()[..cid.len().min(LONGEST_CURSOR)]].concat());
+        Uses(Place { after, is_over: false, named: Vec::new() })
+    }
+
+    /// The next few that records name, each once.
+    pub fn next(&mut self, view: &View) -> Result<Vec<String>, Stop> {
+        let mut work = Work { reads: Reads::Wait, done: 0 };
+        Ok(self.0.next(view, &mut work)?.iter().map(|named: &(String, Vec<u8>)| named.0.clone()).collect())
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.0.is_over
+    }
+
+    /// The last blob that it gave. Whoever begins there finds all that comes after it.
+    pub fn place(&self) -> Option<String> {
+        let after = self.0.after.as_ref()?.strip_prefix(rows::BLOB_USES)?;
+        Some(String::from_utf8_lossy(after.strip_suffix(&[1]).unwrap_or(after)).into_owned())
+    }
+}
+
 /// com.atproto.repo.listMissingBlobs
 pub fn list_missing_blobs(turn: &mut Turn) -> Result<Done, Stop> {
     let limit = number_param(turn.params, "limit").unwrap_or(500).max(1) as usize;
     let cursor = text_param(turn.params, "cursor").filter(|cursor: &&str| !cursor.is_empty());
     let found = requester(turn)?;
     wait_for_turn(turn, &found, "blobs")?;
-    let mut work = Work::of(turn);
-    let mut place = Place::start(cursor);
-    let mut missing: Vec<(String, Vec<u8>)> = Vec::new();
-    'pages: while !place.next(&found.view, &mut work)?.is_empty() {
-        for (cid, record) in &place.named {
-            if found.view.meta(&rows::blob_key_of(cid))?.is_none() {
-                missing.push((cid.clone(), record.clone()));
-                if missing.len() == limit {
-                    break 'pages;
-                }
-            }
-        }
+    let mut missing = match turn.facts.counting.take() {
+        Some(Counting::Missing(missing)) if missing.account == found.number => missing,
+        _ => Box::new(Missing { account: found.number, view: found.view, place: Place::start(cursor), found: Vec::new() }),
+    };
+    if !missing.go_on(limit, &mut Work::of(turn))? {
+        turn.facts.counting = Some(Counting::Missing(missing));
+        return Err(Stop::Paused);
     }
+    let missing = &missing.found;
     let item = |of: &(String, Vec<u8>)| {
         Obj::new().text("cid", &of.0).text("recordUri", &format!("at://{}/{}", found.did, String::from_utf8_lossy(&of.1))).done()
     };
     let answer = Obj::new().put("blobs", Json::Array(missing.iter().map(item).collect()));
     Ok(Done::read(answer.maybe("cursor", missing.last().map(|last| last.0.as_str())).response()))
+}
+
+/// Which blobs an account's records name that aren't there.
+pub struct Missing {
+    account: u32,
+    view: View,
+    place: Place,
+    /// Each with one record that names it.
+    found: Vec<(String, Vec<u8>)>,
+}
+
+impl Missing {
+    /// Whether that was all, or as many as were asked for.
+    fn go_on(&mut self, limit: usize, work: &mut Work) -> Result<bool, Stop> {
+        while !self.place.next(&self.view, work)?.is_empty() {
+            for (cid, record) in &self.place.named {
+                if self.view.meta(&rows::blob_key_of(cid))?.is_none() {
+                    self.found.push((cid.clone(), record.clone()));
+                    if self.found.len() == limit {
+                        return Ok(true);
+                    }
+                }
+            }
+            if work.is_tired() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many are there twice or more often, and some differ only in the last byte that counts.
+    #[test]
+    fn each_block_counts_once() {
+        let mut blocks = Distinct::new(MOST_SHELVED);
+        for i in 0..60_000u32 {
+            blocks.add(&hash::sha256(&(i % 25_000).to_le_bytes()));
+        }
+        for last in 0..100 {
+            let mut digest = [7; 32];
+            digest[6] = last;
+            // Nobody looks at this one.
+            digest[7] = last;
+            blocks.add(&digest);
+            digest[7] = last + 1;
+            blocks.add(&digest);
+        }
+        assert_eq!(blocks.count(), 25_100);
+        assert_eq!(Distinct::new(MOST_SHELVED).count(), 0);
+    }
+
+    /// With room for few it still knows if none is there twice, and is about right if some are.
+    #[test]
+    fn many_blocks_are_counted_by_some_of_them() {
+        for (different, least, most) in [(100_000, 100_000, 100_000), (70_000, 69_000, 71_000), (5_000, 5_000, 5_000), (1, 1, 1)] {
+            let mut blocks = Distinct::new(10_000);
+            for i in 0..100_000u32 {
+                blocks.add(&hash::sha256(&(i % different).to_le_bytes()));
+                assert!(blocks.shelves.iter().map(|shelf| shelf.there.len()).sum::<usize>() <= 10_000);
+            }
+            let count = blocks.count();
+            assert!((least..=most).contains(&count), "{different}: {count}");
+        }
+    }
 }

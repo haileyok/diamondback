@@ -579,7 +579,7 @@ impl Writer {
 fn whatever_writes_has_somebody_who_pays() {
     let world = World::with(|config| {
         services(config);
-        (config.has_oauth, config.has_rate_limits) = (true, true);
+        (config.has_oauth, config.has_rate_limits, config.has_pulls) = (true, true, true);
     });
     publish(&world, APP);
     let nonce = nonce(&world);
@@ -651,6 +651,14 @@ fn whatever_writes_has_somebody_who_pays() {
     writer.asks(post("server.createAppPassword", r#"{"name":"phone"}"#));
     writer.asks(post("server.revokeAppPassword", r#"{"name":"phone"}"#));
     writer.asks(post("server.deactivateAccount", "{}"));
+    // Its document names another server for a moment, and this one is to fetch the account from there.
+    let theirs = format!(r##"{{"id":"{did}","service":[{{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://old.zz"}}]}}"##);
+    let url = format!("https://plc.test/{}", did.replace(':', "%3A"));
+    writer.world.net.lock().unwrap().pages.insert(url.clone(), Ok((200, theirs)));
+    for name in ["startPull", "stopPull"] {
+        writer.asks(Ask::poke(&format!("at.hailey.diamondback.{name}")).bearer(&token));
+    }
+    writer.world.net.lock().unwrap().pages.remove(&url);
     writer.asks(poke("server.activateAccount"));
     for name in ["reserveKemKey", "reserveSigningKey"] {
         writer.asks(Ask::post(&format!("com.atproto.server.{name}"), "{}"));
@@ -755,8 +763,13 @@ fn batches_go_to_the_store_in_one_place() {
     }
     found.sort();
     assert!(count > 100, "{count}");
+    // A repository that comes as a whole has a batch too, which goes through `pay::submit_files`.
     assert_eq!(found, [
+        "server/src/large.rs: match coming.load.submit(batch, &WATCHED) {",
+        "server/src/pay.rs: let ticket = large.submit(server, batch).map_err(|halted| match halted {",
         "server/src/pay.rs: let ticket = server.store.submit(batch).map_err(Unwritten::Store)?;",
         "server/src/pay.rs: server.store.submit(batch)",
+        // `diamondback restore`, before there is a server. Nobody has asked for that but the operator.
+        "server/src/restored.rs: match store.submit(all.clone()) {",
     ]);
 }

@@ -11,9 +11,9 @@ TESTS = [
     "unfinished_requests_make_room", "who_makes_room_first", "who_keeps_a_place", "idle_clients_make_room", "loops_share_places", "a_late_handler_blames_nobody", "connections_of_one_client",
     "who_reads_nothing_goes_first", "who_was_not_read_has_time", "answers_are_the_last_while_places_are_short", "small_requests_make_room", "who_reads_earlier_answers_keeps_its_place",
     "slow_clients_get_all_before_a_reset", "a_reset_waits_for_nobody_for_long", "who_sends_on_gets_the_answer", "who_only_pauses_is_not_read",
-    "what_is_read_ahead_counts",
+    "what_is_read_ahead_counts", "bodies_that_turn_out_to_be_long",
 ]  # fmt: skip
-PLACES, CONNECTION, LOOP, SERVING, SYS = "places.rt", "connection.rt", "event_loop.rt", "serving.rt", "sys.rt"
+PLACES, CONNECTION, LOOP, SERVING, SYS, BODY = "places.rt", "connection.rt", "event_loop.rt", "serving.rt", "sys.rt", "body.rt"
 # Not here: a loop that is asked who may go has to say so before it sleeps (`asked` in `turn_until_stopped`). Without that the others go on without it 0.1 s later, and no test sees that.
 # Nor `incoming.is_none()` in `may_be_stuck`: what is read of a body that is passed on would wait in the inbox, under the same limit, until its queue has room.
 PLANTS = [
@@ -78,6 +78,11 @@ PLANTS = [
     ("the end counts before the requests that came ahead of it", LOOP, "size == 0 && !connection.inbox.is_empty() && connection.may_be_stuck()", "false"),
     ("whoever is silent is read, though Linux has room", LOOP, "info.window == 0 && info.silence >= LOOK_AGAIN as u32", "info.silence >= LOOK_AGAIN as u32"),
     ("memory is looked at only after all that have read ahead in a second", LOOP, "            // Thousands may read ahead in the same second.\n            self.make_room();\n", ""),
+    ("of a body that turns out to be long the piece is lost with which it does", CONNECTION, "                                    gathered.extend_from_slice(piece);\n", ""),
+    ("what was gathered of it is lost", SERVING, "            pipe.begin(bytes);\n", ""),
+    ("its connection never reads on", BODY, "        queue.pieces.push_back(bytes);\n        queue.writer_waits = true;\n", "        queue.pieces.push_back(bytes);\n"),
+    ("one that is short is read as it comes too", SERVING, "if matches!(framing, Framing::Length(length) if length > max as u64) { Admit::Stream }", "if max > 0 { Admit::Stream }"),
+    ("one that says that it is long is gathered up to there", SERVING, "Admit::Either { max } => if matches!(framing, Framing::Length(length) if length > max as u64) { Admit::Stream } else { Admit::Body { max } },", "Admit::Either { max } => Admit::Body { max },"),
 ]
 
 
@@ -109,7 +114,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     for name in ("crates", "tools"):
         shutil.copytree(ROOT / name, tree / name, ignore=shutil.ignore_patterns("__pycache__", "target"))
-    code = {name: (tree / "crates/http/src" / name).read_text() for name in (PLACES, CONNECTION, LOOP, SERVING, SYS)}
+    code = {name: (tree / "crates/http/src" / name).read_text() for name in (PLACES, CONNECTION, LOOP, SERVING, SYS, BODY)}
     for number in chosen:
         _, name, old, _ = PLANTS[number]
         assert code[name].count(old) == 1, f"{number} is there {code[name].count(old)} times"

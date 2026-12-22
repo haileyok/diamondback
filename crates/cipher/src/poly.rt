@@ -1,0 +1,121 @@
+//! Poly1305 (RFC 8439, section 2.5): the text is a polynomial, evaluated at a secret point modulo 2^130 - 5.
+//!
+//! Numbers are three limbs of 44, 44 and 42 bits, so a product and the sums of three of them fit into 128 bits with room.
+
+const LOW44: u64 = (1 << 44) - 1;
+const LOW42: u64 = (1 << 42) - 1;
+
+/// So many bytes make one coefficient.
+const BLOCK: usize = 16;
+
+pub struct Poly {
+    /// The point.
+    r: [u64; 3],
+    /// What is added at the end.
+    s: [u64; 2],
+    /// The value so far. Each limb may be a little over its bits.
+    h: [u64; 3],
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+}
+
+impl Poly {
+    pub fn new(key: &[u8; 32]) -> Poly {
+        // Section 2.5.1: some bits of the point are always 0.
+        let low = word(&key[..8]) & 0x0fff_fffc_0fff_ffff;
+        let high = word(&key[8..16]) & 0x0fff_fffc_0fff_fffc;
+        let r = [low & LOW44, (low >> 44 | high << 20) & LOW44, high >> 24];
+        Poly { r, s: [word(&key[16..24]), word(&key[24..])], h: [0; 3] }
+    }
+
+    /// Adds a text that is filled up with zeros to whole blocks.
+    pub fn add_filled(&mut self, text: &[u8]) {
+        let [r0, r1, r2] = self.r;
+        // 2^132 is 20 modulo 2^130 - 5.
+        let (s1, s2) = (r1 * 20, r2 * 20);
+        let [mut h0, mut h1, mut h2] = self.h;
+        let mut last = [0; BLOCK];
+        for piece in text.chunks(BLOCK) {
+            let block = if piece.len() == BLOCK {
+                piece
+            } else {
+                last[..piece.len()].copy_from_slice(piece);
+                &last[..]
+            };
+            let (low, high) = (word(&block[..8]), word(&block[8..]));
+            // Each block has a 1 behind its last bit.
+            h0 += low & LOW44;
+            h1 += (low >> 44 | high << 20) & LOW44;
+            h2 += high >> 24 | 1 << 40;
+
+            let wide = |a: u64, b: u64| a as u128 * b as u128;
+            let d0 = wide(h0, r0) + wide(h1, s2) + wide(h2, s1);
+            let d1 = wide(h0, r1) + wide(h1, r0) + wide(h2, s2) + (d0 >> 44);
+            let d2 = wide(h0, r2) + wide(h1, r1) + wide(h2, r0) + (d1 >> 44);
+            h0 = (d0 as u64 & LOW44) + (d2 >> 42) as u64 * 5;
+            h1 = (d1 as u64 & LOW44) + (h0 >> 44);
+            h0 &= LOW44;
+            h2 = d2 as u64 & LOW42;
+        }
+        self.h = [h0, h1, h2];
+    }
+
+    pub fn finish(self) -> [u8; 16] {
+        let [mut h0, mut h1, mut h2] = self.h;
+        // Two rounds bring each limb below its bits, whatever the first carry was.
+        for _ in 0..2 {
+            h1 += h0 >> 44;
+            h0 &= LOW44;
+            h2 += h1 >> 44;
+            h1 &= LOW44;
+            h0 += (h2 >> 42) * 5;
+            h2 &= LOW42;
+        }
+        h1 += h0 >> 44;
+        h0 &= LOW44;
+        // The value is below 2^130, and may be 2^130 - 5 or more. Then it is what is left of 2^130 if 5 is added.
+        let g0 = h0 + 5;
+        let g1 = h1 + (g0 >> 44);
+        let g2 = h2 + (g1 >> 44);
+        let is_over = (g2 >> 42).wrapping_neg();
+        h0 = h0 & !is_over | g0 & LOW44 & is_over;
+        h1 = h1 & !is_over | g1 & LOW44 & is_over;
+        h2 = h2 & !is_over | g2 & LOW42 & is_over;
+
+        let value = h0 as u128 | (h1 as u128) << 44 | (h2 as u128) << 88;
+        value.wrapping_add(self.s[0] as u128 | (self.s[1] as u128) << 64).to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 8439, appendix A.3, tests 7 to 11: values at and around 2^130 - 5, which no key that is drawn by chance gets to.
+    #[test]
+    fn at_the_prime() {
+        let block = |text: &str| u128::from_str_radix(text, 16).unwrap().to_be_bytes().to_vec();
+        let point = |byte: u8| {
+            let mut key = [0; 32];
+            key[0] = byte;
+            key
+        };
+        let mut large = point(2);
+        large[16..].fill(0xff);
+        let ones = "ffffffffffffffffffffffffffffffff";
+        let cases = [
+            (point(2), block(ones), "03000000000000000000000000000000"),
+            (large, block("02000000000000000000000000000000"), "03000000000000000000000000000000"),
+            (point(1), [block(ones), block("f0ffffffffffffffffffffffffffffff"), block("11000000000000000000000000000000")].concat(), "05000000000000000000000000000000"),
+            (point(1), [block(ones), block("fbfefefefefefefefefefefefefefefe"), block("01010101010101010101010101010101")].concat(), "00000000000000000000000000000000"),
+            (point(2), block("fdffffffffffffffffffffffffffffff"), "faffffffffffffffffffffffffffffff"),
+        ];
+        for (number, (key, text, tag)) in cases.into_iter().enumerate() {
+            let mut poly = Poly::new(&key);
+            poly.add_filled(&text);
+            assert_eq!(poly.finish().to_vec(), block(tag), "test {}", number + 7);
+        }
+    }
+}

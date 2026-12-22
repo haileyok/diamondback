@@ -9,7 +9,7 @@
 3. **Two dialects, chosen by who checks.** Plain Rattle has *no* bounds or overflow checks at run time: an unproved build of it
    can corrupt memory. `#![dialect(Rust)]` checks at run time and panics (which aborts the process).
    - Core crates (below) are plain Rattle and are meant to be proved.
-   - `http`, `oauth`, `server`, `say`, `diamondback` and most of the store's shell are in the Rust dialect.
+   - `http`, `oauth`, `backup`, `cipher`, `server`, `say`, `diamondback` and most of the store's shell are in the Rust dialect.
    - The server itself listens on loopback only, and `server` enforces it. What faces the internet is a build in which indices and overflow are checked at run
      time in all of our crates but `encoding`: the program with a verdict ([MEMORY-SAFETY.md](MEMORY-SAFETY.md)), or rustc's. And it runs in a sandbox: [PUBLIC.md](PUBLIC.md).
 4. **Total parsers.** A panic aborts the whole server, so whatever reads bytes from the network is `#[total]`, returns
@@ -25,6 +25,7 @@ Each depends only on those above it.
 | `say` | lines on standard error, for whoever runs the server | never panics and never waits, whatever becomes of the log |
 | `encoding` | varint, base32 (lower, no pad), base32-sortable, base58btc, base64url, hex | `decode (encode x) = Some x`; `decode` accepts only what `encode` writes |
 | `hash` | SHA-256, HMAC, HKDF, PBKDF2, SHA-1 (WebSocket handshake only) | equals a direct transcription of FIPS 180-4 |
+| `cipher` | ChaCha20-Poly1305, for backups alone | tested: equals RFC 8439, by vectors that OpenSSL made |
 | `cbor` | DAG-CBOR values, canonical encoder, strict decoder, CIDs | round trip; only the canonical form is accepted; total on all input |
 | `syntax` | DID, handle, NSID, record key, TID, at-uri, datetime | a value of the type satisfies the grammar (type invariant); TIDs strictly increase |
 | `json` | parser, writer, atproto's JSON <-> CBOR mapping (`$link`, `$bytes`, blobs) | total; depth and size bounded |
@@ -41,6 +42,7 @@ Each depends only on those above it.
 | `http` | epoll loops, HTTP/1.1 server and client, WebSockets | tested: buffers, places and times are bounded |
 | `lexicon` | lexicon schemas and record validation | total |
 | `oauth` | what OAuth needs no server for: strangers' keys, nonces, DPoP proofs, what apps say of themselves, scopes in words, pushed requests under our MAC, codes and tokens, and escaped text for the page | a proof that is taken was signed with the key that it names, for that request, and not before its nonce |
+| `backup` | copies the store's files, the log and the blobs to a folder or a bucket while the server runs, and makes a data folder of that | tested: what a restore gives is what a crash at that moment would have left |
 | `server` | XRPC handlers, sessions, sequencer, firehose, proxying, blobs, PLC | tested by the conformance harness |
 | `diamondback` | the program | |
 

@@ -18,7 +18,11 @@ use std::time::Instant;
 use store::{Batch, Head, Reads, Store};
 use syntax::{Did, Tid};
 
+mod any_order;
 mod behind;
+mod counting;
+mod pieces;
+mod pulling;
 pub mod large;
 
 pub const IMPORT: &str = "com.atproto.repo.importRepo";
@@ -941,50 +945,46 @@ fn the_time_goes_with_the_size() {
     assert_eq!(alice.records_count(&world), 0);
 }
 
+/// A small file can say much. What no batch has room for goes into the account's files, and nobody sees a difference.
 #[test]
-fn what_does_not_fit_is_refused_before_it_is_built() {
+fn what_does_not_fit_into_a_batch() {
     let world = World::new();
     let alice = Mover::new(&world, "alice");
-    let too_large = |file: &[u8], count: usize| {
+    let comes = |file: &[u8], count: usize| {
         assert!(file.len() <= server::MOST_IMPORT);
-        // Whoever follows an active account would hear of a repository that grows and grows.
-        crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
-        let state = alice.state(&world);
-        let reply = alice.import(&world, file);
-        assert_eq!((reply.status, reply.at("error").as_str()), (413, "PayloadTooLarge"), "{}", reply.text());
-        assert!(reply.at("message").contains("Deactivate the account (com.atproto.server.deactivateAccount), send the file again"), "{}", reply.text());
-        assert!(alice.state(&world) == state);
-        // Nobody follows this one, so what comes is written in parts.
-        crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = Some(1));
-        let before = world.server.store.standin_submits();
-        done(alice.import(&world, file));
-        assert_eq!(alice.records_count(&world), count);
-        alice.signed(&world);
-        assert!(row(&world, alice.number, b"c/").is_none());
-        world.server.store.standin_submits() - before
+        for is_active in [true, false] {
+            crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = if is_active { None } else { Some(1) });
+            done(alice.import(&world, &Elsewhere::with(&alice.did, &notes(0..5)).file()));
+            let store = &world.server.store;
+            let (submits, loads, events) = (store.standin_submits(), store.standin_loads(), world.events().len());
+            done(alice.import(&world, file));
+            assert_eq!((store.standin_submits(), store.standin_loads(), world.events().len()), (submits + 1, loads + 1, events + usize::from(is_active)));
+            assert_eq!(alice.records_count(&world), count);
+            alice.signed(&world);
+        }
     };
     // One small block that very many keys name: the file is short, but what it says isn't.
     let large = note(&"x".repeat(1_900_000));
     let records: Records = (0..40).map(|i| (format!("{NOTE}/{i:06}"), large.clone())).collect();
-    assert!((8..12).contains(&too_large(&Elsewhere::with(&alice.did, &records).file(), 40)));
+    comes(&Elsewhere::with(&alice.did, &records).file(), 40);
     // Many blobs in few bytes
     let blobs: Vec<Cid> = (0..40_000u32).map(|i| blob_cid(&i.to_be_bytes())).collect();
     let records: Records = (0..12).map(|i| (format!("{NOTE}/{i:06}"), picture(&blobs[..18_000], Some(blob_cid(&[i as u8]))))).collect();
-    assert!(too_large(&Elsewhere::with(&alice.did, &records).file(), 12) >= 8);
+    comes(&Elsewhere::with(&alice.did, &records).file(), 12);
     // Blocks that nothing names
     let theirs = Elsewhere::with(&alice.did, &notes(0..1));
     let mut blocks = theirs.blocks();
     blocks.extend((0..400_000u32).map(|i| (Cid::of(Codec::Raw, &i.to_be_bytes()), i.to_be_bytes().to_vec())));
-    too_large(&file_of(&[theirs.head.unwrap().commit], &blocks), 1);
+    comes(&file_of(&[theirs.head.unwrap().commit], &blocks), 1);
 }
 
-// ---- More than one batch has room for
+// ---- More than one batch can delete
 
 const LARGE: usize = 8;
 /// How many blobs each of the large records names
 const BLOBS: u32 = 10_000;
 
-/// An account that has so much that it takes several batches to delete it, though no file was too large. Only the rows about its blobs weigh that much:
+/// An account that has so much that no batch could delete it, though no file was too large. Only the rows about its blobs weigh that much:
 /// they have the records' keys, which are long.
 struct Crowded {
     alice: Mover,
@@ -1036,17 +1036,17 @@ impl Crowded {
         Ask::upload(IMPORT, CAR, file).bearer(&self.alice.token).job()
     }
 
-    /// Runs it until it has written so many parts, or is done.
-    fn run(&self, world: &World, job: &mut server::Job, parts: usize) -> bool {
+    /// Runs it for so many strides, or until it is done. Up to then the account has what it had.
+    fn run(&self, world: &World, job: &mut server::Job, strides: usize) -> bool {
         let mut reads = Reads::Cached;
-        let mut count = 0;
-        while count < parts {
+        let (mut count, head) = (0, self.alice.head(world).commit);
+        while count < strides {
             match job.run(&world.server, reads) {
                 server::Step::Cold => reads = Reads::Wait,
                 server::Step::Later(pause) => std::thread::sleep(pause),
                 server::Step::Again => {
                     count += 1;
-                    self.is_whole(world);
+                    assert!(self.alice.head(world).commit == head);
                 }
                 server::Step::Commit(_, response) => {
                     job.clean(&world.server);
@@ -1060,19 +1060,6 @@ impl Crowded {
         false
     }
 
-    /// Whatever a part leaves is a repository with fewer of the old records, and its rows say what those name.
-    fn is_whole(&self, world: &World) {
-        self.alice.signed(world);
-        let records = self.alice.records(world);
-        assert!(records.len() < self.old.len() && records.iter().all(|(key, record)| self.old.get(key) == Some(record)));
-        assert!((50..100).all(|i| records.contains_key(&format!("{NOTE}/{i:06}"))));
-        let large = records.values().filter(|record| record.len() > 10_000).count();
-        let uses = rows(world, self.alice.number, "x/").len();
-        assert_eq!(uses, large * (BLOBS as usize + 1) + usize::from(records.contains_key(&format!("{NOTE}/self"))));
-        let status = self.alice.get(world, STATUS, "").ok();
-        assert_eq!(status.at("indexedRecords"), records.len().to_string());
-    }
-
     /// What there is in the end, however it came to that: the records, the rows, and which blobs have a file
     fn end(&self, world: &World) -> (Records, Vec<String>, [bool; 3], [bool; 3]) {
         let is_temporary = |cid: &Cid| {
@@ -1083,17 +1070,23 @@ impl Crowded {
     }
 }
 
+/// How many strides it takes until such an import has begun with the account's new files
+const BEGUN: usize = 4;
+
 #[test]
-fn an_import_makes_room_for_itself() {
-    let world = World::new();
+fn an_import_into_a_crowded_account() {
+    let mut world = World::new();
     let crowded = crowded(&world);
     let (records, theirs) = crowded.next();
-    let events = world.events().len();
-    let before = world.server.store.standin_submits();
-    let mut job = crowded.job(&theirs.file());
-    assert!(crowded.run(&world, &mut job, usize::MAX));
-    let submits = world.server.store.standin_submits() - before;
-    assert!((3..20).contains(&submits), "{submits}");
+    let (events, submits, loads) = (world.events().len(), world.server.store.standin_submits(), world.server.store.standin_loads());
+    // Whoever is cut off has all that there was.
+    let before = crowded.end(&world);
+    assert!(!crowded.run(&world, &mut crowded.job(&theirs.file()), BEGUN));
+    assert_eq!(world.server.store.standin_loads(), loads + 1);
+    world.restart(|_| ());
+    assert!(crowded.end(&world) == before);
+    assert!(crowded.run(&world, &mut crowded.job(&theirs.file()), usize::MAX));
+    assert_eq!((world.server.store.standin_submits(), world.server.store.standin_loads()), (submits + 1, loads + 2));
     let whole = crowded.end(&world);
     assert!(whole.0 == records && crowded.alice.head(&world).data == theirs.head.unwrap().data);
     let mut uses = vec![(crowded.blobs[1], "new"), (crowded.blobs[2], "self"), (blob_cid(b"missing"), "self")];
@@ -1103,35 +1096,9 @@ fn an_import_makes_room_for_itself() {
     all.extend(uses.iter().map(|(cid, rkey)| format!("x/{} {NOTE}/{rkey}", cid.to_text())));
     assert_eq!(whole.1, all);
     // What nobody names any more is gone, and what is named again never was. The notes about uploads are gone too.
-    assert_eq!((whole.2, whole.3), ([false; 3], [false, true, true]));
+    assert_eq!(whole.2, [false; 3]);
     assert!(rows(&world, 0, "b/").is_empty());
     assert_eq!(world.events().len(), events);
-
-    // Killed after some of the parts, and sent again. Until then the blobs that will be named again wait like uploads.
-    for parts in 1..submits as usize {
-        if parts > 2 && parts + 1 < submits as usize {
-            continue;
-        }
-        let world = World::new();
-        let crowded = self::crowded(&world);
-        let file = crowded.next().1.file();
-        assert!(!crowded.run(&world, &mut crowded.job(&file), parts));
-        if parts + 1 == submits as usize {
-            assert_eq!(crowded.end(&world).2, [false, true, true]);
-            assert_eq!(rows(&world, 0, "b/").len(), 2);
-            // It may have stopped because there is a new password. They came long before that, so they don't go with it, and take none of the room for uploads.
-            let set = |after: fn(u64) -> u64| crate::accounts::steps::change(&world, &crowded.alice.did, |account| account.epoch = after(account.epoch));
-            set(|epoch| epoch + 1);
-            server::clear_staged(&world.server, &|_| panic!("nothing is deleted"));
-            set(|epoch| epoch - 1);
-            let staged = server::Staged::read(&row(&world, crowded.alice.number, b"b/").unwrap()).unwrap();
-            assert!(staged.waiting.len() == 1 && staged.waiting[0].by.is_none() && staged.waiting[0].count == 2);
-            assert_eq!(crowded.end(&world).3[1..], [true, true]);
-        }
-        done(crowded.alice.import(&world, &file));
-        assert!(crowded.end(&world) == whole, "{parts}");
-        assert!(rows(&world, 0, "b/").is_empty());
-    }
 }
 
 /// With takedowns of all three blobs it goes the same way, and what stays then are the takedowns.
@@ -1152,10 +1119,9 @@ fn an_import_makes_room_beside_takedowns() {
     assert_eq!(waiting(&world, &crowded.alice), (0, 0));
 }
 
-/// The rows of blobs that are taken down stay when their records go, with the moderators' words. An import counts them before it builds a batch, or it would find in the end
-/// that nothing fits.
+/// The rows of blobs that are taken down stay when their records go, with the moderators' words. All of them have more than a batch.
 #[test]
-fn long_takedowns_take_several_batches() {
+fn long_takedowns_stay() {
     let world = World::new();
     let alice = Mover::new(&world, "alice");
     let mut records = Records::new();
@@ -1175,7 +1141,7 @@ fn long_takedowns_take_several_batches() {
     let before = world.server.store.standin_submits();
     done(alice.import(&world, &Elsewhere::with(&alice.did, &notes(0..3)).file()));
     let submits = world.server.store.standin_submits() - before;
-    assert!((2..12).contains(&submits), "{submits}");
+    assert_eq!(submits, 1);
     assert!(alice.records(&world) == notes(0..3));
     let left = self::rows(&world, alice.number, "f/");
     assert!(left.len() == 400 && left.iter().all(|row| server::Blob::read(&row.1).unwrap().is_gone));
@@ -1199,20 +1165,13 @@ fn what_makes_room_counts_its_blobs_off() {
         put(&world, alice.number, vec![(key, Some(blob.write()))]);
     }
     assert_eq!(waiting(&world, alice), (2, 2));
-    // The second one waits for its new record without its password, which may end before the import does. The first goes with the last batch.
-    let mut job = crowded.job(&crowded.next().1.file());
-    let mut waits = Vec::new();
-    while !crowded.run(&world, &mut job, 1) {
-        let staged = server::Staged::read(&row(&world, alice.number, b"b/").unwrap()).unwrap();
-        waits = staged.waiting.into_iter().map(|one| (one.by, one.count)).collect();
-    }
-    assert_eq!(waits, [(None, 2), (by, 1)]);
-    assert_eq!(waiting(&world, alice), (0, 0));
-    assert_eq!((crowded.end(&world).2, crowded.end(&world).3), ([false; 3], [false, true, true]));
+    assert!(crowded.run(&world, &mut crowded.job(&crowded.next().1.file()), usize::MAX));
+    // The first one still waits for a record, as it says of itself. It goes when its time is over.
+    assert_eq!(waiting(&world, alice), (1, 1));
+    assert_eq!((crowded.end(&world).2, crowded.end(&world).3), ([true, false, false], [true; 3]));
 }
 
-/// An older program has ended a takedown of these, and nobody knows if they have files (`Blob::is_counted`). They count for nothing, also if a later part names one again: that one is
-/// missing then, and whoever moves in sends it as any other that is missing.
+/// An older program has ended a takedown of these, and nobody knows if they have files (`Blob::is_counted`). They count for nothing, and those that a new record names stay as they are.
 #[test]
 fn what_makes_room_and_was_not_counted_stays_so() {
     let world = World::new();
@@ -1225,21 +1184,19 @@ fn what_makes_room_and_was_not_counted_stays_so() {
     }
     assert!(crowded.run(&world, &mut crowded.job(&crowded.next().1.file()), usize::MAX));
     assert_eq!((waiting(&world, alice), row(&world, alice.number, b"b/").is_none()), ((0, 0), true));
-    assert_eq!((crowded.end(&world).2, crowded.end(&world).3), ([false; 3], [false; 3]));
-    let missing = alice.get(&world, "com.atproto.repo.listMissingBlobs", "").ok().text();
-    assert!(crowded.blobs[1..].iter().all(|cid| missing.contains(&cid.to_text())), "{missing}");
+    assert_eq!((crowded.end(&world).2, crowded.end(&world).3), ([false; 3], [false, true, true]));
 }
 
-/// The account may write between two parts. What it wrote goes too, though it wasn't there when the import made its plan.
+/// The account may write in the middle. What it wrote goes too, though it wasn't there when the import began.
 #[test]
-fn a_write_between_two_parts() {
+fn a_write_in_the_middle_of_an_import() {
     let world = World::new();
     let crowded = crowded(&world);
     let alice = &crowded.alice;
     crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
     let (records, theirs) = crowded.next();
     let mut job = crowded.job(&theirs.file());
-    assert!(!crowded.run(&world, &mut job, 1));
+    assert!(!crowded.run(&world, &mut job, BEGUN));
     for rkey in ["0-between", "z-between"] {
         let body = format!(r#"{{"repo":"{}","collection":"{NOTE}","rkey":"{rkey}","record":{{"$type":"{NOTE}"}}}}"#, alice.did);
         world.ask(&Ask::post("com.atproto.repo.createRecord", &body).bearer(&alice.token)).ok();
@@ -1251,16 +1208,28 @@ fn a_write_between_two_parts() {
 
 /// An import costs an account that is active what else it writes with, and one that isn't has points for that alone: whose they are, and how many there are each hour.
 fn purse(is_active: bool) -> u32 {
+    // With 1.5 GB as the largest file
     if is_active { 5000 } else { 30_000 }
 }
 
 /// Uses up the points for imports until fewer are left than so many. What comes is paid by its length, whatever is in it.
 fn use_up(world: &World, alice: &Mover, is_active: bool, least: u32) {
-    let all = purse(is_active);
-    let used = || world.server.limits.used(alice.number, is_active);
-    while all - used() >= least {
-        let size = (20_000 * (all - used() - least / 2)).min(33_000_000);
+    use_up_by(world, alice, is_active, least, &|points| {
+        let size = (20_000 * points).min(33_000_000);
         alice.import(world, &vec![0; size as usize]).is(400, "InvalidRequest", "the body isn't a CAR file of version 1");
+    });
+}
+
+/// The same for an account that isn't active, by something that costs a point for each 200 KB of the length that it says.
+fn use_up_with(world: &World, alice: &Mover, least: u32, send: &dyn Fn(usize)) {
+    use_up_by(world, alice, false, least, &|points| send(200_000 * points as usize));
+}
+
+fn use_up_by(world: &World, alice: &Mover, is_active: bool, least: u32, pay: &dyn Fn(u32)) {
+    let all = purse(is_active);
+    let used = || world.server.limits.used(&world.server, alice.number, is_active);
+    while all - used() >= least {
+        pay(all - used() - least / 2);
     }
 }
 
@@ -1270,8 +1239,8 @@ fn with_limits(world: &mut World) {
     *world = World::over(store, |config| config.has_rate_limits = true);
 }
 
-/// An import takes a while, and is of no use to its owner if the session was stolen. So a new password ends it where it is, between two parts or right before one, and nothing of the file
-/// comes after that.
+/// An import takes a while, and is of no use to its owner if the session was stolen. So a new password ends it, in the middle or right before its end, and nothing of the file
+/// comes.
 #[test]
 fn an_import_ends_with_its_session() {
     for is_late in [false, true] {
@@ -1279,7 +1248,7 @@ fn an_import_ends_with_its_session() {
         let crowded = crowded(&world);
         let (_, theirs) = crowded.next();
         let mut job = crowded.job(&theirs.file());
-        assert!(!crowded.run(&world, &mut job, 1));
+        assert!(!crowded.run(&world, &mut job, BEGUN));
         let (server, number) = (world.server.clone(), crowded.alice.number);
         let new_password = move || {
             let mut account = server::Account::read(&row_of(&server, number)).unwrap();
@@ -1313,7 +1282,7 @@ fn an_import_by_an_oauth_app() {
         let (records, theirs) = crowded.next();
         let ask = Ask::upload(IMPORT, CAR, &theirs.file());
         let mut job = methods::by(&world, &ask, &token).job();
-        assert!(!crowded.run(&world, &mut job, 1));
+        assert!(!crowded.run(&world, &mut job, BEGUN));
         let (server, number) = (world.server.clone(), crowded.alice.number);
         let (key, grant) = tokens::grants(&world).remove(0);
         let next = move || {
@@ -1342,10 +1311,9 @@ fn row_of(server: &server::Server, number: u32) -> Vec<u8> {
     server.store.view(number, Reads::Wait).unwrap().meta(b"a/").unwrap().unwrap()
 }
 
-/// An import in several parts costs as much as the largest batch, before the first of them. So it isn't cut off when the points are used up on the way.
+/// What an import costs comes from the points that the account has for that, or for writing if it is active.
 #[test]
-fn an_import_in_parts_is_paid_for_at_once() {
-    const COSTS: u32 = 1 + (32 * 1024 * 1024 - 20_000u32).div_ceil(20_000);
+fn whose_points_an_import_costs() {
     for is_active in [true, false] {
         let mut world = World::new();
         let crowded = crowded(&world);
@@ -1354,17 +1322,17 @@ fn an_import_in_parts_is_paid_for_at_once() {
             crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
         }
         with_limits(&mut world);
-        use_up(&world, alice, is_active, COSTS);
-        let used = |world: &World, is_active: bool| world.server.limits.used(alice.number, is_active);
+        use_up(&world, alice, is_active, 100);
+        let used = |world: &World, is_active: bool| world.server.limits.used(&world.server, alice.number, is_active);
         assert_eq!(used(&world, !is_active), 0);
-        let (state, before) = (alice.state(&world), world.server.store.standin_submits());
+        let state = alice.state(&world);
         alice.import(&world, &file).is(429, "RateLimitExceeded", "Rate Limit Exceeded");
-        assert!(alice.state(&world) == state && world.server.store.standin_submits() == before);
+        assert!(alice.state(&world) == state);
 
         with_limits(&mut world);
         done(alice.import(&world, &file));
-        assert!(world.server.store.standin_submits() - before >= 3);
-        assert_eq!((used(&world, is_active), used(&world, !is_active)), (COSTS, 0));
+        assert!(used(&world, is_active) > 100);
+        assert_eq!(used(&world, !is_active), 0);
     }
 }
 
@@ -1372,12 +1340,12 @@ fn an_import_in_parts_is_paid_for_at_once() {
 /// what its file costs. If it cost what it would have written, the third one would take the account's last points, and nobody could post for an hour.
 #[test]
 fn imports_that_others_keep_from_their_end() {
-    let mut world = World::new();
-    let crowded = crowded(&world);
-    let (alice, file) = (&crowded.alice, crowded.next().1.file());
+    let world = World::with(|config| config.has_rate_limits = true);
+    let alice = Mover::new(&world, "alice");
     crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
-    let store = std::mem::replace(&mut Arc::get_mut(&mut world.server).unwrap().store, Store::standin());
-    let world = World::over(store, |config| config.has_rate_limits = true);
+    // Ten keys name one record of 1.9 MB, so it writes ten times as much as it has.
+    let large = note(&"x".repeat(1_900_000));
+    let file = Elsewhere::with(&alice.did, &(0..10).map(|i| (format!("{NOTE}/{i:06}"), large.clone())).collect()).file();
 
     let post = |rkey: &str| {
         let body = format!(r#"{{"repo":"{}","collection":"{NOTE}","rkey":"{rkey}","record":{{"$type":"{NOTE}"}}}}"#, alice.did);
@@ -1398,7 +1366,6 @@ fn imports_that_others_keep_from_their_end() {
         alice.import(&world, &vec![0; 13_000_000]).is(400, "InvalidRequest", "the body isn't a CAR file of version 1");
     }
     let points = left("before");
-    assert!(points < 3 * 1678, "{points}");
     // By what it writes a file costs one point for each 20 KB, and a post costs 3.
     let costs = (file.len() as u32).div_ceil(20_000).max(1);
     for i in 0..3u32 {
@@ -1413,7 +1380,7 @@ fn imports_that_others_keep_from_their_end() {
     // One that is let through costs all.
     let before = left("between");
     done(alice.import(&world, &file));
-    assert_eq!(before - left("at-the-end"), 1678 + 3);
+    assert!((950..970).contains(&(before - left("at-the-end"))));
 }
 
 /// The last #sync of this account: the root of its CAR, and its rev
@@ -1425,60 +1392,21 @@ fn last_sync(world: &World, did: &str) -> (String, String) {
     (car::Reader::new(blocks).unwrap().roots()[0].to_text(), rev.clone())
 }
 
-/// Whoever follows an account hears of each part, with the batch that it is written in. So wherever an import ends, the last #sync is what there is.
+/// Whoever follows an account hears of an import once, and that is what there is.
 #[test]
-fn the_firehose_has_each_part_of_an_import() {
-    let mut world = World::new();
+fn the_firehose_hears_of_an_import_once() {
+    let world = World::new();
     let crowded = crowded(&world);
     let alice = &crowded.alice;
     crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
-    let file = crowded.next().1.file();
-    let mut job = crowded.job(&file);
-    for part in 1..3 {
-        let before = world.events().len();
-        assert!(!crowded.run(&world, &mut job, 1));
-        let head = alice.head(&world);
-        assert_eq!(world.events().len(), before + 1, "{part}");
-        assert_eq!(last_sync(&world, &alice.did), (head.commit.to_text(), head.rev.to_text()));
-    }
-    // The process dies, and the next one has the same store.
-    drop(job);
+    let before = world.events().len();
+    let mut job = crowded.job(&crowded.next().1.file());
+    assert!(!crowded.run(&world, &mut job, BEGUN));
+    assert_eq!(world.events().len(), before);
+    assert!(crowded.run(&world, &mut job, usize::MAX));
+    assert_eq!(world.events().len(), before + 1);
     let head = alice.head(&world);
-    let store = std::mem::replace(&mut Arc::get_mut(&mut world.server).unwrap().store, Store::standin());
-    let world = World::over(store, |_| ());
-    let latest = world.ask(&Ask::get("com.atproto.sync.getLatestCommit", &format!("did={}", alice.did))).ok();
-    assert_eq!((latest.at("cid"), latest.at("rev")), (head.commit.to_text(), head.rev.to_text()));
     assert_eq!(last_sync(&world, &alice.did), (head.commit.to_text(), head.rev.to_text()));
-    done(alice.import(&world, &file));
-    assert_eq!(last_sync(&world, &alice.did).0, alice.head(&world).commit.to_text());
-}
-
-/// If the store has no room for the first part, nothing has changed. After that the import waits until there is some.
-#[test]
-fn a_full_store_does_not_end_an_import_halfway() {
-    let world = World::new();
-    let crowded = crowded(&world);
-    let (alice, (records, theirs)) = (&crowded.alice, crowded.next());
-    let state = alice.state(&world);
-    world.server.store.standin_full(true);
-    alice.import(&world, &theirs.file()).is(503, "NotEnoughResources", "Not Enough Resources");
-    world.server.store.standin_full(false);
-    assert!(alice.state(&world) == state);
-
-    let mut job = crowded.job(&theirs.file());
-    assert!(!crowded.run(&world, &mut job, 1));
-    world.server.store.standin_full(true);
-    let has_room = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            has_room.store(true, std::sync::atomic::Ordering::SeqCst);
-            world.server.store.standin_full(false);
-        });
-        assert!(crowded.run(&world, &mut job, usize::MAX));
-        assert!(has_room.load(std::sync::atomic::Ordering::SeqCst));
-    });
-    assert!(alice.records(&world) == records);
 }
 
 /// Whatever an account has, it can have an empty repository, and go on from there.
@@ -1500,43 +1428,40 @@ fn nothing_goes_for_a_file_that_does_not_come() {
     let crowded = crowded(&world);
     let alice = &crowded.alice;
     let state = alice.state(&world);
-    // Five records of the same kind: each file has room for four.
     let mut records = Records::new();
     for i in 0..5u32 {
         let named: Vec<Cid> = (0..BLOBS).map(|n| blob_cid(&(n + 1_000_000 + i * BLOBS).to_be_bytes())).collect();
         records.insert(format!("{NOTE}/{i}{}", "z".repeat(500)), picture(&named, None));
     }
     let file = Elsewhere::with(&alice.did, &records).file();
-    crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
-    let active = alice.state(&world);
-    let reply = alice.import(&world, &file);
-    assert_eq!((reply.status, reply.at("error").as_str()), (413, "PayloadTooLarge"), "{}", reply.text());
-    assert!(alice.state(&world) == active);
-    crate::accounts::steps::change(&world, &alice.did, |account| *account = server::Account::read(&state.2.iter().find(|row| row.0 == "a/").unwrap().1).unwrap());
-    // Nodes that only the old repository has may go with it.
-    let mut theirs = Elsewhere::with(&alice.did, &notes(0..100));
-    let had = theirs.blocks();
-    theirs.write(vec![Write::Create { key: format!("{NOTE}/new").into_bytes(), record: note("new") }]);
-    let mut blocks = theirs.blocks();
-    blocks.retain(|block| !had.contains(block));
-    let partial = file_of(&[theirs.head.unwrap().commit], &blocks);
-    let reply = alice.import(&world, &partial);
-    assert_eq!((reply.status, reply.at("error").as_str()), (400, "InvalidRequest"), "{}", reply.text());
-    assert!(reply.at("message").contains("the CAR lacks the block"), "{}", reply.text());
+    alice.import(&world, &file[..file.len() - 1]).is(400, "InvalidRequest", "the CAR file ends too early, or one of its blocks isn't what its CID says");
     assert!(alice.state(&world) == state);
-    // One record isn't there, and the account doesn't have it either.
-    let without = |gone: &str| {
+    // It lacks a node that nobody has here, or a record.
+    let mut theirs = Elsewhere::with(&alice.did, &notes(0..100));
+    theirs.write(vec![Write::Create { key: format!("{NOTE}/new").into_bytes(), record: note("new") }]);
+    let without = |gone: &dyn Fn(&(Cid, Vec<u8>)) -> bool| {
         let mut blocks = theirs.blocks();
         let before = blocks.len();
-        blocks.retain(|block| block.1 != note(gone));
+        blocks.retain(|block| !gone(block));
         assert_eq!(blocks.len(), before - 1);
         alice.import(&world, &file_of(&[theirs.head.unwrap().commit], &blocks))
     };
-    without("new").is(400, "InvalidRequest", &format!("Could not parse record at '{NOTE}/new'"));
+    let data = theirs.head.unwrap().data;
+    without(&|block| block.0 == data).is(400, "InvalidRequest", &format!("the CAR lacks the block {}", data.to_text()));
+    without(&|block| block.1 == note("new")).is(400, "InvalidRequest", &format!("Could not parse record at '{NOTE}/new'"));
     assert!(alice.state(&world) == state);
-    // This one it has, under the same key, so the file needn't have it.
-    done(without("number 99"));
+    // This one the account has, so the file needn't have it.
+    done(without(&|block| block.1 == note("number 99")));
     assert_eq!(alice.records(&world).len(), 101);
+    // Nor need it have a node that the account has.
+    let had = theirs.blocks();
+    theirs.write(vec![Write::Create { key: format!("{NOTE}/newer").into_bytes(), record: note("newer") }]);
+    let mut blocks = theirs.blocks();
+    blocks.retain(|block| !had.contains(block));
+    assert!(blocks.len() < 10 && blocks.len() < theirs.blocks().len());
+    done(alice.import(&world, &file_of(&[theirs.head.unwrap().commit], &blocks)));
+    assert_eq!(alice.records(&world).len(), 102);
+    alice.signed(&world);
 }
 
 #[test]
@@ -1545,7 +1470,7 @@ fn one_import_of_an_account_at_a_time() {
     let crowded = crowded(&world);
     let (records, theirs) = crowded.next();
     let mut first = crowded.job(&theirs.file());
-    assert!(!crowded.run(&world, &mut first, 1));
+    assert!(!crowded.run(&world, &mut first, BEGUN));
     let empty = Elsewhere::with(&crowded.alice.did, &Records::new()).file();
     for _ in 0..2 {
         crowded.alice.import(&world, &empty).is(503, "NotEnoughResources", "Not Enough Resources");
@@ -1663,6 +1588,52 @@ fn a_large_account_is_counted_away_from_the_loop() {
     world.ask(&ask).ok();
     drop(blobs);
     world.ask(&missing).ok();
+}
+
+/// So much that others have their turn in between: it goes on where it was, with the account as it was, whatever is written meanwhile.
+#[test]
+fn a_long_count_goes_on_where_it_was() {
+    const MANY: u32 = 45_000;
+    let world = World::new();
+    let alice = Mover::new(&world, "alice");
+    done(alice.import(&world, &Elsewhere::with(&alice.did, &notes(0..300)).file()));
+    // Of these, the first ones of their order and the last ones are missing.
+    let mut all: Vec<String> = (0..MANY).map(|i| blob_cid(&i.to_be_bytes()).to_text()).collect();
+    all.sort();
+    let blob = server::Blob { mime: "image/png".into(), size: 1, is_temporary: false, by: None, created: 1, takedown: None, is_gone: false }.write();
+    let missing = |i: usize| i < 3 || i + 3 >= all.len();
+    let here = all.iter().enumerate().filter(|(i, _)| !missing(*i)).map(|(_, cid)| (format!("f/{cid}").into_bytes(), Some(blob.clone())));
+    put(&world, alice.number, all.iter().map(|cid| (format!("x/{cid}\0{NOTE}/a").into_bytes(), Some(Vec::new()))).chain(here).collect());
+    let came = std::cell::Cell::new(0);
+    let count = |nsid: &str| {
+        let mut job = Ask::get(nsid, "").bearer(&alice.token).job();
+        let (mut turns, mut reads) = (0, Reads::Cached);
+        loop {
+            match job.run(&world.server, reads) {
+                server::Step::Fetch(question) => {
+                    let answer = crate::accounts::steps::answer(&world, &question);
+                    job.fetched(question, answer);
+                }
+                server::Step::Cold => reads = Reads::Wait,
+                server::Step::Again => {
+                    turns += 1;
+                    done(alice.import(&world, &Elsewhere::with(&alice.did, &notes(0..300 + turns)).file()));
+                    // Of one more blob that was missing the bytes are here now.
+                    came.set(came.get() + 1);
+                    put(&world, alice.number, vec![(format!("f/{}", all[all.len() - came.get()]).into_bytes(), Some(blob.clone()))]);
+                }
+                server::Step::Answer(response) => return (turns, crate::world::reply(response).ok()),
+                _ => panic!("it needs something else"),
+            }
+        }
+    };
+    let (turns, list) = count(MISSING);
+    assert_eq!((0..6).map(|i| list.at(&format!("blobs/{i}/cid"))).collect::<Vec<_>>(), [&all[..3], &all[all.len() - 3..]].concat());
+    assert!(!list.has("blobs/6") && turns == 2, "{turns}");
+    let (turns, status) = count(STATUS);
+    assert_eq!(["indexedRecords", "expectedBlobs", "importedBlobs"].map(|name| status.at(name)), ["302", "45000", "44996"]);
+    assert_eq!(turns, 4, "for 45,000 uses and as many blobs, 20,000 at a time");
+    assert_eq!(alice.get(&world, STATUS, "").ok().at("importedBlobs"), "44997");
 }
 
 #[test]

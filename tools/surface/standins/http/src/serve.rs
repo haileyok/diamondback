@@ -147,6 +147,8 @@ fn connection<H: Handler>(stream: TcpStream, peer: SocketAddr, header: Option<&s
         let max = match handler.admit(&head) {
             Admit::Body { max } => Some(max),
             Admit::Stream => None,
+            // The real one gathers a body in chunks up to here too.
+            Admit::Either { max } => Some(max).filter(|max| head.headers.get("content-length").is_none_or(|length| length.parse::<usize>().is_ok_and(|length| length <= *max)) && head.headers.get("transfer-encoding").is_none()),
             Admit::Answer(response) | Admit::Refuse { response, .. } => {
                 write_response(&mut writer, response, is_head, true)?;
                 return drain(reader);

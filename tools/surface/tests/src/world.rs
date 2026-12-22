@@ -120,14 +120,24 @@ impl Ask {
     }
 
     pub fn job_as(&self, route: &'static Route, method: Method) -> Job {
+        let body = self.body.clone().unwrap_or_default();
+        self.job_with(route, method, Some(body.len()).filter(|length| *length > 0), Sent::Whole(body))
+    }
+
+    /// One whose body is still to come. `length`: what its head says of that.
+    pub fn coming(&self, length: Option<usize>, body: http::Incoming) -> Job {
+        self.job_with(route_for(&self.nsid), Method::Post, length, Sent::Coming(body))
+    }
+
+    fn job_with(&self, route: &'static Route, method: Method, length: Option<usize>, body: Sent) -> Job {
         let mut headers = Headers::new();
         for (name, value) in &self.headers {
             assert!(headers.add(name, value));
         }
-        if let Some(body) = &self.body
-            && !body.is_empty()
-        {
-            headers.add("Content-Length", &body.len().to_string());
+        match length {
+            Some(length) => assert!(headers.add("Content-Length", &length.to_string())),
+            None if matches!(body, Sent::Coming(_)) => assert!(headers.add("Transfer-Encoding", "chunked")),
+            None => {}
         }
         let query: Vec<String> = self.query.iter().map(|(key, value)| format!("{key}={value}")).collect();
         // One of OAuth's has its path for a name.
@@ -144,7 +154,7 @@ impl Ask {
             upgrades: false,
             note: OnceLock::new(),
         };
-        Job::new(Asked { route, head, body: Sent::Whole(self.body.clone().unwrap_or_default()), client })
+        Job::new(Asked { route, head, body, client })
     }
 
     pub fn client(&self) -> IpAddr {
@@ -242,6 +252,7 @@ impl World {
             plc_operations_an_hour: None,
             end_dids: Vec::new(),
             invite_required: false,
+            account_data: 3_000_000_000,
             blob_limit: 100_000,
             pass_limit: 1 << 20,
             account_blobs: None,
@@ -255,12 +266,14 @@ impl World {
             lookups_accounts_only: false,
             any_service: false,
             crawlers: Vec::new(),
+            announce: 15_000,
             contact_email: None,
             privacy_url: None,
             terms_url: None,
             has_rate_limits: false,
             has_oauth: false,
             has_spaces: true,
+            has_pulls: true,
             oauth_apps: None,
             oauth_refused: Vec::new(),
             documents_in_sessions: true,
@@ -383,6 +396,24 @@ impl World {
                         return Ok(reply(response));
                     }
                 }
+                Step::File => {
+                    if let Err(fault) = job.file(&self.server) {
+                        let Step::Answer(response) = job.give_up(&self.server, fault) else { panic!("it wants something else") };
+                        return Ok(reply(response));
+                    }
+                }
+                Step::Append => {
+                    if let Err(fault) = job.append(&self.server) {
+                        let Step::Answer(response) = job.give_up(&self.server, fault) else { panic!("it wants something else") };
+                        job.clean(&self.server);
+                        return Ok(reply(response));
+                    }
+                }
+                Step::Bring(question, _) => {
+                    let answer = self.net.lock().unwrap().answer(&question);
+                    let (answer, body, headers) = brought(answer);
+                    job.brought(answer, body, &headers);
+                }
                 Step::Pass(passage) => return Err(passage),
                 Step::Join(name) => panic!("somebody else is at {name}"),
                 Step::Exit => panic!("the store is closed"),
@@ -493,7 +524,9 @@ impl Net {
         let mime = self.mimes.get(&question.url).cloned().unwrap_or_else(|| "application/json".to_string());
         let answer = |status: u16, body: String| Ok(Fetched { status, mime: mime.clone(), etag: String::new(), body: body.into_bytes(), at });
         if let Some(file) = self.files.get(&question.url) {
-            assert!(file.len() <= question.most, "{} is too long", question.url);
+            if file.len() > question.most {
+                return Err(Failure::NoRoom);
+            }
             return Ok(Fetched { status: 200, mime: mime.clone(), etag: String::new(), body: file.clone(), at });
         }
         if let Some(page) = self.pages.get(&question.url) {
@@ -593,6 +626,20 @@ pub fn document(did: &str, operation: &Json) -> String {
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// The same as the driver has it for a job whose body another server has.
+pub fn brought(answer: Result<server::Fetched, Failure>) -> (server::Brought, Body, Headers) {
+    let mut headers = Headers::new();
+    let answer = match answer {
+        Ok(answer) => answer,
+        // The stand-in for a net has no other word for one that is too long.
+        Err(failure) => return (server::Brought { status: 0, failure: Some(if failure == Failure::NoRoom { "too-large" } else { "connect-failure" }.into()), error: None }, Body::Empty, headers),
+    };
+    headers.set("Content-Type", &answer.mime);
+    headers.set("Content-Length", &answer.body.len().to_string());
+    let error = if answer.status == 200 { None } else { server::error_in(&answer.body) };
+    (server::Brought { status: answer.status, failure: None, error }, Body::Bytes(answer.body), headers)
 }
 
 pub fn reply(response: Response) -> Reply {

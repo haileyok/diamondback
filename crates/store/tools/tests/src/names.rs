@@ -3,7 +3,9 @@
 
 use crate::lives::Life;
 use crate::sim::{Sim, What};
-use store::{Batch, Options, Reads};
+use cbor::{Cid, Codec};
+use store::{Batch, Head, Options, Reads};
+use syntax::Tid;
 
 const NOW: u64 = 1_790_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -25,7 +27,15 @@ fn with_account(seed: u64) -> (Life, u32) {
 fn write(life: &Life, account: u32, value: u8) {
     let mut batch = Batch::empty();
     batch.meta.push((account, b"a".to_vec(), Some(vec![value; 300])));
-    assert!(life.engine.submit(batch).is_ok());
+    submit(life, batch);
+}
+
+/// The housekeeper makes the next file of the log if there is no room.
+fn submit(life: &Life, batch: Batch) {
+    if life.engine.submit(batch.clone()).is_err() {
+        life.engine.keep();
+        assert!(life.engine.submit(batch).is_ok());
+    }
 }
 
 fn tops(life: &Life) -> usize {
@@ -81,4 +91,73 @@ fn a_crash_that_undoes_the_last_batch() {
     }
     println!("{undone} times the batch was undone, and {kept} times it wasn't");
     assert!(undone > 5 && kept > 5);
+}
+
+/// The files of a repository that comes as a whole, up to the moment before the log names them. How many of them were whole and on the disk. Before each of them there is a batch that isn't
+/// durable yet, if `late` says so.
+fn load(life: &Life, account: u32, number: u8, late: bool) -> usize {
+    let batch = || {
+        let mut batch = Batch::empty();
+        batch.meta.push((account, b"b".to_vec(), Some(vec![number; 300])));
+        !late || life.engine.submit(batch).is_ok()
+    };
+    let [commit, data] = [b"commit", b"a tree"].map(|what| Cid::of(Codec::DagCbor, &[&what[..], &[number]].concat()));
+    let head = Head { commit, rev: Tid::from_parts(NOW * 1000 + number as u64, 1).unwrap(), data };
+    if !batch() {
+        return 0;
+    }
+    let Ok(mut load) = life.engine.load(account, head) else { return 0 };
+    let mut base = || {
+        load.block(&commit, &[b"commit".as_slice(), &[number]].concat())?;
+        while !load.end_base(1000)? {}
+        load.settle()
+    };
+    if base().is_err() || !batch() || load.begin_rows(None).is_err() {
+        return 0;
+    }
+    let mut top = || {
+        while !load.rows(1000, &mut |old| Some(old.value))? {}
+        load.settle()
+    };
+    if top().is_err() { 1 } else { 2 }
+}
+
+/// The same for the files of a repository that comes as a whole, which the disk has long before the log names them. Whatever comes to these positions after the crash has another name.
+#[test]
+fn a_crash_while_a_repository_comes() {
+    let mut whole = [0; 3];
+    for (at, late) in (1..60).flat_map(|at| [(at, false), (at, true)]) {
+        let (life, account) = with_account(at);
+        write(&life, account, 1);
+        while life.engine.sync() {}
+        life.engine.keep();
+        life.disk.crash_at(Some(at));
+        whole[load(&life, account, 0, late)] += 1;
+        for way in 0..20 {
+            let (between, is_kept, is_loaded) = (way % 5, way / 5 % 2 == 0, way / 10 == 0);
+            let next = Life::with(life.disk.crash(at), NOW, life.options.clone());
+            if is_kept {
+                next.engine.keep();
+            }
+            for _ in 0..between {
+                submit(&next, Batch::empty());
+            }
+            // The housekeeper may be the first to come to one of them, or another repository.
+            if is_loaded {
+                // Only if the log has no room the housekeeper comes before it.
+                assert!(load(&next, account, 7, true) == 2 || { next.engine.keep(); load(&next, account, 8, true) == 2 });
+            } else {
+                write(&next, account, 3);
+                next.engine.keep();
+            }
+            for number in 1..6 {
+                assert_eq!(load(&next, account, number, false), 2);
+            }
+            write(&next, account, 2);
+            next.engine.keep();
+            assert!(next.engine.view(account, Reads::Wait).unwrap().meta(b"a").unwrap() == Some(vec![2; 300]));
+        }
+    }
+    println!("{whole:?} times none, one or both of the files were whole");
+    assert!(whole.iter().all(|count| *count > 1), "{whole:?}");
 }

@@ -1,0 +1,133 @@
+//! What makes an object out of a text: `DBK1`, 32 random bytes, the text encrypted by ChaCha20-Poly1305, and its tag. Each object has a key of its own, made of the operator's key,
+//! those random bytes and the object's name. So no key is used twice, and an object under another name doesn't open.
+
+use crate::names::Name;
+use cbor::Cid;
+use cipher::TAG;
+use hash::HmacKey;
+use std::io;
+use std::os::linux;
+use std::sync::Arc;
+
+const MAGIC: &[u8; 4] = b"DBK1";
+const SALT: usize = 32;
+const FRONT: usize = MAGIC.len() + SALT;
+
+/// How many bytes an object has beside its text.
+pub const MORE: usize = FRONT + TAG;
+
+/// What the operator's key is used for, each with a key of its own.
+pub struct Keys {
+    seal: HmacKey,
+    names: HmacKey,
+    marks: HmacKey,
+    tags: Arc<HmacKey>,
+}
+
+/// Bytes that nobody can guess.
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    if N == 0 || linux::getrandom(&mut bytes, 0) != N as isize {
+        return Err(io::Error::other("Linux gives no random numbers"));
+    }
+    Ok(bytes)
+}
+
+impl Keys {
+    pub fn new(key: &[u8; 32]) -> Keys {
+        let main = HmacKey::new(key);
+        let one = |what: &[u8]| HmacKey::new(&main.mac(what));
+        Keys { seal: one(b"diamondback backup, objects"), names: one(b"diamondback backup, names"), marks: one(b"diamondback backup, marks"), tags: Arc::new(one(b"diamondback backup, tags")) }
+    }
+
+    /// What makes the tag at the end of each object's name (`names::tagged`).
+    pub fn tags(&self) -> Arc<HmacKey> {
+        self.tags.clone()
+    }
+
+    fn key_for(&self, salt: &[u8], name: &str) -> [u8; 32] {
+        let mut text = salt.to_vec();
+        text.extend_from_slice(name.as_bytes());
+        self.seal.mac(&text)
+    }
+
+    /// The object of this name that has this text.
+    pub fn seal(&self, name: &str, text: &[u8]) -> io::Result<Vec<u8>> {
+        let salt = random::<SALT>()?;
+        let mut object = Vec::with_capacity(text.len() + MORE);
+        object.extend_from_slice(MAGIC);
+        object.extend_from_slice(&salt);
+        object.extend_from_slice(text);
+        let tag = cipher::seal(&self.key_for(&salt, name), &[0; 12], &[], &mut object[FRONT..]);
+        object.extend_from_slice(&tag);
+        Ok(object)
+    }
+
+    /// The text of the object of this name. `None`: nobody with this key has made it, or it has changed.
+    pub fn open(&self, name: &str, object: Vec<u8>) -> Option<Vec<u8>> {
+        let mut object = object;
+        let length = object.len().checked_sub(MORE)?;
+        if !object.starts_with(MAGIC) {
+            return None;
+        }
+        let key = self.key_for(&object[MAGIC.len()..FRONT], name);
+        let tag = object.split_off(FRONT + length);
+        if !cipher::open(&key, &[0; 12], &[], &mut object[FRONT..], &tag) {
+            return None;
+        }
+        object.drain(..FRONT);
+        Some(object)
+    }
+
+    fn name(&self, kind: u8, text: &[u8]) -> Name {
+        let mut all = vec![kind];
+        all.extend_from_slice(text);
+        let mac = self.names.mac(&all);
+        let mut name = [0; 16];
+        name.copy_from_slice(&mac[..16]);
+        name
+    }
+
+    /// What an account's file is called there, by its path in the store.
+    pub fn of_file(&self, path: &str) -> Name {
+        self.name(b'f', path.as_bytes())
+    }
+
+    /// And a blob, whichever accounts have it.
+    pub fn of_blob(&self, cid: &Cid) -> Name {
+        self.name(b'b', &cid.to_bytes())
+    }
+
+    /// Whether somebody has the same secret can be seen by this, and nothing else.
+    pub fn mark(&self, what: &str, secret: &[u8]) -> [u8; 32] {
+        let mut text = what.as_bytes().to_vec();
+        text.push(0);
+        text.extend_from_slice(secret);
+        self.marks.mac(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_object_opens_with_its_key_and_name() {
+        let keys = Keys::new(&[7; 32]);
+        for length in [0, 1, 100, 5000] {
+            let text = vec![42; length];
+            let object = keys.seal("log/a", &text).unwrap();
+            assert_eq!(object.len(), length + MORE);
+            assert!(object != keys.seal("log/a", &text).unwrap(), "two objects never have one key");
+            assert_eq!(keys.open("log/a", object.clone()), Some(text));
+            assert_eq!(keys.open("log/b", object.clone()), None);
+            assert_eq!(Keys::new(&[8; 32]).open("log/a", object.clone()), None);
+            for at in 0..object.len().min(200) {
+                let mut changed = object.clone();
+                changed[at] ^= 1;
+                assert_eq!(keys.open("log/a", changed), None, "{}", at);
+                assert_eq!(keys.open("log/a", object[..at].to_vec()), None, "{}", at);
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@ use crate::sim::{Random, Sim};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use store::{Batch, Engine, Event, Gap, Options, Position, Reads, SubmitError};
+use store::{Batch, Engine, Event, Gap, Options, Position, Reads, SubmitError, Ticket};
 
 const HOUR: u64 = 3_600_000;
 const SEQ: usize = 5;
@@ -261,6 +261,14 @@ fn what_a_start_brings_back() {
 #[test]
 fn a_batch_that_comes_too_late_closes_the_store() {
     let (mut good, mut bad) = (0, 0);
+    // The store's own thread does it, if there is one. It ends as the store closes.
+    let sync = |engine: &Engine<Sim>, by_hand: bool| {
+        if by_hand {
+            while engine.sync() {}
+        } else {
+            let _ = engine.shared.wait(Ticket(engine.shared.figures().end));
+        }
+    };
     for seed in crate::seeds(0, 40) {
         let mut random = Random::new(seed);
         let by_hand = seed % 2 == 0;
@@ -289,7 +297,7 @@ fn a_batch_that_comes_too_late_closes_the_store() {
         for _ in 0..random.below(6) {
             let ticket = engine.submit(Batch { events: vec![event(&mut random), event(&mut random)], ..Batch::empty() }).unwrap();
             if random.one_in(2) {
-                engine.sync();
+                sync(&engine, by_hand);
                 let more = engine.events_after(at, 100, Reads::Wait).unwrap();
                 assert!(more.gap == Gap::None);
                 at = more.next;
@@ -304,7 +312,7 @@ fn a_batch_that_comes_too_late_closes_the_store() {
         assert!(engine.shared.feed.lock().unwrap().tell(end + 100_000, end + 100_000, &[], vec![]).is_some());
         assert!(engine.submit(Batch { events: vec![event(&mut random)], ..Batch::empty() }) == Err(SubmitError::Closed));
         assert!(engine.submit(Batch { events: vec![event(&mut random)], ..Batch::empty() }) == Err(SubmitError::Closed));
-        while engine.sync() {}
+        sync(&engine, by_hand);
         assert!(engine.close().is_err());
         assert_eq!(lines.lock().unwrap().iter().filter(|line| line.contains("came too late")).count(), 1, "{lines:?}");
         // Until the server has ended, a subscriber still gets what is durable, and is told of nothing else.
@@ -326,7 +334,7 @@ fn a_batch_that_comes_too_late_closes_the_store() {
         // Batches go on, and it goes on where it was, and has all of them.
         if engine.account("did:plc:late").is_some() {
             engine.submit(Batch { events: vec![event(&mut random)], ..Batch::empty() }).unwrap();
-            while engine.sync() {}
+            sync(&engine, by_hand);
         }
         let more = engine.events_after(at, usize::MAX, Reads::Wait).unwrap();
         assert!(more.gap == Gap::None);

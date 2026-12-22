@@ -26,7 +26,7 @@ tools/rig/rows.py                                # how much memory strangers can
 tools/rig/crash.py --torn 0.8 --start-kills 0.7  # kills under load and rows of killed starts, each over a log that ends in a part of a group
 tools/rig/crash.py --movers 3 --accounts 12      # the same with accounts that move in again and again, so that kills come between two parts of an import
 tools/rig/upgrade.py OLD NEW                     # whether a newer server takes over what an older one has left, and what becomes of it if somebody goes back
-tools/rig/halves.py OLD NEW                      # the same for accounts whose import the newer one didn't end, and what the older one makes of them
+tools/rig/halves.py OLD NEW                      # what becomes of accounts whose import an older program, which brought them in parts, didn't end
 tools/rig/known.py OLD NEW                       # whether whoever signed in from a network before still goes before strangers after an older one ran
 tools/rig/guests.py OLD NEW                      # what becomes of apps that were let in by OAuth, and of their uploads, when an older one ran in between, and when two weeks are over
 tools/rig/invites.py OLD NEW                     # whether invite codes for accounts to give to others go on, whichever program made them, and are turned off together
@@ -55,6 +55,7 @@ their session isn't: it says how many. **One control is missing:** a real old pr
 
 | Stand-in | What it is for |
 |---|---|
+| `backup/`: nothing. A server with the model of the store has no backups | crates/backup, where the store is a model |
 | `store/`: everything in memory, lost at the end. Refuses to run without `DIAMONDBACK_MODEL_STORE=memory` | the model that crates/store is compared with. `--real store` takes crates/store |
 | `linux_shim/`: Rattle's `std::os::linux` and `read_vectored_with`, put together from tools/net/shim and crates/store/tools/shim, and its `std::signal` | everything under rustc |
 

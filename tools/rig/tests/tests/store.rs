@@ -146,6 +146,150 @@ fn random_commits_agree_with_a_map() {
     }
 }
 
+/// The nodes of a tree: each before what is below it, from the left to the right
+fn nodes_of(blocks: &[(Cid, Vec<u8>)], root: &Cid, into: &mut Vec<(Cid, Vec<u8>)>) {
+    let block = blocks.iter().find(|block| block.0 == *root).expect("a node");
+    into.push(block.clone());
+    let Ok(node) = cbor::decode(&block.1, &Limits::RECORD) else { panic!("a node") };
+    let Some(Value::Array(entries)) = node.get("e") else { panic!("entries") };
+    for link in [node.get("l")].into_iter().chain(entries.iter().map(|entry| entry.get("t"))) {
+        if let Some(Value::Link(cid)) = link {
+            nodes_of(blocks, cid, into);
+        }
+    }
+}
+
+/// A repository that comes as a whole takes the place of the one that there is, with the account's rows. What others write meanwhile either stays or keeps it from its end.
+#[test]
+fn a_repository_that_comes_as_a_whole() {
+    let store = open("sync_ms=0");
+    let nobody = Account::new(&store, "nobody");
+    let mut account = Account::new(&store, "a");
+    for i in 0..30 {
+        account.create(&store, &format!("a.b.c/old{i:02}"), i % 20);
+    }
+    let rows = [("r/kept", "1"), ("r/used", "2"), ("r/gone", "3"), ("u/used\0old", "4"), ("z/other", "5")];
+    let put = |key: &str, value: Option<&str>| {
+        let mut batch = batch();
+        batch.meta.push(row(account.number, key, value));
+        store.submit(batch).unwrap();
+    };
+    for (key, value) in rows {
+        put(key, Some(value));
+    }
+    let was = store.view(account.number, Reads::Wait).unwrap();
+
+    // Two keys name one record, and one key has what the old repository has there.
+    let mut map: BTreeMap<Vec<u8>, Vec<u8>> = (0..500).map(|i| (format!("a.b.c/new{i:03}").into_bytes(), record(1000 + i / 2))).collect();
+    map.insert(b"a.b.c/old07".to_vec(), record(7));
+    let writes = map.iter().map(|(key, record)| Write::Create { key: key.clone(), record: record.clone() }).collect();
+    let empty = store.view(nobody.number, Reads::Wait).unwrap();
+    let rev = Tid::from_u64(account.rev + 2048);
+    let Ok(applied) = repo::apply(account.number, &account.did, None, &empty.blocks(), writes, &account.key, rev) else { panic!("apply") };
+    let head = Head { commit: applied.commit.cid, rev, data: applied.commit.data };
+    let mut nodes = Vec::new();
+    nodes_of(&applied.commit.new_nodes, &head.data, &mut nodes);
+
+    fn done<T>(result: Result<T, Refused>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(Refused::Store(error)) => panic!("the store says {error:?}"),
+            Err(Refused::Changed) => panic!("a row changed"),
+            Err(Refused::Disk(error)) => panic!("{error}"),
+        }
+    }
+    // The last one that begins is told of what somebody writes.
+    for round in 0..3 {
+        let mut load = loop {
+            // The store has a file for its log that is empty so far, a moment after it was opened.
+            match store.load(account.number, head) {
+                Err(Refused::Store(SubmitError::NotYet)) => std::thread::sleep(Duration::from_millis(1)),
+                other => break done(other),
+            }
+        };
+        assert!(matches!(store.load(account.number, head), Err(Refused::Store(SubmitError::Conflict))));
+        assert!(load.record(b"a.b.c/new", &cid(&record(1)), &record(1)).is_err(), "the commit comes first");
+        assert!(load.block(&nodes[0].0, &nodes[0].1).is_err(), "and it is this one");
+        load.block(&head.commit, &applied.commit.commit_block).unwrap();
+        for (cid, bytes) in &nodes {
+            load.block(cid, bytes).unwrap();
+        }
+        load.begin_kind(b"u/", b"new").unwrap();
+        assert!(load.begin_kind(b"u/used", b"").is_err() && load.begin_kind(b"u", b"").is_err(), "one is a part of the other");
+        assert!(load.row(b"v/", b"used").is_err() && load.row(b"u/", &[b'u'; 1023]).is_err(), "nobody has begun with it, or it is too long");
+        let mut places = BTreeMap::new();
+        for (key, bytes) in &map {
+            let its = cid(bytes);
+            match places.get(&its.to_bytes()) {
+                Some(at) => load.again(key, &its, bytes, *at).unwrap(),
+                None => drop(places.insert(its.to_bytes(), load.record(key, &its, bytes).unwrap())),
+            }
+        }
+        if round == 0 {
+            // Nothing comes of one that is dropped, and with one that was misused there is nothing else to do.
+            assert!(load.record(b"a.b.c/aaa", &cid(&record(1)), &record(1)).is_err(), "keys come in their order");
+            continue;
+        }
+        load.row(b"u/", b"used\0new").unwrap();
+        load.row(b"u/", b"used\0again").unwrap();
+        while !load.end_base(1000).unwrap() {}
+        let mut top = |load: &mut Load| {
+            done(load.begin_rows(Some((b"r/", b"u/"))));
+            let mut seen = BTreeMap::new();
+            let mut change = |old: Old| {
+                assert!(seen.insert(old.key.to_vec(), old.is_used).is_none());
+                match old.key {
+                    b"r/gone" => None,
+                    b"r/used" => Some([b"was ", &old.value[..]].concat()),
+                    _ => Some(old.value),
+                }
+            };
+            while !load.rows(1000, &mut change).unwrap() {}
+            load.settle().unwrap();
+            seen
+        };
+        let seen = top(&mut load);
+        assert_eq!(seen.iter().filter(|row| *row.1).map(|row| row.0.as_slice()).collect::<Vec<_>>(), [b"r/used"]);
+        assert!(!seen.contains_key(&b"u/used\0old"[..]), "it goes unasked");
+        let end = |load: &mut Load, prev: Option<Cid>| {
+            let mut batch = batch();
+            batch.commits.push(Commit { prev, changes: vec![], new_nodes: vec![], ..applied.commit.clone() });
+            batch.meta.push(row(account.number, "z/with", Some("it")));
+            load.submit(batch, &[b"r/"])
+        };
+        let before = store.view(account.number, Reads::Wait).unwrap();
+        assert!(before.head() == was.head() && before.meta(b"u/used\0old").unwrap().is_some());
+        let now = before.head().map(|head| head.commit);
+        if round == 1 {
+            // It isn't made from what there is.
+            assert!(matches!(end(&mut load, None), Err(Refused::Store(SubmitError::Conflict))));
+            continue;
+        }
+        // A row that it doesn't watch stays as somebody has written it meanwhile. For one that it does watch it has to look again.
+        put("z/other", Some("meanwhile"));
+        put("r/kept", Some("meanwhile"));
+        assert!(matches!(end(&mut load, now), Err(Refused::Changed)));
+        top(&mut load);
+        wait(&store, done(end(&mut load, now)));
+    }
+    let view = store.view(account.number, Reads::Wait).unwrap();
+    assert!(view.head() == Some(head));
+    let listed = view.list(b"", None, 1000, usize::MAX, false).unwrap().records;
+    assert_eq!(listed.len(), map.len());
+    assert!(listed.iter().zip(&map).all(|(is, should)| is.0 == *should.0 && is.1.bytes == *should.1 && is.1.rev == rev));
+    let (roots, blocks) = blocks_of(&whole(view.export(None)));
+    assert!(roots == [head.commit] && blocks.len() == 1 + nodes.len() + 251);
+    assert_eq!(entries_of(&blocks, &head.data), map.iter().map(|it| (it.0.clone(), cid(it.1).to_bytes())).collect::<Vec<_>>());
+    let has: Vec<_> = view.scan_meta(b"", None, 100).unwrap();
+    let should = [("r/kept", "meanwhile"), ("r/used", "was 2"), ("u/used\0again", "new"), ("u/used\0new", "new"), ("z/other", "meanwhile"), ("z/with", "it")];
+    assert_eq!(has, should.map(|(key, value)| (key.as_bytes().to_vec(), value.as_bytes().to_vec())));
+    // Who had a view of the old one keeps it, and the next commit goes on from the new one.
+    assert_eq!(was.list(b"", None, 1000, usize::MAX, false).unwrap().records.len(), 30);
+    account.rev += 2048;
+    account.create(&store, "a.b.c/after", 5);
+    assert_eq!(store.view(account.number, Reads::Wait).unwrap().list(b"", None, 1000, usize::MAX, false).unwrap().records.len(), map.len() + 1);
+}
+
 #[test]
 fn a_batch_happens_entirely_or_not_at_all() {
     let store = open("");

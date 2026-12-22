@@ -3,19 +3,19 @@
 //! a takedown says that it has none.
 
 use crate::clock;
-use crate::rows::{self, Blob};
+use crate::rows::{self, Blob, Pieces};
 use crate::turn::Server;
 use cbor::Cid;
 use encoding::base32_encode;
 use say::say;
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use store::{Reads, Store, View};
 
@@ -26,7 +26,56 @@ pub struct Files {
     /// The log has it that the disk doesn't say how much is free.
     is_blind: AtomicBool,
     busy: Arc<Busy>,
+    /// What imports have begun to write and don't have on the disk yet, all of them together (`Promise`).
+    promised: Arc<Mutex<u64>>,
+    /// The files of uploads that come in pieces, by account and name, and how long each is or is about to be (pieces.rt)
+    uploads: Mutex<BTreeMap<(u32, String), u64>>,
 }
+
+/// So many bytes will be written, little by little, by somebody who has looked whether there is room for all of them. Clones are the same one. Without this two imports at the same time would both find
+/// room for what fits only once, and end when the disk is full, after all their work.
+///
+/// Only what goes into a file as it comes goes by it, which is imports and large blobs. If all uploads did, whoever begins to send a large file, and sends it slowly, would keep everybody's pictures out.
+#[derive(Clone)]
+pub struct Promise(Arc<Promised>);
+
+struct Promised {
+    all: Arc<Mutex<u64>>,
+    /// How much of `all` is this one's. Only with that locked.
+    own: AtomicU64,
+}
+
+impl Promised {
+    fn change(&self, all: &mut u64, bytes: u64) {
+        *all = (*all + bytes).saturating_sub(self.own.swap(bytes, Ordering::Relaxed));
+    }
+}
+
+impl Drop for Promised {
+    fn drop(&mut self) {
+        let all = self.all.clone();
+        self.change(&mut all.lock().unwrap(), 0);
+    }
+}
+
+/// The file of a blob that is still coming, so that nobody knows its name yet. It goes with this, unless it has become the blob's (`Files::settle`). What a process leaves that ends before that goes at the
+/// start of the next one, with the folder (`Files::sweep`).
+pub struct Passing {
+    path: PathBuf,
+    pub file: File,
+    is_settled: bool,
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        if !self.is_settled {
+            remove_file(&self.path);
+        }
+    }
+}
+
+/// What the name of an upload's file begins with. No CID does.
+const UPLOAD: &str = "upload-";
 
 /// Which files somebody is at. Event loops take the lock too, so nobody reads or writes a file while they have it.
 struct Busy {
@@ -78,7 +127,7 @@ impl Files {
         let uploads = HashMap::with_hasher(RandomState::new());
         let removals = HashSet::with_hasher(RandomState::new());
         let busy = Busy { state: Mutex::new(State { uploads, removals, uploaded: None }), is_removed: Condvar::new() };
-        Files { directory, keep_free, is_blind: AtomicBool::new(false), busy: Arc::new(busy) }
+        Files { directory, keep_free, is_blind: AtomicBool::new(false), busy: Arc::new(busy), promised: Arc::new(Mutex::new(0)), uploads: Mutex::new(BTreeMap::new()) }
     }
 
     fn folder(&self, account: u32) -> PathBuf {
@@ -91,7 +140,15 @@ impl Files {
 
     /// From before the file is written until its row is submitted.
     pub fn pin(&self, account: u32, cid: &Cid) -> Pin {
-        let path = self.path(account, cid);
+        self.pin_path(self.path(account, cid))
+    }
+
+    /// The same for the file of an upload, and for any other in an account's folder. Else the sweep of a start could take it for one that nobody knows.
+    pub fn pin_upload(&self, account: u32, id: &str) -> Pin {
+        self.pin_path(self.upload(account, id))
+    }
+
+    fn pin_path(&self, path: PathBuf) -> Pin {
         let mut state = self.busy.state.lock().unwrap();
         let count = state.uploads.get(&path).copied().unwrap_or(0);
         state.uploads.insert(path.clone(), count + 1);
@@ -105,17 +162,7 @@ impl Files {
     /// do no harm: each writes its own and then takes the name. `StorageFull` if the disk has no room for it.
     pub fn keep(&self, account: u32, cid: &Cid, unique: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(account, cid);
-        // One that began before the pin would take the new file along.
-        let mut state = self.busy.state.lock().unwrap();
-        while state.removals.contains(&path) {
-            state = self.busy.is_removed.wait(state).unwrap();
-        }
-        drop(state);
-        let folder = self.folder(account);
-        if !folder.is_dir() {
-            fs::create_dir_all(&folder)?;
-            sync_folder(&self.directory)?;
-        }
+        let folder = self.make_way(account, &path)?;
         if !self.has_room_in(&folder, bytes.len() as u64) {
             return Err(io::Error::from(ErrorKind::StorageFull));
         }
@@ -128,17 +175,47 @@ impl Files {
         sync_folder(&folder)
     }
 
+    /// The same with a file that is on the disk already, which gets the blob's name.
+    pub fn settle(&self, account: u32, cid: &Cid, passing: &mut Passing) -> io::Result<()> {
+        let path = self.path(account, cid);
+        let folder = self.make_way(account, &path)?;
+        fs::rename(&passing.path, &path)?;
+        passing.is_settled = true;
+        sync_folder(&folder)
+    }
+
+    /// Waits until nobody removes this file any more, and gives the folder that it goes into.
+    fn make_way(&self, account: u32, path: &PathBuf) -> io::Result<PathBuf> {
+        // One that began before the pin would take the new file along.
+        let mut state = self.busy.state.lock().unwrap();
+        while state.removals.contains(path) {
+            state = self.busy.is_removed.wait(state).unwrap();
+        }
+        drop(state);
+        let folder = self.folder(account);
+        if !folder.is_dir() {
+            fs::create_dir_all(&folder)?;
+            sync_folder(&self.directory)?;
+        }
+        Ok(folder)
+    }
+
     fn has_room_in(&self, folder: &Path, length: u64) -> bool {
+        self.lacks_in(folder, length) == 0
+    }
+
+    /// How many bytes more would have to be free for so many.
+    fn lacks_in(&self, folder: &Path, length: u64) -> u64 {
         match free_on(folder) {
-            Ok(free) => free >= self.keep_free.saturating_add(length),
+            Ok(free) => self.keep_free.saturating_add(length).saturating_sub(free),
             // The folder went with its account. Whoever writes there finds that out.
-            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => 0,
             // As in a sandbox that doesn't allow the question. A disk that is really full still fails the write.
             Err(error) => {
                 if !self.is_blind.swap(true, Ordering::Relaxed) {
                     say!("can't ask how much of the disk is free, so uploads go on until it is full: {}", error);
                 }
-                true
+                0
             }
         }
     }
@@ -150,11 +227,33 @@ impl Files {
 
     /// Whether so much more fits beside what has to stay free. The store is on the same disk (settings.rt).
     pub fn has_room(&self, length: u64) -> bool {
+        self.lacks(length) == 0
+    }
+
+    /// How many bytes more would have to be free for that.
+    pub fn lacks(&self, length: u64) -> u64 {
         // Before the first upload there may be no folder that could be asked about.
         if !self.directory.is_dir() {
             let _ = fs::create_dir_all(&self.directory);
         }
-        self.has_room_in(&self.directory, length)
+        self.lacks_in(&self.directory, length)
+    }
+
+    /// For somebody who will write much, and says how much with `goes_on`.
+    pub fn promise(&self) -> Promise {
+        Promise(Arc::new(Promised { all: self.promised.clone(), own: AtomicU64::new(0) }))
+    }
+
+    /// So much is still to be written of it, from now on. Gives how many bytes more would have to be free for that and for what others have promised.
+    pub fn goes_on(&self, promise: &Promise, bytes: u64) -> u64 {
+        let mut all = self.promised.lock().unwrap();
+        promise.0.change(&mut all, bytes);
+        self.lacks(*all)
+    }
+
+    /// All that is promised.
+    pub fn promised(&self) -> u64 {
+        *self.promised.lock().unwrap()
     }
 
     /// Where a body has a file for as long as its request goes on.
@@ -164,12 +263,94 @@ impl Files {
 
     /// A file that is gone as soon as nobody has it open any more.
     pub fn nameless(&self) -> io::Result<File> {
+        let (path, file) = self.begin()?;
+        fs::remove_file(&path)?;
+        Ok(file)
+    }
+
+    /// One that may become a blob's.
+    pub fn passing_file(&self) -> io::Result<Passing> {
+        let (path, file) = self.begin()?;
+        Ok(Passing { path, file, is_settled: false })
+    }
+
+    fn begin(&self) -> io::Result<(PathBuf, File)> {
         let folder = self.passing();
         fs::create_dir_all(&folder)?;
         let path = folder.join(base32_encode(&clock::random(10)));
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-        fs::remove_file(&path)?;
+        Ok((path, file))
+    }
+
+    /// The file of an upload that comes in pieces (pieces.rt). It is among the account's blobs, so it goes with the account.
+    fn upload(&self, account: u32, id: &str) -> PathBuf {
+        self.folder(account).join(format!("{}{}", UPLOAD, id))
+    }
+
+    /// A new one, which has to be pinned, or one that there is. What is written goes behind what it has.
+    pub fn open_upload(&self, account: u32, id: &str, is_new: bool) -> io::Result<File> {
+        let path = self.upload(account, id);
+        if is_new {
+            fs::create_dir_all(self.folder(account))?;
+            self.uploads.lock().unwrap().insert((account, id.to_string()), 0);
+        }
+        let file = OpenOptions::new().read(true).append(true).create_new(is_new).open(&path)?;
+        if is_new {
+            sync_folder(&self.folder(account))?;
+        }
         Ok(file)
+    }
+
+    /// How long it is. That much is on the disk.
+    pub fn upload_length(&self, account: u32, id: &str) -> io::Result<u64> {
+        let file = File::open(self.upload(account, id))?;
+        file.sync_all()?;
+        Ok(file.metadata()?.len())
+    }
+
+    pub fn remove_upload(&self, account: u32, id: &str) {
+        remove_file(&self.upload(account, id));
+        self.uploads.lock().unwrap().remove(&(account, id.to_string()));
+    }
+
+    /// At a start: this upload is waiting. `false`: it has no file.
+    pub fn knows_upload(&self, account: u32, id: &str) -> bool {
+        let Ok(file) = fs::metadata(self.upload(account, id)) else { return false };
+        self.uploads.lock().unwrap().insert((account, id.to_string()), file.len());
+        true
+    }
+
+    /// An upload's file is about to have so many bytes, and `whole` in the end, as far as anybody knows. Gives how many more would have to be free for that: the files of all uploads, which wait for somebody who may
+    /// never come back, leave as much room for others as they take.
+    pub fn upload_grows(&self, account: u32, id: &str, length: u64, whole: u64) -> u64 {
+        let mut uploads = self.uploads.lock().unwrap();
+        let all: u64 = uploads.values().sum();
+        // Whoever has ended it meanwhile has said so to the account's row, and this one finds that there.
+        let Some(own) = uploads.get_mut(&(account, id.to_string())) else { return 0 };
+        let more = whole.max(length).saturating_sub(*own);
+        // What is free and what they have already are what there is to share.
+        let lacks = if more == 0 { 0 } else { self.lacks(all.saturating_add(more.saturating_mul(2))) };
+        if lacks == 0 {
+            *own = length.max(*own);
+        }
+        lacks
+    }
+
+    /// So long it has become.
+    pub fn upload_has(&self, account: u32, id: &str, length: u64) {
+        if let Some(own) = self.uploads.lock().unwrap().get_mut(&(account, id.to_string())) {
+            *own = length;
+        }
+    }
+
+    /// What the uploads of this account take, or are about to.
+    pub fn uploaded(&self, account: u32) -> u64 {
+        self.uploads.lock().unwrap().range((account, String::new())..).take_while(|one| one.0.0 == account).map(|one| *one.1).sum()
+    }
+
+    /// And those of all accounts.
+    pub fn uploaded_by_all(&self) -> u64 {
+        self.uploads.lock().unwrap().values().sum()
     }
 
     pub fn open(&self, account: u32, cid: &Cid) -> io::Result<File> {
@@ -197,6 +378,7 @@ impl Files {
     /// Removes all files of an account that is gone. The store never gives its number to another one. An upload may be under way
     /// and a removal too, and neither minds: no file of this account gets a row any more. The upload removes its own, and what is left of the folder goes at the next start.
     pub fn forget(&self, account: u32) {
+        self.uploads.lock().unwrap().retain(|upload, _| upload.0 != account);
         if let Err(error) = fs::remove_dir_all(self.folder(account))
             && error.kind() != ErrorKind::NotFound
             && error.kind() != ErrorKind::DirectoryNotEmpty
@@ -275,6 +457,17 @@ impl Sweep {
     }
 
     fn look_at(&self, folder: &Path, view: &View, name: &str) {
+        if let Some(id) = name.strip_prefix(UPLOAD) {
+            // An account has one at most. If that can't be read this may be the one.
+            let is_known = match view.meta(rows::PIECES) {
+                Ok(row) => row.and_then(|row| Pieces::read(&row)).is_some_and(|pieces: Pieces| pieces.id == id && pieces.status.is_none()),
+                Err(_) => true,
+            };
+            if !is_known {
+                self.busy.while_unused(&folder.join(name), true, || remove_file(&folder.join(name)));
+            }
+            return;
+        }
         // `<cid>`, or `<cid>.<unique>` if it was never finished. What has another name isn't ours.
         let (blob, is_whole) = match name.split_once('.') {
             Some((blob, _)) => (blob, false),
@@ -325,17 +518,31 @@ fn remove_file(path: &Path) {
 
 /// How many bytes are free on the disk that has this folder.
 fn free_on(folder: &Path) -> io::Result<u64> {
+    Ok(room_on(folder)?.0)
+}
+
+/// How much one account may have in the store if the operator doesn't say it: a twenty-fifth of the disk that has this folder, so that a stranger or two can't fill a small one, but no less than some 900,000 records
+/// take, and no more than 10 GB. The same if the disk doesn't say how large it is.
+pub fn usual_account_data(folder: &Path) -> u64 {
+    room_on(folder).map_or(LEAST_DATA, |room| room.1 / 25).clamp(LEAST_DATA, MOST_DATA)
+}
+
+const LEAST_DATA: u64 = 500_000_000;
+const MOST_DATA: u64 = 10_000_000_000;
+
+/// How many bytes are free there for whoever isn't root, and how many the disk has.
+fn room_on(folder: &Path) -> io::Result<(u64, u64)> {
     let folder = File::open(folder)?;
     let mut answer = [0u8; 120];
     let result = linux::fstatfs(folder.as_raw_fd() as u32, &mut answer);
     if result != 0 {
         return Err(io::Error::from_raw_os_error(-result as i32));
     }
-    // Of a `struct statfs`: how long a block is, and how many are free for whoever isn't root.
+    // Of a `struct statfs`: how long a block is, how many there are, and how many are free for whoever isn't root.
     let word = |at: usize| u64::from_le_bytes([
         answer[at], answer[at + 1], answer[at + 2], answer[at + 3], answer[at + 4], answer[at + 5], answer[at + 6], answer[at + 7],
     ]);
-    Ok(word(32).saturating_mul(word(8)))
+    Ok((word(32).saturating_mul(word(8)), word(16).saturating_mul(word(8))))
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -347,4 +554,44 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Until then a new name in it may be lost in a crash.
 fn sync_folder(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What several have promised counts for each of them, until it is written or its import is over.
+    #[test]
+    fn what_is_promised_is_taken() {
+        let folder = std::env::temp_dir();
+        let free = free_on(&folder).unwrap();
+        // Others write there too, so all of these numbers are far apart.
+        let files = Files::new(folder.join("nothing-is-there"), free.saturating_sub(free / 2));
+        let part = free / 10;
+        let (one, two) = (files.promise(), files.promise());
+        assert_eq!(files.goes_on(&one, 3 * part), 0);
+        assert!(files.goes_on(&two, 3 * part) > 0, "together that is more than half");
+        // Nobody else has to hear of it.
+        assert!(files.has_room(3 * part));
+        assert_eq!(files.goes_on(&two, part), 0);
+        let same = one.clone();
+        assert!(files.goes_on(&same, 5 * part) > 0);
+        assert_eq!(files.goes_on(&one, 2 * part), 0);
+        drop(one);
+        assert!(files.goes_on(&two, 4 * part) > 0, "a clone of it is still there");
+        drop(same);
+        assert_eq!(files.goes_on(&two, 4 * part), 0);
+        drop(two);
+        assert_eq!(*files.promised.lock().unwrap(), 0);
+        let _ = fs::remove_dir_all(folder.join("nothing-is-there"));
+    }
+
+    #[test]
+    fn a_share_of_the_disk() {
+        assert_eq!(usual_account_data(Path::new("/there/is/no/such/folder")), LEAST_DATA);
+        let folder = std::env::temp_dir();
+        let (free, all) = room_on(&folder).unwrap();
+        assert!(all > free && free > 0);
+        assert_eq!(usual_account_data(&folder), (all / 25).clamp(LEAST_DATA, MOST_DATA));
+    }
 }

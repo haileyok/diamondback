@@ -8,6 +8,7 @@ Every plain crate has `#![targets("x86_64-linux")]`.
 // ---- say
 macro_rules! say { .. }                                         // as eprintln!, but it loses the line where that panics or waits
 pub fn line(text: &str);                                        // what the macro calls
+pub fn tell(text: &str);                                        // for a command that somebody runs, such as `diamondback restore`: it waits for the reader. Never in the server
 pub fn prepare() -> Result<(), String>;                         // for `main`, before it opens anything
 
 // ---- encoding
@@ -34,6 +35,10 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32];
 pub struct HmacKey { .. }                                       // new(key: &[u8]), mac(&self, message: &[u8]) -> [u8; 32]: for a key that is used often.
                                                                 // As secret as the key, so it has no Debug and no Clone
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]);
+
+// ---- cipher. ChaCha20-Poly1305, RFC 8439. No two texts may have the same key and nonce
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], beside: &[u8], text: &mut [u8]) -> [u8; TAG];   // in place. `beside` isn't encrypted, but the tag is for it too
+pub fn open(key: &[u8; 32], nonce: &[u8; 12], beside: &[u8], text: &mut [u8], tag: &[u8]) -> bool;   // false: the text stays as it came
 
 // ---- cbor
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,6 +315,7 @@ pub struct Head { pub commit: Cid, pub rev: Tid, pub data: Cid }
 impl Store {
     pub fn open(directory: &Path, options: &Options) -> io::Result<Store>;                    // recovers
     pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError>;                        // checks and applies in memory, joins the next group
+    pub fn load(&self, account: u32, head: Head) -> Result<Load, Refused>;                    // a whole repository, of any size, which one batch makes the account's at the end: see Load
     pub fn close(&self) -> io::Result<()>;                                                     // a clean stop: takes no more batches, waits for the last group,
         // calls everybody who waits, and marks the store as stopped cleanly. Everything after it is Closed. Dropping a Store does the same, without the answer
     pub fn when_durable(&self, ticket: Ticket, done: Box<dyn FnOnce(io::Result<()>) + Send>); // called on the sync thread: do little there
@@ -328,9 +334,37 @@ impl Store {
     pub fn last_event(&self) -> Option<Position>;               // durable. Beyond it, but not in front of log_start: FutureCursor
     pub fn log_start(&self) -> Position;                        // where the log began when the store was made. In front of it, but for 0: from before the host lost its data
     pub fn first_event_since(&self, time_ms: u64) -> Option<Position>;                        // before it: OutdatedCursor. May be one of a deleted account
+    pub fn most_fences(&self) -> u64;                           // so much of its open files may one account have in memory. For whoever writes to ask for, as the store takes whatever comes
+    pub fn figures(&self) -> Figures;                           // { durable, end, tail }: how far the log is on the disk, how far it goes, and the memory of what is in no account's file yet
 }
+pub enum Refused { Store(SubmitError), Changed, Disk(io::Error) }   // Changed: a row that is watched changed, so begin_rows and what follows on it have to come again
+pub struct Load;                                                // the account's next files. Whoever drops it before submit leaves no trace. One at a time for each account
+impl Load {                                                     // in this order. store/DESIGN.md, "A repository that comes as a whole", says what may happen meanwhile
+    pub fn block(&mut self, cid: &Cid, bytes: &[u8]) -> io::Result<()>;                       // the commit, then the nodes in preorder
+    pub fn begin_kind(&mut self, beginning: &[u8], value: &[u8]) -> io::Result<()>;           // rows that come with the records: all whose keys begin so, old ones go. They have one value
+    pub fn row(&mut self, beginning: &[u8], rest: &[u8]) -> io::Result<()>;                   // one of them, in any order
+    pub fn record(&mut self, key: &[u8], cid: &Cid, bytes: &[u8]) -> io::Result<u64>;         // in the order of the keys. Where it stands
+    pub fn again(&mut self, key: &[u8], cid: &Cid, bytes: &[u8], at: u64) -> io::Result<()>;  // another key of the one that stands there
+    pub fn read(&self, at: u64, length: usize) -> io::Result<Vec<u8>>;                        // of what was written so far: at a block's place its CID, and then the block
+    pub fn begin(&self) -> u64;  pub fn end(&self) -> u64;                                    // where the commit stands with its length in front, and where the next block will
+    pub fn size(&self) -> u64;  pub fn length(&self) -> u64;                                  // what all of it takes on the disk so far, about; and how long the account's new files are
+    pub fn fences(&self) -> u64;                                                              // what these will take in memory while they are open. See Store::most_fences
+    pub fn end_base(&mut self, room: usize) -> io::Result<bool>;                              // some more of the tables. true: that is all, here and below
+    pub fn begin_rows(&mut self, uses: Option<(&[u8], &[u8])>) -> Result<View, Refused>;      // the account as it is now. uses: see Old::is_used
+    pub fn rows(&mut self, room: usize, change: &mut dyn FnMut(Old) -> Option<Vec<u8>>) -> io::Result<bool>;    // asks for each other row of the account what becomes of it. None: it goes
+    pub fn settle(&mut self) -> io::Result<()>;                                               // waits until the disk has it. submit does that too, if nobody has
+    pub fn submit(&mut self, batch: Batch, watched: &[&[u8]]) -> Result<Ticket, Refused>;     // the batch has the commit, without changes and nodes. watched: beginnings of rows. It waits for no backup
+}
+pub struct Old<'a> { pub key: &'a [u8], pub value: Vec<u8>, pub is_used: bool }               // is_used: with uses = (f, x), a row f… has one x…\0 that goes on as it does
+// For backups (crates/store/src/ship.rt, jump.rt). `Store::shipping()` gives a Shipping, which reads the log group by group and has the names of files that never change
+pub trait Copier { fn begin(&self, paths: &[String]); fn is_there(&self, paths: &[String]) -> bool; fn deleted(&self, end: Position); }   // Options::copier. The store
+    // tells it of an account's new files before the log names them. Its housekeeper waits for a while until they are there, and a Load doesn't. No two files ever have one path
+pub fn jump(folder: &Path, options: &Options, to: u64) -> io::Result<(u64, u64)>;              // for a store that nobody has open: its log ends at the first, and goes on at the second
+pub fn landing(to: u64) -> Option<u64>; pub fn settle(folder: &Path, to: u64) -> io::Result<bool>;   // where a jump to there goes on; and after one that may have been cut off: whether it is whole. If not, nothing of it is left
 impl View {                                                     // one owner, in one state, whatever is committed, compacted or deleted meanwhile
     pub fn version(&self) -> Version;
+    pub fn size(&self) -> Result<u64, ReadError>;               // how many bytes the account has on the disk, about. What was deleted counts until its files are written anew
+    pub fn fences(&self) -> Result<u64, ReadError>;             // what its files have in memory while they are open
     pub fn head(&self) -> Option<Head>;                         // always in memory
     pub fn record(&self, key: &[u8]) -> Result<Option<Record>, ReadError>;
     pub fn list(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize, bytes: usize, reverse: bool) -> Result<Listed, ReadError>;
@@ -339,6 +373,7 @@ impl View {                                                     // one owner, in
     pub fn block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, ReadError>;                     // for the public getBlocks: never one that a commit has removed
     pub fn has_block(&self, cid: &Cid) -> Result<bool, ReadError>;                            // whether `block` would find one, without reading a record
     pub fn blocks(&self) -> ViewBlocks<'_>;                     // implements mst::Blocks. For walks from the root, so it needn't check that a block is still in use
+    pub fn nodes(&self) -> Nodes;                               // the same, and much faster for one walk through all of the tree, along the files. Has the view with it: Nodes::view
     pub fn export(&self, since: Option<Tid>) -> Export;         // next(&mut self, room: usize, reads: Reads) -> Result<Option<Vec<u8>>, ReadError>,
         // a CAR. With `since`: every block of the repo as it is now that came in after it, and perhaps a record that was written again
         // unchanged (the reference leaves that out; the receiver has it already). `reads` for each call, not the View's: after Cold, a worker calls it again with Wait, and it goes on where it was

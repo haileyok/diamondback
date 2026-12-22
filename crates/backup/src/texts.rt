@@ -1,0 +1,422 @@
+//! What stands in the objects that aren't files of the store: small maps in DAG-CBOR, as the store's rows are, so that a later version can add something.
+
+use crate::names;
+use cbor::{Limits, Value, decode_prefix, encode, map};
+use store::ship;
+
+const LIMITS: Limits = Limits { depth: 8, items: 1 << 16 };
+
+/// A map that is being made.
+struct Members(Vec<(String, Value)>);
+
+impl Members {
+    fn new() -> Members {
+        Members(Vec::new())
+    }
+
+    fn put(mut self, name: &str, value: Value) -> Members {
+        self.0.push((name.to_string(), value));
+        self
+    }
+
+    fn number(self, name: &str, number: u64) -> Members {
+        self.put(name, Value::Int(number.min(i64::MAX as u64) as i64))
+    }
+
+    fn text(self, name: &str, text: &str) -> Members {
+        self.put(name, Value::Text(text.to_string()))
+    }
+
+    fn bytes(self, name: &str, bytes: &[u8]) -> Members {
+        self.put(name, Value::Bytes(bytes.to_vec()))
+    }
+
+    fn done(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode(&map(self.0).unwrap_or(Value::Null), &mut out);
+        out
+    }
+}
+
+fn number(map: &Value, name: &str) -> Option<u64> {
+    match map.get(name)? {
+        Value::Int(number) => u64::try_from(*number).ok(),
+        _ => None,
+    }
+}
+
+fn text(map: &Value, name: &str) -> Option<String> {
+    match map.get(name)? {
+        Value::Text(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn bytes<'a>(map: &'a Value, name: &str) -> Option<&'a [u8]> {
+    match map.get(name)? {
+        Value::Bytes(bytes) => Some(bytes.as_slice()),
+        _ => None,
+    }
+}
+
+fn flag(map: &Value, name: &str) -> bool {
+    matches!(map.get(name), Some(Value::Bool(true)))
+}
+
+/// The map at the start of a text, and how long it is.
+fn read(text: &[u8]) -> Option<(Value, usize)> {
+    decode_prefix(text, &LIMITS).ok()
+}
+
+/// From where a restored server goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Base {
+    pub life: u32,
+    /// What that life has up to here is ours too, and nothing behind it.
+    pub at: u64,
+}
+
+/// Who writes a life.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub life: u32,
+    /// The server's name, for people.
+    pub host: String,
+    /// The mark of the store's secret, which stays the same through all restores. Another server's data have another one.
+    pub store: Vec<u8>,
+    /// Where this life's own log begins.
+    pub first: u64,
+    pub base: Option<Base>,
+    /// Where the log goes on further ahead, from and to, for a restored server that begins where none of its lives before is: nothing else there says so. Otherwise it is empty.
+    pub jumps: Vec<(u64, u64)>,
+    pub time_ms: u64,
+    /// The marks of the secrets that aren't in the backup.
+    pub secrets: Vec<(String, Vec<u8>)>,
+}
+
+impl Claim {
+    pub fn write(&self) -> Vec<u8> {
+        let secrets = self.secrets.iter().map(|(name, mark)| (name.clone(), Value::Bytes(mark.clone()))).collect();
+        let mut members = Members::new()
+            .number("life", self.life as u64)
+            .text("host", &self.host)
+            .bytes("store", &self.store)
+            .number("first", self.first)
+            .number("time", self.time_ms)
+            .put("secrets", map(secrets).unwrap_or(Value::Null));
+        if let Some(base) = self.base {
+            members = members.number("baseLife", base.life as u64).number("baseAt", base.at);
+        }
+        if !self.jumps.is_empty() {
+            let numbers = self.jumps.iter().flat_map(|(from, to)| [*from, *to]);
+            members = members.put("jumps", Value::Array(numbers.map(|number: u64| Value::Int(number as i64)).collect()));
+        }
+        members.done()
+    }
+
+    pub fn read(object: &[u8]) -> Option<Claim> {
+        let (map, _) = read(object)?;
+        let base = match (number(&map, "baseLife"), number(&map, "baseAt")) {
+            (Some(life), Some(at)) => Some(Base { life: u32::try_from(life).ok()?, at }),
+            _ => None,
+        };
+        let mut jumps = Vec::new();
+        if let Some(Value::Array(numbers)) = map.get("jumps") {
+            for two in numbers.chunks(2) {
+                let [Value::Int(from), Value::Int(to)] = two else { return None };
+                jumps.push((u64::try_from(*from).ok()?, u64::try_from(*to).ok()?));
+            }
+        }
+        let mut secrets = Vec::new();
+        if let Some(Value::Map(entries)) = map.get("secrets") {
+            for (name, mark) in entries {
+                if let Value::Bytes(mark) = mark {
+                    secrets.push((name.clone(), mark.clone()));
+                }
+            }
+        }
+        Some(Claim {
+            life: u32::try_from(number(&map, "life")?).ok()?,
+            host: text(&map, "host")?,
+            store: bytes(&map, "store")?.to_vec(),
+            first: number(&map, "first")?,
+            base,
+            jumps,
+            time_ms: number(&map, "time")?,
+            secrets,
+        })
+    }
+}
+
+/// The last sign of a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alive {
+    /// A random name of the process, and what tells its folder from a copy of it.
+    pub process: String,
+    pub folder: String,
+    pub time_ms: u64,
+    /// How far its log was durable.
+    pub durable: u64,
+    /// How far the log is here, and all things that it names.
+    pub shipped: u64,
+    pub whole: u64,
+    /// It was stopped in good order. All of its log is here, and all that this names since it was started.
+    pub is_over: bool,
+    /// How many things its own disk doesn't give, so that they aren't here, and some of them.
+    pub lacking: u64,
+    pub unread: Vec<Unread>,
+    /// How many of those it doesn't give are here, and some of them. With each, up to when.
+    pub damaged: u64,
+    pub held: Vec<(Unread, Held)>,
+    /// The claim of this life, and the number in its name, in case that it isn't there any more itself.
+    pub claim: Option<(u64, Claim)>,
+}
+
+/// What a backup has of something that its server can't read any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    Nothing,
+    All,
+    /// What it was at this time. What the server has now, and so what the newest point has, is less than that.
+    Until(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// One of an account's two files, by its path in the store.
+    File,
+    /// By its CID.
+    Blob,
+    /// Of the store, and so of no account. By its path too.
+    Checkpoint,
+    /// Not all of an account's rows can be read, and they say which blobs it has.
+    Rows,
+    /// The store couldn't read something of an account for a day, and then wrote the account anew without that.
+    Lost,
+}
+
+/// Something that a server can't read any more.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unread {
+    pub account: u32,
+    pub kind: Kind,
+    pub what: String,
+}
+
+impl Unread {
+    /// For lines of the log. Accounts have their numbers there.
+    pub fn text(&self) -> String {
+        match self.kind {
+            Kind::File => format!("{} of account {}", self.what, self.account),
+            Kind::Blob => format!("the blob {} of account {}", self.what, self.account),
+            Kind::Checkpoint => format!("the store's checkpoint {}", self.what),
+            Kind::Rows => format!("the rows of account {}", self.account),
+            Kind::Lost => format!("something of account {}", self.account),
+        }
+    }
+}
+
+impl Alive {
+    pub fn write(&self) -> Vec<u8> {
+        Members::new()
+            .text("process", &self.process)
+            .text("folder", &self.folder)
+            .number("time", self.time_ms)
+            .number("durable", self.durable)
+            .number("shipped", self.shipped)
+            .number("whole", self.whole)
+            .put("over", Value::Bool(self.is_over))
+            .number("lacking", self.lacking)
+            .put("unread", Value::Array(self.unread.iter().map(|one: &Unread| Value::Array(members_of(one))).collect()))
+            .number("damaged", self.damaged)
+            .bytes("claim", &self.claim.as_ref().map_or(Vec::new(), |(id, claim)| [id.to_le_bytes().to_vec(), claim.write()].concat()))
+            .put("held", Value::Array(self.held.iter().map(|(one, held)| Value::Array([members_of(one), vec![Value::Int(until(*held))]].concat())).collect()))
+            .done()
+    }
+
+    pub fn read(object: &[u8]) -> Option<Alive> {
+        let (map, _) = read(object)?;
+        Some(Alive {
+            process: text(&map, "process")?,
+            folder: text(&map, "folder")?,
+            time_ms: number(&map, "time")?,
+            durable: number(&map, "durable")?,
+            shipped: number(&map, "shipped")?,
+            whole: number(&map, "whole")?,
+            is_over: flag(&map, "over"),
+            // Older ones don't have these.
+            lacking: number(&map, "lacking").unwrap_or(0),
+            unread: match map.get("unread") {
+                Some(Value::Array(all)) => all.iter().filter_map(read_unread).map(|(one, _)| one).collect(),
+                _ => Vec::new(),
+            },
+            damaged: number(&map, "damaged").unwrap_or(0),
+            claim: bytes(&map, "claim").and_then(|text| Some((u64::from_le_bytes(*text.first_chunk::<8>()?), Claim::read(&text[8..])?))),
+            held: match map.get("held") {
+                Some(Value::Array(all)) => all.iter().filter_map(read_unread).collect(),
+                _ => Vec::new(),
+            },
+        })
+    }
+}
+
+fn members_of(one: &Unread) -> Vec<Value> {
+    vec![Value::Int(one.account as i64), Value::Int(one.kind as i64), Value::Text(one.what.clone())]
+}
+
+fn until(held: Held) -> i64 {
+    match held {
+        Held::Nothing => -1,
+        Held::All => 0,
+        Held::Until(time_ms) => time_ms.clamp(1, i64::MAX as u64) as i64,
+    }
+}
+
+fn read_unread(value: &Value) -> Option<(Unread, Held)> {
+    let Value::Array(its) = value else { return None };
+    let (Some(Value::Int(account)), Some(Value::Int(kind)), Some(Value::Text(what))) = (its.first(), its.get(1), its.get(2)) else { return None };
+    let kind = [Kind::File, Kind::Blob, Kind::Checkpoint, Kind::Rows, Kind::Lost].into_iter().find(|its| *its as i64 == *kind)?;
+    let held = match its.get(3) {
+        Some(Value::Int(0)) => Held::All,
+        Some(Value::Int(time_ms)) if *time_ms > 0 => Held::Until(*time_ms as u64),
+        _ => Held::Nothing,
+    };
+    Some((Unread { account: u32::try_from(*account).ok()?, kind, what: what.clone() }, held))
+}
+
+/// A piece of the log as an object: a map, and behind it the groups without the zeros at the end of each.
+pub struct Piece {
+    /// The front of the first page of the file of the log that it is from, where that file begins, and how long it is.
+    pub front: Vec<u8>,
+    pub first: u64,
+    pub length: u64,
+    /// Everything that the log names before this is there.
+    pub whole: u64,
+    pub start: u64,
+    pub end: u64,
+    /// For a piece that was made of several: the end of each of them, and the two times in its name.
+    pub marks: Vec<(u64, u64, u64)>,
+    /// How many bytes each group has here.
+    pub groups: Vec<u32>,
+    pub bytes: Vec<u8>,
+}
+
+fn little<const N: usize>(numbers: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for number in numbers {
+        out.extend_from_slice(&number);
+    }
+    out
+}
+
+impl Piece {
+    pub fn new(piece: ship::Piece, whole: u64, marks: Vec<(u64, u64, u64)>) -> Piece {
+        let ship::Piece { front, first, length, start, end, bytes, groups, .. } = piece;
+        Piece { front, first, length, whole, start, end, marks, groups, bytes }
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut marks = Vec::new();
+        for (end, time_ms, sure_ms) in &self.marks {
+            for number in [end, time_ms, sure_ms] {
+                marks.extend_from_slice(&number.to_le_bytes());
+            }
+        }
+        let mut out = Members::new()
+            .bytes("front", &self.front)
+            .number("first", self.first)
+            .number("length", self.length)
+            .number("whole", self.whole)
+            .number("start", self.start)
+            .number("end", self.end)
+            .bytes("marks", &marks)
+            .bytes("groups", &little(self.groups.iter().map(|length| length.to_le_bytes())))
+            .done();
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+
+    pub fn read(object: &[u8]) -> Option<Piece> {
+        let (map, at) = read(object)?;
+        let word = |bytes: &[u8]| Some(u64::from_le_bytes(*bytes.first_chunk::<8>()?));
+        let mut marks = Vec::new();
+        for mark in bytes(&map, "marks")?.chunks(24) {
+            marks.push((word(mark)?, word(mark.get(8..)?)?, word(mark.get(16..)?)?));
+        }
+        let mut groups = Vec::new();
+        for length in bytes(&map, "groups")?.chunks(4) {
+            groups.push(u32::from_le_bytes(*length.first_chunk::<4>()?));
+        }
+        let piece = Piece {
+            front: bytes(&map, "front")?.to_vec(),
+            first: number(&map, "first")?,
+            length: number(&map, "length")?,
+            whole: number(&map, "whole")?,
+            start: number(&map, "start")?,
+            end: number(&map, "end")?,
+            marks,
+            groups,
+            bytes: object[at..].to_vec(),
+        };
+        // Whatever is wrong here is a mistake of ours, as nobody else can have made it.
+        let mut place = piece.start;
+        let mut taken = 0u64;
+        for length in &piece.groups {
+            place = place.checked_add((*length as u64).next_multiple_of(4096))?;
+            taken += *length as u64;
+        }
+        let is_right = piece.front.len() == ship::FRONT && piece.first <= piece.start && place == piece.end && taken == piece.bytes.len() as u64 && piece.end - piece.first <= piece.length;
+        if is_right { Some(piece) } else { None }
+    }
+}
+
+/// An entry of a list: what the thing is called, and how long it is.
+pub type Needed = (names::Name, u64);
+
+/// So many entries make one part of a list.
+pub const ENTRIES: usize = 40_000;
+
+pub fn write_needs(needs: &[Needed]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(needs.len() * 24);
+    for (name, length) in needs {
+        out.extend_from_slice(name);
+        out.extend_from_slice(&length.to_le_bytes());
+    }
+    out
+}
+
+pub fn read_needs(object: &[u8]) -> Option<Vec<Needed>> {
+    let mut needs = Vec::with_capacity(object.len() / 24);
+    for entry in object.chunks(24) {
+        needs.push((*entry.first_chunk::<16>()?, u64::from_le_bytes(*entry.get(16..)?.first_chunk::<8>()?)));
+    }
+    Some(needs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_is_read() {
+        let claim = Claim { life: 2, host: "pds.test".into(), store: vec![1; 32], first: 5 << 40, base: Some(Base { life: 1, at: 77 }), jumps: vec![(3, 4), (5, 6)], time_ms: 9, secrets: vec![("session".into(), vec![2; 32])] };
+        assert_eq!(Claim::read(&claim.write()), Some(claim.clone()));
+        let first = Claim { base: None, jumps: Vec::new(), secrets: Vec::new(), ..claim.clone() };
+        assert_eq!(Claim::read(&first.write()), Some(first));
+        let unread = vec![Unread { account: 7, kind: Kind::File, what: "accounts/07/x.top".into() }, Unread { account: 8, kind: Kind::Blob, what: "bafk".into() }, Unread { account: 0, kind: Kind::Checkpoint, what: "index/x".into() }];
+        let held = vec![(Unread { account: 7, kind: Kind::Lost, what: String::new() }, Held::Until(5)), (Unread { account: 9, kind: Kind::Rows, what: String::new() }, Held::All)];
+        let alive = Alive { process: "a".into(), folder: "b".into(), time_ms: 1, durable: 3, shipped: 2, whole: 1, is_over: true, lacking: 1002, unread, damaged: 2, held, claim: Some((7, claim.clone())) };
+        assert_eq!(Alive::read(&alive.write()), Some(alive));
+        let needs = vec![([1; 16], 5), ([2; 16], u64::MAX)];
+        assert_eq!(read_needs(&write_needs(&needs)), Some(needs));
+        assert_eq!(read_needs(&[0; 23]).is_none(), true);
+
+        let piece = || Piece { front: vec![3; 64], first: 4096, length: 1 << 20, whole: 7, start: 8192, end: 8192 + 3 * 4096, marks: vec![(12288, 5, 4), (20480, 6, 6)], groups: vec![4097, 33], bytes: vec![9; 4130] };
+        let read = Piece::read(&piece().write()).unwrap();
+        assert!(read.front == piece().front && read.bytes == piece().bytes && read.marks == piece().marks && read.groups == piece().groups);
+        assert_eq!((read.first, read.length, read.whole, read.start, read.end), (4096, 1 << 20, 7, 8192, 20480));
+        for wrong in [Piece { end: 12288, ..piece() }, Piece { bytes: vec![9; 4129], ..piece() }, Piece { front: vec![], ..piece() }, Piece { length: 4096, ..piece() }] {
+            assert!(Piece::read(&wrong.write()).is_none());
+        }
+    }
+}

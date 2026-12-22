@@ -45,11 +45,11 @@ PLANTED = {
        "server/src/config.rs", {"self.backfill_ms.saturating_add(60 * 60 * 1000)": "self.backfill_ms / 6 * 7"}),
     # Answers a write when it is submitted, and not when it is durable.
     "early-answer": ("server/src/drive.rs", {
-        "            shared.later.answer(reply, response, due);\n            let Some(mut job) = unclean": "            let Some(mut job) = unclean",
+        "            reply.answer(&shared.later, response, due);\n            let Some(mut job) = unclean": "            let Some(mut job) = unclean",
         "        let server = shared.server.clone();\n        let done = move |result: io::Result<()>| {":
             "        let server = shared.server.clone();\n        let early = shared.clone();\n        let done = move |result: io::Result<()>| {",
         "        server.store.when_durable(ticket, Box::new(done));\n    }\n":
-            "        early.later.answer(reply, response, due);\n        server.store.when_durable(ticket, Box::new(done));\n    }\n",
+            "        reply.answer(&early.later, response, due);\n        server.store.when_durable(ticket, Box::new(done));\n    }\n",
     }),
     # Gives consumers events that aren't durable yet. Nobody can announce these by mistake any more, as only a sync makes a `Synced`. But whoever answers can forget to look,
     # and whoever submits can wake the consumers.
@@ -60,10 +60,10 @@ PLANTED = {
     }),
     # Writes a blob's file a little after its row.
     "late-file": ("server/src/job.rs", {
-        "        match server.files.keep(account, &cid, &base32_encode(&clock::random(10)), bytes) {":
-            "        let (path, late) = (server.files.path(account, &cid), bytes.clone());\n        std::thread::spawn(move || {\n"
-            "            std::thread::sleep(std::time::Duration::from_millis(20));\n            let _ = std::fs::create_dir_all(path.parent().unwrap());\n"
-            "            let _ = std::fs::write(path, late);\n        });\n        match Ok::<(), std::io::Error>(()) {",
+        "            Sent::Whole(bytes) => server.files.keep(account, &cid, &base32_encode(&clock::random(10)), bytes),":
+            "            Sent::Whole(bytes) => {\n                let (path, late) = (server.files.path(account, &cid), bytes.clone());\n                std::thread::spawn(move || {\n"
+            "                    std::thread::sleep(std::time::Duration::from_millis(20));\n                    let _ = std::fs::create_dir_all(path.parent().unwrap());\n"
+            "                    let _ = std::fs::write(path, late);\n                });\n                Ok(())\n            }",
     }),
     # A start reads the log and passes over deletes.
     "forgets-deletes": ("store/src/index.rs", {
@@ -95,7 +95,7 @@ PLANTED = {
         "        batch.meta.push((0, self.key.clone(), None));\n": "", "if server.store.account(&did).is_some() {": "if false {",
     }),
     # Takes a copy of the data for what a crash left (orphans.py).
-    "trusts-copies": ("server/src/orphans.rs", {"!row.is_claimed && row.by != server.process &&": "false &&"}),
+    "trusts-copies": ("server/src/orphans.rs", {"!row.is_claimed && (row.by == BEFORE || row.by != server.process && !is_named())": "false && is_named()"}),
     # No bug either: consumers get the events of 10 seconds, for behind.py.
     "short": ("diamondback/src/settings.rs", {"backfill_ms: 60_000": "backfill_ms: 10_000"}),
     "keeps": ("diamondback/src/settings.rs", {"backfill_ms: 60_000": "backfill_ms: DAY_MS"}),
@@ -186,8 +186,8 @@ PLANTED = {
     "forgets-takedowns": ("server/src/rows.rs", {"        if self.takedown.is_some() { Some(Blob { is_temporary: false,": "        if false { Some(Blob { is_temporary: false,"}),
     # For races.sh, which says what these are for. No fault: each batch waits for up to 25 ms before the store looks at it,
     "pauses": ("store/src/engine.rs", {
-        "    fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {\n        if self.log.is_closed() {":
-            "    fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {\n        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();\n"
+        "    fn submit_unless(&self, batch: Batch, files: Option<Files>, is_over: impl FnOnce(&mut Index<D::File>) -> bool) -> Result<Option<Ticket>, SubmitError> {\n        if self.log.is_closed() {":
+            "    fn submit_unless(&self, batch: Batch, files: Option<Files>, is_over: impl FnOnce(&mut Index<D::File>) -> bool) -> Result<Option<Ticket>, SubmitError> {\n        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();\n"
             "        std::thread::sleep(std::time::Duration::from_micros(now.as_nanos() as u64 / 100 % 25_000));\n        if self.log.is_closed() {",
     }),
     # and here the store then writes it whatever has changed since: it doesn't look at the rows that the batch expects.
@@ -202,7 +202,8 @@ PLANTED = {
     # and here nobody minds that it is being uploaded just then.
     "pauses-files-unpinned": ("server/src/files.rs", {
         "        if is_new || state.uploads.contains_key(path) {": "        if is_new {",
-        "        while state.removals.contains(&path) {": "        while false && state.removals.contains(&path) {",
+        "        let mut state = self.busy.state.lock().unwrap();\n        while state.removals.contains(path) {":
+            "        let mut state = self.busy.state.lock().unwrap();\n        while false && state.removals.contains(path) {",
     }),
     # For ends.py: one request of anybody's panics on an event loop, in one of four ways, and another in the lane for passwords.
     "panics": ("server/src/drive.rs", {
@@ -306,4 +307,5 @@ def main():
         print(f"built {PLANTS / name}", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

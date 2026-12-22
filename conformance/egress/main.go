@@ -8,6 +8,9 @@
 // EGRESS_SMTP_URL, or the file that EGRESS_SMTP_URL_FILE names, has the server
 // that mail goes to: smtp://user:password@host:587 or smtps://user:password@host.
 // It isn't a flag, since every user of the machine can read those.
+//
+// EGRESS_STORAGE_URL is where the server's backups go, if that isn't on the public internet or has no TLS:
+// http://minio.lan:9000/bucket. Nothing but the backups gets there. A bucket with a public address needs no such word.
 package main
 
 import (
@@ -39,6 +42,11 @@ func main() {
 		log.Fatal("egress: ", err)
 	}
 	cfg.Mail = mail
+	if text := os.Getenv("EGRESS_STORAGE_URL"); text != "" {
+		if cfg.Storage, err = proxy.ParseStorage(text); err != nil {
+			log.Fatal("egress: EGRESS_STORAGE_URL: ", err)
+		}
+	}
 	l, err := proxy.Listen(*listen)
 	if err != nil {
 		log.Fatal("egress: ", err)

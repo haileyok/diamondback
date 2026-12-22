@@ -53,6 +53,13 @@ pub struct World {
     rev: u64,
 }
 
+/// What `World::repository` makes. The commit has no changes and no nodes.
+pub struct Repository {
+    pub commit: Commit,
+    pub nodes: Vec<(Cid, Vec<u8>)>,
+    pub records: BTreeMap<Vec<u8>, (Cid, Vec<u8>)>,
+}
+
 /// The parts of a commit that an event has in its CAR.
 type Section = (Cid, Vec<u8>);
 
@@ -194,18 +201,7 @@ impl World {
         }
         let mut new_nodes = Vec::new();
         let data = tree.finish(&mut new_nodes);
-        self.rev += 1 + random.below(3) as u64;
-        let rev = Tid::from_u64(self.rev);
-        let entries = vec![
-            ("did".to_string(), Value::Text(owner.did.clone())),
-            ("rev".to_string(), Value::Text(rev.to_text())),
-            ("sig".to_string(), Value::Bytes(random.bytes(64))),
-            ("data".to_string(), Value::Link(data)),
-            ("version".to_string(), Value::Int(3)),
-        ];
-        let mut commit_block = Vec::new();
-        cbor::encode(&cbor::map(entries).unwrap(), &mut commit_block);
-        let mut cid = dag_cbor(&commit_block);
+        let (mut cid, rev, commit_block) = self.sign(owner, data, random);
         if self.taste.crafted && random.one_in(3) {
             // Like a node, or like the records that were made up.
             cid.digest[..8].copy_from_slice(random.pick(&[&[7; 8], &data.digest[..8]]));
@@ -220,6 +216,61 @@ impl World {
         ever.extend(new_nodes.iter().map(|node| node.0));
         ever.extend(changes.iter().filter_map(|change| change.record.as_ref().map(|record| record.0)));
         Commit { account, cid, prev: owner.head.map(|head| head.commit), rev, data, commit_block, changes, new_nodes }
+    }
+
+    /// A whole repository for an account, as somebody might bring it: its commit, the nodes in the order in which a walk finds them, and the records by their keys. Some of it the
+    /// account may have already.
+    pub fn repository(&mut self, account: u32, random: &mut Random) -> Repository {
+        let owner = self.state().owners[&account].clone();
+        let mut records: BTreeMap<Vec<u8>, (Cid, Vec<u8>)> = BTreeMap::new();
+        if random.one_in(2) {
+            records = owner.records.iter().filter(|_| !random.one_in(3)).map(|(key, it)| (key.clone(), (it.cid, it.bytes.to_vec()))).collect();
+        }
+        for _ in 0..random.below(*random.clone().pick(&[1, 5, 60, 300])) {
+            let key = self.key(random);
+            let record = match records.values().next() {
+                Some(one) if random.one_in(6) => one.clone(),
+                _ => self.record(&owner, random),
+            };
+            records.insert(key, record);
+        }
+        let mut tree = Tree::empty();
+        for (key, (cid, _)) in &records {
+            tree.put(&&*owner, key, *cid).ok().expect("a key");
+        }
+        let mut nodes = Vec::new();
+        let data = tree.finish(&mut nodes);
+        let nodes: BTreeMap<[u8; 36], Vec<u8>> = nodes.into_iter().map(|(cid, bytes)| (cid.to_bytes(), bytes)).collect();
+        let (mut in_order, mut ahead) = (Vec::new(), vec![data]);
+        while let Some(cid) = ahead.pop() {
+            let bytes = nodes[&cid.to_bytes()].clone();
+            let (_, mut below) = crate::model::node_of(&bytes).expect("a node");
+            below.reverse();
+            ahead.extend(below);
+            in_order.push((cid, bytes));
+        }
+        let (cid, rev, commit_block) = self.sign(&owner, data, random);
+        let ever = self.blocks.entry(account).or_default();
+        ever.push(cid);
+        ever.extend(in_order.iter().map(|node| node.0));
+        ever.extend(records.values().map(|record| record.0));
+        let commit = Commit { account, cid, prev: owner.head.map(|head| head.commit), rev, data, commit_block, changes: Vec::new(), new_nodes: Vec::new() };
+        Repository { commit, nodes: in_order, records }
+    }
+
+    fn sign(&mut self, owner: &Owner, data: Cid, random: &mut Random) -> (Cid, Tid, Vec<u8>) {
+        self.rev += 1 + random.below(3) as u64;
+        let rev = Tid::from_u64(self.rev);
+        let entries = vec![
+            ("did".to_string(), Value::Text(owner.did.clone())),
+            ("rev".to_string(), Value::Text(rev.to_text())),
+            ("sig".to_string(), Value::Bytes(random.bytes(64))),
+            ("data".to_string(), Value::Link(data)),
+            ("version".to_string(), Value::Int(3)),
+        ];
+        let mut commit_block = Vec::new();
+        cbor::encode(&cbor::map(entries).unwrap(), &mut commit_block);
+        (dag_cbor(&commit_block), rev, commit_block)
     }
 
     /// An event about a commit, as the firehose has it: with its blocks in a CAR, or some of them, or changed ones.
@@ -270,7 +321,7 @@ impl World {
         store::Event { account: commit.account, bytes, seq_at, time_ms }
     }
 
-    fn any_event(&self, account: u32, time_ms: u64, random: &mut Random) -> store::Event {
+    pub fn any_event(&self, account: u32, time_ms: u64, random: &mut Random) -> store::Event {
         let before = random.below(40);
         let mut bytes = random.bytes(before);
         bytes.push(0x1b);
@@ -285,7 +336,7 @@ impl World {
         store::Event { account, bytes, seq_at, time_ms }
     }
 
-    fn row(&self, owner: u32, random: &mut Random) -> (u32, Vec<u8>, Option<Vec<u8>>) {
+    pub fn row(&self, owner: u32, random: &mut Random) -> (u32, Vec<u8>, Option<Vec<u8>>) {
         let key = format!("{}/{}", random.pick(&["handle", "h", "session", "token"]), random.below(12)).into_bytes();
         let value = match random.below(8) {
             0 | 1 => None,

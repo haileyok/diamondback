@@ -1,0 +1,609 @@
+//! What the program does with backups: it begins them with the server, says how they are doing, and makes a data folder of one.
+
+use crate::settings::{self, SECRETS};
+use backup::first::{self, Begun, Origin};
+use backup::restore::{Source, Wish, best, restore, wait_for_end};
+use backup::seal::Keys;
+use backup::when::{MINUTE, iso, now_ms, precise, read_iso, span};
+use backup::common::shown;
+use backup::refetch::refetch;
+use backup::{BEHIND, Backup, Held, Jump, Kind, Lack, Report, Rows, Standing, Target, cleaning, history::History};
+use json::Json;
+use say::say;
+use server::{Backups, Config, Restore, blob_with_file, blobs_with_files, has_blob_file, mark_restore, restores_of};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use store::{ReadError, Store, View};
+
+const USAGE: &str = "without words it is the server. The others are\n\
+    restore [--before 2026-12-22T03:12:00Z] [--behind SEQ] [--end-sessions | --keep-sessions] [--no-wait] FOLDER\n\
+    renumber [--behind SEQ] [--end-sessions] [--old-has-ended] [--without-looking] FOLDER\n\
+    refetch FOLDER [ACCOUNT ..]\n\
+    check-backup [--within MINUTES] [--all]\n\
+    clean-backup";
+
+/// Each restore of these data.
+fn jumps_of(root: &View) -> Result<Vec<Jump>, ReadError> {
+    Ok(restores_of(root)?.iter().map(|restore: &Restore| Jump { life: restore.life, from: restore.from, to: restore.to }).collect())
+}
+
+/// How the server's rows are to be read, for data in this folder.
+fn rows(blobs: PathBuf) -> Rows {
+    Rows { blobs, blob_of: |key, value| blob_with_file(key, value).map(|(cid, _, is_new)| (cid, is_new)), blobs_of: blobs_with_files, has_blob: has_blob_file, jumps_of }
+}
+
+/// Before the store is opened: data that were restored get what they need to go on, now that a server begins with them.
+pub fn begin_restored(backup: &Option<backup::Settings>, data: &Path) -> Result<(), String> {
+    let tell = |text: &str| say!("diamondback: {}", text);
+    let keys = Keys::new(&backup.as_ref().map_or([0; 32], |settings| settings.key));
+    let rows = rows(data.join("blobs"));
+    let targets = backup.as_ref().map_or(&[][..], |settings| settings.targets.as_slice());
+    let sources: Vec<Source> = targets.iter().map(|target| Source { target, keys: &keys, rows: &rows, say: &tell }).collect();
+    let Some(begun) = first::begin(data, &sources)? else { return Ok(()) };
+    tell(&begun.text());
+    let count = mark(&begun)?;
+    // For a server with many accounts that takes a while, and the old one may have been started once more meanwhile.
+    let (now, _) = first::traces(&sources, None)?;
+    if now.there > begun.origin.there {
+        return Err("THE OLD SERVER GOES ON WITH ITS BACKUP while this one begins with the data that were restored from it. Stop it for good, and then restore the backup again, into a new folder".to_string());
+    }
+    begun.finish()?;
+    tell(&format!("others will hear of its {} accounts{}", count, if begun.origin.ends_sessions { ", and all sessions and app passwords have ended" } else { "" }));
+    Ok(())
+}
+
+/// Writes into the store what the server has to know of the restore.
+fn mark(begun: &Begun) -> Result<u64, String> {
+    let row = Restore { life: begun.jump.life, from: begun.jump.from, to: begun.jump.to, of_ms: begun.origin.of_ms, at_ms: begun.now_ms, accounts: None };
+    mark_restore(&begun.store, &row, begun.spoken, &begun.origin.broken, begun.origin.ends_sessions, || settle(&begun.store))
+}
+
+/// Begins the backups, if there are to be any. An error says why no server may run on these data.
+pub fn begin(backup: &Backup, store: &Store, folder: &Path, config: &Config) -> Result<(), String> {
+    if !backup.is_on() {
+        say!("diamondback: THERE IS NO BACKUP. If this disk is lost, so is every account that has only this server (DIAMONDBACK_BACKUP_BUCKET, DIAMONDBACK_BACKUP_FOLDER)");
+        return Ok(());
+    }
+    say!(
+        "diamondback: the backup is encrypted, and it lacks what only you have: DIAMONDBACK_BACKUP_KEY, without which nobody can read it, and the rotation key, the session secret and the \
+         administrator's password. KEEP A COPY OF ALL FOUR SOMEWHERE ELSE. Without the rotation key nobody can ever move the accounts that were made here"
+    );
+    // As settings.rt has read them.
+    let rotation = encoding::hex_encode(&config.rotation_key.to_bytes());
+    let of = |name: &str| match name {
+        "ROTATION_KEY" => rotation.as_bytes(),
+        "SESSION_SECRET" => config.session_secret.as_slice(),
+        _ => config.admin_password.as_bytes(),
+    };
+    let secrets: Vec<(&str, &[u8])> = SECRETS.iter().map(|(name, what)| (*what, of(name))).collect();
+    backup.start(store, folder, &config.hostname, &secrets, &rows(config.blobs.clone()))
+}
+
+fn number(value: u64) -> Json {
+    Json::Number(value.to_string())
+}
+
+fn text(value: &str) -> Json {
+    Json::Text(value.to_string())
+}
+
+/// What the operator reads, and a program that watches for them.
+pub fn reporter(backup: Arc<Backup>) -> Backups {
+    Arc::new(move || {
+        // Before it is asked. Whatever passes in between would make the moment that is safe a later one.
+        let now = now_ms();
+        Json::Array(backup.status().iter().map(|report| of_status(report, now)).collect())
+    })
+}
+
+fn of_status(report: &Report, now: u64) -> Json {
+    let status = &report.status;
+    // Times that were taken with a clock that nobody sets, in those that people read.
+    let at = |ago: u64| now.saturating_sub(ago);
+    // Whether there is something that this server can't read, and that the backup lacks too, or that it has.
+    let needs = |is_lacking: bool| report.lacks.iter().any(|lack| !lack.is_let_go && (lack.held == Held::Nothing) == is_lacking);
+    let mut members = vec![("to", text(&report.to))];
+    let state = match &status.standing {
+        Standing::Refused(why) => {
+            members.push(("why", text(why)));
+            "refused"
+        }
+        Standing::Unknown => {
+            if let Some(why) = &status.waits {
+                members.push(("why", text(why)));
+            }
+            "starting"
+        }
+        Standing::Life(life) => {
+            members.push(("life", number(*life as u64)));
+            // Before a list says that all is there, and all behind it too, nobody knows of any moment that it is safe.
+            match report.safe_for.filter(|_| status.listed.is_some() && status.is_rooted) {
+                _ if status.trouble.is_some() => "failing",
+                None if status.listed.is_some() && status.is_rooted && !status.is_compared => "comparing",
+                None => "first backup",
+                Some(ago) if ago > BEHIND => "behind",
+                // All else is there.
+                Some(_) if needs(true) => "lacking",
+                Some(_) if needs(false) => "damaged",
+                Some(_) if !report.strangers.is_empty() => "strangers",
+                Some(_) => "well",
+            }
+        }
+    };
+    members.push(("state", text(state)));
+    if let Some(ago) = report.safe_for {
+        members.push(("safeAt", text(&precise(at(ago)))));
+        members.push(("secondsAtRisk", number(ago / 1000)));
+    }
+    // Before it is known who writes there nobody knows how much of the log is.
+    if status.standing != Standing::Unknown {
+        members.push(("bytesAtRisk", number(report.durable.saturating_sub(status.shipped))));
+    }
+    if let Some(account) = status.waits_for {
+        members.push(("waitsForAccount", number(account as u64)));
+    }
+    if !report.strangers.is_empty() {
+        members.push(("strangers", Json::Array(report.strangers.iter().take(20).map(|name| text(&shown(name))).collect())));
+    }
+    if let (Some((_, what)), Some(ago)) = (&status.trouble, report.failing_for) {
+        members.push(("trouble", text(what)));
+        members.push(("troubleSince", text(&iso(at(ago)))));
+    }
+    if let Some(listed) = &status.listed {
+        members.push(("comparedAt", text(&iso(listed.time_ms))));
+    }
+    if let Some((looked, sent)) = status.listing {
+        members.push(("comparing", number(looked)));
+        members.push(("comparingSent", number(sent)));
+    }
+    for (names, is_lacking) in [(["lacks", "lacking"], true), (["damages", "damaged"], false)] {
+        let its: Vec<&Lack> = report.lacks.iter().filter(|lack| (lack.held == Held::Nothing) == is_lacking).collect();
+        if !its.is_empty() {
+            members.push((names[0], Json::Array(its.iter().take(100).map(|lack| of_lack(lack)).collect())));
+            members.push((names[1], number(its.len() as u64)));
+        }
+    }
+    let grown = &report.growth;
+    let most = grown.most.iter().map(|(account, bytes)| Json::Object(vec![("account".to_string(), number(*account as u64)), ("bytes".to_string(), number(*bytes))]));
+    let day = vec![("from", text(&iso(at(grown.from)))), ("until", text(&iso(at(grown.until)))), ("sent", number(grown.sent)), ("removed", number(grown.removed)), ("most", Json::Array(most.collect()))];
+    members.push(("lastDay", Json::Object(day.into_iter().map(|(name, value)| (name.to_string(), value)).collect())));
+    members.push(("objectsSent", number(status.objects)));
+    members.push(("bytesSent", number(status.bytes)));
+    members.push(("bytesLogged", number(status.logged)));
+    Json::Object(members.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+}
+
+/// Something that this server can't read any more.
+fn of_lack(lack: &Lack) -> Json {
+    // A checkpoint is of no account.
+    let mut its = if lack.it.kind == Kind::Checkpoint { Vec::new() } else { vec![("account", number(lack.it.account as u64))] };
+    its.push(match lack.it.kind {
+        Kind::File => ("file", text(&lack.it.what)),
+        Kind::Blob => ("blob", text(&lack.it.what)),
+        Kind::Checkpoint => ("checkpoint", text(&lack.it.what)),
+        Kind::Rows => ("rows", Json::Bool(true)),
+        Kind::Lost => ("lost", Json::Bool(true)),
+    });
+    its.extend([("why", text(&lack.why)), ("since", text(&iso(lack.since_ms)))]);
+    if let Held::Until(time_ms) = lack.held {
+        its.push(("wholeAt", text(&iso(time_ms))));
+    }
+    if lack.is_let_go {
+        its.push(("letGo", Json::Bool(true)));
+    }
+    Json::Object(its.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+}
+
+// ---- Commands
+
+/// One of the commands, and what the process ends with.
+pub fn command(words: &[String]) -> Result<ExitCode, String> {
+    let mut words = words.iter().map(String::as_str);
+    match words.next() {
+        Some("restore") => run_restore(words),
+        Some("renumber") => run_renumber(words),
+        Some("refetch") => run_refetch(words),
+        Some("check-backup") => run_check(words),
+        Some("clean-backup") => match words.next() {
+            None => run_clean(),
+            Some(_) => Err(USAGE.to_string()),
+        },
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, String> {
+    let mut words = words;
+    let mut folder = None;
+    let (mut time_ms, mut seq, mut ends, mut waits) = (None, 0, None, true);
+    while let Some(word) = words.next() {
+        match word {
+            "--before" => {
+                let time = words.next().and_then(read_iso);
+                time_ms = Some(time.ok_or("--before wants a time in UTC, such as 2026-12-22T03:12:00Z")?);
+            }
+            "--behind" => seq = words.next().and_then(|text| text.parse::<u64>().ok()).ok_or("--behind wants a number of the firehose")?,
+            "--end-sessions" => ends = Some(true),
+            "--keep-sessions" => ends = Some(false),
+            "--no-wait" => waits = false,
+            path if !path.starts_with('-') && folder.is_none() => folder = Some(PathBuf::from(path)),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let folder = folder.ok_or(USAGE)?;
+    let settings = settings::read_backup(std::env::vars_os())?;
+    let keys = Keys::new(&settings.backup.key);
+    let begun_ms = now_ms();
+    let tell = |text: &str| say::tell(&format!("restore: {}", text));
+    let rows = rows(folder.join("blobs"));
+    let sources: Vec<Source> = settings.backup.targets.iter().map(|target| Source { target, keys: &keys, rows: &rows, say: &tell }).collect();
+    let wish = Wish { folder: folder.clone(), time_ms };
+    // First, so that whatever comes after it is seen when a server starts with these data.
+    let (seen, _) = first::traces(&sources, None).map_err(|why| if sources.len() > 1 { format!("{}. To go on without that backup, leave it out of the settings", why) } else { why })?;
+    let source = newest_of(&sources, &wish)?;
+    let restored = restore(source, &wish)?;
+
+    let ends = ends.unwrap_or(!restored.is_newest);
+    let origin = Origin {
+        host: restored.host.clone(),
+        life: restored.point.life,
+        first: restored.first,
+        from: restored.from,
+        of_ms: restored.point.time_ms,
+        made_ms: now_ms(),
+        there: seen.there,
+        spoken: seen.spoken,
+        seen_ms: seen.seen_ms,
+        seq,
+        ends_sessions: ends,
+        broken: restored.broken.iter().map(|its| (its.account, its.whole_ms.unwrap_or(0))).collect(),
+        to: 0,
+    };
+    restored.finish(&origin)?;
+
+    let took = now_ms().saturating_sub(begun_ms);
+    let point = &restored.point;
+    // A server that has only just begun with its backup may not have said yet up to when its log is there.
+    let (about, its_ms) = if point.sure_ms > 0 { ("", point.sure_ms) } else { ("about ", point.time_ms) };
+    tell(&format!("{} IS THERE, as {} was at {}{}, {} before this began", folder.display(), restored.host, about, iso(its_ms), span(begun_ms.saturating_sub(its_ms))));
+    tell(&format!(
+        "it took {}.{} s: {} accounts, {} files with {} keys, {} blobs, {} MB",
+        took / 1000,
+        took % 1000 / 100,
+        restored.accounts,
+        restored.files,
+        restored.keys,
+        restored.blobs,
+        restored.bytes >> 20
+    ));
+    for what in &restored.lacking {
+        tell(&format!("THE BACKUP LACKS THE BLOB {}. Whoever uploads it again brings it back", what));
+    }
+    // These stand in the last lines.
+    let are_short: Vec<String> = restored.broken.iter().map(|its| {
+        let since = its.since_ms.map_or(String::new(), |time_ms| format!(" since {}", iso(time_ms)));
+        let why = match &its.path {
+            Some(path) if its.was_said => format!("the backup lacks {}, which the old server couldn't read any more{}", path, since),
+            Some(path) => format!("{} isn't in the backup. It was still on its way when the old server ended, or it has gone since", path),
+            None => "the old server couldn't read something of it any more, and has written it without that".to_string(),
+        };
+        let whole = its.whole_ms.map_or("The backup knows no moment at which it was whole".to_string(), |time_ms| format!("It was whole at {}: diamondback restore --before {} ANOTHER_FOLDER", iso(time_ms), precise(time_ms)));
+        format!("ACCOUNT {} ({}) ISN'T WHOLE: {}. It comes back off: nobody can read it or sign in. {}", its.account, its.did, why, whole)
+    }).collect();
+    for what in &restored.faults {
+        tell(&format!("DAMAGED ALREADY WHEN IT WAS BACKED UP: {}", what));
+    }
+    tell("when a server starts with it for the first time, that looks at the backup again, with the same settings. If the old one has written more by then, it refuses");
+    if ends {
+        tell("ALL SESSIONS AND APP PASSWORDS END WITH THAT, so everybody has to sign in again. A password that somebody has changed since then is the old one again: tell whoever did");
+    } else {
+        tell("sessions go on. What was revoked or changed after that moment is as it was before");
+    }
+    let mut is_right = true;
+    for (what, mark) in &restored.secrets {
+        match settings.secrets.iter().find(|(name, _)| name == what) {
+            Some((_, secret)) if keys.mark(what, secret).as_slice() == mark.as_slice() => tell(&format!("the {} is the one that the old server had", what)),
+            Some(_) => {
+                is_right = false;
+                tell(&format!("THE {} ISN'T THE ONE THAT THE OLD SERVER HAD. {}", what.to_ascii_uppercase(), without(what)));
+            }
+            None => tell(&format!("the {} isn't in a backup, so take the copy that you have. {}", what, without(what))),
+        }
+    }
+    tell("the old server must never start again with its own data. Accounts that were deleted after that moment are there again: whoever asked for that has to be deleted once more");
+    let mut is_whole = true;
+    let mut last_words = || {
+        for words in &are_short {
+            tell(words);
+        }
+        if let Some(whole_ms) = restored.broken.iter().map(|its| its.whole_ms).min().flatten() {
+            let (moment, lost) = (precise(whole_ms), span(point.time_ms.saturating_sub(whole_ms)));
+            tell(&format!("AT {} EVERYBODY WAS WHOLE, {} before the moment that this has. So there are two ways:", moment, lost));
+            tell(&format!("  To keep what all others have written since, start the server with {}, and carry over what is off from the moments above", folder.display()));
+            tell(&format!("  To have everybody whole, and lose those {} of everybody, start it with another folder: diamondback restore --before {} ANOTHER_FOLDER", lost, moment));
+        }
+        if let Some(short) = &restored.short {
+            tell(&format!("THESE DATA ARE THERE, BUT NOT THE NEWEST THAT THE BACKUP HAD: {}. If the bucket keeps versions, look for what is gone there before a server starts with these", short));
+        } else if !are_short.is_empty() {
+            tell(&format!("ALL IS THERE BUT FOR {} ACCOUNTS, and docs/BACKUPS.md, \"An account that isn't whole\", says how to go on with those", are_short.len()));
+        }
+        is_whole = are_short.is_empty() && restored.short.is_none();
+    };
+    // Each of them has its signs, and the restored server looks at all of these.
+    let mut has_ended = true;
+    for source in sources.iter().filter(|_| waits) {
+        has_ended &= wait_for_end(source, 0)?.is_none();
+    }
+    // Last, as that is what is read.
+    last_words();
+    if !has_ended {
+        tell("THE OLD SERVER STILL RUNS: it has given another sign meanwhile. These data are good for a look, and with the settings of the backup no server starts with them before that one has ended. If it has ended for sure, --no-wait doesn't look for that");
+        return Ok(ExitCode::from(3));
+    }
+    if !is_whole {
+        return Ok(ExitCode::from(4));
+    }
+    Ok(if is_right { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+/// Of several backups the one that knows more, as one of them may be hours behind. If one can't be asked, nobody knows that.
+fn newest_of<'a, 'b>(sources: &'a [Source<'b>], wish: &Wish) -> Result<&'a Source<'b>, String> {
+    let mut newest: Option<(&Source, backup::history::Point)> = None;
+    if sources.len() > 1 {
+        for source in sources {
+            let point = best(source, wish).map_err(|why| format!("{}: {}. To take the other backup all the same, leave this one out of the settings", source.target.text(), why))?;
+            let Some(point) = point else {
+                (source.say)(&format!("{} has nothing to restore", source.target.text()));
+                continue;
+            };
+            (source.say)(&format!("{} has all that was done before {}", source.target.text(), precise(point.sure_ms)));
+            if newest.as_ref().is_none_or(|(_, before)| before.at < point.at) {
+                newest = Some((source, point));
+            }
+        }
+    }
+    if let Some((source, _)) = &newest {
+        (source.say)(&format!("so it comes from {}", source.target.text()));
+    }
+    newest.map(|(source, _)| source).or(sources.first()).ok_or_else(|| "there is no backup".to_string())
+}
+
+/// Brings to the disk what was written, by hand, as the store has no threads here.
+fn settle(store: &Store) {
+    while store.sync() {}
+    // It makes the next file of the log if there has to be one.
+    store.keep();
+    while store.sync() {}
+}
+
+/// When something in this folder was written last, by the times of its files, which a copy has to have kept.
+fn written_ms(folder: &Path) -> u64 {
+    let mut latest = 0;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if let Ok(time) = entry.metadata().and_then(|its| its.modified())
+            && let Ok(since) = time.duration_since(std::time::UNIX_EPOCH)
+        {
+            latest = latest.max(since.as_millis() as u64);
+        }
+    }
+    latest
+}
+
+/// For an older copy of the data that somebody has made without us, as before an update that goes wrong. A server that started with it as it is would give out the firehose's numbers a second time, and one with a
+/// backup refuses to. And for restored data that somebody means, whatever the backup has.
+fn run_renumber<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, String> {
+    let mut words = words;
+    let (mut folder, mut seq, mut ends, mut looks, mut has_ended) = (None, 0, false, true, false);
+    while let Some(word) = words.next() {
+        match word {
+            "--behind" => seq = words.next().and_then(|text| text.parse::<u64>().ok()).ok_or("--behind wants a number of the firehose")?,
+            "--end-sessions" => ends = true,
+            "--without-looking" => looks = false,
+            "--old-has-ended" => has_ended = true,
+            path if !path.starts_with('-') && folder.is_none() => folder = Some(PathBuf::from(path)),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let folder = folder.ok_or(USAGE)?;
+    let tell = |text: &str| say::tell(&format!("renumber: {}", text));
+    let settings = if looks && settings::has_backup(std::env::vars_os()) { Some(settings::read_backup(std::env::vars_os())?) } else { None };
+    let keys = Keys::new(&settings.as_ref().map_or([0; 32], |settings| settings.backup.key));
+    let rows = rows(folder.join("blobs"));
+    let mut sources = Vec::new();
+    for target in settings.as_ref().map_or(&[][..], |settings| &settings.backup.targets) {
+        sources.push(Source { target, keys: &keys, rows: &rows, say: &tell });
+    }
+    let of_ms = written_ms(&folder.join("store/log"));
+    if sources.is_empty() {
+        tell("no backup is looked at. So nobody has seen whether it has more than these data, and how far the old server has come");
+    }
+    let begun = first::renumber(&folder, &sources, seq, of_ms, ends, !sources.is_empty(), has_ended)?;
+    let count = mark(&begun)?;
+    begun.finish()?;
+    tell(&format!(
+        "a server can go on with {}. The firehose goes on at {}, and others will hear of its {} accounts, as after a restore. The server that has gone on since this copy must never start again",
+        folder.display(),
+        begun.jump.to,
+        count
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What becomes of a server that hasn't this secret.
+fn without(what: &str) -> &'static str {
+    match what {
+        "rotation key" => "Without it this server can't change the DIDs of the accounts that were made here",
+        "session secret" => "Without it all sessions and app passwords end",
+        _ => "Any other will do",
+    }
+}
+
+fn run_check<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, String> {
+    let mut words = words;
+    let (mut within, mut reads) = (None, false);
+    while let Some(word) = words.next() {
+        match word {
+            "--within" => within = Some(words.next().and_then(|text| text.parse::<u64>().ok()).ok_or("--within wants a number of minutes")? * MINUTE),
+            "--all" => reads = true,
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let settings = settings::read_backup(std::env::vars_os())?;
+    let keys = Keys::new(&settings.backup.key);
+    let mut are_well = true;
+    for target in &settings.backup.targets {
+        are_well &= check_one(target, &keys, settings.backup.keep_ms, within, reads)?;
+    }
+    Ok(if are_well { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// Whether this backup could be restored now, in words, and whether that is well.
+fn check_one(target: &Target, keys: &Keys, keep_ms: u64, within: Option<u64>, reads: bool) -> Result<bool, String> {
+    let tell = |text: &str| say::tell(&format!("check-backup: {}", text));
+    let checked = backup::checking::check(target, keys, &rows(PathBuf::new()), keep_ms, reads)?;
+    // All times in it are by the server's clock, so what that says now is what counts, and not ours.
+    let now = checked.sign.as_ref().map_or(now_ms(), |(sign, ago)| sign.time_ms.saturating_add(*ago));
+    let mut is_well = checked.missing_files.is_empty();
+    tell(&format!("the backup of {} in {}, life {} of {}", checked.host, target.text(), checked.point.life, checked.lives));
+    // With nothing to write there is nothing new, and only a sign says that all is there, as long as what it says is there.
+    let sure_ms = match &checked.sign {
+        Some((sign, _)) if sign.shipped >= sign.durable && checked.point.at >= sign.shipped => sign.time_ms.max(checked.point.sure_ms),
+        _ => checked.point.sure_ms,
+    };
+    tell(&format!("it could be restored as the server was at {}, {} ago, and as it was at any moment from {} on", iso(sure_ms), span(now.saturating_sub(sure_ms)), iso(checked.oldest_ms)));
+    tell(&format!("that needs {} files and blobs, some {} MB", checked.things, checked.bytes >> 20));
+    if let Some(short) = &checked.short {
+        is_well = false;
+        tell(&format!("A PART OF THE LOG IS MISSING: {}. The server hasn't removed that. As long as it runs, it sends what its own disk still has once more within a day, or when it is started again", short));
+    }
+    if let Some(first) = checked.strangers.first() {
+        is_well = false;
+        tell(&format!("{} OBJECTS AREN'T FROM THIS SERVER, such as {}. Nothing goes by them. Unless you know whose they are, somebody else has a key for this place: docs/BACKUPS.md, \"If somebody breaks into the server\"", checked.strangers.len(), shown(first)));
+    }
+    for what in checked.damaged_there.iter().take(20) {
+        is_well = false;
+        tell(&format!("DAMAGED, OR GONE: {}. A restore does without it", what));
+    }
+    for what in checked.coming.iter().take(20) {
+        tell(&format!("{} is still on its way, as when somebody brings a large repository. Until it is there a restore has that account back off", what));
+    }
+    for what in checked.missing_files.iter().take(20) {
+        tell(&format!("THIS IS MISSING: {}. A restore has the account that needs it back off, or goes back to an earlier moment if it is of the server itself", what));
+    }
+    if checked.missing_files.len() > 20 {
+        tell(&format!("and {} more", checked.missing_files.len() - 20));
+    }
+    for what in checked.missing_blobs.iter().take(20) {
+        tell(&format!("{} is missing. It may still be on its way", what));
+    }
+    if checked.lacking > 0 {
+        is_well = false;
+        tell(&format!("THE SERVER CAN'T READ {} OF ITS OWN THINGS, so the backup lacks them, and only them:", checked.lacking));
+        for what in checked.unread.iter().take(20) {
+            tell(&format!("  {}", what));
+        }
+    }
+    if checked.damaged > 0 {
+        is_well = false;
+        tell(&format!("THE SERVER CAN'T READ {} OF ITS OWN THINGS ANY MORE, AND THIS BACKUP HAS WHAT IT LOST. Nothing of that goes from here as long as that is so:", checked.damaged));
+        for (what, held) in checked.held.iter().take(20) {
+            match held {
+                Held::Until(time_ms) => tell(&format!("  {}, as it was at {}: diamondback restore --before {} ANOTHER_FOLDER, and carry the account over", what.text(), iso(*time_ms), iso(*time_ms))),
+                _ => tell(&format!("  {}. To get it back: stop the server, diamondback refetch FOLDER {}, and start it again", what.text(), what.account)),
+            }
+        }
+        tell("docs/BACKUPS.md, \"When the server can't read its own files\"");
+    }
+    if checked.missing_held > 0 {
+        is_well = false;
+        tell(&format!("{} FILES AND BLOBS ARE MISSING of what stays here until all accounts can be read again", checked.missing_held));
+    }
+    if let Some(words) = stays(checked.broken) {
+        tell(&words);
+    }
+    if let Some((count, damaged)) = &checked.read {
+        is_well &= damaged.is_empty();
+        tell(&format!("{} objects were read, and {} of them aren't what the server wrote", count, damaged.len()));
+        for what in damaged.iter().take(20) {
+            tell(&format!("DAMAGED: {}", what));
+        }
+    }
+    tell(&format!("{} objects with {} MB are no longer needed", checked.freed.objects, checked.freed.bytes >> 20));
+    if let Some(within) = within
+        && now.saturating_sub(sure_ms) > within
+    {
+        is_well = false;
+        tell("THAT IS TOO LONG AGO");
+    }
+    tell(if is_well { "all that is needed is there" } else { "THIS BACKUP NEEDS SOMEBODY TO LOOK AT IT" });
+    Ok(is_well)
+}
+
+/// Why old objects stay, if the server can't read all accounts.
+fn stays(broken: Option<(u32, Option<u64>)>) -> Option<String> {
+    let (count, whole_ms) = broken?;
+    let which = whole_ms.map_or("AT ALL, as there is no list from before that".to_string(), |time_ms| format!("THAT WAS NEEDED AT {} OR CAME LATER, however old it is. That was the last time that it could read all of them", iso(time_ms)));
+    Some(format!("the server couldn't read {} of its accounts when it made the last list, SO NOTHING GOES {}", count, which))
+}
+
+fn run_refetch<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, String> {
+    let mut words = words;
+    let folder = PathBuf::from(words.next().filter(|word| !word.starts_with('-')).ok_or(USAGE)?);
+    let mut only = BTreeSet::new();
+    for word in words {
+        only.insert(word.parse::<u32>().map_err(|_| "after the folder it wants numbers of accounts, as the log has them")?);
+    }
+    let settings = settings::read_backup(std::env::vars_os())?;
+    let keys = Keys::new(&settings.backup.key);
+    let rows = rows(folder.join("blobs"));
+    let tell = |text: &str| say::tell(&format!("refetch: {}", text));
+    let mut is_whole = false;
+    // Whatever the first doesn't have the second may.
+    for target in &settings.backup.targets {
+        tell(&format!("from {}", target.text()));
+        let done = refetch(&Source { target, keys: &keys, rows: &rows, say: &tell }, &folder, &only)?;
+        for what in &done.back {
+            tell(&format!("IT IS BACK: {}", what));
+        }
+        for what in &done.lacking {
+            tell(&format!("THE BACKUP HASN'T GOT {}", what));
+        }
+        for (account, did) in &done.lost {
+            tell(&format!("ACCOUNT {} ({}) HAS LOST SOMETHING EARLIER, and the store has written it without that. What it was is in the backup, at an earlier moment: docs/BACKUPS.md, \"An account that isn't whole\"", account, did));
+        }
+        tell(&format!("{} files and blobs were looked at, {} of them are back, and {} can't be had", done.looked, done.back.len(), done.lacking.len()));
+        is_whole = done.lacking.is_empty() && done.lost.is_empty();
+        if done.lacking.is_empty() {
+            break;
+        }
+    }
+    Ok(if is_whole { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn run_clean() -> Result<ExitCode, String> {
+    let settings = settings::read_backup(std::env::vars_os())?;
+    let keys = Keys::new(&settings.backup.key);
+    for target in &settings.backup.targets {
+        let mut hand = target.patient_hand(&keys);
+        let history = History::read(&mut hand, &keys).map_err(|fault| fault.text())?;
+        if let Some(words) = stays(history.broken()) {
+            say::tell(&format!("clean-backup: {}", words));
+        }
+        // Of a server that can't remove anything itself there may be hundreds of thousands, so many go at once. But first the things, as what says that they are needed goes after them.
+        let mut some: Vec<String> = Vec::new();
+        let send = |some: &mut Vec<String>| backup::restore::each(target, &keys, &std::mem::take(some), |hand, name: &String| hand.delete(name));
+        let freed = cleaning::each(&mut hand, &keys, &history, settings.backup.keep_ms, |_, name| {
+            let kind = |name: &str| name.split('/').next().map(str::to_string);
+            if some.len() >= 1000 || some.first().is_some_and(|first| kind(first) != kind(name)) {
+                send(&mut some)?;
+            }
+            some.push(name.to_string());
+            Ok(())
+        }, || true).map_err(|fault| fault.text())?;
+        send(&mut some).map_err(|fault| fault.text())?;
+        say::tell(&format!("clean-backup: {} old objects are gone from {}, with {} MB", freed.objects, target.text(), freed.bytes >> 20));
+    }
+    Ok(ExitCode::SUCCESS)
+}

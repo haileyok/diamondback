@@ -330,9 +330,17 @@ fn kilobytes(name: &str) -> u64 {
     status.lines().find(|line| line.starts_with(name)).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
-/// By itself: `cargo test -- --exact spaces::review::a_file_does_not_take_many_times_its_size --test-threads=1`
+/// It measures the whole process, so it has one of its own: other tests take memory too.
 #[test]
 fn a_file_does_not_take_many_times_its_size() {
+    const ALONE: &str = "THIS_TEST_IS_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let name = "spaces::review::a_file_does_not_take_many_times_its_size";
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(ALONE, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
     let world = World::new();
     let alice = person(&world, "alice");
     let space = space::SpaceRef::parse(&format!("at:space/{}/com.example.forum/main", alice.did)).unwrap();

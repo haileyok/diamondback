@@ -3,6 +3,8 @@
 //! `eprintln!` panics when it can't write, and a panic ends the server. So a full disk would have ended it, or a log's reader that
 //! has gone. And if that reader is only slow, a pipe fills up and a write waits, with everybody whom that event loop serves.
 //! `say!` takes the same arguments and loses the line instead.
+//!
+//! A command that somebody runs, such as `diamondback restore`, is another matter: what it says is what they wanted. `tell` waits for the reader.
 
 #![dialect(Rust)]
 
@@ -21,11 +23,17 @@ const MOST_BYTES: usize = 4096;
 /// `POLLOUT`. Any other bit in an answer says that the reader has gone or that the file isn't open.
 const WRITABLE: u8 = 4;
 
+/// `-EINTR`
+const INTERRUPTED: isize = -4;
+
 /// `F_GETFD`
 const FLAGS_OF: u32 = 1;
 
 /// `O_NONBLOCK`
 const NEVER_WAITS: i32 = 0x800;
+
+/// So long `tell` waits before it asks again, in milliseconds. A panic elsewhere has its turn in between.
+const WAIT: u32 = 200;
 
 /// Whoever has this may ask for room and then use it. Nothing between the two can panic, as the panic's own line needs it too.
 static ROOM: Mutex<()> = Mutex::new(());
@@ -38,7 +46,13 @@ macro_rules! say {
 
 /// Writes one line, or loses it.
 pub fn line(text: &str) {
-    write(STANDARD_ERROR, &ready(text));
+    write(STANDARD_ERROR, &ready(text), 0);
+}
+
+/// Writes one line, and waits until there is room for it. Only for a process that serves nobody. The line is lost if nobody can read it any more.
+pub fn tell(text: &str) {
+    let line = ready(text);
+    while !write(STANDARD_ERROR, &line, WAIT) {}
 }
 
 /// Comes first in `main`, before any other file is opened and any other thread runs.
@@ -100,16 +114,20 @@ fn ready(text: &str) -> Vec<u8> {
     line.into_bytes()
 }
 
-fn write(file: u32, line: &[u8]) {
+/// `false`: there was no room for so many milliseconds, and that may change.
+fn write(file: u32, line: &[u8], wait: u32) -> bool {
     let [a, b, c, d] = file.to_le_bytes();
     // The last two bytes are for the answer. `poll` requires that they are 0, and proofs/Safety.antt shows it.
     let mut question = [a, b, c, d, WRITABLE, 0, 0, 0];
-    let Ok(_turn) = ROOM.lock() else { return };
+    let Ok(_turn) = ROOM.lock() else { return true };
     // Answers below 1 are an error, or no room now.
-    if linux::poll(&mut question, 1, 0) == 1 && question[6] == WRITABLE && question[7] == 0 {
+    let answer = linux::poll(&mut question, 1, wait);
+    if answer == 1 && question[6] == WRITABLE && question[7] == 0 {
         // Of a line that a full disk takes only in part the rest is lost, too.
         linux::write(file, line);
     }
+    // Any error but a signal in between would come again.
+    answer != 0 && answer != INTERRUPTED
 }
 
 #[cfg(test)]
@@ -156,7 +174,7 @@ mod tests {
                 let line = ready(&char::from(b'a' + which).to_string().repeat(1000));
                 thread::spawn(move || {
                     while !has_enough.load(Relaxed) {
-                        write(number(&*writer), &line);
+                        write(number(&*writer), &line, 0);
                     }
                 })
             })
@@ -172,11 +190,11 @@ mod tests {
 
     #[test]
     fn a_full_disk_a_reader_that_is_gone_and_a_closed_file_lose_the_line() {
-        write(number(&File::options().write(true).open("/dev/full").unwrap()), b"lost\n");
+        write(number(&File::options().write(true).open("/dev/full").unwrap()), b"lost\n", 0);
         let (reader, writer) = pipe().unwrap();
         drop(reader);
-        write(number(&writer), b"lost\n");
-        write(1_000_000, b"lost\n");
+        write(number(&writer), b"lost\n", 0);
+        write(1_000_000, b"lost\n", 0);
     }
 
     #[test]
@@ -206,7 +224,7 @@ mod tests {
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let writer = writer.clone();
-                thread::spawn(move || (0..500).for_each(|_| write(number(&*writer), &ready(&"x".repeat(4000)))))
+                thread::spawn(move || (0..500).for_each(|_| _ = write(number(&*writer), &ready(&"x".repeat(4000)), 0)))
             })
             .collect();
         while !threads.iter().all(|thread| thread.is_finished()) {
@@ -215,10 +233,30 @@ mod tests {
         }
         // And once there is room again, lines arrive again.
         assert!(reader.read(&mut [0; 40_000]).unwrap() > 0);
-        write(number(&writer), b"the last\n");
+        write(number(&writer), b"the last\n", 0);
         drop((writer, threads));
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
         assert!(rest.ends_with(b"the last\n"));
+    }
+
+    /// What `tell` does. The reader takes its time, and the pipe is full most of the time.
+    #[test]
+    fn whoever_waits_loses_nothing() {
+        let (reader, writer) = pipe().unwrap();
+        let writing = thread::spawn(move || {
+            for count in 0..300 {
+                while !write(number(&writer), &ready(&format!("{count} {}", "x".repeat(1000))), 10) {}
+            }
+        });
+        for (count, line) in BufReader::new(reader).lines().enumerate() {
+            thread::sleep(Duration::from_millis(1));
+            assert!(line.unwrap().starts_with(&format!("{count} ")));
+            if count == 249 {
+                // Nobody reads the rest, and then nobody waits either.
+                break;
+            }
+        }
+        writing.join().unwrap();
     }
 }

@@ -112,8 +112,14 @@ async function follow() {
   }
 }
 
-createServer((request, response) => {
-  const did = new URL(request.url, 'http://here').searchParams.get('did')
+createServer(async (request, response) => {
+  const { pathname, searchParams } = new URL(request.url, 'http://here')
+  if (pathname === '/xrpc/com.atproto.identity.resolveHandle') {
+    // PDSs ask their AppView for handles that aren't theirs to say.
+    const found = await resolver.handle.resolve(searchParams.get('handle') ?? '').catch(() => undefined)
+    return response.writeHead(found ? 200 : 400, { 'content-type': 'application/json' }).end(JSON.stringify(found ? { did: found } : { error: 'InvalidRequest', message: 'Unable to resolve handle' }))
+  }
+  const did = searchParams.get('did')
   response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(did ? (accounts[did] ?? null) : Object.keys(accounts)))
 }).listen(2584, '127.0.0.1')
 

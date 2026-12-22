@@ -520,7 +520,7 @@ fn what_an_access_token_from_before_does() {
             Auth::AccessOrService => None,
             Auth::Reader { extra } => extra,
             Auth::Writer => None,
-            Auth::None | Auth::Refresh { .. } | Auth::Admin | Auth::Ours | Auth::Moderator | Auth::ServiceOrNobody | Auth::Credential | Auth::Server | Auth::Courier => continue,
+            Auth::None | Auth::Refresh { .. } | Auth::Admin | Auth::Ours | Auth::Pull | Auth::Moderator | Auth::ServiceOrNobody | Auth::Credential | Auth::Server | Auth::Courier => continue,
         };
         methods.push((if route.verb == Verb::Get { Verb::Get } else { Verb::Post }, route.nsid, extra));
     }

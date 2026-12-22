@@ -1,0 +1,438 @@
+//! The threads that send accounts' files, blobs and checkpoints, each with a connection of its own. It never matters if something is sent twice.
+
+use crate::common::{Came, Common, Group};
+use crate::history::thing_of;
+use crate::names::{self, Checkpoint, Name, PART, Part, parts_of};
+use crate::seal::MORE;
+use crate::target::{Fault, Hand};
+use crate::texts::{Held, Kind, Unread};
+use crate::when::{HOUR, SECOND};
+use cbor::Cid;
+use hash::Sha256;
+use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+use store::{Reads, View, disk::DiskFile, linux::LinuxFile, names as paths};
+
+/// Something that has to be there.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Source {
+    /// An account's file, by its path in the store.
+    File(String),
+    /// Of this account. With `true` it is new, so nobody needs to look whether it is there.
+    Blob(u32, Cid, bool),
+    Checkpoint(Checkpoint),
+}
+
+pub struct Order {
+    pub source: Source,
+    pub group: Arc<Group>,
+    /// Keeps the account's files where they are until this was sent.
+    pub view: Option<Arc<View>>,
+    /// The store has just written this file. It gives no name twice, so whatever is there under this one is a part of it. All of it goes out all the same, and after another one of its name: a mistake there would be an
+    /// account that can't be read after a restore, and nothing would say so before.
+    pub is_new: bool,
+    pub after: Option<Arc<Group>>,
+}
+
+impl Order {
+    pub fn new(source: Source, group: Arc<Group>, view: Option<Arc<View>>) -> Order {
+        Order { source, group, view, is_new: false, after: None }
+    }
+}
+
+struct Queue {
+    /// Accounts' files that the log names or is about to. No piece goes out before those that it names, so everybody's writes wait for them.
+    files: VecDeque<Order>,
+    /// Blobs that the log names.
+    blobs: VecDeque<Order>,
+    /// What a list has found to be missing, and checkpoints.
+    rest: VecDeque<Order>,
+}
+
+/// What a thread takes. All begin with accounts' files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taste {
+    /// Nothing else: somebody's videos may keep the others busy for an hour.
+    Files,
+    BlobsFirst,
+    /// So that a list comes to its end, however much is uploaded meanwhile.
+    RestFirst,
+}
+
+impl Queue {
+    fn next(&mut self, taste: Taste) -> Option<Order> {
+        let file = self.files.pop_front();
+        if file.is_some() {
+            return file;
+        }
+        let (first, second) = match taste {
+            Taste::Files => return None,
+            Taste::BlobsFirst => (&mut self.blobs, &mut self.rest),
+            Taste::RestFirst => (&mut self.rest, &mut self.blobs),
+        };
+        let order = first.pop_front();
+        if order.is_some() { order } else { second.pop_front() }
+    }
+}
+
+pub struct Senders {
+    common: Arc<Common>,
+    queue: Mutex<Queue>,
+    /// There is an order, or one has been taken.
+    moved: Condvar,
+    /// The files that somebody waits for.
+    begun: Mutex<HashMap<String, Arc<Group>, RandomState>>,
+}
+
+/// So often something of ours is read that can't be. The waits between double, and are seven seconds together.
+const TRIES: u32 = 4;
+
+/// So many orders of a list wait at the most, with what they hold.
+const WAITING: usize = 64;
+
+/// One of our own files that is open.
+enum Local {
+    Store(LinuxFile),
+    Blob(File),
+}
+
+impl Local {
+    fn length(&self) -> io::Result<u64> {
+        match self {
+            Local::Store(file) => file.length(),
+            Local::Blob(file) => Ok(file.metadata()?.len()),
+        }
+    }
+
+    fn read(&self, at: u64, length: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; length];
+        match self {
+            Local::Store(file) => file.read(at, &mut bytes, Reads::Wait).map_err(|_| io::Error::other("a file of the store can't be read"))?,
+            Local::Blob(file) => file.read_exact_at(&mut bytes, at)?,
+        }
+        Ok(bytes)
+    }
+}
+
+impl Senders {
+    /// So many threads, and one more for accounts' files alone.
+    pub fn start(common: Arc<Common>, count: usize) -> io::Result<Arc<Senders>> {
+        let senders = Arc::new(Senders {
+            common,
+            queue: Mutex::new(Queue { files: VecDeque::new(), blobs: VecDeque::new(), rest: VecDeque::new() }),
+            moved: Condvar::new(),
+            begun: Mutex::new(HashMap::with_hasher(RandomState::new())),
+        });
+        for number in 0..=count {
+            let senders = senders.clone();
+            let taste = match number {
+                0 => Taste::RestFirst,
+                _ if number == count => Taste::Files,
+                _ => Taste::BlobsFirst,
+            };
+            thread::Builder::new().name(format!("backup-{}", number)).spawn(move || senders.run(taste))?;
+        }
+        Ok(senders)
+    }
+
+    /// For what the log names.
+    pub fn send_first(&self, order: Order) {
+        let mut queue = self.queue.lock().unwrap();
+        match &order.source {
+            Source::File(_) => queue.files.push_back(order),
+            Source::Blob(..) => queue.blobs.push_back(order),
+            Source::Checkpoint(_) => queue.rest.push_back(order),
+        }
+        drop(queue);
+        self.moved.notify_all();
+    }
+
+    /// For what may take its time. It waits while many others do.
+    pub fn send(&self, order: Order) {
+        let mut queue = self.queue.lock().unwrap();
+        while queue.rest.len() >= WAITING && !self.common.is_over() {
+            queue = self.moved.wait_timeout(queue, Duration::from_millis(200)).unwrap().0;
+        }
+        queue.rest.push_back(order);
+        self.moved.notify_all();
+    }
+
+    /// Begins with files that the store has just written.
+    pub fn begin(&self, paths: &[String]) {
+        for path in paths {
+            let group = Group::new(1);
+            let after = {
+                let mut begun = self.begun.lock().unwrap();
+                // Those that nobody asks for any more.
+                if begun.len() >= 10_000 {
+                    begun.retain(|_, group: &mut Arc<Group>| !group.is_done());
+                }
+                begun.insert(path.clone(), group.clone())
+            };
+            // It is in front of this one, so another thread has it already.
+            let after = after.filter(|before: &Arc<Group>| !before.is_done());
+            self.send_first(Order { is_new: true, after, ..Order::new(Source::File(path.clone()), group, None) });
+        }
+    }
+
+    pub fn are_there(&self, paths: &[String]) -> bool {
+        let begun = self.begun.lock().unwrap();
+        paths.iter().all(|path| begun.get(path).is_none_or(|group| group.is_done()))
+    }
+
+    /// Those that wait for each of these files, which the log names. Nobody else asks for them after that. What comes is `There`, or `Gone` for one that isn't here any more, or it is one of `Common::lacks`.
+    pub fn bring(&self, paths: &[String]) -> Vec<Arc<Group>> {
+        let mut groups = Vec::with_capacity(paths.len());
+        for path in paths {
+            let known = self.begun.lock().unwrap().remove(path);
+            groups.push(known.unwrap_or_else(|| {
+                let group = Group::new(1);
+                self.send_first(Order::new(Source::File(path.clone()), group.clone(), None));
+                group
+            }));
+        }
+        groups
+    }
+
+    fn next(&self, taste: Taste) -> Option<Order> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if self.common.is_over() {
+                return None;
+            }
+            let order = queue.next(taste);
+            if order.is_some() {
+                self.moved.notify_all();
+                return order;
+            }
+            queue = self.moved.wait_timeout(queue, Duration::from_millis(500)).unwrap().0;
+        }
+    }
+
+    fn run(&self, taste: Taste) {
+        let mut hand = self.common.target.hand(&self.common.keys);
+        while let Some(order) = self.next(taste) {
+            let Order { source, group, view, is_new, after } = order;
+            if let Some(after) = after
+                && after.wait(&self.common).is_none()
+            {
+                return;
+            }
+            match self.deliver(&mut hand, &source, is_new) {
+                Some(came) => group.done(text_of(&source), came),
+                None => return,
+            }
+            drop(view);
+        }
+    }
+
+    /// Sends it, unless it is there. `None`: nothing goes on any more. If our own disk doesn't give it, or not as it was written, that is tried a few times and then noted: others wait for this thread, and the log for some
+    /// of these things.
+    fn deliver(&self, hand: &mut Hand, source: &Source, is_new: bool) -> Option<Came> {
+        let common = &self.common;
+        let it = unread(source);
+        let was_lacking = common.is_lacking(&it);
+        // A second order for the same thing doesn't wait again, nor do many, as then it is the disk and not the one file.
+        let mut tries = if was_lacking || common.lacks_count() > 3 { 1 } else { TRIES };
+        let name = match source {
+            Source::File(path) => common.keys.of_file(path),
+            Source::Blob(_, cid, _) => common.keys.of_blob(cid),
+            Source::Checkpoint(_) => [0; 16],
+        };
+        let is_thing = !matches!(source, Source::Checkpoint(_));
+        let mut wait = common.every_ms.min(SECOND);
+        loop {
+            let mut is_gone = false;
+            let why = match self.open(source) {
+                Ok(Some(local)) => {
+                    // What the store has just written is as it was written. Anything else may have been good when it was sent, and must not take the place of that if it isn't any more.
+                    let looked = if is_new { Ok(()) } else { self.look_over(source, &local) };
+                    let sent = match looked {
+                        Ok(()) => self.copy(hand, source, &name, &local, is_new)?,
+                        Err(error) => Err(error),
+                    };
+                    match sent {
+                        Ok(length) => {
+                            if is_thing {
+                                common.know(name);
+                            }
+                            if was_lacking {
+                                common.lacks_no_more(&it, true);
+                            }
+                            return Some(Came::There(length));
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                }
+                Ok(None) if self.is_needed(source) => {
+                    is_gone = true;
+                    "it isn't there any more".to_string()
+                }
+                // Newer ones may have taken the place of an account's files, after these were sent.
+                Ok(None) => {
+                    common.lacks_no_more(&it, false);
+                    return Some(if is_thing && common.has_sent(&name, 0) { self.length_there(hand, &name)?.map_or(Came::Gone, Came::There) } else { Came::Gone });
+                }
+                Err(error) => error.to_string(),
+            };
+            tries -= 1;
+            if tries > 0 && !is_gone {
+                common.sleep(wait);
+                wait = wait.saturating_mul(2);
+                if common.is_over() {
+                    return None;
+                }
+                continue;
+            }
+            // No other thing has its name, whoever has sent it and when.
+            let there = if is_thing { self.length_there(hand, &name)? } else { None };
+            if there.is_none() && is_gone && it.kind == Kind::Blob {
+                // As after a restore that has said that it lacks this one. Only its owner can bring it.
+                common.lacks_no_more(&it, false);
+                return Some(Came::Gone);
+            }
+            common.lack(&it, if there.is_some() { Held::All } else { Held::Nothing }, &why, Some(source.clone()));
+            return Some(there.map_or(Came::Unreadable, Came::Held));
+        }
+    }
+
+    /// Whether the store, or an account's rows, still name this. If nobody can read that, they do.
+    pub fn is_needed(&self, source: &Source) -> bool {
+        let common = &self.common;
+        match source {
+            Source::File(path) => common.shipping.view(unread(source).account).is_some_and(|view| view.file_names().contains(path)),
+            Source::Blob(account, cid, _) => common.shipping.view(*account).is_some_and(|view| (common.rows.has_blob)(&view, cid).unwrap_or(true)),
+            Source::Checkpoint(_) => false,
+        }
+    }
+
+    /// Whether it is as it was written.
+    fn look_over(&self, source: &Source, local: &Local) -> io::Result<()> {
+        match source {
+            Source::File(path) => self.common.shipping.look_over(path, path),
+            Source::Checkpoint(checkpoint) if self.common.shipping.is_checkpoint_whole(checkpoint.from) => Ok(()),
+            Source::Checkpoint(_) => Err(io::Error::other("it isn't as it was written")),
+            Source::Blob(_, cid, _) => {
+                let length = local.length()?;
+                is_blob(cid, length, |at, length| local.read(at, length))
+            }
+        }
+    }
+
+    fn open(&self, source: &Source) -> io::Result<Option<Local>> {
+        match source {
+            Source::File(path) => Ok(self.common.shipping.open(path)?.map(Local::Store)),
+            Source::Checkpoint(checkpoint) => Ok(self.common.shipping.open(&paths::checkpoint(checkpoint.from))?.map(Local::Store)),
+            Source::Blob(account, cid, _) => match File::open(self.common.rows.blobs.join(account.to_string()).join(cid.to_text())) {
+                Ok(file) => Ok(Some(Local::Blob(file))),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    /// Part by part, so that a large one takes no more memory than a small one, and less those that are there.
+    fn copy(&self, hand: &mut Hand, source: &Source, name: &Name, local: &Local, is_new: bool) -> Option<io::Result<u64>> {
+        let common = &self.common;
+        let length = match local.length() {
+            Ok(length) => length,
+            Err(error) => return Some(Err(error)),
+        };
+        let count = parts_of(length);
+        let there = match source {
+            // A blob's row is written again and again, and a large one may have been sent in part before a restart. That we have sent it ourselves a moment ago says nothing, as somebody else may remove things.
+            Source::Blob(_, _, is_new) if !*is_new || count > 1 || common.has_sent(name, 0) => self.parts_there(hand, name, length)?,
+            // A length wouldn't tell the parts of another file that had this name. The store never gives one twice, and this doesn't count on it.
+            Source::File(_) if !is_new && common.has_sent(name, 0) => self.parts_there(hand, name, length)?,
+            _ => Vec::new(),
+        };
+        for number in 0..count {
+            if there.contains(&number) {
+                continue;
+            }
+            let at = number as u64 * PART as u64;
+            let bytes = match local.read(at, length.saturating_sub(at).min(PART as u64) as usize) {
+                Ok(bytes) => bytes,
+                Err(error) => return Some(Err(error)),
+            };
+            let its = Part { number, count };
+            let object = match source {
+                Source::Checkpoint(checkpoint) => checkpoint.name(its),
+                _ => names::thing(name, its),
+            };
+            common.wait_for_rate(bytes.len());
+            common.put(hand, &object, &bytes, false)?.ok()?;
+            common.growth.lock().unwrap().brought(unread(source).account, bytes.len() as u64);
+        }
+        Some(Ok(length))
+    }
+
+    /// How long the thing is that is there with all its parts, if there is one.
+    fn length_there(&self, hand: &mut Hand, name: &Name) -> Option<Option<u64>> {
+        let prefix = names::parts(name);
+        let found = self.common.insist(hand, "can't list", |hand| hand.list_all(&prefix))?.ok()?;
+        Some(thing_of(&found).map(|(_, length)| length))
+    }
+
+    /// Which parts are there, and will stay. Old objects go if no list has them. So what is from before the last one, and isn't in it, counts only if somebody sends it again.
+    fn parts_there(&self, hand: &mut Hand, name: &Name, length: u64) -> Option<Vec<u32>> {
+        let prefix = names::parts(name);
+        let found = match self.common.insist(hand, "can't list", |hand| hand.list_all(&prefix))? {
+            Ok(found) => found,
+            Err(Fault::Missing) => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        // By the clock of whoever keeps them, with an hour for what that does meanwhile. What this process has sent since that list began needs no clock.
+        let listed = self.common.status().listed;
+        let since = listed.map_or(0, |listed| listed.theirs_ms.saturating_add(HOUR));
+        let is_ours = self.common.has_sent(name, listed.map_or(0, |listed| listed.steady)) || self.common.is_listed(name);
+        let count = parts_of(length);
+        let mut there = Vec::new();
+        for one in found {
+            let Some((_, part)) = names::read_thing(&one.name) else { continue };
+            let its = (length - (part.number as u64 * PART as u64).min(length)).min(PART as u64);
+            if part.count == count && one.length == its.saturating_add(MORE as u64) && (is_ours || one.time_ms >= since) {
+                there.push(part.number);
+            }
+        }
+        Some(there)
+    }
+}
+
+/// Reads a blob part by part, and compares its digest.
+pub fn is_blob<F: Fn(u64, usize) -> io::Result<Vec<u8>>>(cid: &Cid, length: u64, read: F) -> io::Result<()> {
+    let mut digest = Sha256::new();
+    let mut at = 0;
+    while at < length {
+        let bytes = read(at, (length - at).min(PART as u64) as usize)?;
+        digest.update(&bytes);
+        at += bytes.len().max(1) as u64;
+    }
+    if digest.finish() == cid.digest { Ok(()) } else { Err(io::Error::other("it isn't as it was written")) }
+}
+
+/// How it is called in `Common::lacks`.
+pub fn unread(source: &Source) -> Unread {
+    match source {
+        Source::File(path) => {
+            let account = path.rsplit_once('/').and_then(|(_, name)| paths::parse_file(name)).map_or(0, |(account, _, _)| account);
+            Unread { account, kind: Kind::File, what: path.clone() }
+        }
+        Source::Blob(account, cid, _) => Unread { account: *account, kind: Kind::Blob, what: cid.to_text() },
+        Source::Checkpoint(checkpoint) => Unread { account: 0, kind: Kind::Checkpoint, what: paths::checkpoint(checkpoint.from) },
+    }
+}
+
+pub fn text_of(source: &Source) -> String {
+    match source {
+        Source::File(path) => path.clone(),
+        Source::Blob(account, cid, _) => format!("the blob {} of account {}", cid.to_text(), account),
+        Source::Checkpoint(checkpoint) => paths::checkpoint(checkpoint.from),
+    }
+}

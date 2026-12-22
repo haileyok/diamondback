@@ -17,6 +17,9 @@ something else. AppView, moderation and reports are view.zz, mods.zz and reports
 | app.bsky.graph.getFollows (not ours) | `actor=a.zz` | `rpc:app.bsky.graph.getFollows?aud=did:web:view.zz%23bsky_appview` |
 | app.bsky.notification.registerPush | `{"serviceDid":"did:web:view.zz","token":"t","platform":"ios","appId":"a"}` | `rpc:app.bsky.notification.registerPush?aud=did:web:view.zz%23bsky_notif` |
 | app.bsky.notification.unregisterPush | `{"serviceDid":"did:web:view.zz","token":"t","platform":"ios","appId":"a"}` | `rpc:app.bsky.notification.unregisterPush?aud=did:web:view.zz%23bsky_notif` |
+| at.hailey.diamondback.getPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
+| at.hailey.diamondback.startPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
+| at.hailey.diamondback.stopPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
 | chat.bsky.convo.getLog (not ours) | `Atproto-Proxy: did:web:chat.zz#bsky_chat` | `rpc:chat.bsky.convo.getLog?aud=did:web:chat.zz%23bsky_chat` |
 | com.atproto.admin.deleteAccount | | **no app**: 401 as for nobody |
 | com.atproto.admin.disableAccountInvites | | **no app**: 401 as for nobody |

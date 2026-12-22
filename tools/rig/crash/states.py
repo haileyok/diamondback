@@ -10,6 +10,7 @@ from accounts import Session, token_id
 from wire import Client
 
 GONE = ["#account deleted"]
+UP = ["#account active", "#identity", "#sync"]
 
 
 class StateSteps:
@@ -79,6 +80,18 @@ class StateSteps:
                 await self.turn(account, "delete", code)
             else:
                 self.load.report.bad("mail", f"{account.handle} was told that a code is on its way, and never got one")
+
+
+def without_the_second(account, found, told):
+    """What the firehose has said, without the three events that come once more a minute after an activation."""
+    left, at = [], 0
+    while at < len(found):
+        if found[at : at + 3] == UP and found[at : at + 3] != told[len(left) : len(left) + 3] and account.is_said_again(found[at].at):
+            at += 3
+        else:
+            left.append(found[at])
+            at += 1
+    return left
 
 
 class StateChecks:
@@ -208,11 +221,11 @@ class StateChecks:
                 self.bad("back", account, f"was deleted, and {len(left)} of its {len(account.all_blobs)} blobs still have files")
 
     def compare_states(self):
-        """The firehose tells each change of state once, in order, and of a deleted account nothing but that it is deleted."""
+        """The firehose tells each change of state once, in order, and an activation once more a minute later. Of a deleted account it says nothing but that it is deleted."""
         news, self.story.news = self.story.news, collections.defaultdict(list)
         for account in self.load.everyone() + self.load.movers.accounts() + self.load.deleted:
             told = GONE if account.is_deleted and account.told else account.told
-            found = news.pop(account.did, [])
+            found = without_the_second(account, news.pop(account.did, []), told)
             if found != told and not self.story.may_lack(found, account.told):
                 self.bad("event", account, f"has the events {found} besides its commits, and has to have {told}")
             if account.is_deleted:

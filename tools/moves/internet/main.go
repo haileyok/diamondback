@@ -5,7 +5,8 @@
 // FOLDER has, and all of it is read anew each time:
 //
 //	places        a line for each name: NAME PORT, or NAME files, or .SUFFIX PORT for all names below it. After that it may say cap=BYTES and patience=SECONDS, as a proxy
-//	              that takes no larger body, and gives up on a server that hasn't begun to answer, and far=MS, for how long each request is on its way
+//	              that takes no larger body, and gives up on a server that hasn't begun to answer, far=MS, for how long each request is on its way, and rate=BYTES, for how many of an answer
+//	              come in a second
 //	txt           NAME VALUE, the TXT records
 //	files/NAME/   what a name with `files` serves
 //
@@ -68,6 +69,7 @@ type place struct {
 	cap      int64
 	patience time.Duration
 	far      time.Duration
+	rate     int64
 }
 
 func find(host string) (place, bool) {
@@ -90,6 +92,8 @@ func find(host string) (place, bool) {
 				found.patience = time.Duration(number) * time.Second
 			case "far":
 				found.far = time.Duration(number) * time.Millisecond
+			case "rate":
+				found.rate = number
 			}
 		}
 	}
@@ -249,6 +253,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 		if to.cap > 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, to.cap)
 		}
+		if to.rate > 0 {
+			w = &slow{w, to.rate}
+		}
 		forward(to).ServeHTTP(w, r)
 	}
 }
@@ -277,6 +284,29 @@ func forward(to place) http.Handler {
 		},
 	}
 }
+
+// slow lets only so many bytes through in a second.
+type slow struct {
+	http.ResponseWriter
+	rate int64
+}
+
+func (s *slow) Write(p []byte) (int, error) {
+	done := 0
+	for len(p) > 0 {
+		part := p[:min(int64(len(p)), max(s.rate/20, 1))]
+		n, err := s.ResponseWriter.Write(part)
+		done += n
+		if err != nil {
+			return done, err
+		}
+		p = p[n:]
+		time.Sleep(time.Duration(int64(n)) * time.Second / time.Duration(s.rate))
+	}
+	return done, nil
+}
+
+func (s *slow) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 type counted struct {
 	io.ReadCloser

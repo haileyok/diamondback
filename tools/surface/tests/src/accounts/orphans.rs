@@ -6,7 +6,7 @@ use super::steps::{Act, Stranger, answer, cid_of, fetched, put, rows, settle_in,
 use crate::world::{World, dig, now_ms};
 use cbor::Limits;
 use json::Json;
-use server::{Failure, Fetched, Job, Orphan, Question, Step, sweep_orphans, unclear_orphans};
+use server::{Failure, Fetched, Job, Orphan, Question, Restore, Step, sweep_orphans, unclear_orphans};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use store::Reads;
@@ -283,6 +283,63 @@ fn a_copy_of_the_data_ends_no_account() {
     // Only a DID that has a row can be ended that way.
     let empty = World::with(|config| config.end_dids = vec![did.clone()]);
     assert_eq!(sweep_with(&empty, 2 * HOUR, true, nothing), [""; 0]);
+}
+
+/// What a backup brings was there before the restore, whatever its times say: the old server's clock may have been ahead for a while, long before the end. There nobody may be told how to end a DID. The accounts may have been
+/// made right after the moment that the data are from.
+#[test]
+fn a_restore_says_of_each_row_that_it_is_from_before() {
+    for ahead in [0, DAY as i64, 366 * DAY as i64, -(DAY as i64), -(366 * DAY as i64)] {
+        let world = World::new();
+        let mut copy = None;
+        let did = walk(&world, &alice(""), |number, _| {
+            if number == 2 {
+                copy = Some(world.server.store.standin_copy());
+            }
+            Act::Go
+        }).reply.ok().at("did");
+        let store = copy.unwrap();
+        // The sign-up that was under way, and more of them than are read at once. One is claimed, so no account will ever have it.
+        let batch = |meta| store::Batch { expect: vec![], accounts: vec![], commits: vec![], meta, deletions: vec![], events: vec![] };
+        let sent = now_ms().saturating_add_signed(ahead);
+        // Behind all real ones, as the log names only the first of them.
+        let name = |number: usize| format!("g/did:plc:~{number:a>23}").into_bytes();
+        let (key, value) = rows(&world_of(&store), 0, "g/").remove(0);
+        assert_eq!(key[2..], did);
+        let mine = Orphan { sent, ..Orphan::read(&value).unwrap() };
+        let mut all = vec![(0, key.into_bytes(), Some(mine.write()))];
+        all.extend((0..250).map(|number| (0, name(number), Some(mine.write()))));
+        all.push((0, name(700), Some(Orphan { is_claimed: true, operation: mine.operation.clone(), by: mine.by.clone(), ..mine }.write())));
+        store.submit(batch(all)).ok().unwrap();
+        let restore = Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: None };
+        server::mark_restore(&store, &restore, 1 << 30, &[], false, || ()).unwrap();
+        // The claimed one is as it was, and would be ended.
+        assert!(orphans(&world_of(&store)).iter().any(|(_, row)| row.is_claimed && row.by == mine.by));
+        store.submit(batch(vec![(0, name(700), None)])).ok().unwrap();
+
+        let restored = World::over(store.standin_copy(), |_| ());
+        let line = unclear_orphans(&restored.server).unwrap();
+        assert!(line.starts_with("251 DIDs may be in the PLC directory and have no account here. They came with the backup") && line.contains(&did) && !line.contains("END_DIDS"), "{ahead}: {line}");
+        for after in [0, LATER, 2 * HOUR, 30 * DAY] {
+            sweep_with(&restored, after, true, nothing);
+        }
+        assert_eq!(orphans(&restored).iter().filter(|(_, row)| !row.is_claimed).count(), 251, "{ahead}");
+        // The setting may be left from the old server's days.
+        let named = World::over(store.standin_copy(), |config| config.end_dids = vec![did.clone()]);
+        assert_eq!(sweep_with(&named, 2 * HOUR, true, nothing), [""; 0]);
+        assert!(unclear_orphans(&named.server).unwrap().contains(&did) && orphans(&named).iter().filter(|(_, row)| !row.is_claimed).count() == 251, "{ahead}");
+        // One of the restored server's own, whose process has ended since. That one the operator can end.
+        let other = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+        put(&restored, 0, vec![(format!("g/{other}").into_bytes(), Some(row(&restored, false, false).write()))]);
+        let later = World::over(restored.server.store.standin_copy(), |_| ());
+        let line = unclear_orphans(&later.server).unwrap();
+        assert!(line.starts_with("251 DIDs may be ") && line.contains("1 DIDs may be ") && line.ends_with(&format!("DIAMONDBACK_END_DIDS={other}")), "{ahead}: {line}");
+    }
+}
+
+/// To look at a store's rows.
+fn world_of(store: &store::Store) -> World {
+    World::over(store.standin_copy(), |_| ())
 }
 
 #[test]

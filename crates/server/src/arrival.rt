@@ -5,8 +5,12 @@
 //! and if all are taken, to anybody, if the file comes more slowly than others can be asked to wait for.
 
 use crate::clock::{MINUTE, SECOND};
-use crate::files::Files;
-use http::Incoming;
+use crate::fault::Fault;
+use crate::files::{Files, Passing, Promise};
+use crate::large;
+use crate::sniff::{DEEPEST, sniff, sniff_start};
+use cbor::{Cid, Codec};
+use hash::Sha256;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
@@ -18,25 +22,32 @@ use std::time::Duration;
 pub struct Arrived {
     file: File,
     length: u64,
+    /// The room for what comes of it, which has been looked for already.
+    promise: Promise,
 }
+
+/// Gives the next piece of a body, or that nothing has come for so long.
+pub type Read = dyn FnMut(Duration) -> io::Result<Option<Arc<Vec<u8>>>>;
 
 /// Why there is no such file.
 pub enum Unarrived {
     /// Whoever sent it has gone, or was too slow.
     Cut,
     TooLong,
-    /// The disk has no room for it.
-    Full,
+    /// The disk has no room for it, or for what comes of it. How much more it would take, if somebody knows.
+    Full(Option<u64>),
     /// The account has another password now, or the app that sends it has no access any more.
     Revoked,
     /// Its place went to somebody else.
     Slow,
+    /// Whoever sent it hasn't the points for more.
+    Unpaid(Fault),
     Failed(io::Error),
 }
 
 impl From<io::Error> for Unarrived {
     fn from(error: io::Error) -> Unarrived {
-        if error.kind() == ErrorKind::StorageFull { Unarrived::Full } else { Unarrived::Failed(error) }
+        if error.kind() == ErrorKind::StorageFull { Unarrived::Full(None) } else { Unarrived::Failed(error) }
     }
 }
 
@@ -45,44 +56,111 @@ const STEP: u64 = 32 << 20;
 /// How long whoever receives it waits for the next piece before it looks whether it still has its place.
 pub const LOOK: u64 = 2 * SECOND;
 
+fn goes_on(files: &Files, promise: &Promise, bytes: u64) -> Result<(), Unarrived> {
+    match files.goes_on(promise, bytes) {
+        0 => Ok(()),
+        missing => Err(Unarrived::Full(Some(missing))),
+    }
+}
+
+/// How much more of the disk a body takes than what is here of it: by that, by how long it is if somebody has said so, and by how long it may be.
+type Rest = fn(u64, Option<u64>, u64) -> u64;
+
+/// A repository also takes room for what comes of it.
+fn rest_of_import(now: u64, length: Option<u64>, most: u64) -> u64 {
+    let length = length.unwrap_or(0).min(most);
+    length.saturating_sub(now) + large::grown(length.max(now))
+}
+
+/// Of one that doesn't say how long it is only the next step is known.
+fn rest_of_blob(now: u64, length: Option<u64>, most: u64) -> u64 {
+    length.map_or(STEP, |length: u64| length.saturating_sub(now)).min(most - now)
+}
+
+/// Reads a body to its end, which may take as long as whoever sends it likes, and writes it into this file. `length` is what its head says. `each` gets every piece once it is written, and an empty one
+/// whenever none has come for a while, with how much is there. An error of it ends this. Gives how long it is.
+fn fill<F: FnMut(&[u8], u64) -> Result<(), Unarrived>>(files: &Files, promise: &Promise, file: &File, read: &mut Read, length: Option<u64>, most: u64, rest: Rest, each: F) -> Result<u64, Unarrived> {
+    let (mut file, mut each, mut now, mut has_room_until) = (file, each, 0, 0);
+    loop {
+        // Others write too.
+        if now >= has_room_until {
+            goes_on(files, promise, rest(now, length, most))?;
+            has_room_until = now + STEP;
+        }
+        let piece = match read(Duration::from_millis(LOOK)) {
+            Ok(Some(piece)) => piece,
+            Ok(None) => return Ok(now),
+            Err(error) if error.kind() == ErrorKind::TimedOut => {
+                each(&[], now)?;
+                continue;
+            }
+            Err(_) => return Err(Unarrived::Cut),
+        };
+        if now + piece.len() as u64 > most {
+            return Err(Unarrived::TooLong);
+        }
+        file.write_all(&piece)?;
+        now += piece.len() as u64;
+        each(&piece, now)?;
+    }
+}
+
+/// A blob that was too long for memory, with what has to be known of it.
+pub struct Filed {
+    pub cid: Cid,
+    pub length: u64,
+    /// What its bytes say that it is
+    pub mime: Option<&'static str>,
+    pub passing: Passing,
+}
+
+/// So much of the beginning mostly says what it is.
+const BEGINNING: usize = 1 << 20;
+
+impl Filed {
+    /// As `Arrived::receive`. It is on the disk when this returns, but for its name. Only a short piece of it is in memory, unless it takes more to say what it is. Then `sniffing` is locked, so that this
+    /// happens to one at a time.
+    pub fn receive<F: FnMut(u64) -> Result<(), Unarrived>>(files: &Files, read: &mut Read, length: Option<u64>, most: u64, sniffing: &Mutex<()>, each: F) -> Result<Filed, Unarrived> {
+        let (mut each, passing, promise) = (each, files.passing_file()?, files.promise());
+        let (mut hash, mut start) = (Sha256::new(), Vec::new());
+        let length = fill(files, &promise, &passing.file, read, length, most, rest_of_blob, |piece: &[u8], now: u64| {
+            hash.update(piece);
+            let room = BEGINNING - start.len();
+            start.extend_from_slice(&piece[..room.min(piece.len())]);
+            each(now)
+        })?;
+        passing.file.sync_all()?;
+        let mime = if start.len() as u64 == length { sniff(&start) } else { sniff_start(&start).map_or_else(|| look_deeper(&passing.file, length, sniffing), Ok)? };
+        Ok(Filed { cid: Cid { codec: Codec::Raw, digest: hash.finish() }, length, mime, passing })
+    }
+}
+
+fn look_deeper(file: &File, length: u64, sniffing: &Mutex<()>) -> Result<Option<&'static str>, Unarrived> {
+    let _one = sniffing.lock().unwrap();
+    let mut start = vec![0; length.min(DEEPEST as u64) as usize];
+    file.read_exact_at(&mut start, 0)?;
+    Ok(sniff(&start))
+}
+
 impl Arrived {
-    /// Reads the body to its end, which may take as long as whoever sends it likes. `length` is what its head says. `each` is asked after each piece, and whenever none has come for a
-    /// while, with how much is there. An error of it ends this.
-    pub fn receive<F: FnMut(u64) -> Result<(), Unarrived>>(files: &Files, body: Incoming, length: Option<u64>, most: u64, each: F) -> Result<Arrived, Unarrived> {
-        let (mut body, mut each) = (body, each);
-        let mut file = files.nameless()?;
-        let (mut length_now, mut has_room_until) = (0, STEP);
-        if !files.has_room(length.unwrap_or(0).min(most)) {
-            return Err(Unarrived::Full);
-        }
-        loop {
-            let piece = match body.read_within(Duration::from_millis(LOOK)) {
-                Ok(Some(piece)) => piece,
-                Ok(None) => return Ok(Arrived { file, length: length_now }),
-                Err(error) if error.kind() == ErrorKind::TimedOut => {
-                    each(length_now)?;
-                    continue;
-                }
-                Err(_) => return Err(Unarrived::Cut),
-            };
-            length_now += piece.len() as u64;
-            if length_now > most {
-                return Err(Unarrived::TooLong);
-            }
-            // Others write too.
-            if length_now > has_room_until {
-                if !files.has_room(STEP) {
-                    return Err(Unarrived::Full);
-                }
-                has_room_until = length_now + STEP;
-            }
-            file.write_all(&piece)?;
-            each(length_now)?;
-        }
+    /// Puts a body into a file while it comes in (`fill`).
+    pub fn receive<F: FnMut(u64) -> Result<(), Unarrived>>(files: &Files, read: &mut Read, length: Option<u64>, most: u64, each: F) -> Result<Arrived, Unarrived> {
+        let (mut each, file, promise) = (each, files.nameless()?, files.promise());
+        let length = fill(files, &promise, &file, read, length, most, rest_of_import, |_: &[u8], now: u64| each(now))?;
+        Ok(Arrived { file, length, promise })
+    }
+
+    /// A file that has come in pieces, all of which are here.
+    pub fn of(file: File, length: u64, promise: Promise) -> Arrived {
+        Arrived { file, length, promise }
     }
 
     pub fn len(&self) -> u64 {
         self.length
+    }
+
+    pub fn promise(&self) -> &Promise {
+        &self.promise
     }
 
     /// Fills the buffer with what is there from `at` on.
@@ -91,9 +169,88 @@ impl Arrived {
     }
 }
 
-/// How many such files there may be at once, of up to 900 MB, and how many from one client. Those for which there is no memory yet wait here too.
-pub const PLACES: usize = 8;
-const PLACES_EACH: usize = 2;
+/// The file of an upload, which stays when the request is over.
+pub struct Upload<'a> {
+    pub files: &'a Files,
+    pub promise: &'a Promise,
+    pub file: &'a File,
+    pub account: u32,
+    pub id: &'a str,
+    /// How long it is, how long it will be in the end if somebody knows, and how long it may be
+    pub from: u64,
+    pub length: Option<u64>,
+    pub most: u64,
+}
+
+impl Upload<'_> {
+    /// Whether the disk has room for the next step from there on: for the rest and what comes of it, and among the uploads. Gives how far that is good.
+    fn has_room(&self, now: u64) -> Result<u64, Unarrived> {
+        let length = self.length.unwrap_or(now).max(now);
+        goes_on(self.files, self.promise, length - now + large::grown(length))?;
+        // No further than what comes, as far as that is known
+        let until = (now + STEP).min(self.most).min(if length > now { length } else { u64::MAX });
+        match self.files.upload_grows(self.account, self.id, until, length) {
+            0 => Ok(until),
+            missing => Err(Unarrived::Full(Some(missing))),
+        }
+    }
+}
+
+/// Puts the rest of a body behind what the file has. What has come stays, however it ends: the first number is how long the file is then. `each` is asked as in `receive`, but before a piece is written, with what
+/// this request has brought with it: whoever refuses it doesn't have it on the disk.
+pub fn append<F: FnMut(u64) -> Result<(), Unarrived>>(upload: &Upload, read: &mut Read, each: F) -> (u64, Result<(), Unarrived>) {
+    let (mut file, mut each, from) = (upload.file, each, upload.from);
+    let (mut now, mut has_room_until) = (from, from);
+    let mut go_on = || {
+        loop {
+            let piece = match read(Duration::from_millis(LOOK / 4)) {
+                Ok(Some(piece)) => piece,
+                Ok(None) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::TimedOut => {
+                    each(now - from)?;
+                    continue;
+                }
+                Err(_) => return Err(Unarrived::Cut),
+            };
+            let next = now + piece.len() as u64;
+            if next > upload.most {
+                return Err(Unarrived::TooLong);
+            }
+            // Before it is written, as somebody else may be about to look how much there is.
+            each(next - from)?;
+            while next > has_room_until {
+                has_room_until = upload.has_room(has_room_until)?;
+            }
+            file.write_all(&piece)?;
+            now = next;
+        }
+    };
+    let result = go_on();
+    if result.is_err() {
+        // A disk that is full may have taken a part of the last piece, and nobody has that.
+        let _ = upload.file.set_len(now);
+    }
+    upload.files.upload_has(upload.account, upload.id, now);
+    (now, result)
+}
+
+/// How many such files there may be at once.
+#[derive(Clone, Copy)]
+pub struct Room {
+    pub all: usize,
+    /// From one client
+    pub client: usize,
+    /// For one account
+    pub account: usize,
+}
+
+/// For repositories. Those for which there is no memory yet wait here too.
+pub const IMPORTS: Room = Room { all: 8, client: 2, account: 1 };
+/// For those that this server fetches (pull.rt). They have places of their own, so that no slow server keeps out whoever sends theirs.
+pub const PULLED: Room = Room { all: 2, client: 1, account: 1 };
+/// For blobs that people send, and for those that this server fetches.
+pub const UPLOADS: Room = Room { all: 8, client: 4, account: 2 };
+pub const FETCHES: Room = Room { all: 2, client: 1, account: 1 };
 /// What comes more slowly than this loses its place if all are taken and somebody else wants one: 256 KiB in a second. On a line that sends 2 Mbit/s the longest file that Cloudflare's
 /// tunnel takes, 100 MB or some 300,000 records, comes in six and a half minutes, and one of a million records in 21.
 const FLOOR: u64 = 256 * 1024;
@@ -110,7 +267,7 @@ const MARK: u64 = 5 * SECOND;
 
 /// The places for bodies that come into files, each from the first byte to the end of its import.
 #[derive(Clone)]
-pub struct Arrivals(Arc<Mutex<Places>>);
+pub struct Arrivals(Arc<Mutex<Places>>, Room);
 
 struct Places {
     all: Vec<Taken>,
@@ -127,6 +284,12 @@ struct Left {
 }
 
 impl Places {
+    /// The one that others needn't wait for
+    fn slowest(&self, now: u64) -> Option<u64> {
+        let speeds = self.all.iter().filter_map(|taken| Some((taken.pace.as_ref()?.speed(now)?, taken.number)));
+        speeds.filter(|one| one.0 < FLOOR).min().map(|one| one.1)
+    }
+
     /// These aren't among them any more.
     fn remove<F: Fn(&Taken) -> bool>(&mut self, which: F, now: u64) {
         let (gone, stay): (Vec<Taken>, Vec<Taken>) = std::mem::take(&mut self.all).into_iter().partition(which);
@@ -153,6 +316,7 @@ struct Taken {
 
 /// How fast a body comes.
 struct Pace {
+    begun: u64,
     /// From when on it can be judged.
     judged: u64,
     /// When somebody last looked
@@ -193,28 +357,33 @@ pub struct Arriving {
 }
 
 impl Arrivals {
-    pub fn new() -> Arrivals {
-        Arrivals(Arc::new(Mutex::new(Places { all: Vec::new(), next: 0, left: VecDeque::new() })))
+    pub fn new(room: Room) -> Arrivals {
+        Arrivals(Arc::new(Mutex::new(Places { all: Vec::new(), next: 0, left: VecDeque::new() })), room)
     }
 
-    /// For the import of an account that has this `epoch`. An account has one at most: one that it got with an older password is lost. `None`: there is none for this client.
+    /// Whether all are taken, and the next one gets the place of one that is too slow.
+    pub fn has_slow(&self, now: u64) -> bool {
+        let places = self.0.lock().unwrap();
+        places.all.len() >= self.1.all && places.slowest(now).is_some()
+    }
+
+    /// For an account that has this `epoch`. Those that it got with an older password are lost. `None`: there is none for this client, or for this account.
     pub fn take(&self, client: IpAddr, account: u32, epoch: u64, now: u64) -> Option<Arriving> {
         let mut places = self.0.lock().unwrap();
         places.remove(|taken| taken.account == account && taken.epoch < epoch, now);
-        let has_one = places.all.iter().any(|taken| taken.account == account);
-        if has_one || places.all.iter().filter(|taken| taken.client == client).count() >= PLACES_EACH {
+        let own = places.all.iter().filter(|taken| taken.account == account).count();
+        if own >= self.1.account || places.all.iter().filter(|taken| taken.client == client).count() >= self.1.client {
             return None;
         }
-        if places.all.len() >= PLACES {
-            let speeds = places.all.iter().filter_map(|taken| Some((taken.pace.as_ref()?.speed(now)?, taken.number)));
-            let (_, slowest) = speeds.filter(|one| one.0 < FLOOR).min()?;
+        if places.all.len() >= self.1.all {
+            let slowest = places.slowest(now)?;
             places.remove(|taken| taken.number == slowest, now);
         }
         let number = places.next;
         places.next += 1;
         let has_left = places.left.iter().any(|left| left.client == client || left.account == account && left.epoch == epoch);
         let judged = now + if has_left { BEGINS_AGAIN } else { BEGINS };
-        let pace = Pace { judged, seen: now, length: 0, marks: VecDeque::from([(now, 0)]) };
+        let pace = Pace { begun: now, judged, seen: now, length: 0, marks: VecDeque::from([(now, 0)]) };
         places.all.push(Taken { number, client, account, epoch, pace: Some(pace) });
         Some(Arriving { places: self.clone(), number, account, epoch })
     }
@@ -241,6 +410,15 @@ impl Arriving {
         let mut places = self.places.0.lock().unwrap();
         places.all.iter_mut().filter(|taken| taken.number == self.number).for_each(|taken: &mut Taken| taken.pace = None);
     }
+
+    /// The same for a piece of a file, whose place is given back now and taken again for the next one. If it was slow it has given it up all the same: with small pieces somebody could else hold a place for ever, and never be judged.
+    pub fn is_done(self, now: u64) {
+        let is_slow = |pace: &Pace| now.saturating_sub(pace.begun) >= BEGINS_AGAIN && pace.length * SECOND / now.saturating_sub(pace.begun).max(1) < FLOOR;
+        let was_slow = self.places.0.lock().unwrap().all.iter().any(|taken| taken.number == self.number && taken.pace.as_ref().is_some_and(is_slow));
+        if !was_slow {
+            self.has_come();
+        }
+    }
 }
 
 impl Drop for Arriving {
@@ -254,6 +432,8 @@ impl Drop for Arriving {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PLACES: usize = IMPORTS.all;
 
     fn client(number: usize) -> IpAddr {
         IpAddr::from([192, 0, 2, number as u8])
@@ -275,7 +455,7 @@ mod tests {
 
     #[test]
     fn how_many_there_are() {
-        let arrivals = Arrivals::new();
+        let arrivals = Arrivals::new(IMPORTS);
         let one = arrivals.take(client(1), 1, 0, 1000).unwrap();
         assert!(arrivals.take(client(2), 1, 0, 1000).is_none(), "an account has one");
         let two = arrivals.take(client(1), 2, 0, 1000);
@@ -288,11 +468,18 @@ mod tests {
         assert!(arrivals.take(client(9), 9, 0, 1000).is_none());
         drop(all);
         assert_eq!(arrivals.count(), 0);
+        let few = Arrivals::new(PULLED);
+        let two = [few.take(client(1), 1, 0, 1000), few.take(client(2), 2, 0, 1000)];
+        assert!(two.iter().all(Option::is_some) && few.take(client(3), 3, 0, 1000).is_none());
+        assert!(few.has_slow(1000 + BEGINS));
+        drop(two);
+        let _one = few.take(client(1), 1, 0, 1000);
+        assert!(!few.has_slow(1000 + BEGINS), "there is another place");
     }
 
     #[test]
     fn a_new_password_takes_the_place_of_the_old_one() {
-        let arrivals = Arrivals::new();
+        let arrivals = Arrivals::new(IMPORTS);
         let all = full(&arrivals);
         // Fast or not, and also if all of it has come
         send(&all, 1000, 40, &[FLOOR * 10; PLACES]);
@@ -316,7 +503,7 @@ mod tests {
 
     #[test]
     fn the_slowest_goes_if_others_wait() {
-        let arrivals = Arrivals::new();
+        let arrivals = Arrivals::new(IMPORTS);
         let all = full(&arrivals);
         let mut speeds = [FLOOR; PLACES];
         (speeds[2], speeds[5], speeds[6]) = (FLOOR - 1, FLOOR / 100, 0);
@@ -327,6 +514,7 @@ mod tests {
         assert!(all.iter().zip(speeds).all(|(one, speed)| one.goes_on(speed * 30, 31_000)));
         let mut later = Vec::new();
         for (number, gone) in [(9, 6), (10, 5), (11, 2)] {
+            assert!(!arrivals.has_slow(30_000) && arrivals.has_slow(31_000));
             later.push(arrivals.take(client(number), number as u32, 0, 31_000).unwrap());
             assert!(!all[gone].goes_on(1 << 40, 31_000));
             assert_eq!(arrivals.count(), PLACES);
@@ -338,7 +526,7 @@ mod tests {
     /// Whoever sends nothing and begins anew just before they would be judged holds a place for a moment only.
     #[test]
     fn whoever_begins_anew_is_judged_sooner() {
-        let arrivals = Arrivals::new();
+        let arrivals = Arrivals::new(IMPORTS);
         let all = full(&arrivals);
         let now = 1000 + BEGINS - SECOND;
         send(&all, 1000, 29, &[0; PLACES]);
@@ -375,9 +563,32 @@ mod tests {
         assert_eq!(arrivals.0.lock().unwrap().left.len(), MOST_KNOWN);
     }
 
+    /// A file that comes in pieces has a place for each of them, and between two of them it has none. That is no sign of somebody who holds places and sends nothing, unless the pieces are what does that.
+    #[test]
+    fn a_place_for_each_piece() {
+        let arrivals = Arrivals::new(IMPORTS);
+        let judged = |now: u64, bytes: u64, lasts: u64| {
+            for _ in 0..3 {
+                let one = arrivals.take(client(1), 1, 0, now).unwrap();
+                one.goes_on(bytes, now + lasts);
+                one.is_done(now + lasts);
+            }
+            let next = arrivals.take(client(1), 1, 0, now + lasts).unwrap();
+            let judged = arrivals.0.lock().unwrap().all[0].pace.as_ref().unwrap().judged;
+            next.has_come();
+            judged - now - lasts
+        };
+        // In no time, fast enough for long, and too slow for a moment
+        for (bytes, lasts) in [(0, 0), (1, 10), (FLOOR * 60, MINUTE), (1, BEGINS_AGAIN - 1)] {
+            assert_eq!(judged(1000, bytes, lasts), BEGINS, "{bytes} {lasts}");
+        }
+        assert_eq!(judged(1000, FLOOR * 29 - 1, 29 * SECOND), BEGINS_AGAIN);
+        assert_eq!(judged(1000 + LATELY + MINUTE, 10, 10), BEGINS, "that was long ago");
+    }
+
     #[test]
     fn the_last_minute_counts() {
-        let arrivals = Arrivals::new();
+        let arrivals = Arrivals::new(IMPORTS);
         let all = full(&arrivals);
         let end = 1000 + 100 * SECOND;
         // One stops after it was fast for long, one was slow for long, and one waits with all that it has sent.

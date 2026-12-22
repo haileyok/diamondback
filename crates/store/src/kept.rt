@@ -1,5 +1,5 @@
 //! The files that the index names for an account. They are opened when somebody first reads them, and the ones that nobody read for the
-//! longest time are closed when too many are open.
+//! longest time are closed when too many are open, or when they have too much in memory. One with long keys can have as much there as thousands of others.
 
 #![dialect(Rust)]
 
@@ -9,7 +9,7 @@ use crate::names;
 use crate::types::{ReadError, Reads};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 
 /// A top or a base. It stays on the disk for as long as anybody has one of these.
 pub struct Kept<F: DiskFile> {
@@ -20,17 +20,19 @@ pub struct Kept<F: DiskFile> {
     /// Of a top: the position of the base that it continues, or 0.
     base: u64,
     table: Mutex<Option<Arc<Table<F>>>>,
+    /// Held by the one who opens it, so that what it takes isn't there several times.
+    opening: Mutex<()>,
     /// Somebody has read it since it was last looked at.
     was_read: AtomicBool,
 }
 
 impl<F: DiskFile> Kept<F> {
     pub fn top(account: u32, position: u64, base: u64) -> Arc<Kept<F>> {
-        Arc::new(Kept { account, position, is_base: false, base, table: Mutex::new(None), was_read: AtomicBool::new(false) })
+        Arc::new(Kept { account, position, is_base: false, base, table: Mutex::new(None), opening: Mutex::new(()), was_read: AtomicBool::new(false) })
     }
 
     pub fn base(account: u32, position: u64) -> Arc<Kept<F>> {
-        Arc::new(Kept { account, position, is_base: true, base: 0, table: Mutex::new(None), was_read: AtomicBool::new(false) })
+        Arc::new(Kept { account, position, is_base: true, base: 0, table: Mutex::new(None), opening: Mutex::new(()), was_read: AtomicBool::new(false) })
     }
 
     pub fn path(&self) -> String {
@@ -41,13 +43,40 @@ impl<F: DiskFile> Kept<F> {
 /// The files that are open.
 pub struct OpenFiles<F: DiskFile> {
     limit: usize,
-    /// In the order in which they were opened, or passed over because somebody still reads them.
-    list: Mutex<VecDeque<Weak<Kept<F>>>>,
+    most_bytes: usize,
+    list: Mutex<List<F>>,
+}
+
+struct List<F: DiskFile> {
+    /// In the order in which they were opened, or passed over because somebody still reads them. And what each has in memory.
+    files: VecDeque<(Weak<Kept<F>>, usize)>,
+    /// All of that together.
+    bytes: usize,
+}
+
+impl<F: DiskFile> List<F> {
+    fn pop(&mut self) -> Option<(Weak<Kept<F>>, usize)> {
+        let oldest = self.files.pop_front()?;
+        self.bytes -= oldest.1;
+        Some(oldest)
+    }
+
+    fn push(&mut self, file: (Weak<Kept<F>>, usize)) {
+        self.bytes += file.1;
+        self.files.push_back(file);
+    }
 }
 
 impl<F: DiskFile> OpenFiles<F> {
-    pub fn new(limit: usize) -> OpenFiles<F> {
-        OpenFiles { limit: limit.max(2), list: Mutex::new(VecDeque::new()) }
+    /// At most so many, and with so many bytes in memory, but for the one that was opened last: somebody is about to read that, however much it has.
+    pub fn new(limit: usize, most_bytes: usize) -> OpenFiles<F> {
+        OpenFiles { limit: limit.max(2), most_bytes, list: Mutex::new(List { files: VecDeque::new(), bytes: 0 }) }
+    }
+
+    /// How many there are, and how much they have in memory, about. Some may be gone already with their account.
+    pub fn held(&self) -> (usize, usize) {
+        let list = self.list.lock().unwrap();
+        (list.files.len(), list.bytes)
     }
 
     pub fn table<D: Disk<File = F>>(&self, disk: &D, secret: u64, kept: &Arc<Kept<F>>, reads: Reads) -> Result<Arc<Table<F>>, ReadError> {
@@ -55,7 +84,15 @@ impl<F: DiskFile> OpenFiles<F> {
         if let Some(table) = &*kept.table.lock().unwrap() {
             return Ok(table.clone());
         }
-        // Two may do this at once, and then one of them has done it for nothing.
+        let _opening = match kept.opening.try_lock() {
+            Ok(opening) => opening,
+            // Whoever may not wait for the disk may not wait for somebody who does.
+            Err(TryLockError::WouldBlock) if reads == Reads::Cached => return Err(ReadError::Cold),
+            Err(_) => kept.opening.lock().unwrap(),
+        };
+        if let Some(table) = &*kept.table.lock().unwrap() {
+            return Ok(table.clone());
+        }
         let table = Table::open(disk.open(&kept.path(), reads)?, secret, reads)?;
         let stamp = table.stamp();
         let is_right = stamp.account == kept.account
@@ -66,33 +103,35 @@ impl<F: DiskFile> OpenFiles<F> {
             return Err(ReadError::Failed);
         }
         let table = Arc::new(table);
-        {
-            let mut there = kept.table.lock().unwrap();
-            if let Some(table) = &*there {
-                return Ok(table.clone());
-            }
-            *there = Some(table.clone());
-        }
-        self.opened(kept);
+        *kept.table.lock().unwrap() = Some(table.clone());
+        self.opened(kept, table.held());
         Ok(table)
     }
 
-    fn opened(&self, kept: &Arc<Kept<F>>) {
+    fn opened(&self, kept: &Arc<Kept<F>>, bytes: usize) {
         let mut close = Vec::new();
         {
             let mut list = self.list.lock().unwrap();
-            list.push_back(Arc::downgrade(kept));
-            let mut passed = 0;
-            while list.len() > self.limit {
-                let Some(oldest) = list.pop_front() else { break };
-                let Some(kept) = oldest.upgrade() else { continue };
-                if passed < self.limit && kept.was_read.swap(false, Ordering::Relaxed) {
-                    passed += 1;
-                    list.push_back(oldest);
+            let is_over = |list: &List<F>| list.files.len() >= self.limit || list.bytes + bytes > self.most_bytes;
+            if is_over(&list) {
+                // Those that are gone take nothing any more.
+                let files = std::mem::take(&mut list.files);
+                list.bytes = 0;
+                files.into_iter().filter(|file| file.0.strong_count() > 0).for_each(|file| list.push(file));
+            }
+            // Each of them is passed over once if somebody has read it.
+            let mut left = list.files.len();
+            while is_over(&list) {
+                let Some(oldest) = list.pop() else { break };
+                let Some(kept) = oldest.0.upgrade() else { continue };
+                if left > 0 && kept.was_read.swap(false, Ordering::Relaxed) {
+                    list.push(oldest);
                 } else {
                     close.push(kept);
                 }
+                left = left.saturating_sub(1);
             }
+            list.push((Arc::downgrade(kept), bytes));
         }
         for kept in close {
             // Who is reading it has it until then.

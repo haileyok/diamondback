@@ -481,21 +481,21 @@ impl World {
             base = position;
             let file = checkpoints::create(&self.sim, &store::names::base(number, position)).ok()?;
             let stamp = Stamp { kind: Kind::Base, account: number, position, base: 0, head };
-            self.took(pair::write_whole(&view, &file, secret, stamp, u64::MAX, false))?;
+            self.took(pair::write_whole(&view, &file, None, secret, stamp, u64::MAX, false))?;
             file.sync().ok()?;
             self.others();
         }
         let file = checkpoints::create(&self.sim, &store::names::top(number, position)).ok()?;
         if how == 0 && head.is_some() {
             let stamp = Stamp { kind: Kind::Top, account: number, position, base, head };
-            self.took(pair::write_rows_only(&view, &file, secret, stamp))?;
+            self.took(pair::write_rows_only(&view, &file, None, secret, stamp))?;
         } else if how == 1 && old_base != 0 {
             base = old_base;
             let stamp = Stamp { kind: Kind::Top, account: number, position, base, head };
-            self.took(pair::write_top(&view, &file, secret, stamp, u64::MAX))?;
+            self.took(pair::write_top(&view, &file, None, secret, stamp, u64::MAX))?;
         } else {
             let stamp = Stamp { kind: Kind::Top, account: number, position, base: 0, head };
-            self.took(pair::write_whole(&view, &file, secret, stamp, u64::MAX, true))?;
+            self.took(pair::write_whole(&view, &file, None, secret, stamp, u64::MAX, true))?;
         }
         file.sync().ok()?;
         self.sim.sync_folder(&store::names::folder(number)).ok()?;
@@ -969,7 +969,7 @@ fn a_commit_without_a_record_stays_after_older_files() {
     sim.make_folder(&folder).unwrap();
     let file = checkpoints::create(&sim, &store::names::top(number, top)).unwrap();
     let stamp = Stamp { kind: Kind::Top, account: number, position: top, base: 0, head: view.0.head };
-    assert!(pair::write_whole(&view, &file, shared.secret(), stamp, u64::MAX, true).is_ok());
+    assert!(pair::write_whole(&view, &file, None, shared.secret(), stamp, u64::MAX, true).is_ok());
     file.sync().unwrap();
     sim.sync_folder(&folder).unwrap();
     let ticket = shared.submit_files(&Files { account: number, top, base: 0, forget: 0 }).ok().unwrap();

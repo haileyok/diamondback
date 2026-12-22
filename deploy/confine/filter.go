@@ -80,11 +80,12 @@ var filters = map[string][]rule{
 		289,        // signalfd4, for std::signal
 		6, 97, 328, // lstat getrlimit pwritev2: a program from Rattle's compiler deletes folders, starts and writes a panic's text with them
 		// Needed by a program from Rattle's compiler, though a trace may not show them. The compiler's theorem about memory holds for a process only if no
-		// filter refuses a call that its program can reach, so none of the four may go again as unused. deploy/attack tries what each could be good for.
-		33, // dup2: crates/say opens its log once more, so that a full one can't hold it up
-		79, // getcwd: Rattle's std
-		89, // readlink: crates/say asks whether its log is a pipe
-		99, // sysinfo: Rattle's runtime, in every program. It tells the machine's uptime, load, memory and number of threads
+		// filter refuses a call that its program can reach, so none of these may go again as unused. deploy/attack tries what the first four could be good for.
+		33,  // dup2: crates/say opens its log once more, so that a full one can't hold it up
+		79,  // getcwd: Rattle's std
+		89,  // readlink: crates/say asks whether its log is a pipe
+		99,  // sysinfo: Rattle's runtime, in every program. It tells the machine's uptime, load, memory and number of threads
+		265, // linkat: a backup to a folder gives a file its name so, as that fails if somebody else has it already. Landlock says in which folders
 	), []rule{
 		{16, []test{{1, false, ^uint32(0), 0x5421}}}, // ioctl: FIONBIO
 		// socket: TCP over IPv4. The protocol too: Landlock's ports don't hold for MPTCP.

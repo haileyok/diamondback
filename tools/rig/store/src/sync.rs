@@ -3,7 +3,7 @@
 use crate::dice::{Dice, Timing};
 use crate::owner::Owner;
 use crate::Contents;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -23,6 +23,8 @@ pub struct State {
     pub durable: u64,
     pub last_durable_event: Option<u64>,
     pub next_account: u32,
+    /// Accounts whose repository comes as a whole
+    pub loading: BTreeSet<u32>,
     pub waiting: Vec<(u64, Box<dyn FnOnce(io::Result<()>) + Send>)>,
     /// It takes no more batches.
     pub is_closed: bool,
@@ -52,6 +54,7 @@ impl Shared {
                 durable: 1 << 32,
                 last_durable_event: None,
                 next_account: 1,
+                loading: BTreeSet::new(),
                 waiting: Vec::new(),
                 is_closed: false,
                 has_ended: false,

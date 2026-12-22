@@ -7,13 +7,16 @@
 
 ghost { from Rattle.store.specs.Types use Same, maps_then, says };
 
+use crate::apply::in_rows;
 use crate::batch::{self, EVENT_HEAD, Files, estimate};
+use crate::checkpoints;
 use crate::disk::Disk;
 use crate::events::{Cursor, Feed, Look, Note, Unsynced};
 use crate::housekeeper::{self, Housekeeper};
 use crate::index::{Index, Ready, check_shape};
 use crate::kept::OpenFiles;
 use crate::linux::Linux;
+use crate::load::Refused;
 use crate::log::{Log, Segments, Use, Written, failed};
 use crate::names;
 use crate::options::Options;
@@ -22,12 +25,13 @@ use crate::policy::{Figures, Need};
 use crate::recovery::{self, MarkFile};
 use crate::nodes::Nodes;
 use crate::rows::Rows;
+use crate::spill::Maker;
 use crate::types::{Batch, Events, Position, ReadError, Reads, SubmitError, Ticket};
 use crate::view::View;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -78,6 +82,13 @@ pub struct Shared<D: Disk> {
     named: Mutex<Vec<(u32, u64, u64)>>,
     /// Places that couldn't be read, and that the owner has heard of.
     damages: Mutex<BTreeSet<String>>,
+    /// The accounts for which a repository comes as a whole (`load`), and how often the housekeeper has named files of theirs since. Whoever changes this holds `state`, or gives an
+    /// account back.
+    pub(crate) loading: Mutex<BTreeMap<u32, u64>>,
+    /// The housekeeper has removed what a crash left among the accounts' files. Before that nobody else may put any there.
+    pub(crate) is_swept: AtomicBool,
+    /// How many files were made to put something aside.
+    asides: AtomicU64,
     /// Where an event stands that a consumer couldn't read, the first one since the housekeeper took care of the last. `u64::MAX`: there is none.
     unread: AtomicU64,
 }
@@ -122,7 +133,7 @@ impl<D: Disk> Engine<D> {
             disk,
             options: options.clone(),
             log: opened.log,
-            open: OpenFiles::new(options.open_files),
+            open: OpenFiles::new(options.open_files, options.open_bytes),
             rows: Rows::new(options.row_bytes),
             nodes: Nodes::new(options.node_bytes),
             exports: Arc::new(AtomicUsize::new(0)),
@@ -136,6 +147,9 @@ impl<D: Disk> Engine<D> {
             called: Condvar::new(),
             named: Mutex::new(named),
             damages: Mutex::new(BTreeSet::new()),
+            loading: Mutex::new(BTreeMap::new()),
+            is_swept: AtomicBool::new(false),
+            asides: AtomicU64::new(0),
             unread: AtomicU64::new(u64::MAX),
         });
         let mut threads = Vec::new();
@@ -154,6 +168,12 @@ impl<D: Disk> Engine<D> {
     /// Checks a batch, makes it happen in memory, and leaves it to the sync thread. Nobody waits for the disk here.
     pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
         self.shared.submit(batch)
+    }
+
+    /// How much an account's pages may have in memory at the most for their beginnings, while its files are open (`View::fences`, `Load::fences`). It is half of what all open files have, so that those of one account, a base and
+    /// a top, always fit in. This is for whoever writes to ask for. The store itself takes whatever comes.
+    pub fn most_fences(&self) -> u64 {
+        self.shared.options.open_bytes as u64 / 2
     }
 
     /// Calls `done` once everything up to the ticket is durable and its events can be read, or the store has failed. That is on the sync thread, or here
@@ -252,6 +272,8 @@ impl<D: Disk> Engine<D> {
 
     /// Writes and syncs the group that waits, if there is one. Only for a store without threads, see `Options::by_hand`.
     pub fn sync(&self) -> bool {
+        // The thread that does it ends if somebody else has its pen, and nothing would ever be written again.
+        assert!(self.shared.options.by_hand, "the store's own thread does that");
         self.shared.sync(false)
     }
 
@@ -264,6 +286,11 @@ impl<D: Disk> Engine<D> {
     pub fn figures(&self) -> Figures {
         self.shared.figures()
     }
+
+    /// How many of the accounts' files are open, and how much they have in memory.
+    pub fn open_files(&self) -> (usize, usize) {
+        self.shared.open.held()
+    }
 }
 
 impl<D: Disk> Drop for Engine<D> {
@@ -274,6 +301,15 @@ impl<D: Disk> Drop for Engine<D> {
 
 impl<D: Disk> Shared<D> {
     fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
+        match self.submit_unless(batch, None, |_| false)? {
+            Some(ticket) => Ok(ticket),
+            // Nothing says so.
+            None => Err(SubmitError::Conflict),
+        }
+    }
+
+    /// `None`: `is_over` says so of the state in which the batch would happen, and nothing did.
+    fn submit_unless(&self, batch: Batch, files: Option<Files>, is_over: impl FnOnce(&mut Index<D::File>) -> bool) -> Result<Option<Ticket>, SubmitError> {
         if self.log.is_closed() {
             return Err(SubmitError::Closed);
         }
@@ -287,12 +323,19 @@ impl<D: Disk> Shared<D> {
             && batch.meta.iter().all(|row| row.2.is_none())
             && !batch.deletions.is_empty();
         let kind = if makes_room { Use::Deletion } else { Use::Normal };
-        let mut ready = Ready::new(&self.log.secret, batch, None).ok_or(SubmitError::Malformed)?;
+        let has_deletions = !batch.deletions.is_empty();
+        let mut ready = Ready::new(&self.log.secret, batch, files).ok_or(SubmitError::Malformed)?;
         if ready.length() > most {
             return Err(SubmitError::Malformed);
         }
 
         let mut state = self.state.lock().unwrap();
+        if is_over(&mut state) {
+            return Ok(None);
+        }
+        if state.is_outdated(&ready) {
+            return Err(SubmitError::Conflict);
+        }
         let checked = state.check(&mut ready)?;
         if kind == Use::Normal && checked.tail() / 2 > self.options.tail_bytes {
             return Err(SubmitError::Full);
@@ -309,19 +352,48 @@ impl<D: Disk> Shared<D> {
                 return Err(error);
             }
         };
+        if let Some(files) = files {
+            state.renew(files.account);
+        }
         let is_large = state.tail() > self.options.tail_bytes;
         drop(state);
         if was_small && is_large {
             self.call();
         }
+        if has_deletions && let Some(copier) = &self.options.copier {
+            copier.deleted(Position(told.end()));
+        }
         // The next commit of the same account begins with these.
         for (account, nodes) in ready.nodes() {
             self.nodes.put_all(account, nodes);
         }
-        Ok(Ticket(told.end()))
+        Ok(Some(Ticket(told.end())))
     }
 
-    fn view(self: &Arc<Self>, owner: u32, reads: Reads) -> Option<View<D>> {
+    /// Submits a batch that names files which have more than the log ever said (load.rt). `maps`: how many the account's tail had when its rows were taken for the top. What
+    /// was written since is in the last of them, or behind that. `named`: as `loading` had it then. If that is another number, the housekeeper has let go of some of these maps, and may have newer rows in his files.
+    pub(crate) fn submit_loaded(&self, batch: Batch, files: &Files, (maps, named): (usize, u64), watched: &[&[u8]]) -> Result<Ticket, Refused> {
+        let is_changed = |state: &mut Index<D::File>| {
+            let Some((tail, _)) = state.show(files.account) else { return false };
+            if self.loading.lock().unwrap().get(&files.account) != Some(&named) {
+                return true;
+            }
+            let mut found = Vec::new();
+            let is_written = |which: usize, beginning: &[u8]| {
+                let from = in_rows(beginning);
+                found.clear();
+                tail.take_from(which, &from, false, 1, &mut found);
+                found.first().is_some_and(|entry| entry.0.starts_with(&from))
+            };
+            is_any(maps.saturating_sub(1)..tail.len(), watched, is_written)
+        };
+        match self.submit_unless(batch, Some(*files), is_changed)? {
+            Some(ticket) => Ok(ticket),
+            None => Err(Refused::Changed),
+        }
+    }
+
+    pub(crate) fn view(self: &Arc<Self>, owner: u32, reads: Reads) -> Option<View<D>> {
         let mut state = self.state.lock().unwrap();
         self.view_in(&mut state, owner, reads)
     }
@@ -540,10 +612,47 @@ impl<D: Disk> Shared<D> {
         self.view_in(&mut state, account, Reads::Wait)
     }
 
+    /// The same at a position that nobody else ever sees, so that no other file gets the same name: there is an empty batch before it and one behind it. Also as `loading` has the
+    /// account then.
+    pub(crate) fn begin_alone(self: &Arc<Self>, account: u32) -> Result<(View<D>, u64), SubmitError> {
+        let begun = self.try_alone(account);
+        if matches!(begun, Err(SubmitError::NotYet)) {
+            self.call();
+        }
+        begun
+    }
+
+    fn try_alone(self: &Arc<Self>, account: u32) -> Result<(View<D>, u64), SubmitError> {
+        let mut state = self.state.lock().unwrap();
+        let mut step = |state: &mut Index<D::File>| {
+            let (start, _) = self.log.add(Vec::new(), &[], Use::Empty)?;
+            state.go_to(start);
+            Ok(())
+        };
+        step(&mut state)?;
+        state.freeze(account);
+        let view = self.view_in(&mut state, account, Reads::Wait).ok_or(SubmitError::Conflict)?;
+        step(&mut state)?;
+        let named = self.loading.lock().unwrap().get(&account).copied().unwrap_or(0);
+        Ok((view, named))
+    }
+
+    pub(crate) fn tail_of(&self, account: u32) -> usize {
+        self.state.lock().unwrap().tail_of(account)
+    }
+
     pub(crate) fn submit_files(&self, files: &Files) -> Result<Ticket, SubmitError> {
         let mut ready = Ready::new(&self.log.secret, Batch::empty(), Some(*files)).ok_or(SubmitError::Malformed)?;
         let mut state = self.state.lock().unwrap();
-        Ok(Ticket(state.check(&mut ready)?.apply(&self.log, Use::Files, &self.feed)?.end()))
+        if state.is_outdated(&ready) {
+            return Err(SubmitError::Conflict);
+        }
+        let told = state.check(&mut ready)?.apply(&self.log, Use::Files, &self.feed)?;
+        // A repository that comes for this account has to look again what it has.
+        if let Some(named) = self.loading.lock().unwrap().get_mut(&files.account) {
+            *named += 1;
+        }
+        Ok(Ticket(told.end()))
     }
 
     pub(crate) fn wait(&self, ticket: Ticket) -> io::Result<()> {
@@ -649,6 +758,18 @@ impl<D: Disk> Shared<D> {
         std::mem::take(&mut *self.named.lock().unwrap())
     }
 
+    /// A file for what is too much for memory while one of this account's is written. It has a name for a moment only, so nothing is left of it, however that ends. The account's folder
+    /// has to be there.
+    pub(crate) fn room_for(self: &Arc<Self>, account: u32) -> Maker<D::File> {
+        let shared = self.clone();
+        Box::new(move || {
+            let path = names::aside(account, shared.asides.fetch_add(1, Ordering::Relaxed));
+            let file = checkpoints::create(&shared.disk, &path)?;
+            shared.disk.remove(&path)?;
+            Ok(file)
+        })
+    }
+
     pub(crate) fn did(&self, account: u32) -> Option<String> {
         self.state.lock().unwrap().accounts().from(account).next().filter(|(number, _)| **number == account).map(|(_, named)| named.did.clone())
     }
@@ -703,6 +824,17 @@ impl<D: Disk> Shared<D> {
 /// Whoever waits for the feed gets it now. Without a pause this thread would mostly have the lock again before they are awake.
 pub(crate) fn leave_to_others() {
     thread::sleep(Duration::from_micros(LEFT));
+}
+
+fn is_any(maps: std::ops::Range<usize>, watched: &[&[u8]], mut is_written: impl FnMut(usize, &[u8]) -> bool) -> bool {
+    for which in maps {
+        for beginning in watched {
+            if is_written(which, beginning) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The bytes that the caller gave.

@@ -57,8 +57,10 @@ With a client of ours (`Stage` in connection.rt):
 With another server, or the proxy in front of it: Connecting (5 s), Idle (50 s, 256 of them for each loop), Waiting for the head of the response (30 s, or what the caller says) and Receiving (30 s without a byte; if it is gathered also a second for
 each 16 KiB in all). `whole_ms` limits all of it, if the caller sets it.
 
-A request goes Head, Body, Handling, Answering, and back to Head if the connection lives on. Four places need a second look:
+A request goes Head, Body, Handling, Answering, and back to Head if the connection lives on. Five places need a second look:
 
+- **A body may turn out to be longer than what is gathered.** With `Admit::Either` the handler then gets it as one that streams in, and what was gathered is the first that it reads. So whoever has many short bodies and now and then a very long one has the short ones in one piece, though a body in chunks doesn't say
+  beforehand which it is. One that says that it is longer streams from its first byte. The piece with which it becomes too long goes along, and the connection reads on once all of that has been taken (`spill` in serving.rt).
 - **An answer may come before the request's body has.** Up to 256 KiB of it are then read and thrown away, for the sake of the next request. If more is to come, or nobody can know how much, the answer says `Connection: close`. Many clients
   look for it only when they have sent all, so after `Admit::Refuse` a body that says how long it is has as much time as a wanted one, by what it says and not by what comes. When places are short it goes first all the same, since `standing` asks only since when it lingers.
 - **After the last answer we say that we are done, and wait for the client.** Closing at once would be a reset if the client is still sending, and the client could lose the answer that it hasn't read yet.
@@ -259,7 +261,7 @@ are read as RFC 6455 says. Those are statements about functions that get bytes a
 
 Of 28 bugs planted in these (tools/tree-specs/planted/http.py) the tests notice all 28. Four of them got past the tests at first, which says what such a number is worth.
 
-Also only tested: that an answer goes to who asked, that memory and places have their limits, every time limit, the client, and the order in which pieces of an answer go out (`Output`). Of 61 mistakes planted in
+Also only tested: that an answer goes to who asked, that memory and places have their limits, every time limit, the client, and the order in which pieces of an answer go out (`Output`). Five mistakes in how a body that turns out to be long is handed on are all noticed. Of 61 others planted in
 how places are given and taken and in what is read behind a request (tools/net/planted.py) the tests noticed 60 in the last run. The other one has the server read ahead for whoever is silent, though Linux still has room. Then more is read than needed, under the same limits; tests noticed it in two runs of
 three, by chance. Seven got past them at first, and one of those only in two runs of eight, since it depended on who had connected a few milliseconds earlier. Two more aren't in the list, as no test can see them, and planted.py says which.
 
@@ -270,7 +272,7 @@ What memory safety rests on besides: `unsafe` stands twice in this crate, both i
 
 | What | Where | How to run it |
 |---|---|---|
-| 68 tests of the server and the client over loopback, those of memory with the process's own | tools/net/tests/server.rs | tools/net/build.sh, then rustc |
+| 69 tests of the server and the client over loopback, those of memory with the process's own | tools/net/tests/server.rs | tools/net/build.sh, then rustc |
 | Reading, writing, and each contract of http_wire on values | tools/net/tests/wire.rs, tools/net/contracts | the same |
 | Each bug that was found by reading, thousands of slow and idle clients, and what happens when descriptors run out | tools/net/attack/{probes,limits,starved}.rs | probes.sh, 7 minutes |
 | Every number, name and list at its limit, just above and far above | edges.py | boxed.sh |
@@ -281,7 +283,7 @@ What memory safety rests on besides: `unsafe` stands twice in this crate, both i
 | Who loses a place when they are short: late handlers, slow lines, 1 to 8 loops, answers that nobody reads, small requests again and again | shortage.py | |
 | What all hold together if every answer is stuck and its client sends on | ahead.py | |
 
-**None of these uses the machine's own loopback.** Linux remembers each connection of the whole machine for up to two minutes, also those on 127.0.0.1, and beyond 262,144 nobody on it gets a new one. The 68 tests open some 12,000, and shortage.py's `small` 220,000.
+**None of these uses the machine's own loopback.** Linux remembers each connection of the whole machine for up to two minutes, also those on 127.0.0.1, and beyond 262,144 nobody on it gets a new one. The 69 tests open some 12,000, and shortage.py's `small` 220,000.
 Once it filled that, and other programs on the machine could look up no name for three minutes. So the tests, the fuzzer, shortage.py, places.py and the Go programs that bring their own server start themselves again on a loopback of their own (attack/alone.rs and
 alone.py, with bwrap). What needs boxed.sh, and tools/net/check, whose server somebody else starts, refuses to start outside one. wire.rs opens no connections, and cost.py one for each measurement.
 

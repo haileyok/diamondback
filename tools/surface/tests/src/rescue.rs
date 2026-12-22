@@ -335,6 +335,8 @@ impl Thief<'_> {
             }
             IMPORT => drop(self.repeat(30, |thief, _| thief.go(Ask::upload(name, CAR, b"not a file").bearer(&thief.access)))),
             "app.bsky.actor.putPreferences" => drop(self.repeat(100, |thief, _| post(thief, r#"{"preferences":[]}"#))),
+            // An account that is in use has none, and one that isn't is kept from nothing by it.
+            "at.hailey.diamondback.startPull" | "at.hailey.diamondback.stopPull" => drop(self.repeat(100, |thief, _| poke(thief))),
             _ => panic!("say here what a thief would do with {name}"),
         }
     }
@@ -469,7 +471,7 @@ impl Owner<'_> {
 
 /// The thief comes before and after each thing that the owner does. Gives back the methods of which it had no more at first.
 fn meet(loot: Loot, is_reversed: bool) -> BTreeSet<&'static str> {
-    let world = World::with(|config| (config.has_oauth, config.has_rate_limits) = (true, true));
+    let world = World::with(|config| (config.has_oauth, config.has_rate_limits, config.has_pulls) = (true, true, true));
     publish(&world, APP);
     let (made, did, _) = someone(&world, "alice");
     // Or whoever has a session could give the account another address, which has rules of its own (accounts/warnings.rs).

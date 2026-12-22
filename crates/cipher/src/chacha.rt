@@ -1,0 +1,108 @@
+//! The ChaCha20 stream (RFC 8439, section 2.4).
+
+use std::simd::u32x8;
+
+/// "expand 32-byte k"
+const START: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+const BLOCK: usize = 64;
+
+/// How many blocks are made at once.
+const WIDE: usize = 8;
+
+/// A key and a nonce, as the words of the first state. The word for the block's number is 0.
+pub struct ChaCha {
+    state: [u32; 16],
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[inline(always)]
+fn turn(x: u32x8, left: u32) -> u32x8 {
+    x << left | x >> (32 - left)
+}
+
+/// Section 2.1, on the words of eight blocks.
+#[inline(always)]
+fn quarter(a: u32x8, b: u32x8, c: u32x8, d: u32x8) -> (u32x8, u32x8, u32x8, u32x8) {
+    let a = a + b;
+    let d = turn(d ^ a, 16);
+    let c = c + d;
+    let b = turn(b ^ c, 12);
+    let a = a + b;
+    let d = turn(d ^ a, 8);
+    let c = c + d;
+    let b = turn(b ^ c, 7);
+    (a, b, c, d)
+}
+
+impl ChaCha {
+    pub fn new(key: &[u8; 32], nonce: &[u8; 12]) -> ChaCha {
+        let mut state = [0; 16];
+        state[..4].copy_from_slice(&START);
+        for i in 0..8 {
+            state[4 + i] = word(key, 4 * i);
+        }
+        for i in 0..3 {
+            state[13 + i] = word(nonce, 4 * i);
+        }
+        ChaCha { state }
+    }
+
+    /// The blocks from this number on, word by word: each vector has one word of all eight.
+    fn blocks(&self, first: u32) -> [u32x8; 16] {
+        let mut start = [u32x8::splat(0); 16];
+        for (word, vector) in self.state.iter().zip(&mut start) {
+            *vector = u32x8::splat(*word);
+        }
+        start[12] = u32x8::splat(first) + u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+        let [mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7, mut x8, mut x9, mut x10, mut x11, mut x12, mut x13, mut x14, mut x15] = start;
+        for _ in 0..10 {
+            (x0, x4, x8, x12) = quarter(x0, x4, x8, x12);
+            (x1, x5, x9, x13) = quarter(x1, x5, x9, x13);
+            (x2, x6, x10, x14) = quarter(x2, x6, x10, x14);
+            (x3, x7, x11, x15) = quarter(x3, x7, x11, x15);
+            (x0, x5, x10, x15) = quarter(x0, x5, x10, x15);
+            (x1, x6, x11, x12) = quarter(x1, x6, x11, x12);
+            (x2, x7, x8, x13) = quarter(x2, x7, x8, x13);
+            (x3, x4, x9, x14) = quarter(x3, x4, x9, x14);
+        }
+        [
+            x0 + start[0], x1 + start[1], x2 + start[2], x3 + start[3], x4 + start[4], x5 + start[5], x6 + start[6], x7 + start[7],
+            x8 + start[8], x9 + start[9], x10 + start[10], x11 + start[11], x12 + start[12], x13 + start[13], x14 + start[14], x15 + start[15],
+        ]
+    }
+
+    /// The first 32 bytes of a block: a key for `Poly`, by section 2.6.
+    pub fn first_half(&self, number: u32) -> [u8; 32] {
+        let blocks = self.blocks(number);
+        let mut half = [0; 32];
+        for (out, vector) in half.chunks_exact_mut(4).zip(&blocks) {
+            out.copy_from_slice(&vector.to_array()[0].to_le_bytes());
+        }
+        half
+    }
+
+    /// Encrypts or decrypts, beginning with the block of this number.
+    pub fn apply(&self, first: u32, text: &mut [u8]) {
+        let mut number = first;
+        for piece in text.chunks_mut(WIDE * BLOCK) {
+            let words = self.blocks(number).map(|vector| vector.to_array());
+            for (block, bytes) in piece.chunks_mut(BLOCK).enumerate() {
+                if bytes.len() == BLOCK {
+                    for (four, word) in bytes.chunks_exact_mut(4).zip(&words) {
+                        let mixed = u32::from_le_bytes([four[0], four[1], four[2], four[3]]) ^ word[block];
+                        four.copy_from_slice(&mixed.to_le_bytes());
+                    }
+                } else {
+                    for (at, byte) in bytes.iter_mut().enumerate() {
+                        *byte ^= words[at / 4][block].to_le_bytes()[at % 4];
+                    }
+                }
+            }
+            number = number.wrapping_add(WIDE as u32);
+        }
+    }
+}

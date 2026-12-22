@@ -2,6 +2,10 @@
 //!
 //! What a test can do to it is in `Store::standin`'s methods: make reads cold, make the next submit conflict.
 
+mod load;
+
+pub use load::{Load, Old, Refused};
+
 use cbor::Cid;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,11 +25,12 @@ pub fn standin_free(bytes: u64) {
 pub struct Options {
     pub keep_events_ms: u64,
     pub tail_bytes: usize,
+    pub open_bytes: usize,
     pub steady: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Options {
     pub fn new() -> Options {
-        Options { keep_events_ms: 0, tail_bytes: 0, steady: Arc::new(|| 0) }
+        Options { keep_events_ms: 0, tail_bytes: 0, open_bytes: 0, steady: Arc::new(|| 0) }
     }
 }
 
@@ -57,6 +62,7 @@ pub struct Change {
     pub key: Vec<u8>,
     pub record: Option<(Cid, Vec<u8>)>,
 }
+#[derive(Clone)]
 pub struct Commit {
     pub account: u32,
     pub cid: Cid,
@@ -67,12 +73,14 @@ pub struct Commit {
     pub changes: Vec<Change>,
     pub new_nodes: Vec<(Cid, Vec<u8>)>,
 }
+#[derive(Clone)]
 pub struct Event {
     pub account: u32,
     pub bytes: Vec<u8>,
     pub seq_at: usize,
     pub time_ms: u64,
 }
+#[derive(Clone)]
 pub struct Batch {
     pub expect: Vec<(u32, Vec<u8>, Version)>,
     pub accounts: Vec<(u32, String)>,
@@ -157,7 +165,12 @@ struct Inner {
     tail: usize,
     /// Set by `standin_fills`.
     tail_bytes: Option<usize>,
+    fences: u64,
     submits: u64,
+    /// Accounts for which a repository comes as a whole, and how many ever began to
+    loading: BTreeSet<u32>,
+    loads: u64,
+    fails_loads: AtomicBool,
     /// Of the last batch with a commit
     sent: Vec<Cid>,
     stays_cold: bool,
@@ -229,7 +242,19 @@ fn compare(expected: BTreeSet<(u32, Vec<u8>)>, written: BTreeSet<(u32, Vec<u8>)>
     });
 }
 
-pub struct Store {
+/// All that have it have the same one.
+#[derive(Clone)]
+pub struct Store(Arc<Shared>);
+
+impl std::ops::Deref for Store {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
+pub struct Shared {
     inner: Mutex<Inner>,
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_events: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -246,7 +271,7 @@ impl Store {
     pub fn standin() -> Store {
         let mut owners = BTreeMap::new();
         owners.insert(0, Arc::new(Owner::default()));
-        Store {
+        Store(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 owners,
                 numbers: HashMap::new(),
@@ -264,7 +289,11 @@ impl Store {
                 not_yet: false,
                 tail: 0,
                 tail_bytes: None,
+                fences: 0,
                 submits: 0,
+                loading: BTreeSet::new(),
+                loads: 0,
+                fails_loads: AtomicBool::new(false),
                 sent: Vec::new(),
                 stays_cold: false,
                 cold_exports: false,
@@ -280,7 +309,7 @@ impl Store {
             after_events: Mutex::new(None),
             after_view: Mutex::new(None),
             wakes: Mutex::new(Vec::new()),
-        }
+        }))
     }
 
     /// Another store with the same rows and events. From here on each goes its own way.
@@ -324,6 +353,15 @@ impl Store {
     /// The log's next file isn't there yet, and nothing fits into the last one.
     pub fn standin_not_yet(&self, not_yet: bool) {
         self.inner.lock().unwrap().not_yet = not_yet;
+    }
+
+    /// So much of each account's files has to be in memory, and of each that comes.
+    pub fn standin_fences(&self, bytes: u64) {
+        self.inner.lock().unwrap().fences = bytes;
+    }
+
+    pub fn most_fences(&self) -> u64 {
+        128 << 20
     }
 
     /// So much waits for the housekeeper now, as far as `figures` says.
@@ -370,6 +408,16 @@ impl Store {
     /// The same with the views of an account's rows.
     pub fn standin_after_view_of(&self, owner: u32, nth: u32, what: Box<dyn FnOnce() + Send>) {
         *self.after_view.lock().unwrap() = Some((owner, nth, what));
+    }
+
+    /// How many repositories began to come as a whole.
+    pub fn standin_loads(&self) -> u64 {
+        self.inner.lock().unwrap().loads
+    }
+
+    /// Whether the disk has no room for one that comes, whatever it says before that.
+    pub fn standin_fail_loads(&self, fails: bool) {
+        self.inner.lock().unwrap().fails_loads.store(fails, Ordering::Relaxed);
     }
 
     pub fn standin_submits(&self) -> u64 {
@@ -453,11 +501,16 @@ impl Store {
         }
     }
 
-    pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
+    /// What `standin_meanwhile` was given.
+    fn standin_before(&self) {
         let what = self.meanwhile.lock().unwrap().take();
         if let Some(what) = what {
             meanwhile(what);
         }
+    }
+
+    pub fn submit(&self, batch: Batch) -> Result<Ticket, SubmitError> {
+        self.standin_before();
         let expected = batch.expect.iter().map(|row| (row.0, row.1.clone())).collect();
         let written = batch.meta.iter().map(|row| (row.0, row.1.clone())).collect();
         let result = self.submit_now(batch);
@@ -688,7 +741,7 @@ impl Store {
             inner.cold.lock().unwrap().remove(&owner);
         }
         let (cold, fails, lists) = (inner.cold.clone(), inner.fails.clone(), inner.lists.clone());
-        Some(View { owner, data, version, reads, cold, has_cold_exports: inner.cold_exports, fails, lists, read_at_once: inner.read_at_once.clone() })
+        Some(View { owner, data, version, reads, cold, has_cold_exports: inner.cold_exports, fails, lists, read_at_once: inner.read_at_once.clone(), fences: inner.fences })
     }
 
     pub fn events_after(
@@ -758,6 +811,7 @@ impl Store {
     }
 }
 
+#[derive(Clone)]
 pub struct View {
     owner: u32,
     data: Arc<Owner>,
@@ -768,6 +822,7 @@ pub struct View {
     fails: Arc<AtomicBool>,
     lists: Arc<AtomicU64>,
     read_at_once: Arc<AtomicU64>,
+    fences: u64,
 }
 
 pub struct ViewBlocks<'a>(&'a View);
@@ -783,12 +838,40 @@ impl mst::Blocks for ViewBlocks<'_> {
     }
 }
 
+/// For a walk that goes through all of the tree. It has the state of its time, and may be `Cold` as any other read.
+pub struct Nodes(View);
+
+impl Nodes {
+    pub fn view(&self) -> &View {
+        &self.0
+    }
+}
+
+impl mst::Blocks for Nodes {
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, mst::BlockError> {
+        self.0.blocks().get(cid)
+    }
+}
+
 impl View {
     fn warm(&self) -> Result<(), ReadError> {
         if self.fails.load(Ordering::Relaxed) {
             return Err(ReadError::Failed);
         }
         if self.reads == Reads::Cached && self.cold.lock().unwrap().contains(&self.owner) { Err(ReadError::Cold) } else { Ok(()) }
+    }
+
+    /// Each block and each row with about what the real store has beside it
+    pub fn size(&self) -> Result<u64, ReadError> {
+        self.warm()?;
+        let records = self.data.records.iter().map(|(key, record)| key.len() + record.bytes.len() + 110).sum::<usize>();
+        let rows = self.data.meta.iter().map(|(key, value)| key.len() + value.len() + 34).sum::<usize>();
+        Ok((records + rows) as u64)
+    }
+
+    pub fn fences(&self) -> Result<u64, ReadError> {
+        self.warm()?;
+        Ok(self.fences)
     }
 
     pub fn version(&self) -> Version {
@@ -848,6 +931,10 @@ impl View {
 
     pub fn blocks(&self) -> ViewBlocks<'_> {
         ViewBlocks(self)
+    }
+
+    pub fn nodes(&self) -> Nodes {
+        Nodes(self.clone())
     }
 
     pub fn export(&self, since: Option<Tid>) -> Export {

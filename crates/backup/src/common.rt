@@ -1,0 +1,732 @@
+//! What all threads of a backup share: where it goes, what is known to be there, and how it is doing.
+
+use crate::growth::Growth;
+use crate::names::Name;
+use crate::seal::Keys;
+use crate::sender::Source;
+use crate::target::{Fault, Hand, Target};
+use crate::texts::{Claim, Held, Kind, Unread};
+use crate::when::{DAY, HOUR, MINUTE, SECOND, iso, now_ms, span};
+use cbor::Cid;
+use say::say;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use store::{ReadError, Shipping, View};
+
+/// What a backup has to know of the rows, which are the server's (crates/server/src/rows.rt).
+#[derive(Clone)]
+pub struct Rows {
+    /// The folder of the blobs: `<account>/<cid>`.
+    pub blobs: PathBuf,
+    /// The blob whose file has to be there if an account has this row, and whether the row says that it has just been uploaded.
+    pub blob_of: fn(key: &[u8], value: &[u8]) -> Option<(Cid, bool)>,
+    /// Some of an account's blobs with their lengths, and from where to go on.
+    pub blobs_of: fn(view: &View, after: Option<&[u8]>) -> Result<(Vec<(Cid, u64)>, Option<Vec<u8>>), ReadError>,
+    /// Whether an account still has this blob, and its file has to be there.
+    pub has_blob: fn(view: &View, cid: &Cid) -> Result<bool, ReadError>,
+    /// Each time that these data were restored, oldest first, from the server's own rows.
+    pub jumps_of: fn(view: &View) -> Result<Vec<Jump>, ReadError>,
+}
+
+/// A restore: the log ends at `from` in the life that was restored, and goes on at `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Jump {
+    pub life: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Whether this server may write there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Nobody knows yet, as the other side hasn't answered.
+    Unknown,
+    /// It writes this life.
+    Life(u32),
+    /// Another one does, or its data are older than what is there. It never writes again.
+    Refused(String),
+}
+
+/// A list of all that is needed (lister.rt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// When it was begun, by the clock of whoever keeps the objects, or later. Whatever came after that stays at least as long as this list.
+    pub theirs_ms: u64,
+    /// The same by `Common::steady`. 0: a process before this one has made it.
+    pub steady: u64,
+    /// What it says itself, for people.
+    pub time_ms: u64,
+}
+
+/// Something of ours that can't be read here, as the disk has a bad spot or nobody may open it. Either the backup lacks it too, and goes on without, or it has the only one that is left.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Lack {
+    pub it: Unread,
+    pub held: Held,
+    /// What the disk said.
+    pub why: String,
+    /// Since when, for people.
+    pub since_ms: u64,
+    /// The operator has said that the backup may let go of what it has of this account, so nobody has to do anything.
+    pub is_let_go: bool,
+    /// When it was found first, and when the last time, by `Common::steady`.
+    found: u64,
+    seen: u64,
+    is_told: bool,
+    source: Option<Source>,
+}
+
+impl Lack {
+    /// Whether it was first found at this time or later, by `Common::steady`.
+    pub fn is_since(&self, steady: u64) -> bool {
+        self.found >= steady
+    }
+}
+
+/// What became of an order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Came {
+    /// It is there, with so many bytes.
+    There(u64),
+    /// It can't be read here any more, and was there already.
+    Held(u64),
+    /// There is no such file here any more.
+    Gone,
+    /// It can't be read here, and isn't there. It is one of `Common::lacks`, as those that are held.
+    Unreadable,
+}
+
+/// How a backup is doing. Whatever is only for this process goes by `Common::steady`, as somebody may set the other clock, forwards or back.
+#[derive(Clone)]
+pub struct Status {
+    pub standing: Standing,
+    /// Why nobody knows that yet.
+    pub waits: Option<String>,
+    /// The log is there up to here, and so is all that it names before `whole`.
+    pub shipped: u64,
+    pub whole: u64,
+    /// What was on our disk at this time is there, by `Common::steady`.
+    pub safe: Option<u64>,
+    /// The last failure, and since when there have been only failures, by `Common::steady`.
+    pub trouble: Option<(u64, String)>,
+    /// The last list. Without one nothing could be restored yet.
+    pub listed: Option<Listed>,
+    /// Nor without a checkpoint, unless the log is there from its beginning on.
+    pub is_rooted: bool,
+    /// This process has compared all that the state needs with the bucket's own list. What the one before thought doesn't count.
+    pub is_compared: bool,
+    /// An account whose files are still on their way, though the log names them. All others are there up to `shipped`.
+    pub waits_for: Option<u32>,
+    /// Of the list that is being made: how many things were looked at, and how many of them had to be sent.
+    pub listing: Option<(u64, u64)>,
+    /// Since the start: objects and bytes that were sent, and how far the log has grown meanwhile.
+    pub objects: u64,
+    pub bytes: u64,
+    pub logged: u64,
+    /// When the operator last heard that it is behind, and when of a failure.
+    told: Option<u64>,
+    said: Option<u64>,
+}
+
+pub struct Common {
+    pub target: Target,
+    pub keys: Keys,
+    pub host: String,
+    /// The marks of the secrets that aren't in the backup.
+    pub secrets: Vec<(String, Vec<u8>)>,
+    pub rows: Rows,
+    pub shipping: Shipping,
+    pub every_ms: u64,
+    pub keep_ms: u64,
+    pub deletes: bool,
+    /// How many bytes may be sent in a second, or 0.
+    pub rate: u64,
+    /// The operator has said that nothing more is to be kept for these accounts, whatever of them can't be read here.
+    pub let_go: BTreeSet<u32>,
+    pub status: Mutex<Status>,
+    /// Told whenever `status` changes.
+    pub changed: Condvar,
+    began: Instant,
+    /// What this process has sent, and when.
+    known: Mutex<HashMap<Name, u64, RandomState>>,
+    /// The fronts of the names in the last list, if this process has made it.
+    in_list: Mutex<Vec<u64>>,
+    /// What can't be read here.
+    lacks: Mutex<BTreeMap<Unread, Lack>>,
+    /// Goes up whenever that changes.
+    pub lacks_changed: AtomicU64,
+    /// When the operator has last heard of all of them.
+    lacks_told: AtomicU64,
+    /// When the next bytes may go out, if there is a rate.
+    next: Mutex<u64>,
+    /// What this server has said of itself when it began with this life, and the number in its name.
+    pub claim: Mutex<Option<(u64, Claim)>>,
+    /// The server mustn't start with these data (`Look::Older`).
+    pub is_older: AtomicBool,
+    /// The log has to go out once more from here on, or 0.
+    pub again: AtomicU64,
+    /// Objects there that aren't ours, by their names, up to a thousand.
+    pub strangers: Mutex<BTreeSet<String>>,
+    /// What has come in the last day, and whose it was.
+    pub growth: Mutex<Growth>,
+    /// Whoever gives a sign of life has this. `true`: the last one was given.
+    pub signs: Mutex<bool>,
+    /// The server has stopped, so the rest goes out now.
+    is_closing: AtomicBool,
+    /// Nobody waits for that any more.
+    is_ended: AtomicBool,
+    /// Rung when the log shouldn't wait, and at the end.
+    bell: (Mutex<bool>, Condvar),
+    /// The log has to be out up to here at once.
+    pub hurry: AtomicU64,
+}
+
+/// What the operator hears of an account that the store has written like that.
+pub const LOST: &str = "the store couldn't read it for a day, and has written the account without it";
+
+/// Of so many accounts the log says at once that something of them can't be read.
+const TOLD: usize = 20;
+
+/// So many of the things that can't be read stand in a sign.
+const SIGNED: usize = 1000;
+
+/// So many things are named that can't be read. With more the disk is beyond that.
+const MANY: usize = 10_000;
+
+/// So many things are remembered as sent. More than are written in some hours.
+const KNOWN: usize = 50_000;
+
+/// It is behind when what was on the disk so long ago isn't there yet.
+pub const BEHIND: u64 = 5 * MINUTE;
+
+const LONGEST: u64 = 30 * SECOND;
+
+impl Common {
+    pub fn new(target: Target, keys: Keys, host: String, secrets: Vec<(String, Vec<u8>)>, rows: Rows, shipping: Shipping, every_ms: u64, keep_ms: u64, deletes: bool, rate: u64, let_go: BTreeSet<u32>) -> Common {
+        let status = Status {
+            standing: Standing::Unknown,
+            waits: None,
+            shipped: 0,
+            whole: 0,
+            safe: None,
+            trouble: None,
+            listed: None,
+            is_rooted: false,
+            is_compared: false,
+            waits_for: None,
+            listing: None,
+            objects: 0,
+            bytes: 0,
+            logged: 0,
+            told: None,
+            said: None,
+        };
+        Common {
+            target,
+            keys,
+            host,
+            secrets,
+            rows,
+            shipping,
+            every_ms,
+            keep_ms,
+            deletes,
+            rate,
+            let_go,
+            status: Mutex::new(status),
+            changed: Condvar::new(),
+            began: Instant::now(),
+            known: Mutex::new(HashMap::with_hasher(RandomState::new())),
+            in_list: Mutex::new(Vec::new()),
+            lacks: Mutex::new(BTreeMap::new()),
+            lacks_changed: AtomicU64::new(0),
+            lacks_told: AtomicU64::new(0),
+            next: Mutex::new(0),
+            claim: Mutex::new(None),
+            is_older: AtomicBool::new(false),
+            again: AtomicU64::new(0),
+            strangers: Mutex::new(BTreeSet::new()),
+            growth: Mutex::new(Growth::default()),
+            signs: Mutex::new(false),
+            is_closing: AtomicBool::new(false),
+            is_ended: AtomicBool::new(false),
+            bell: (Mutex::new(false), Condvar::new()),
+            hurry: AtomicU64::new(0),
+        }
+    }
+
+    /// Milliseconds that nobody can set, from a moment before the first of these. All waits go by them.
+    pub fn steady(&self) -> u64 {
+        (self.began.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
+    pub fn say(&self, text: &str) {
+        say!("backup to {}: {}", self.target.text(), text);
+    }
+
+    pub fn set<F: FnOnce(&mut Status)>(&self, change: F) {
+        change(&mut self.status.lock().unwrap());
+        self.changed.notify_all();
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self.status.lock().unwrap().standing, Standing::Refused(_))
+    }
+
+    /// Whether nothing more is to be sent: the process ends, or somebody else writes there.
+    pub fn is_over(&self) -> bool {
+        self.is_ended.load(Ordering::Acquire) || self.is_refused()
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.is_ended.load(Ordering::Acquire)
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.is_closing.load(Ordering::Acquire)
+    }
+
+    pub fn close(&self) {
+        self.is_closing.store(true, Ordering::Release);
+        self.ring();
+    }
+
+    pub fn end(&self) {
+        self.is_ended.store(true, Ordering::Release);
+        self.ring();
+    }
+
+    /// Whoever sleeps in `pause` wakes up.
+    pub fn ring(&self) {
+        *self.bell.0.lock().unwrap() = true;
+        self.bell.1.notify_all();
+    }
+
+    /// For the lane of the log, which is the only one that the bell is for.
+    pub fn pause(&self, ms: u64) {
+        let rung = self.bell.0.lock().unwrap();
+        let mut rung = if *rung || ms == 0 { rung } else { self.bell.1.wait_timeout(rung, Duration::from_millis(ms)).unwrap().0 };
+        *rung = false;
+    }
+
+    /// For whoever has to go on when others are refused, but not when it all ends.
+    pub fn nap(&self, ms: u64) {
+        let mut left = ms;
+        while left > 0 && !self.is_closing() && !self.is_ended() {
+            let piece = left.min(200);
+            thread::sleep(Duration::from_millis(piece));
+            left -= piece;
+        }
+    }
+
+    /// For the others. When the server stops, whoever sleeps wakes up once, as there are only two seconds left for the rest.
+    pub fn sleep(&self, ms: u64) {
+        let mut left = ms;
+        let is_closing = self.is_closing();
+        while left > 0 && !self.is_over() && self.is_closing() == is_closing {
+            let piece = left.min(200);
+            thread::sleep(Duration::from_millis(piece));
+            left -= piece;
+        }
+    }
+
+    /// Nothing will ever be written by this server again.
+    pub fn refuse(&self, why: &str) {
+        // First, as the process may end as soon as others hear of it.
+        if !self.is_refused() {
+            self.say(&format!("NOTHING IS BACKED UP ANY MORE: {}", why));
+        }
+        self.set(|status| status.standing = Standing::Refused(why.to_string()));
+        self.ring();
+    }
+
+    /// Whether the other side has failed us, and hasn't done anything right since.
+    pub fn is_away(&self) -> bool {
+        self.status.lock().unwrap().trouble.is_some()
+    }
+
+    fn worked(&self) {
+        let trouble = {
+            let mut status = self.status.lock().unwrap();
+            // Whoever was told that it is behind hears of the end from `watch`.
+            status.trouble.take()
+        };
+        if let Some((since, _)) = trouble {
+            self.changed.notify_all();
+            let took = self.steady().saturating_sub(since);
+            self.status.lock().unwrap().said = None;
+            if took > MINUTE {
+                self.say(&format!("it works again, after {}", span(took)));
+            }
+        }
+    }
+
+    fn failed(&self, what: &str, fault: &Fault) {
+        let text = format!("{}: {}", what, fault.text());
+        let now = self.steady();
+        let is_told = {
+            let mut status = self.status.lock().unwrap();
+            let since = status.trouble.as_ref().map_or(now, |(since, _)| *since);
+            status.trouble = Some((since, text.clone()));
+            // One that is over in a moment is nobody's business. A refusal won't be.
+            let is_long = now.saturating_sub(since) > 10 * SECOND || matches!(fault, Fault::Refused(_));
+            let is_told = is_long && status.said.is_none_or(|said| now.saturating_sub(said) > 10 * MINUTE);
+            if is_told {
+                status.said = Some(now);
+            }
+            is_told
+        };
+        self.changed.notify_all();
+        if is_told {
+            self.say(&format!("{}. It is tried again and again", text));
+        }
+    }
+
+    /// Does something until it works. `None`: the process ends, or this server may not write any more. `Missing` and `Exists` are answers like others.
+    pub fn insist<T, F: FnMut(&mut Hand) -> Result<T, Fault>>(&self, hand: &mut Hand, what: &str, work: F) -> Option<Result<T, Fault>> {
+        let mut work = work;
+        let mut wait = 0;
+        loop {
+            if self.is_over() {
+                return None;
+            }
+            match work(hand) {
+                // A connection that nobody has used for a while may be closed just when it is taken. The next one tells whether it was more.
+                Err(Fault::Away(_)) if wait == 0 => {}
+                Err(fault @ (Fault::Away(_) | Fault::Refused(_))) => self.failed(what, &fault),
+                other => {
+                    self.worked();
+                    return Some(other);
+                }
+            }
+            self.sleep(wait);
+            wait = (wait * 2).clamp(SECOND / 5, LONGEST);
+        }
+    }
+
+    /// The same once. `None`: it didn't work, and `status` has why.
+    pub fn attempt<T, F: FnOnce(&mut Hand) -> Result<T, Fault>>(&self, hand: &mut Hand, what: &str, work: F) -> Option<T> {
+        match work(hand) {
+            Ok(done) => {
+                self.worked();
+                Some(done)
+            }
+            Err(fault) => {
+                self.failed(what, &fault);
+                None
+            }
+        }
+    }
+
+    /// Encrypts a text and writes the object. Returns when it is there.
+    pub fn put(&self, hand: &mut Hand, name: &str, text: &[u8], is_new: bool) -> Option<Result<(), Fault>> {
+        let object = match self.keys.seal(name, text) {
+            Ok(object) => object,
+            Err(error) => {
+                self.say(&format!("can't encrypt: {}", error));
+                return None;
+            }
+        };
+        let done = self.insist(hand, "can't write", |hand| hand.put(name, &object, is_new));
+        if let Some(Ok(())) = &done {
+            self.set(|status| {
+                status.objects = status.objects.saturating_add(1);
+                status.bytes = status.bytes.saturating_add(object.len() as u64);
+            });
+            self.growth.lock().unwrap().sent(object.len() as u64);
+        }
+        done
+    }
+
+    /// Waits until so many bytes may go out. Pieces of the log don't ask.
+    pub fn wait_for_rate(&self, bytes: usize) {
+        if self.rate == 0 {
+            return;
+        }
+        let now = self.steady();
+        let wait = {
+            let mut next = self.next.lock().unwrap();
+            let from = (*next).max(now);
+            *next = from.saturating_add((bytes as u64).saturating_mul(1000) / self.rate);
+            from.saturating_sub(now)
+        };
+        self.sleep(wait);
+    }
+
+    /// Whether this process has sent the thing at this time or later, by `steady`. That it was there then says nothing of now: somebody may have removed it since.
+    pub fn has_sent(&self, name: &Name, since: u64) -> bool {
+        self.known.lock().unwrap().get(name).is_some_and(|time| *time >= since)
+    }
+
+    /// Whether the last list has it, so that it stays as long as that one does. Before this process has made one nobody knows.
+    pub fn is_listed(&self, name: &Name) -> bool {
+        self.in_list.lock().unwrap().binary_search(&front_of(name)).is_ok()
+    }
+
+    /// The names that stand in the list that was just made, in their order.
+    pub fn note_list(&self, names: impl Iterator<Item = Name>) {
+        *self.in_list.lock().unwrap() = names.map(|name| front_of(&name)).collect();
+    }
+
+    pub fn know(&self, name: Name) {
+        let now = self.steady();
+        let mut known = self.known.lock().unwrap();
+        if known.len() >= KNOWN {
+            // Those of the last hour are asked about again and again, and older ones hardly.
+            known.retain(|_, time| HOUR > now.saturating_sub(*time));
+            if known.len() >= KNOWN {
+                known.clear();
+            }
+        }
+        known.insert(name, now);
+    }
+
+    /// Something can't be read here. `watch` says so once, then each day, and again when it has come back and gone.
+    pub fn lack(&self, it: &Unread, held: Held, why: &str, source: Option<Source>) {
+        let seen = self.steady();
+        let mut lacks = self.lacks.lock().unwrap();
+        let mut is_new = false;
+        if let Some(known) = lacks.get_mut(it) {
+            is_new = known.held != held;
+            known.is_told &= !is_new;
+            (known.held, known.seen, known.why) = (held, seen, why.to_string());
+        } else if MANY > lacks.len() {
+            is_new = true;
+            let is_let_go = it.account > 0 && self.let_go.contains(&it.account);
+            lacks.insert(it.clone(), Lack { it: it.clone(), held, why: why.to_string(), since_ms: now_ms(), is_let_go, found: seen, seen, is_told: false, source });
+        }
+        if is_new {
+            self.lacks_changed.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// It can be read again, and is there, or nobody needs it any more.
+    pub fn lacks_no_more(&self, it: &Unread, is_there: bool) {
+        let known = self.lacks.lock().unwrap().remove(it);
+        if let Some(known) = known {
+            self.lacks_changed.fetch_add(1, Ordering::AcqRel);
+            if is_there && known.is_told {
+                self.say(&format!("{} can be read again, and is in the backup{}", it.text(), if known.held == Held::Nothing { " now" } else { "" }));
+            }
+        }
+    }
+
+    /// What was said of it, if it is one of these.
+    pub fn held(&self, it: &Unread) -> Option<Held> {
+        self.lacks.lock().unwrap().get(it).map(|lack| lack.held)
+    }
+
+    pub fn is_lacking(&self, it: &Unread) -> bool {
+        self.lacks.lock().unwrap().contains_key(it)
+    }
+
+    /// Whether one of an account's files can't be read here, and isn't there.
+    pub fn lacks_a_file_of(&self, account: u32) -> bool {
+        self.lacks.lock().unwrap().values().any(|lack| lack.it.account == account && lack.it.kind == Kind::File && lack.held == Held::Nothing)
+    }
+
+    pub fn lacks_count(&self) -> usize {
+        self.lacks.lock().unwrap().len()
+    }
+
+    /// What the process before couldn't read, by its last sign. It stands there until this one has compared, and is tried then.
+    pub fn adopt(&self, before: &[(Unread, Held)]) {
+        for (it, held) in before {
+            let source = match it.kind {
+                Kind::File => Some(Source::File(it.what.clone())),
+                Kind::Blob => Cid::from_text(&it.what).map(|cid| Source::Blob(it.account, cid, false)),
+                Kind::Rows | Kind::Lost => None,
+                // The lane finds those that there are.
+                Kind::Checkpoint => continue,
+            };
+            self.lack(it, *held, "it couldn't be read before", source);
+        }
+        // None of these has been looked at.
+        for lack in self.lacks.lock().unwrap().values_mut() {
+            (lack.found, lack.seen) = (0, 0);
+        }
+    }
+
+    /// For a sign: how many there are, less those that nobody has to do anything about, and some of them. First what the backup lacks too, and then what it has.
+    pub fn unread(&self) -> [(u64, Vec<(Unread, Held)>); 2] {
+        let lacks = self.lacks.lock().unwrap();
+        [true, false].map(|is_lacking: bool| {
+            let mut its: Vec<&Lack> = lacks.values().filter(|lack| (lack.held == Held::Nothing) == is_lacking).collect();
+            // A restore wants to know which files of accounts it can't have.
+            its.sort_by_key(|lack: &&Lack| lack.it.kind != Kind::File);
+            let count = its.iter().filter(|lack| !lack.is_let_go).count() as u64;
+            (count, its.iter().take(SIGNED).map(|lack| (lack.it.clone(), lack.held)).collect())
+        })
+    }
+
+    pub fn lacks(&self) -> Vec<Lack> {
+        self.lacks.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Those for which this holds stay.
+    pub fn keep_lacks<F: Fn(&Lack) -> bool>(&self, stays: F) {
+        let mut lacks = self.lacks.lock().unwrap();
+        let before = lacks.len();
+        lacks.retain(|_, lack| stays(lack));
+        if lacks.len() != before {
+            self.lacks_changed.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Those that weren't tried since then, to be tried again: so many at the most, and first those whose turn was the longest time ago.
+    pub fn lacks_since(&self, before: u64, most: usize) -> Vec<Source> {
+        let lacks = self.lacks.lock().unwrap();
+        let mut its: Vec<(u64, &Source)> = lacks.values().filter(|lack| lack.seen < before).filter_map(|lack| Some((lack.seen, lack.source.as_ref()?))).collect();
+        its.sort_by_key(|(seen, _): &(u64, &Source)| *seen);
+        its.into_iter().take(most).map(|(_, source)| source.clone()).collect()
+    }
+
+    /// Somebody else writes there, or has.
+    pub fn note_strangers(&self, found: &BTreeSet<String>) {
+        let mut known = self.strangers.lock().unwrap();
+        let is_new = found.iter().any(|name| !known.contains(name));
+        known.clone_from(found);
+        if let Some(first) = found.first().filter(|_| is_new) {
+            let count = if found.len() < 1000 { found.len().to_string() } else { "A THOUSAND OR MORE".to_string() };
+            self.say(&format!("{} OBJECTS THERE AREN'T FROM THIS SERVER, such as {}. Nothing goes by them. Unless you know whose they are, somebody else has a key for this place: docs/BACKUPS.md, \"If somebody breaks into the server\"", count, shown(first)));
+        }
+    }
+
+    /// The folder of the server's data, for commands that somebody is to give.
+    fn data(&self) -> String {
+        self.rows.blobs.parent().map_or("FOLDER".to_string(), |data| data.display().to_string())
+    }
+
+    /// Says what can't be read here and hasn't been said yet, and all of it once a day.
+    fn tell_lacks(&self, now: u64) {
+        let is_due = now.saturating_sub(self.lacks_told.load(Ordering::Acquire)) >= DAY;
+        let mut accounts: BTreeMap<(bool, u32), Vec<Lack>> = BTreeMap::new();
+        {
+            let mut lacks = self.lacks.lock().unwrap();
+            if is_due || lacks.is_empty() {
+                self.lacks_told.store(now, Ordering::Release);
+            }
+            for lack in lacks.values_mut().filter(|lack| !lack.is_let_go && (is_due || !lack.is_told)) {
+                lack.is_told = true;
+                accounts.entry((lack.held == Held::Nothing, lack.it.account)).or_default().push(lack.clone());
+            }
+        }
+        for ((_, account), lacks) in accounts.iter().take(TOLD) {
+            self.say(&about(*account, lacks, &self.data()));
+        }
+        if accounts.len() > TOLD {
+            self.say(&format!("AND THE SAME FOR {} MORE ACCOUNTS. GET /operator/backup names them", accounts.len() - TOLD));
+        }
+    }
+
+    /// Tells the operator if it falls behind, and when it is over. Called every few seconds by a thread that nothing else can hold up.
+    pub fn watch(&self) {
+        let now = self.steady();
+        let status = self.status();
+        // Before there is anything safe, since this process began.
+        let behind = now.saturating_sub(status.safe.unwrap_or(0));
+        let is_first = status.listed.is_none() || !status.is_rooted;
+        if behind > BEHIND && status.told.is_none_or(|told| now.saturating_sub(told) >= HOUR) {
+            self.set(|status| status.told = Some(now));
+            let waits_for = status.waits_for.map(|account| format!("The files of account {} are still on their way, as when somebody brings a large repository. If the disk is lost before they are there, that account comes back off, and all others as they were at the end", account));
+            let why = match (&status.standing, &status.trouble, waits_for) {
+                (Standing::Refused(why), _, _) => why.clone(),
+                (_, Some((_, why)), _) => why.clone(),
+                _ if is_first => "the first backup isn't done yet".to_string(),
+                _ if !status.is_compared => "it still compares what is there with what this server has".to_string(),
+                (_, _, Some(why)) => why,
+                _ => "it doesn't keep up".to_string(),
+            };
+            let since = now_ms().saturating_sub(behind);
+            self.say(&format!("IT IS {} BEHIND. If this server's disk were lost now, all that was written since {} would be too. {}", span(behind).to_ascii_uppercase(), crate::when::iso(since), why));
+        } else if status.told.is_some() && behind < MINUTE {
+            self.set(|status| status.told = None);
+            self.say("it has caught up");
+        }
+        self.tell_lacks(now);
+        let day = self.growth.lock().unwrap().day(now);
+        if let Some(day) = day {
+            self.say(&day.text());
+        }
+    }
+}
+
+/// What the operator has to know of an account of which something can't be read here: all of `lacks` is there, or none.
+fn about(account: u32, lacks: &[Lack], data: &str) -> String {
+    let Some(first) = lacks.first() else { return String::new() };
+    let more = if lacks.len() > 1 { format!(", and {} more things of it", lacks.len() - 1) } else { String::new() };
+    let what = format!("{} ({}){}", first.it.text(), first.why, more);
+    if first.held == Held::Nothing {
+        return format!("CAN'T READ {}, SO THE BACKUP LACKS IT AND GOES ON WITHOUT. It is tried again each minute", what);
+    }
+    let until = lacks.iter().filter_map(|lack| if let Held::Until(time_ms) = lack.held { Some(time_ms) } else { None }).min();
+    match until {
+        Some(time_ms) => format!(
+            "ACCOUNT {} HAS LOST SOMETHING HERE: {}. THE BACKUP HAS IT AS IT WAS AT {}, and lets go of nothing since then: diamondback restore --before {} ANOTHER_FOLDER, and carry the account over (docs/BACKUPS.md, \"An account that isn't whole\"). If it may stay as it is: DIAMONDBACK_BACKUP_LET_GO={}",
+            account, what, iso(time_ms), iso(time_ms), account
+        ),
+        None => format!(
+            "SOMETHING OF ACCOUNT {} CAN'T BE READ HERE ANY MORE: {}. THE BACKUP HAS ALL OF IT, and lets go of nothing as long as that is so. To get it back: stop the server, diamondback refetch {} {}, and start it again{}",
+            account, what, data, account,
+            if lacks.iter().any(|lack| lack.it.kind != Kind::Blob) { ". Do it today: after a day the store goes on without what it can't read" } else { "" }
+        ),
+    }
+}
+
+/// The name of an object that somebody else has made up, for a line of the log.
+pub fn shown(name: &str) -> String {
+    let short: String = name.chars().take(120).collect();
+    format!("{:?}", short)
+}
+
+/// Half of a name. Nobody without the key can look for two that have the same.
+fn front_of(name: &Name) -> u64 {
+    u64::from_be_bytes(*name.first_chunk::<8>().unwrap_or(&[0; 8]))
+}
+
+/// Waits for some orders together.
+pub struct Group {
+    state: Mutex<(usize, Vec<(String, Came)>)>,
+    is_done: Condvar,
+}
+
+impl Group {
+    pub fn new(count: usize) -> Arc<Group> {
+        Arc::new(Group { state: Mutex::new((count, Vec::new())), is_done: Condvar::new() })
+    }
+
+    /// One is done, and what came of it.
+    pub fn done(&self, what: String, came: Came) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = state.0.saturating_sub(1);
+        state.1.push((what, came));
+        if state.0 == 0 {
+            self.is_done.notify_all();
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.state.lock().unwrap().0 == 0
+    }
+
+    /// Waits for all, and gives what came of each. `None`: nothing goes on any more.
+    pub fn wait(&self, common: &Common) -> Option<Vec<(String, Came)>> {
+        let mut state = self.state.lock().unwrap();
+        while state.0 > 0 {
+            if common.is_over() {
+                return None;
+            }
+            state = self.is_done.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+        }
+        Some(std::mem::take(&mut state.1))
+    }
+}

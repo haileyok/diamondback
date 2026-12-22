@@ -1,0 +1,182 @@
+//! Objects as files in a folder, which should be on another disk.
+
+use crate::seal;
+use crate::target::{Fault, Found};
+use crate::when::DAY;
+use encoding::hex_encode;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// What a file is called until it is whole.
+const UNFINISHED: &str = ".unfinished-";
+
+pub struct Folder {
+    path: PathBuf,
+}
+
+fn away(what: &str, error: io::Error) -> Fault {
+    Fault::Away(format!("{}: {}", what, error))
+}
+
+impl Folder {
+    pub fn new(path: PathBuf) -> Folder {
+        Folder { path }
+    }
+
+    /// The folder that has this file, made if it wasn't there, with its own name on the disk.
+    fn make_above(&self, name: &str) -> io::Result<PathBuf> {
+        let mut path = self.path.clone();
+        let Some((folders, _)) = name.rsplit_once('/') else { return Ok(path) };
+        if path.join(folders).is_dir() {
+            return Ok(path.join(folders));
+        }
+        for folder in folders.split('/') {
+            let above = path.clone();
+            path.push(folder);
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+                _ => sync(&above)?,
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn put(&mut self, name: &str, object: &[u8], is_new: bool) -> Result<(), Fault> {
+        // It isn't made here: if a disk isn't mounted, the backup must not go to the disk below.
+        if !self.path.is_dir() {
+            return Err(Fault::Away(format!("there is no folder {}", self.path.display())));
+        }
+        let above = self.make_above(name).map_err(|error| away("can't make a folder", error))?;
+        let to = self.path.join(name);
+        let chance = seal::random::<8>().map_err(|error| away("no random numbers", error))?;
+        let unfinished = above.join(format!("{}{}", UNFINISHED, hex_encode(&chance)));
+        let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&unfinished).and_then(|mut file: File| {
+            file.write_all(object)?;
+            file.sync_all()
+        });
+        let named = written.and_then(|()| if is_new { name_new(&unfinished, &to) } else { fs::rename(&unfinished, &to) });
+        if is_new || named.is_err() {
+            let _ = fs::remove_file(&unfinished);
+        }
+        match named.and_then(|()| sync(&above)) {
+            Ok(()) => Ok(()),
+            Err(error) if is_new && error.kind() == ErrorKind::AlreadyExists => Err(Fault::Exists),
+            Err(error) => Err(away("can't write", error)),
+        }
+    }
+
+    pub fn get(&mut self, name: &str, most: usize) -> Result<Vec<u8>, Fault> {
+        let missing = |what: &str, error: io::Error| if error.kind() == ErrorKind::NotFound { Fault::Missing } else { away(what, error) };
+        let file = File::open(self.path.join(name)).map_err(|error| missing("can't open", error))?;
+        let length = file.metadata().map_err(|error| away("can't look", error))?.len();
+        if length > most as u64 {
+            return Err(Fault::Refused(format!("{} is too long", name)));
+        }
+        let mut object = Vec::with_capacity(length as usize);
+        file.take(most as u64).read_to_end(&mut object).map_err(|error| away("can't read", error))?;
+        Ok(object)
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<(), Fault> {
+        match fs::remove_file(self.path.join(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(away("can't remove", error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes files that were never finished, a day after that.
+    pub fn tidy(&self) {
+        let mut folders = vec![self.path.clone()];
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = fs::read_dir(&folder) else { continue };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                    continue;
+                }
+                let is_unfinished = entry.file_name().to_str().is_some_and(|name: &str| name.starts_with(UNFINISHED));
+                let is_old = entry.metadata().and_then(|its| its.modified()).is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_millis() as u64 > DAY));
+                if is_unfinished && is_old {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Those in the first folder in which there are any. So a list of a million takes the memory for a 256th of them.
+    pub fn list(&mut self, prefix: &str, after: &str) -> Result<(Vec<Found>, bool), Fault> {
+        if !self.path.is_dir() {
+            return Err(Fault::Away(format!("there is no folder {}", self.path.display())));
+        }
+        let (folder, _) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+        let mut found = Vec::new();
+        let done = self.look(folder, prefix, after, &mut found).map_err(|error| away("can't list", error))?;
+        found.sort_unstable_by(|a: &Found, b: &Found| a.name.cmp(&b.name));
+        Ok((found, !done))
+    }
+
+    /// Goes through a folder and those in it, until some files were found. Whether that was all.
+    fn look(&self, folder: &str, prefix: &str, after: &str, found: &mut Vec<Found>) -> io::Result<bool> {
+        let entries = match fs::read_dir(self.path.join(folder)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let mut folders = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let name = if folder.is_empty() { name } else { format!("{}/{}", folder, name) };
+            if entry.file_type()?.is_dir() {
+                folders.push(name);
+                continue;
+            }
+            if !name.starts_with(prefix) || name.as_str() <= after || name.contains(UNFINISHED) {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(its) => {
+                    let time_ms = its.modified()?.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64);
+                    found.push(Found { name, length: its.len(), time_ms });
+                }
+                // Somebody has removed it meanwhile.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        folders.sort_unstable();
+        for (number, inner) in folders.iter().enumerate() {
+            let whole = format!("{}/", inner);
+            if !(whole.starts_with(prefix) || prefix.starts_with(&whole)) || whole.as_str() < after && !after.starts_with(&whole) {
+                continue;
+            }
+            let is_done = self.look(inner, prefix, after, found)?;
+            if !found.is_empty() {
+                return Ok(is_done && number + 1 == folders.len());
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A link fails if the name is there, and a rename doesn't. But some disks know no links, such as those of cameras and of some other computers. Then two who write to one folder at once
+/// could both be told that theirs is the first, if they come within the same moment.
+fn name_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => match fs::symlink_metadata(to) {
+            Ok(_) => Err(io::Error::from(ErrorKind::AlreadyExists)),
+            // Only if it surely isn't there.
+            Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(from, to),
+            Err(error) => Err(error),
+        },
+        other => other,
+    }
+}
+
+/// Until then a new name in it may be lost in a crash.
+fn sync(folder: &Path) -> io::Result<()> {
+    File::open(folder)?.sync_all()
+}

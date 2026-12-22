@@ -20,6 +20,19 @@ impl View {
         View { owner, version, reads, dice }
     }
 
+    pub fn size(&self) -> Result<u64, ReadError> {
+        self.dice.read(self.reads)?;
+        let blocks = self.owner.blocks.iter().map(|block| block.bytes.len() + 80).sum::<usize>();
+        let rows = self.owner.rows.iter().map(|(key, value)| key.len() + value.len() + 32).sum::<usize>();
+        Ok((blocks + rows) as u64)
+    }
+
+    /// It has no files.
+    pub fn fences(&self) -> Result<u64, ReadError> {
+        self.dice.read(self.reads)?;
+        Ok(0)
+    }
+
     pub fn version(&self) -> Version {
         self.version
     }
@@ -82,6 +95,11 @@ impl View {
         ViewBlocks(self)
     }
 
+    /// For a walk that goes through all of the tree.
+    pub fn nodes(&self) -> Nodes {
+        Nodes(View { owner: self.owner.clone(), version: self.version, reads: self.reads, dice: self.dice.clone() })
+    }
+
     /// The commit first, without what came at `since` or before it. Without a commit there is nothing, not even a header.
     pub fn export(&self, since: Option<Tid>) -> Export {
         Export { owner: self.owner.clone(), since, at: 0, dice: self.dice.clone() }
@@ -132,6 +150,21 @@ impl Blocks for ViewBlocks<'_> {
             Err(ReadError::Cold) => Err(BlockError::Cold),
             Err(ReadError::Failed) => Err(BlockError::Failed),
         }
+    }
+}
+
+/// It has the state of its time, and may be `Cold` as any other read.
+pub struct Nodes(View);
+
+impl Nodes {
+    pub fn view(&self) -> &View {
+        &self.0
+    }
+}
+
+impl Blocks for Nodes {
+    fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
+        self.0.blocks().get(cid)
     }
 }
 

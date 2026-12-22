@@ -1,0 +1,133 @@
+//! Times, as each of those that we talk to writes them. All are milliseconds since 1970.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SECOND: u64 = 1000;
+pub const MINUTE: u64 = 60 * SECOND;
+pub const HOUR: u64 = 60 * MINUTE;
+pub const DAY: u64 = 24 * HOUR;
+
+/// How many days before 1970-01-01 the 1st of March of the year 0 was.
+const BEFORE: u64 = 719_468;
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The year, month and day that is so many days after 1970-01-01.
+fn civil(days: u64) -> (u64, u64, u64) {
+    // Years that begin in March, so that a leap day is the last of its year.
+    let day = days + BEFORE;
+    let (era, of_era) = (day / 146_097, day % 146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = era * 400 + year + if month <= 2 { 1 } else { 0 };
+    (year, month, of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+fn from_civil(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<u64> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let (year, shifted) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * shifted + 2) / 5 + day - 1;
+    Some(days.checked_sub(BEFORE)? * DAY + hour * HOUR + minute * MINUTE + second * SECOND)
+}
+
+/// `2026-12-22T03:12:00Z`
+pub fn iso(ms: u64) -> String {
+    let (year, month, day) = civil(ms / DAY);
+    let rest = ms % DAY;
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, rest / HOUR, rest / MINUTE % 60, rest / SECOND % 60)
+}
+
+/// `2026-12-22T03:12:00.123Z`
+pub fn precise(ms: u64) -> String {
+    iso(ms).replace('Z', &format!(".{:03}Z", ms % SECOND))
+}
+
+/// `20261222T031200Z`, for a signature.
+pub fn compact(ms: u64) -> String {
+    let (year, month, day) = civil(ms / DAY);
+    let rest = ms % DAY;
+    format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", year, month, day, rest / HOUR, rest / MINUTE % 60, rest / SECOND % 60)
+}
+
+/// So many digits from a place on.
+fn digits(text: &str, from: usize, count: usize) -> Option<u64> {
+    let part = text.get(from..from + count)?;
+    if part.bytes().all(|byte| byte.is_ascii_digit()) { part.parse::<u64>().ok() } else { None }
+}
+
+/// `2026-12-22T03:12:00Z`, with parts of a second or without, or `2026-12-22T03:12Z`. Only UTC, as somebody who restores at night mustn't be wrong by an hour.
+pub fn read_iso(text: &str) -> Option<u64> {
+    let rest = text.strip_suffix('Z')?;
+    if rest.len() < 16 || !rest.is_ascii() || [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':')].iter().any(|(at, byte)| rest.as_bytes()[*at] != *byte) {
+        return None;
+    }
+    let (second, rest) = match rest.get(16..)? {
+        "" => (0, ""),
+        more if more.starts_with(':') => (digits(rest, 17, 2)?, &rest[19..]),
+        _ => return None,
+    };
+    if !rest.is_empty() && (!rest.starts_with('.') || rest.len() < 2 || !rest[1..].bytes().all(|byte| byte.is_ascii_digit())) {
+        return None;
+    }
+    // Of what is behind the point, the milliseconds.
+    let part = rest.bytes().skip(1).chain([b'0'; 3]).take(3).fold(0, |sum, byte| sum * 10 + (byte - b'0') as u64);
+    Some(from_civil(digits(text, 0, 4)?, digits(text, 5, 2)?, digits(text, 8, 2)?, digits(text, 11, 2)?, digits(text, 14, 2)?, second)? + part)
+}
+
+/// `Tue, 22 Dec 2026 03:12:00 GMT`, as in the header `Date`.
+pub fn read_date(text: &str) -> Option<u64> {
+    if text.len() != 29 || !text.is_ascii() || !text.ends_with(" GMT") {
+        return None;
+    }
+    let month = MONTHS.iter().position(|month| *month == &text[8..11])? as u64 + 1;
+    from_civil(digits(text, 12, 4)?, month, digits(text, 5, 2)?, digits(text, 17, 2)?, digits(text, 20, 2)?, digits(text, 23, 2)?)
+}
+
+/// For a line of the log: `40 seconds`, `12 minutes`.
+pub fn span(ms: u64) -> String {
+    let (count, unit) = match ms {
+        0..120_000 => (ms / SECOND, "second"),
+        120_000..7_200_000 => (ms / MINUTE, "minute"),
+        7_200_000..172_800_000 => (ms / HOUR, "hour"),
+        _ => (ms / DAY, "day"),
+    };
+    format!("{} {}{}", count, unit, if count == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_read_as_they_are_written() {
+        // From `date -u -d @...`
+        for (ms, iso_text, date) in [
+            (0, "1970-01-01T00:00:00Z", "Thu, 01 Jan 1970 00:00:00 GMT"),
+            (951_782_400_000, "2000-02-29T00:00:00Z", "Tue, 29 Feb 2000 00:00:00 GMT"),
+            (1_772_323_199_000, "2026-02-28T23:59:59Z", "Sat, 28 Feb 2026 23:59:59 GMT"),
+            (1_797_909_120_000, "2026-12-22T03:12:00Z", "Tue, 22 Dec 2026 03:12:00 GMT"),
+        ] {
+            assert_eq!(iso(ms), iso_text);
+            assert_eq!(compact(ms), iso_text.replace(['-', ':'], ""));
+            assert_eq!((read_iso(iso_text), read_date(date)), (Some(ms), Some(ms)), "{}", iso_text);
+            for (part, more) in [(".1Z", 100), (".12Z", 120), (".123Z", 123), (".1239Z", 123), (".007Z", 7)] {
+                assert_eq!(read_iso(&iso_text.replace('Z', part)), Some(ms + more));
+            }
+        }
+        assert_eq!(read_iso("2026-12-22T03:12Z"), Some(1_797_909_120_000));
+        for wrong in ["", "Z", "2026-12-22", "2026-12-22T03:12:00", "2026-12-22T03:12:00+01:00", "2026-13-22T03:12:00Z", "2026-12-22 03:12:00Z", "2026-12-22T24:12:00Z", "2026-12-22T03:12:0Z", "2026-12-22T03:12:00.Z"] {
+            assert_eq!(read_iso(wrong), None, "{}", wrong);
+        }
+        for wrong in ["", "Tue, 22 Dez 2026 03:12:00 GMT", "Tue, 22 Dec 2026 03:12:00 CET", "Tuesday, 22-Dec-26 03:12:00 GMT"] {
+            assert_eq!(read_date(wrong), None, "{}", wrong);
+        }
+    }
+}

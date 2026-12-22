@@ -34,10 +34,12 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | json | pass | 1,544 | **proved**, all 102: 97 have a contract and 2 go by their trait's. 3 that write error messages have none, and are only shown to be safe and to end |
 | lexicon | pass, against the reference's own answers to 1,319 records, 12,084 queries and 4,822 bodies | 463 | **proved**, all 94: 81 have a contract, and 13 in `load.rt` have none. What is left open: whether a schema is what its document says |
 | http_wire | pass | 951 | **proved**, all 56. What the contracts leave open: why a head is refused, and whether at once or only at the limit |
-| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,468 | **proved**, but that says less here than for the others: 340 of its 729 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
+| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,482 | **proved**, but that says less here than for the others: 341 of its 886 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
 | space | pass | 371 | **proved**, but that says less here than for most others: 69 of its 190 functions have a contract and do what it says, those of the set hash, and of archives in general and of a repo's. The other 121, among them all of tokens, MACs and signed requests, have none. They are shown to be safe and to end, whatever a stranger sends |
 | gzip | pass | 124 | **not proved.** 14 of 114 passed a trial |
 | http | pass, also against real sockets | - | no contracts |
+| cipher | pass, against vectors that OpenSSL made | - | no contracts |
+| backup | pass. `tools/backup` has the tests with whole servers, see below | - | no contracts |
 | oauth, server | pass | - | no contracts |
 | say, diamondback | pass. The first writes the log, the second is the program with its settings and its signals | - | no contracts, but for one small function |
 
@@ -49,12 +51,15 @@ This table is about what the code does. That the whole program can't read or wri
 - **Spaces**: records that only some may read, in all three kinds of policy, with syncers that are told of writes, credentials, and files with which a space and a repository of a million records moves. It's off unless `DIAMONDBACK_SPACES` says otherwise. [server/DESIGN.md](../crates/server/DESIGN.md), "Spaces", says what is private and what each stranger can have us do.
   All of that is tested, and none of it proved. It has never been used with a server that isn't a stand-in or the reference.
 - **OAuth is whole**, also for apps that sign with a key of their own, with permission sets, with permissions for spaces where those are on, and with a page where people see which apps have access and end it. It's off unless `DIAMONDBACK_OAUTH` says otherwise.
-- **An account of any size can move here in parts**: a million records, 326 MB, took 24 s and 551 MB of memory. One file holds about 1.1 million records at most.
+- **An account of any size can move here**, active or not, and it has the old repository or the new one at any moment. A million records, 353 MB, take 8 s of processor time and 121 MB of memory, and six million, 2.1 GB, take 53 s and 232 MB (`tools/import`). A file may have 5 GB, unless the operator says something else. The file may come in pieces, past a proxy that takes 100 MB at once, over a line that breaks and through restarts of the server (`tools/surface/pieces.py`: 26 kills and 20 breaks). Or this server fetches it from the old one, with the pictures, where the operator allows that (`tools/surface/pull.py`: 14 kills and 3 breaks).
+- **A blob may be as large as the operator allows**, such as the 300 MB that a video in a post may have. One of more than 8 MiB goes into a file as it comes, and takes 12 MB of memory, coming and going (`tools/surface/large_blobs.py`: 63 checks, 32 kills). By itself the limit is 5 MB.
 - **A server can move to another name**, and get another rotation key, with all its accounts: the operator has their DIDs say so, one after the other, and looks first at what would be done. Accounts can get other signing keys. An owner can have a recovery key.
   [PUBLIC.md](PUBLIC.md), section 11, says how, and [server/DESIGN.md](../crates/server/DESIGN.md), "Another address, and other keys", what can go wrong on the way and what is done about it.
 - **It has been used with Bluesky's relay and AppView.** They understood what it sent. That says nothing about load or about days.
 
-What isn't there: backups, TLS, and any system but Linux on x86-64.
+- **Backups** while it runs, to a folder or a bucket, and a restore from them: [BACKUPS.md](BACKUPS.md).
+
+What isn't there: TLS, and any system but Linux on x86-64.
 
 ## What is proved
 
@@ -156,6 +161,8 @@ What that doesn't say:
 - It takes for granted that the disk keeps what it said it had synced, that a rename leaves the old file or the new one, and that the checksum notices a torn group.
 - `Opens` is proved of a description of the store. Much of the code is proved to do what the description says, and the rest is tested: the locks, what the housekeeper moves from the log into an account's files, and the parts of a start that no
   contract joins.
+- A repository that comes as a whole (`Store::load`) is written into the account's files and not into the log. That its files have what the caller gave, and that the account then has just these and the rows that were written meanwhile, is tested, also with a crash at every step, and in no theorem.
+- A store that was put back from a backup goes on in numbers further ahead, and `Opens` doesn't speak of a start after that. It is tested, with a crash at every step, and so is that each copy opens as the store was at that point.
 - It doesn't promise that a start succeeds: a full or broken disk can still prevent that.
 
 So "the store is proved to survive a crash" says too much.
@@ -177,8 +184,9 @@ some for a harmless change too, and they were for a step of the proof. [WORKING.
 | http_wire | Each of 112 makes a contract false, and the tests notice all 112, five of them only by the contracts, which run on values with the ordinary tests |
 | http | There is no proof to ask. The tests notice all 33 in the five things above (`tools/tree-specs/planted/http.py`), and 60 of 61 in how places are given and taken (`tools/net/planted.py`). Four and seven of these got past them at first, and have tests since |
 | space | Of 208 the tests notice 206 (`tools/space/mutants.py`). Nobody can see the other two: one takes an input of 4 TB, and in the other a key on the wrong curve is refused one step later, with the same words |
-| store | Of 47 in the accounts, 46 make a contract false, and the last one, which refuses what is allowed, fails a test. The tests notice 46 as well. The one that they miss gives out a number that is one too low after a checkpoint, which does no harm as long as a checkpoint's own number is above all of its accounts' |
-| server | Of 41 in imports and the reserved keys the tests notice 40, and nobody can see the last one. Of 62 in imports in parts they notice 59, and three change nothing that a test could see. [server/DESIGN.md](../crates/server/DESIGN.md) and [OAUTH.md](../crates/server/OAUTH.md) have the rest |
+| store | Of 46 in how a repository comes as a whole (`planted/load.py`) the tests notice all, and of two more nobody can see anything (`planted/load_harmless.py`). Of 47 in the accounts, 46 make a contract false, and the last one, which refuses what is allowed, fails a test. The tests notice 46 as well. The one that they miss gives out a number that is one too low after a checkpoint, which does no harm as long as a checkpoint's own number is above all of its accounts' |
+| server | Of 41 in imports and the reserved keys the tests notice 40, and nobody can see the last one. Of 86 in repositories that no batch has room for they notice 82. [server/DESIGN.md](../crates/server/DESIGN.md) says what the other four are, and has the rest together with [OAUTH.md](../crates/server/OAUTH.md) |
+| backup | Of 37 the crate's tests notice all (`tools/backup/mutants.py`): in what is removed, also when the clock was wrong, in how the lives of a server follow on each other, in the first start after a restore, and in what is taken for sent. One got past them at first, and has a test since. Of 21 in what decides whether a point is good, such as a piece of the log that goes out before the files that it names, a group that is left out, an older copy that isn't noticed and numbers that don't jump far enough, `kills.py`, `stranger.py` and `clocks.py` notice all but one, which does no harm: without a word before the log names new files the piece only waits longer (`tools/backup/plants.py`) |
 
 These bugs are those that came to mind, and a test tries only the cuts and the states that it has. So this isn't a proof either.
 
@@ -193,9 +201,12 @@ ask for 16 of the methods, so scripts compare those with the reference: `tools/s
 server asks relays to crawl it: 29 checks. All pass with both builds.
 
 **Moving, with the tools that people use:** `tools/moves/run.py` takes accounts from the reference to this server, back, and from one of ours to the other, with goat, with the script of Bluesky's documentation, with the requests of the page Airport, with PDS MOOver's own code in Chromium, and with
-the commands of [MOVING.md](MOVING.md) as they stand there. A relay and somebody behind it say what others see of it. 55 moves with some 2,900 checks: `did:plc` and `did:web`, handles of one's own, accounts that were taken down, kills between any two steps, there and back, without the old server, to a server that no
-relay has ever read, and with 5,000 pictures. All go well. What the tests found on the way is mended: apps couldn't move an account at all, the 1,001st file of a day was refused, files without a signature lost their type, and an account could stay `deactivated` for others after it had come. No real account
+the commands of [MOVING.md](MOVING.md) as they stand there. A relay and somebody behind it say what others see of it. 117 moves with 6,238 checks: `did:plc` and `did:web`, a second factor by mail, handles of one's own, accounts that were taken down, kills between any two steps, there and back, without the old server, to a server that no
+relay has ever read, with 5,000 pictures, with a video of 300 MB, with spaces, in pieces past a proxy that takes less than the repository, and fetched by the new server, also while the old one is slow, away for a while or gone. All go well. A million records (333 MB) take goat 12 s from one of ours to the other, and 3.5 million (1.2 GB)
+75 s, with 91 and 167 MB of memory in the new server. What the tests found on the way is mended: apps couldn't move an account at all, the 1,001st file of a day was refused, files without a signature lost their type, and an account could stay `deactivated` for others after it had come. No real account
 has moved with them, and no server on the internet was in it.
+
+31 of these leave a stand-in for bsky.social, go back to it, or have a code from a mail to sign in with. Bluesky's program for that name isn't public, so the stand-in is made of what is (`tools/moves/entryway.mjs`), and what it can't know [MOVING.md](MOVING.md#from-blueskys-servers) says.
 
 **The reference's own tests** (`tools/reference-tests/run.py`): 583 of the 635 that can be asked of a server pass. The other 52 differ on purpose, and `verdicts.txt` there says why for each.
 
@@ -208,6 +219,29 @@ other keys with two kills. `tools/surface/goat.py` does what an owner does, with
 
 - the store alone, on real files (`crates/store/tools/tests/src/bin/kill.rs`): 800 writers killed, 253,611 batches, 424 comparisons;
 - the whole server (`tools/rig/crash.py`): 60 rounds of writes, each ended by a signal, 96 starts that were killed too, and 49 torn ends put behind the log. 142,821 records, 2,492 exports and 8,912 blobs were read back, and nothing was wrong.
+
+**Backups** (`tools/backup`). `kills.py` ends the server at a random moment under load, restores the backup, and compares all repositories and blobs with what was answered before the moment that the restore names, and with what the server itself had said to be safe. In some rounds the restored server
+goes on and the old one has to be refused, or somebody asks for an earlier moment. Nothing was missing or wrong:
+
+- each restore has to come as far as the names in the backup say that one can, which the script reckons in a way of its own;
+- to a folder: 100 rounds, then 62 with a consumer that follows the firehose over the restore, and 42 after the last changes; with Rattle's program 25, and 12 to a bucket that fails;
+- to MinIO, Garage, SeaweedFS, versitygw and RustFS, 8 rounds each, through our own egress proxy;
+- to a bucket that fails 5 % of the requests, loses 5 %, answers 10 % late and lets 1 % hang, to a slow one, and to a bucket and a folder at once;
+- `rot.py` damages and removes one object after the other: 14 checks. `after.py` has accounts that moved away after the restored moment, sessions, spaces, and lives that follow on each other: 58 checks;
+- the first start of a restored server, cut off at any moment; and a folder from an old restore, which has to be refused once the old server has gone on;
+- `stranger.py`: a bucket of whose answers half are empty, cut, far too long, not HTTP, or have dates, sizes and names that nobody would write. The server has to stay, and to be whole again once the bucket is. `a_bucket_of_a_stranger` in the crate's tests does the same with 60 folders;
+- `unread.py`: a blob, one of an account's two files or the newest checkpoint can't be read here, from the start on or from some moment on. Everything else gets there as before, everybody is told which thing is lacking, and it follows once it can be read;
+- `kept.py`: from one day on the server can't read one account's base, another one's top, a picture, a part of a fourth one's rows, and one post of a fifth. Then nothing of that goes from the backup in five days, though it keeps two, neither by itself nor with `clean-backup`. `refetch` brings all of it back on the first day. Later a restore has everybody else as they were at the end and these off, the
+  moment that it names has each of them byte for byte, and they are carried over from there to the server that goes on, with the commands of [BACKUPS.md](BACKUPS.md) as they stand there. Somebody listens to the firehose meanwhile, and doesn't hear that any of them was deleted. The faults that it has to find are a list that doesn't say that it lacks an account, a cleaning that doesn't look, a file that is sent over the good one without a look at it, an account whose loss nobody
+  notices, and a deletion that is told;
+- `coming.py`: an account brings 84 MB while the backup takes 1 MB in a second, and the machine is lost meanwhile. Of what others have written all is there up to 3 s before the end, and that account is off;
+- `many.py`: a bucket with two million small pieces of the log, as a server leaves them that may not delete;
+- `clocks.py`: the clock is set back by hours and ahead by days while the server runs, and while the backup is away. The signs of life go on, the line that it is behind comes after five minutes, and a restored server whose clock is behind gives out higher revs than the old one all the same.
+
+- with `deploy/`: the machine is gone, and an instance comes back from the copy of its secrets and the bucket, under another name, with a relay, an AppView and the directory's server beside it. And updates that fail or are taken back, with a bucket and a folder at once
+  (`deploy/check-connected --only restored`). The commands of [BACKUPS.md](BACKUPS.md) for a server without `deploy/` were run as they stand there.
+
+**Not tried:** Amazon's own S3, or any other that one pays for. A real bucket with more than some ten thousand objects, as the one with two million is a stand-in. A backup that is weeks old: what is removed then is only tried with made-up histories.
 
 [CRASH.md](../conformance/CRASH.md) says what that doesn't show, such as a power cut, or real sizes. It also has a disk that fails or is full, and updates and the way back (`tools/rig/upgrade.py`).
 
@@ -239,8 +273,8 @@ These are about what is here, not about what is missing. [PUBLIC.md](PUBLIC.md) 
 
 - An event in the log that can't be read is looked at five times within some six minutes. Then consumers go on behind it, and are told that something is missing. On a disk where half of all reads fail at random, 9 % of the good events are given up like
   that until the next start.
-- **An older copy of the data goes back in the firehose's numbers.** A consumer that comes back with a number that falls inside the new ones can't be noticed, and misses events.
-- There is no backup function. A copy is safe only while the server stands still.
+- **An older copy of the data goes back in the firehose's numbers.** A consumer that comes back with a number that falls inside the new ones can't be noticed, and misses events. `diamondback restore` jumps ahead of all of these, and a server with a backup refuses to start on data that are older than that. A copy
+  that somebody has made by hand, for a server without a backup, still does it.
 
 **On the wire**
 

@@ -33,7 +33,10 @@ for folder in "$root"/crates/*/; do
 		folder=$here/standins/$crate
 		echo "$crate: stand-in"
 	fi
+	# It copies the files of the real store.
+	[[ $crate != backup || " $standins " != *" store "* ]] || folder=$root/tools/rig/backup
 	python3 -I "$root/tools/strip.py" "$folder/src" "$out/src"
+	[[ $crate != diamondback || " $standins " != *" store "* ]] || cp "$root/tools/rig/backup/backups.rs" "$out/src/"
 	crates+=("$crate")
 done
 # What earlier checkouts had

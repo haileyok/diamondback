@@ -57,6 +57,11 @@ pub fn allowed_by(world: &World, name: &str, scope: &str) -> String {
     answer.at("access_token")
 }
 
+/// The key of the app that `allowed` lets in.
+pub fn app_key() -> Client {
+    Client::new(0)
+}
+
 /// A proof for this token, by this key.
 pub fn proof(key: &Client, verb: &str, url: &str, nonce: &str, token: &str) -> String {
     static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -283,6 +288,9 @@ pub fn all(did: &str) -> Vec<(Ask, Needs)> {
         (Ask::get("com.atproto.sync.getRepo", &named), Needs::None),
         (Ask::get("com.atproto.sync.listBlobs", &named), Needs::None),
         (Ask::get("com.atproto.temp.checkSignupQueue", ""), UNSUPPORTED),
+        (Ask::get("at.hailey.diamondback.getPull", ""), UNSUPPORTED),
+        (Ask::poke("at.hailey.diamondback.startPull"), UNSUPPORTED),
+        (Ask::poke("at.hailey.diamondback.stopPull"), UNSUPPORTED),
         // Not ours.
         (Ask::get("app.bsky.graph.getFollows", "actor=a.zz"), Needs::These(&["rpc:app.bsky.graph.getFollows?aud=did:web:view.zz%23bsky_appview"])),
         (Ask::post("com.example.thing", "{}"), Needs::These(&["rpc:com.example.thing?aud=did:web:view.zz%23bsky_appview"])),

@@ -9,14 +9,15 @@ the same way, so most of it is true of every PDS.
 - [With goat, step by step](#with-goat-step-by-step)
 - [With curl](#with-curl)
 - [With a web page](#with-a-web-page)
+- [From Bluesky's servers](#from-blueskys-servers), and back to them
 - [Handles](#handles)
-- [Large accounts](#large-accounts)
+- [Large accounts](#large-accounts), [a server that fetches them](#the-new-server-fetches-it), and [a repository in pieces](#a-repository-that-is-larger-than-a-proxy-lets-through)
 - [Accounts that aren't like others](#accounts-that-arent-like-others): `did:web`, back to a server where you were before, taken down, a server that is gone
 - [What can go wrong, and how to go on](#what-can-go-wrong-and-how-to-go-on)
 - [What can't be undone](#what-cant-be-undone)
 - [For whoever runs a server](#for-whoever-runs-a-server)
 
-The commands on this page are run by a test (`tools/moves/run.py --only page`), as they stand here, between this server and the reference PDS in both directions. It has a network of its own with a PLC directory, a relay
+The commands on this page are run by a test (`tools/moves/run.py --only page`), as they stand here, between this server and the reference PDS in both directions, and with a stand-in for bsky.social. It has a network of its own with a PLC directory, a relay
 and somebody who follows that. Nobody has moved an account that anybody cares about with them yet.
 
 ## What comes along, and what doesn't
@@ -31,7 +32,7 @@ and somebody who follows that. Nobody has moved an account that anybody cares ab
 | Your handle | comes along if it is a domain of your own. One below the old server's name ends there |
 | App passwords, apps that you signed in to | **don't come along.** Make new passwords, and sign in to the apps again |
 | Your password, the second factor | are new. You choose a password at the new server |
-| Permissioned spaces | not with the steps on this page |
+| Permissioned spaces | come along if both servers have them, with [a step more](#an-account-with-spaces) |
 
 **You are active at one server at a time.** The new account is off until the last step but one, and nobody sees it. The DID's document says where you live, and as soon as it names the new server, everybody
 looks there.
@@ -50,13 +51,13 @@ You need
 The last two, with [goat](https://github.com/bluesky-social/goat):
 
 ```bash
-OLD=https://old.example.com           # where the account is
-WHO=alice.old.example.com             # its handle now
-read -rsp 'Its password: ' OLD_PASSWORD
+WHO=alice.old.example.com             # your handle now, or your DID
+SIGN_IN_CODE=                         # empty at first, see below
+read -rsp 'The password: ' OLD_PASSWORD
 
 goat key generate                     # keep the secret key where you keep passwords
 OWN_KEY=did:key:zQ3sh...              # the public key that it printed
-goat account login --pds-host "$OLD" -u "$WHO" -p "$OLD_PASSWORD"
+goat account login -u "$WHO" -p "$OLD_PASSWORD" --auth-factor-token "$SIGN_IN_CODE"
 goat account plc request-token
 CODE=ABCDE-FGHIJ                      # from the mail
 goat account plc add-rotation-key --first --token "$CODE" "$OWN_KEY"
@@ -67,6 +68,9 @@ goat blob export -o blobs "$WHO"
 
 `--first` matters: the keys in a DID have an order, and for 72 hours a key can undo what one behind it has done.
 
+**If signing in takes a code from a mail as well**, `login` ends with `AuthFactorTokenRequired`, and the mail is on its way. Put its code into `SIGN_IN_CODE` and do that line once more. It is another code than the one for the DID, and good for one time. That holds for
+all commands on this page that sign in at the old server.
+
 **Don't post, like or follow while you move.** What you write at the old server after its repository was fetched isn't at the new one.
 
 ## With goat, in one command
@@ -74,16 +78,16 @@ goat blob export -o blobs "$WHO"
 For accounts with up to some hundred pictures and videos:
 
 ```bash
-OLD=https://old.example.com           # where the account is
-NEW=https://new.example.com           # where it goes
-WHO=alice.old.example.com             # its handle now
+WHO=alice.old.example.com             # your handle now, or your DID
+NEW=https://new.example.com           # where the account goes
 NEW_HANDLE=alice.new.example.com
 EMAIL=alice@example.org
 INVITE=                               # a code, if the new server wants one
+SIGN_IN_CODE=                         # empty at first, see "Before you go"
 read -rsp 'The old password: ' OLD_PASSWORD
 read -rsp 'A new password: ' NEW_PASSWORD
 
-goat account login --pds-host "$OLD" -u "$WHO" -p "$OLD_PASSWORD"
+goat account login -u "$WHO" -p "$OLD_PASSWORD" --auth-factor-token "$SIGN_IN_CODE"
 goat account plc request-token
 CODE=ABCDE-FGHIJ                      # from the mail. It works for 15 minutes
 goat account migrate --pds-host "$NEW" --new-handle "$NEW_HANDLE" --new-email "$EMAIL" --new-password "$NEW_PASSWORD" --invite-code "$INVITE" --plc-token "$CODE"
@@ -93,6 +97,8 @@ goat account login --pds-host "$NEW" -u "$NEW_HANDLE" -p "$NEW_PASSWORD"
 goat account missing-blobs            # has to print nothing
 ```
 
+goat finds the old server by itself, by what your DID says. **Don't name it with `--pds-host`**, least of all `bsky.social`: [that is no server that has your posts](#from-blueskys-servers).
+
 **Read what `migrate` prints.** It goes on when a file can't be moved, and says so with a line that has `WARN` in it. `missing-blobs` names those that aren't there, and the old server still has them: step 4 below brings them.
 
 **The code is asked for before anything is moved, and it ends after 15 minutes.** If moving takes longer, `migrate` stops with `failed requesting PLC operation signature`. Nothing is lost then. The new server has everything already, so go on with step 6 below.
@@ -101,57 +107,55 @@ goat account missing-blobs            # has to print nothing
 
 ## With goat, step by step
 
-The same in pieces. Each of them can be done again if it fails. goat is signed in to one server at a time, so there are some changes between them.
+The same in pieces. Each of them can be done again if it fails. goat remembers one session, so here it gets a folder for each server.
 
 ```bash
-OLD=https://old.example.com           # where the account is
-NEW=https://new.example.com           # where it goes
-WHO=alice.old.example.com             # its handle now
+WHO=alice.old.example.com             # your handle now, or your DID
+NEW=https://new.example.com           # where the account goes
 NEW_HANDLE=alice.new.example.com
 EMAIL=alice@example.org
 INVITE=                               # a code, if the new server wants one
+SIGN_IN_CODE=                         # empty at first, see "Before you go"
 read -rsp 'The old password: ' OLD_PASSWORD
 read -rsp 'A new password: ' NEW_PASSWORD
 
-at_old() { goat account logout; goat account login --pds-host "$OLD" -u "$DID" -p "$OLD_PASSWORD"; }
-at_new() { goat account logout; goat account login --pds-host "$NEW" -u "$DID" -p "$NEW_PASSWORD"; }
+umask 077                             # the folders have sessions in them
+old() { XDG_STATE_HOME="$PWD/old" goat "$@"; }
+new() { XDG_STATE_HOME="$PWD/new" goat "$@"; }
 
 # 1. An account at the new server, for the same DID. It is off.
-goat account login --pds-host "$OLD" -u "$WHO" -p "$OLD_PASSWORD"
+old account login -u "$WHO" -p "$OLD_PASSWORD" --auth-factor-token "$SIGN_IN_CODE"
 DID=$(goat resolve --did "$WHO")
 NEW_DID=$(goat pds describe "$NEW" | jq -r .did)
-TOKEN=$(goat account service-auth --lxm com.atproto.server.createAccount --aud "$NEW_DID" --duration-sec 600)
+TOKEN=$(old account service-auth --lxm com.atproto.server.createAccount --aud "$NEW_DID" --duration-sec 600)
 goat account create --pds-host "$NEW" --existing-did "$DID" --service-auth "$TOKEN" --handle "$NEW_HANDLE" --email "$EMAIL" --password "$NEW_PASSWORD" --invite-code "$INVITE"
+new account login --pds-host "$NEW" -u "$DID" -p "$NEW_PASSWORD"
 
 # 2. What there is to move
 goat repo export -o repo.car "$DID"
-goat blob export -o blobs --pds-host "$OLD" "$DID"
-goat bsky prefs export > preferences.json
+goat blob export -o blobs "$DID"
+old bsky prefs export > preferences.json
 
 # 3. The repository. It comes before the files: once the records are there, the server knows which files it waits for.
-at_new
-goat repo import repo.car
+new repo import repo.car
 
 # 4. The files that aren't there yet. Do this again until the last command prints nothing.
-goat account missing-blobs | cut -f1 | while read -r cid; do goat blob upload "blobs/$cid" > /dev/null; done
-goat account missing-blobs
+new account missing-blobs | cut -f1 | while read -r cid; do new blob upload "blobs/$cid" > /dev/null; done
+new account missing-blobs
 
 # 5. The preferences
-goat bsky prefs import preferences.json
+new bsky prefs import preferences.json
 
 # 6. The DID. This is the step that moves you.
-goat account plc recommended > recommended.json
-at_old
-goat account plc request-token
+new account plc recommended > recommended.json
+old account plc request-token
 CODE=ABCDE-FGHIJ                      # from the mail
-goat account plc sign --token "$CODE" recommended.json > signed.json
-at_new
-goat account plc submit signed.json
+old account plc sign --token "$CODE" recommended.json > signed.json
+new account plc submit signed.json
 
 # 7. On at the new server, off at the old one
-goat account activate
-at_old
-goat account deactivate
+new account activate
+old account deactivate
 ```
 
 To keep a key of your own, put it into `recommended.json` before it is signed, in front of the others in `rotationKeys`.
@@ -161,12 +165,13 @@ To keep a key of your own, put it into `recommended.json` before it is signed, i
 You need `curl` and `jq`. This is also what every other tool does, request by request.
 
 ```bash
-OLD=https://old.example.com           # where the account is
-NEW=https://new.example.com           # where it goes
-WHO=alice.old.example.com             # its handle now
+OLD=https://old.example.com           # where you sign in now. That may be https://bsky.social
+NEW=https://new.example.com           # where the account goes
+WHO=alice.old.example.com             # your handle now, or your DID
 NEW_HANDLE=alice.new.example.com
 EMAIL=alice@example.org
 INVITE=                               # a code, if the new server wants one
+SIGN_IN_CODE=                         # empty at first, see "Before you go"
 OWN_KEY=                              # did:key:..., a key of your own for the DID, if you have one
 read -rsp 'The old password: ' OLD_PASSWORD
 read -rsp 'A new password: ' NEW_PASSWORD
@@ -174,12 +179,16 @@ read -rsp 'A new password: ' NEW_PASSWORD
 umask 077                             # what is written here has tokens in it
 JSON='Content-Type: application/json'
 ask() { curl --silent --show-error --fail-with-body "$@"; }
-session() { jq -n --arg id "$2" --arg password "$3" '{identifier: $id, password: $password}' | ask -H "$JSON" -d @- "$1/xrpc/com.atproto.server.createSession"; }
+session() { jq -n --arg id "$2" --arg password "$3" --arg code "${4:-}" '{identifier: $id, password: $password} + if $code == "" then {} else {authFactorToken: $code} end' |
+  ask -H "$JSON" -d @- "$1/xrpc/com.atproto.server.createSession"; }
 
 # 1. An account at the new server, for the same DID. It is off.
-old=$(session "$OLD" "$WHO" "$OLD_PASSWORD")
+old=$(session "$OLD" "$WHO" "$OLD_PASSWORD" "$SIGN_IN_CODE")
 DID=$(jq -r .did <<< "$old")
 AT_OLD="Authorization: Bearer $(jq -r .accessJwt <<< "$old")"
+# From here on the server that the DID names. Several may stand behind the one where you sign in.
+case $DID in did:web:*) document=https://${DID#did:web:}/.well-known/did.json ;; *) document=https://plc.directory/$DID ;; esac
+OLD=$(ask "$document" | jq -r '.service[] | select(.id | endswith("#atproto_pds")).serviceEndpoint')
 NEW_DID=$(ask "$NEW/xrpc/com.atproto.server.describeServer" | jq -r .did)
 TOKEN=$(ask -H "$AT_OLD" "$OLD/xrpc/com.atproto.server.getServiceAuth?aud=$NEW_DID&lxm=com.atproto.server.createAccount" | jq -r .token)
 jq -n --arg did "$DID" --arg handle "$NEW_HANDLE" --arg email "$EMAIL" --arg password "$NEW_PASSWORD" --arg code "$INVITE" \
@@ -243,6 +252,39 @@ first. An app that isn't there to move accounts has no use for the first line. A
 
 `/account` at a diamondback server shows which apps have access, and ends it.
 
+## From Bluesky's servers
+
+You sign in at `https://bsky.social`, but that has no posts. Your account is at one of the servers behind it, such as `https://morel.us-east.host.bsky.network`, and only your DID says at which. Everything else on this page holds there too, and what is different is below.
+
+**Nobody has done this with a real account yet by this page.** The program at bsky.social isn't public, so the tests have a stand-in for it (`tools/moves/entryway.mjs`), which is made of the reference's own code and of what Bluesky has written about it. From that an account comes here with goat, with curl, with PDS MOOver, and fetched by the new server. So each line says
+what it rests on: "Bluesky", with a link, "tested", with that stand-in, or "not known".
+
+| | | |
+|---|---|---|
+| **The address** | With goat don't name one. If you have named `https://bsky.social`, `migrate` ends with `failed exporting repo`. Nothing has changed for anybody then, and the new server has an account of yours that is off: [go on with that](#back-to-a-server-where-you-were-before). For curl it is fine as `OLD`, as the first step looks where your account is | [Bluesky](https://atproto.com/blog/repo-export): it gives no repository. The rest is tested |
+| **Your password** | the one with which you sign in to the Bluesky app, and no app password. If a mail with a code comes when you sign in, it goes into `SIGN_IN_CODE` | tested |
+| **A web page that signs you in** | takes you to `bsky.social`, which asks for that password. Look at the address | [Bluesky](https://docs.bsky.app/docs/advanced-guides/entryway): it signs the sessions. Tested with PDS MOOver |
+| **The mail with the code for the DID** | goes to the address that your account has at Bluesky. The pages that move accounts say that it comes from `noreply@bsky.app` | tested, but for the sender |
+| **How much at a time** | 3,000 requests in 5 minutes from one address, and each file is one. After that everything is `RateLimitExceeded` for some minutes. Then do the step for the files once more | [Bluesky](https://docs.bsky.app/docs/advanced-guides/rate-limits) |
+| **Videos** | a post may have one of [300 MB](https://github.com/bluesky-social/atproto/blob/main/lexicons/app/bsky/embed/video.json), and few servers take that much. Ask the new one's operator before you go | Bluesky, in the lexicon |
+| **`alice.bsky.social`** | can't come along. Whether it stays yours while you are away, or somebody else can have it, isn't said anywhere | not known |
+| **Turning the old account off** | do it right after the last step. The server there may still ask with your old key, and once bsky.social has seen the new one it may refuse that. If `deactivate` ends with an error, sign in at bsky.social itself, as below | tested. How long the old key is good there is not known |
+| **The Bluesky app** | go on with the new server in it: sign out, and sign in with the new server's address as the hosting provider. If it is still signed in at the old one, it may offer to reactivate your account. [Don't](https://jola.dev/posts/migrating-atproto-account-hard-way) | somebody who has moved |
+| **Signing in there later** | your old password still opens the old account, which is off | [Bluesky](https://atproto.com/guides/account-migration), and tested |
+
+```bash
+goat account login --pds-host https://bsky.social -u "$DID" -p "$OLD_PASSWORD"
+goat account deactivate
+```
+
+### And back
+
+**Only whoever has had an account there can move there**, says [Bluesky](https://atproto.com/blog/incoming-migration) (September 2025): you sign in to the one that you had, bring your repository, and turn it on. So take the steps for ["Back to a server where you were before"](#back-to-a-server-where-you-were-before), with `NEW=https://bsky.social`
+and the password that you had there. That is tested with goat and with PDS MOOver, with the stand-in as with other servers. Therefore don't delete the old account there if you may want to go back.
+
+- It takes files of up to [50 MB](https://docs.bsky.app/docs/advanced-guides/rate-limits), and [1,000 a day](https://atproto.com/guides/account-migration). It still has those from before, and `missing-blobs` names the others.
+- How large a repository it takes, and whether it takes [spaces](#an-account-with-spaces), is not known.
+
 ## Handles
 
 - **Below the old server's name** (`alice.old.example.com`): it can't come along. You take one below the new server's name, or a domain of your own.
@@ -256,12 +298,55 @@ Others see a new handle within minutes. Some keep the old one for up to a day.
 
 - **The code from the mail works for 15 minutes.** `goat account migrate` asks for it first. A file takes about a second between two servers that are far from each other, so with more than some
   hundred of them take the steps, where the code comes last.
-- **Files.** A server lets an account upload so many in a day. The reference takes 1,000, whatever they are, so a move there with more takes several days: go on with the files of `missing-blobs` the next day.
+- **Files.** A server lets an account upload so many in a day, 1,000 for instance, and may count those that an account brings with it too. Then go on with the files of `missing-blobs` the next day.
   Here those that your records name don't count for that, up to 50,000 a day. The largest upload is a setting of each server, and `describeServer` doesn't say it. Here it is 5 MB if the
-  operator hasn't changed it, and larger videos are refused with a 413, `request entity too large`.
-- **The repository** goes in one request, whatever its size. If the server is behind a proxy such as Cloudflare's, that has a limit of its own for one request, which is 100 MB for most. A million records are about 330 MB.
+  operator hasn't changed it, and larger videos are refused with a 413, `request entity too large`. A proxy in front of the server may take less than the server does (100 MB with Cloudflare for most). Then let [the server fetch them](#the-new-server-fetches-it).
+- **The repository** goes in one request, whatever its size. If the server is behind a proxy such as Cloudflare's, that has a limit of its own for one request, which is 100 MB for most. A million records are about 330 MB. A diamondback
+  takes 5 GB. A very large repository may be more than another server takes, so ask its operator before you begin: they may have a setting for it. Nothing is lost if it is refused, as you are still where you were.
 - **Patience.** `goat repo import` waits for 5 minutes, and so does everything that is made with Node's `fetch`, unless it says otherwise. `curl` waits for as long as it takes. If the client has given up, look at
   `checkAccountStatus`: the server may have got further than the client knows.
+
+### The new server fetches it
+
+A diamondback can fetch the repository and all files from the old server by itself, if its operator allows that (`DIAMONDBACK_PULL`). Then nothing goes through your computer, no proxy in front of the new server is in the way, and
+the server goes on by itself after whatever breaks off: if the old one is away, it tries again for some days. This takes the place of steps 2 and 3 for curl, and the account has to be off at the new server and still active at the old one:
+
+```bash
+pull="$NEW/xrpc/at.hailey.diamondback"
+ask -H "$AT_NEW" -X POST "$pull.startPull" | jq
+until [ "$(ask -H "$AT_NEW" "$pull.getPull" | tee pull.json | jq -r .state)" != running ]; do sleep 5; done
+jq . pull.json
+[ "$(jq -r .state pull.json)" = done ] || { echo 'Not all of it is there'; false; }
+```
+
+At the end `state` has to be `done`, and `missing` in `blobs` 0. If something is in the way, `problem` says what, and `nextTryAt` when it tries again. You can turn your computer off meanwhile and ask later. `stopPull` ends it, and what has come stays. An answer
+with `MethodNotImplemented` means that this server doesn't do it.
+
+With goat it is the same: create the account (step 1), start the pull with curl, and go on with step 5.
+
+### A repository that is larger than a proxy lets through
+
+A diamondback also takes the file in pieces, by the IETF's draft for [resumable uploads](https://datatracker.ietf.org/doc/draft-ietf-httpbis-resumable-upload/). Each piece is a request of its own, so it may be as small as the proxy wants it, and a connection that breaks off costs one piece and no more.
+This takes the place of step 2 for curl:
+
+```bash
+PIECE=90000000                        # bytes. Less than what the proxy lets through
+ask -o repo.car "$OLD/xrpc/com.atproto.sync.getRepo?did=$DID"
+header() { tr -d '\r' | sed -n "s/^$1: //Ip"; }
+place=$NEW$(ask -D - -o /dev/null -H "$AT_NEW" -H 'Upload-Complete: ?0' -H 'Content-Type: application/vnd.ipld.car' -d '' "$NEW/xrpc/com.atproto.repo.importRepo" | header Location)
+[ "$place" != "$NEW" ] || { echo 'This server takes no pieces, so this is not the way'; false; }
+
+# If this stops in the middle, do it again. It goes on where the server is.
+size=$(wc -c < repo.car)
+while offset=$(ask -I -H "$AT_NEW" "$place" | header Upload-Offset) && [ "$offset" -lt "$size" ]; do
+  tail -c "+$((offset + 1))" repo.car | head -c "$PIECE" > piece
+  last=$([ $((offset + $(wc -c < piece))) = $((size)) ] && echo 1 || echo 0)
+  ask -H "$AT_NEW" -H "Upload-Offset: $offset" -H "Upload-Complete: ?$last" -H 'Content-Type: application/partial-upload' -X PATCH -T piece "$place"
+done
+[ "$offset" = $((size)) ] || { echo 'Not all of it is there. Once more from the last comment on'; false; }
+```
+
+The last piece is answered when the repository has been imported, so that takes longer than the others. What has come stays for a day after the last piece, and nothing of it is in the account before all of it is there.
 
 ## Accounts that aren't like others
 
@@ -274,18 +359,52 @@ document has to say, and write that into `https://YOUR.DOMAIN/.well-known/did.js
 goat account plc recommended          # at the new server
 ```
 
-`verificationMethods.atproto`, without the `did:key:` in front, is the `publicKeyMultibase` of the key with the id `#atproto`, the endpoint is the one of the service `#atproto_pds`, and `alsoKnownAs` has your handle.
+`verificationMethods.atproto`, without the `did:key:` in front, is the `publicKeyMultibase` of the key with the id `#atproto`, and `atproto_kem`, if it is there, that of `#atproto_kem`, the endpoint is the one of the service `#atproto_pds`, and `alsoKnownAs` has your handle.
 Then activate the account.
+
+### An account with spaces
+
+[Permissioned spaces](https://atproto.com/specs) are apart from the repository, and few tools move them yet: PDS MOOver does, and with curl these lines do, **between the third step and the fourth**. The new server has to have spaces too (`DIAMONDBACK_SPACES`). First come the spaces that are yours, with their members and
+their rules, and then what you have written in any space. What others have written in yours stays with them, and their servers find the new place by your DID.
+
+```bash
+# each FIELD of all pages of a list: all URL FIELD
+all() { local page cursor=; while page=$(ask -H "$AT_OLD" "$1${cursor:+&cursor=$cursor}"); do jq -r "$2" <<< "$page"; cursor=$(jq -r '.cursor // empty' <<< "$page"); [ -n "$cursor" ] || break; done; }
+spaces=com.atproto.space
+
+for space in $(all "$OLD/xrpc/$spaces.listSpaces?limit=100" '.spaces[].space' | grep "^at:space/$DID/"); do
+  type=$(ask -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.exportSpaceMeta?space=$space")
+  ask -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/$spaces.importSpaceMeta"
+done
+for space in $(all "$OLD/xrpc/$spaces.listSpaces?limit=100" '.spaces[] | select(.repoRev) | .space'); do
+  type=$(ask -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.getRepo?space=$space&repo=$DID")
+  ask -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/$spaces.importRepo"
+  for cid in $(all "$OLD/xrpc/$spaces.listBlobs?space=$space&repo=$DID" '.cids[]'); do
+    type=$(ask -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.getBlob?space=$space&repo=$DID&cid=$cid")
+    ask -o /dev/null -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/com.atproto.repo.uploadBlob"
+  done
+done
+```
+
+Then compare what `listSpaces` says at both servers. `checkAccountStatus` and `missing-blobs` say nothing of spaces. Servers of others remember for up to an hour where you were, and what somebody writes in your space meanwhile may show there only with the next thing that they write.
 
 ### Back to a server where you were before
 
-It may still have your account, turned off. Then you can't open one there. Do the same steps without the first, with the password and the handle that you had there. The repository that you bring takes the place of the old one: what you have deleted elsewhere is
-gone here too.
+It may still have your account, turned off. Then you can't open another one there. Take the steps for goat, with that server as `NEW` and the password that you had there as `NEW_PASSWORD`. In place of the first step sign in to the account that you have:
+
+```bash
+NEW_SIGN_IN_CODE=                     # empty at first. A code from a mail, if signing in there takes one
+old account login -u "$WHO" -p "$OLD_PASSWORD" --auth-factor-token "$SIGN_IN_CODE"
+DID=$(goat resolve --did "$WHO")
+new account login --pds-host "$NEW" -u "$DID" -p "$NEW_PASSWORD" --auth-factor-token "$NEW_SIGN_IN_CODE"
+```
+
+You have the handle again that you had there. The repository that you bring takes the place of the old one: what you have deleted elsewhere is gone here too.
 
 ### An account that was taken down
 
 It may leave a diamondback server. Its owner signs in with `"allowTakendown": true` in the body of `createSession`. goat and most pages don't offer that, but with curl you add it to `session`, and send
-`-H "$AT_OLD"` with getRepo and getBlob too. The birth date isn't in the preferences that such a session sees. A reference server doesn't let such an account go today, and its operator has to help.
+`-H "$AT_OLD"` with getRepo and getBlob too. The birth date isn't in the preferences that such a session sees. Some servers don't let such an account go, and then their operator has to help.
 
 ### The old server is gone, or sends no code
 
@@ -341,6 +460,8 @@ reach you, as the DID names a server where the account is still off.
 | No mail comes | look into the spam. The server may send none, and a diamondback that doesn't says so. Then its operator can put a key of yours into your DID, and [you sign for yourself](#the-old-server-is-gone-or-sends-no-code) |
 | `The email address of this account was changed lately, ...` | wait until the time that it names, or use the code in the mail that went to the address before |
 | `This server changes no DIDs in the PLC directory` | the operator has turned that off (`DIAMONDBACK_PLC_WRITES`). Ask them, or use a key of your own |
+| `AuthFactorTokenRequired` | signing in takes a code too, and it has just been mailed. See "Before you go" |
+| `failed exporting repo` with `bsky.social` in it | goat was told that address. See [From Bluesky's servers](#from-blueskys-servers) |
 | 413 `PayloadTooLarge`, or a 413 with a page of HTML | the first is the server's: a file is larger than it takes, or the repository is. The second comes from a proxy in front of it: ask the operator for a way past it |
 | `The repository isn't whole: ...` | the import was cut off. Send the same file again, then activate |
 | `DID document atproto_pds service endpoint does not match PDS public url`, `Server rotation key not included in PLC DID data` | step 6 hasn't happened yet, or named something else. Look at `goat account plc current` |
@@ -362,7 +483,9 @@ reach you, as the DID names a server where the account is still off.
 ## For whoever runs a server
 
 - **People can only come and go if the server may write to the directory** (`DIAMONDBACK_PLC_WRITES=true`, with `DIAMONDBACK_PLC_URL=https://plc.directory`) **and sends mails** (`DIAMONDBACK_MAIL_FROM`). Leave both on for as long as somebody has an account, or they can't leave. A `did:web` needs neither.
-- `DIAMONDBACK_BLOB_LIMIT` is 5 MB if you don't set it. Bluesky's servers take videos of up to 100 MB, and an account that has some can't bring them otherwise.
+- `DIAMONDBACK_BLOB_LIMIT` is 5 MB if you don't set it. **For people who come from Bluesky's servers set it to `300000000`**: a post in Bluesky's app may have a video of [300 MB](https://github.com/bluesky-social/atproto/blob/main/lexicons/app/bsky/embed/video.json), and whoever has some can't bring them otherwise. It costs no memory worth
+  mentioning, but the disk: each video takes what it has, and the backup as much again. An account may upload 1,000 files a day, which would be 300 GB, and one that moves in as many as its records name. So set `DIAMONDBACK_ACCOUNT_BLOBS` with it, such as `20000000000` for 20 GB. Whoever has more by then can't bring the rest.
+- `DIAMONDBACK_PULL=true` lets accounts that move here have this server fetch their data.
 - `DIAMONDBACK_ACCOUNT_BLOBS` limits what the files of one account may take. An account that moves in may upload 50,000 files a day, if its records name them, so without that limit it is the free space on the disk that ends it (`DIAMONDBACK_KEEP_FREE`).
 - A proxy in front must take the whole repository in one request, and wait until the server has answered.
 - Which of all this is ours and not the reference's is in [SURFACE.md](SURFACE.md), and what an app needs for it in [crates/server/OAUTH.md](../crates/server/OAUTH.md), "Moving away with an app".

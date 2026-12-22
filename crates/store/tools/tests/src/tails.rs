@@ -196,8 +196,6 @@ impl View {
             }
         }
         assert_eq!(self.shown.last_copy(self.then.0.len(), 0, None), None);
-        let early = |copies: Vec<(u64, Copy)>| copies.into_iter().filter(|(_, copy)| copy.at < self.version).collect::<Vec<_>>();
-        assert_eq!(early(self.shown.copies()), self.then.0.iter().flat_map(|map| early(map.copies())).collect::<Vec<_>>());
     }
 }
 

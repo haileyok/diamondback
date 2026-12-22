@@ -1,6 +1,6 @@
 //! A body that is read while it comes in.
 
-use crate::{Headers, Next, Source, Waker};
+use crate::{Body, Headers, Next, Source, Waker};
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::net::{Shutdown, TcpStream};
@@ -173,6 +173,40 @@ impl Incoming {
                 Next::End => return Ok(None),
                 Next::Fail => return Err(std::io::ErrorKind::UnexpectedEof.into()),
                 Next::Wait if until.is_some_and(|until| Instant::now() >= until) => return Err(std::io::ErrorKind::TimedOut.into()),
+                Next::Wait => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+}
+
+/// The body of another server's answer.
+pub struct Reading {
+    first: Option<Vec<u8>>,
+    source: Option<Box<dyn Source + Send>>,
+}
+
+impl Reading {
+    pub fn new(body: Body) -> Reading {
+        match body {
+            Body::Stream(source) => Reading { first: None, source: Some(source) },
+            Body::Bytes(bytes) => Reading { first: Some(bytes), source: None },
+            Body::Shared(bytes) => Reading { first: Some(bytes.to_vec()), source: None },
+            Body::Empty | Body::File { .. } => Reading { first: None, source: None },
+        }
+    }
+
+    pub fn read_within(&mut self, most: Duration) -> std::io::Result<Option<Arc<Vec<u8>>>> {
+        if let Some(bytes) = self.first.take().filter(|bytes| !bytes.is_empty()) {
+            return Ok(Some(Arc::new(bytes)));
+        }
+        let Some(source) = &mut self.source else { return Ok(None) };
+        let until = Instant::now() + most;
+        loop {
+            match source.next(FULL) {
+                Next::Data(piece) => return Ok(Some(piece)),
+                Next::End => return Ok(None),
+                Next::Fail => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Next::Wait if Instant::now() >= until => return Err(std::io::ErrorKind::TimedOut.into()),
                 Next::Wait => std::thread::sleep(Duration::from_millis(1)),
             }
         }

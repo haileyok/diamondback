@@ -17,7 +17,8 @@ counted is the store's files up to their last byte that isn't zero, as it takes 
     deletes     one by one, of 36,000 tiny records that came with one import, in a tree whose root is that long: the most that a point can give
     preferences putPreferences, with other ones of 299 KB each time
     imports     importRepo, with files of 30 MB that each bring new records and leave the old ones
-    moves       importRepo into an account that isn't active, which has other points: files of up to 270 MB that leave the old records and each bring new ones
+    moves       importRepo into an account that isn't active, which has other points: files of up to 270 MB that leave the old records and each bring new ones. It may have
+                2 GB in the end (DIAMONDBACK_ACCOUNT_DATA), as with deploy/
     replaces    the same, but nothing of the last file is in the next one
     turns       in each hour the account is turned off, `moves`, and it is turned on again, and `creates`: the most that anybody can have here that stays
     uploads     blobs of 5 MiB, first those that no record names, with the owner's password and with three app passwords, and then each with a record. This is one day
@@ -185,14 +186,15 @@ class Writer:
                 self.known[said["uri"].split("/", 3)[3]] = cid_bytes(said["cid"])
             return answer.status != 429
         self.end_file(answer.status)
-        if answer.status == 429:
+        # Too many points, or more than an account may have by an import.
+        if answer.status in (429, 413):
             self.size = (self.size + 1) % len(self.sizes)
             return self.size > 0
         return True
 
     def end_file(self, status):
         """The account has what the last file brought, or not."""
-        for key in self.brought if status == 429 else []:
+        for key in self.brought if status in (429, 413) else []:
             del self.known[key]
         self.brought = []
 
@@ -640,7 +642,7 @@ async def run(name, binary, days, renews):
     set_ahead(ahead, 0)
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", library, HERE / "crash/ahead.c", "-ldl"], check=True)
     view = "did:web:view.test#bsky_appview"
-    await site.begin(1, DIAMONDBACK_RATE_LIMITS="true", DIAMONDBACK_APPVIEW=view, LD_PRELOAD=str(library), CLOCK_AHEAD=str(ahead))
+    await site.begin(1, DIAMONDBACK_RATE_LIMITS="true", DIAMONDBACK_APPVIEW=view, DIAMONDBACK_ACCOUNT_DATA=str(2000 * MB), LD_PRELOAD=str(library), CLOCK_AHEAD=str(ahead))
     writer, store = Writer(site), site.folder / "data/store"
     make = {"numbers": lambda: writer.large("putRecord", "self"), "most": writer.deletes}.get(name) or getattr(writer, name, None)
     # What the account does, and what becomes of it before that.
@@ -674,7 +676,7 @@ async def run(name, binary, days, renews):
                     break
                 if answer.status == 200:
                     count += 1
-                elif (name != "node" or answer.status != 400) and answer.status != 429:
+                elif (name != "node" or answer.status != 400) and answer.status != 429 and not (turn and answer.status == 413):
                     sys.exit(f"{name}: {answer.status} {answer.error}")
                 if count % 100 == 0 or turn and method == IMPORT:
                     # That is another limit, of an address.

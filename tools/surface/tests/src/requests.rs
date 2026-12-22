@@ -108,7 +108,7 @@ impl Site {
                 self.pds.handle(Request { head, body: RequestBody::Bytes(sent.body.to_vec()) }, sender);
             }
             // It isn't read then. The stand-in has no such body to give, and the answer to one that is too long is the same.
-            Admit::Stream => sender.answer(self.pds.too_large(&head)),
+            Admit::Stream | Admit::Either { .. } => sender.answer(self.pds.too_large(&head)),
         }
         answer
     }

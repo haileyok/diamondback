@@ -17,7 +17,7 @@ from wire import Client, NoAnswer
 
 HERE = pathlib.Path(__file__).resolve().parent
 # What the server says in every life.
-USUAL = ["is served on", "says who the client is", "connections at once", "diamondback: stopped"]
+USUAL = ["is served on", "THERE IS NO BACKUP", "by the size of the disk", "says who the client is", "connections at once", "diamondback: stopped"]
 
 
 class Server:

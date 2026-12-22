@@ -22,8 +22,9 @@ const IDLE: Duration = Duration::from_secs(10);
 /// A thread gives back what its heap keeps after so many pieces of work. What others have freed of a thread's memory only it can give back.
 const PIECES: u32 = 1000;
 
-/// Work that has a place. `true`: a thread does it now. `false`: somebody else got the place, so it isn't done, and has to say so to whoever waits for it.
-pub type Work = Box<dyn FnOnce(bool) + Send>;
+/// Work that has a place. A thread does it now, and the place is free again once it drops that, or it takes it along to another `run`. `None`: somebody else got the place, so it isn't
+/// done, and has to say so to whoever waits for it.
+pub type Work = Box<dyn FnOnce(Option<Place>) + Send>;
 /// The next piece of something that goes on.
 pub type More = Box<dyn FnOnce() + Send>;
 
@@ -228,6 +229,8 @@ struct State {
     begun: u64,
     /// The last one that was wanted couldn't be had, and that has been said.
     is_short: bool,
+    /// Nobody has the lane any more.
+    is_over: bool,
 }
 
 struct Resting {
@@ -341,9 +344,22 @@ struct Shared {
     most_busy: usize,
 }
 
-/// Work that a few threads do.
+/// Work that a few threads do. With its last clone go its threads, once they have done what waits.
 #[derive(Clone)]
-pub struct Lane(Arc<Shared>);
+pub struct Lane(Arc<Shared>, Arc<Last>);
+
+/// Nobody can bring work any more once this is gone.
+struct Last(Arc<Shared>);
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.is_over = true;
+        let resting = std::mem::take(&mut state.resting);
+        drop(state);
+        resting.iter().for_each(|thread: &Resting| { thread.called.notify_one(); });
+    }
+}
 
 /// Room for one piece of work. Dropping it gives the room back.
 pub struct Place {
@@ -371,6 +387,7 @@ impl Lane {
             threads: threads.min(1),
             begun: 1,
             is_short: false,
+            is_over: false,
         };
         let shared = Arc::new(Shared { name: name.to_string(), state: Mutex::new(state), threads, idle, most, most_each, most_busy });
         // The others come when they are needed. One always stays, so whatever waits is done even if no other can be had.
@@ -379,7 +396,7 @@ impl Lane {
         {
             panic!("can't start a thread: {}", error);
         }
-        Lane(shared)
+        Lane(shared.clone(), Arc::new(Last(shared)))
     }
 
     /// `None` if there is no room, for everybody, for this client or for this account, and nobody has more than their share of it. If somebody has, their newest work that waits
@@ -410,7 +427,7 @@ impl Lane {
         state.held.insert(number, new);
         drop(state);
         if let Some(work) = ended {
-            work(false);
+            work(None);
         }
         Some(place)
     }
@@ -420,7 +437,7 @@ impl Lane {
         self.0.state.lock().unwrap().held.len()
     }
 
-    /// The place is free again when the work is done, or when somebody else gets it.
+    /// Work that goes on in pieces brings its place again each time. Then it is behind all others, and somebody else may still get the place.
     pub fn run(&self, place: Place, work: Work) {
         self.push(place.rank, place.whose.clone(), Piece::Work(place, work));
     }
@@ -469,8 +486,12 @@ fn begin(shared: &Arc<Shared>, number: u64) -> io::Result<()> {
 }
 
 impl Shared {
-    /// Waits until somebody calls this thread. `None`: nobody has for a while, and it has left the lane.
+    /// Waits until somebody calls this thread. `None`: nobody has for a while, or nobody will, and it has left the lane.
     fn rest<'a>(&'a self, mut state: MutexGuard<'a, State>, number: u64, called: &Arc<Condvar>) -> Option<MutexGuard<'a, State>> {
+        if state.is_over {
+            state.threads -= 1;
+            return None;
+        }
         state.resting.push(Resting { number, called: called.clone() });
         let since = Instant::now();
         let mut stays = false;
@@ -516,19 +537,12 @@ fn work(shared: &Shared, number: u64) {
         };
         drop(state);
         pieces += 1;
-        let place = match piece {
-            Piece::Work(place, work) => {
-                work(true);
-                Some(place)
-            }
-            Piece::More(more) => {
-                more();
-                None
-            }
-        };
+        match piece {
+            Piece::Work(place, work) => work(Some(place)),
+            Piece::More(more) => more(),
+        }
         // Whatever this makes possible, the thread itself does next.
         shared.state.lock().unwrap().is_done(&whose);
-        drop(place);
     }
 }
 
@@ -564,6 +578,18 @@ impl Memory {
 }
 
 impl Portion {
+    /// It has to be so much, or more than it is. `false`: there isn't as much left, and it stays as it is.
+    pub fn grow(&mut self, bytes: usize) -> bool {
+        let more = bytes.saturating_sub(self.bytes);
+        let mut left = self.left.lock().unwrap();
+        match left.checked_sub(more) {
+            Some(rest) => *left = rest,
+            None => return false,
+        }
+        self.bytes += more;
+        true
+    }
+
     /// It turns out that no more than this is needed.
     pub fn shrink(&mut self, bytes: usize) {
         let rest = self.bytes.saturating_sub(bytes);
@@ -633,9 +659,9 @@ mod tests {
     fn begin(lane: &Lane, client: IpAddr, account: Option<&str>, name: &'static str, said: &Sender<&'static str>) -> Sender<()> {
         let (end, until) = channel();
         let said = said.clone();
-        let work = move |is_on: bool| {
-            said.send(if is_on { name } else { "refused" }).unwrap();
-            if is_on {
+        let work = move |place: Option<Place>| {
+            said.send(if place.is_some() { name } else { "refused" }).unwrap();
+            if place.is_some() {
                 let _ = until.recv();
             }
         };
@@ -645,6 +671,49 @@ mod tests {
 
     fn next(said: &Receiver<&'static str>) -> &'static str {
         said.recv_timeout(PATIENCE).unwrap()
+    }
+
+    /// What waits is done even if nobody has the lane any more, and then nothing is left of it. A place may be there for longer.
+    #[test]
+    fn a_lane_ends_with_whoever_has_it() {
+        let lane = Lane::with("test", 2, 100, 100, 100, Duration::from_secs(3600));
+        let (say, said) = channel();
+        let ends: Vec<Sender<()>> = ["one", "two", "three", "four"].into_iter().map(|name| begin(&lane, address(1), None, name, &say)).collect();
+        let place = lane.place(address(2), None).unwrap();
+        let (left, other) = (Arc::downgrade(&lane.0), lane.clone());
+        drop(lane);
+        // Both threads are busy, and two pieces wait.
+        let mut all = vec![next(&said), next(&said)];
+        assert!(!left.upgrade().unwrap().state.lock().unwrap().is_over);
+        drop(other);
+        ends.into_iter().for_each(|end| end.send(()).unwrap());
+        all.extend([next(&said), next(&said)]);
+        all.sort_unstable();
+        assert_eq!(all, ["four", "one", "three", "two"]);
+        let is_gone = |count: usize| {
+            let since = Instant::now();
+            while left.strong_count() > count && since.elapsed() < PATIENCE {
+                thread::yield_now();
+            }
+            left.strong_count() == count
+        };
+        assert!(is_gone(1), "only the place has it");
+        drop(place);
+        assert!(is_gone(0));
+        // The same for threads that rest.
+        let lane = Lane::with("test", 1, 1, 1, 1, Duration::from_secs(3600));
+        begin(&lane, address(1), None, "five", &say).send(()).unwrap();
+        assert_eq!(next(&said), "five");
+        while lane.0.state.lock().unwrap().resting.is_empty() {
+            thread::yield_now();
+        }
+        let left = Arc::downgrade(&lane.0);
+        drop(lane);
+        let since = Instant::now();
+        while left.strong_count() > 0 {
+            assert!(since.elapsed() < PATIENCE);
+            thread::yield_now();
+        }
     }
 
     #[test]
@@ -671,6 +740,50 @@ mod tests {
         drop(first);
         let order: Vec<&str> = (0..7).map(|_| next(&said)).collect();
         assert_eq!(order, ["a1", "b1", "c1", "a2", "b2", "c2", "a3"]);
+    }
+
+    /// Work in three pieces, which says its name at each.
+    fn in_pieces(lane: &Lane, place: Place, left: u32, name: &'static str, said: &Sender<&'static str>) {
+        let (own, said) = (lane.clone(), said.clone());
+        lane.run(place, Box::new(move |place| {
+            said.send(if place.is_some() { name } else { "refused" }).unwrap();
+            if let (Some(place), true) = (place, left > 1) {
+                in_pieces(&own, place, left - 1, name, &said);
+            }
+        }));
+    }
+
+    /// Whoever goes on has the same place for all of it, and is behind the others each time. If somebody else gets the place in between, it ends.
+    #[test]
+    fn work_that_goes_on_in_pieces() {
+        let lane = Lane::start("test", 1, 3, 2, 1);
+        let (say, said) = channel();
+        let first = begin(&lane, address(1), None, "first", &say);
+        assert_eq!(next(&said), "first");
+        for (client, name) in [(2, "a"), (3, "b")] {
+            in_pieces(&lane, lane.place(address(client), None).unwrap(), 3, name, &say);
+        }
+        assert_eq!(lane.taken(), 3);
+        drop(first);
+        assert_eq!((0..6).map(|_| next(&said)).collect::<Vec<_>>(), ["a", "b", "a", "b", "a", "b"]);
+        all_rest(&lane);
+        assert_eq!(lane.taken(), 0);
+
+        // The third piece doesn't come, as somebody else is there who has less.
+        let lane = Lane::start("test", 1, 3, 3, 1);
+        let (hold, held) = channel::<()>();
+        let (own, say_) = (lane.clone(), say.clone());
+        lane.run(lane.place(address(2), None).unwrap(), Box::new(move |place| {
+            say_.send("a1").unwrap();
+            in_pieces(&own, place.unwrap(), 1, "a2", &say_);
+            say_.send("waits").unwrap();
+            let _ = held.recv();
+        }));
+        assert_eq!((next(&said), next(&said)), ("a1", "waits"));
+        let others: Vec<Place> = (0..2).map(|_| lane.place(address(2), None).unwrap()).collect();
+        let mine = lane.place(address(3), None).unwrap();
+        assert_eq!(next(&said), "refused");
+        drop((hold, others, mine));
     }
 
     #[test]
@@ -854,7 +967,7 @@ mod tests {
         for (number, (client, account, name)) in all.iter().enumerate() {
             let Some(place) = lane.place(*client, *account) else { continue };
             let gone = gone.clone();
-            lane.run(place, Box::new(move |is_on: bool| gone.send((number, is_on)).unwrap()));
+            lane.run(place, Box::new(move |place: Option<Place>| gone.send((number, place.is_some())).unwrap()));
             names.push((number, *name));
             for (number, is_on) in went.try_iter() {
                 assert!(!is_on);
@@ -1003,7 +1116,7 @@ mod tests {
         assert_eq!(next(&said), "first");
         let work = |name: &'static str| {
             let say = say.clone();
-            Box::new(move |_: bool| say.send(name).unwrap())
+            Box::new(move |_: Option<Place>| say.send(name).unwrap())
         };
         for _ in 0..8 {
             lane.run(lane.place_last(address(2)).unwrap(), work("last"));

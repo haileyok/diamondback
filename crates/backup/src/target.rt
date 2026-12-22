@@ -1,0 +1,239 @@
+//! Where backups are kept: a folder, or a bucket. Both do the same four things with objects that have names.
+
+use crate::bucket::{Bucket, Place};
+use crate::folder::Folder;
+use crate::names;
+use crate::seal::Keys;
+use crate::when::SECOND;
+use hash::HmacKey;
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+/// Why something wasn't done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// There is no object of this name.
+    Missing,
+    /// There is one already, and this was only for a new one.
+    Exists,
+    /// It was understood and refused, and a second try won't help before somebody has changed something.
+    Refused(String),
+    /// No answer came, or one that says to come back later.
+    Away(String),
+}
+
+impl Fault {
+    pub fn text(&self) -> String {
+        match self {
+            Fault::Missing => "it isn't there".to_string(),
+            Fault::Exists => "it is there already".to_string(),
+            Fault::Refused(why) | Fault::Away(why) => why.clone(),
+        }
+    }
+}
+
+/// An object in a list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub length: u64,
+    /// When it was written, by the clock of whoever keeps it.
+    pub time_ms: u64,
+}
+
+/// Where something is kept.
+#[derive(Clone)]
+pub enum Target {
+    Folder(PathBuf),
+    Bucket { egress: SocketAddr, place: Arc<Place> },
+}
+
+/// One thread's way there. Whoever has one calls objects by their names without the tags at the end (`names::tagged`).
+pub struct Hand {
+    way: Way,
+    tags: Arc<HmacKey>,
+    /// Some objects that were in the way and that we haven't named, by their names there.
+    strangers: BTreeSet<String>,
+    /// How often something is asked for if no answer comes.
+    tries: u32,
+}
+
+enum Way {
+    Folder(Folder),
+    Bucket(Bucket),
+}
+
+/// With so many tries it takes a minute and a half until somebody hears that nobody is there.
+const PATIENT: u32 = 12;
+
+/// So many bytes a list may take here that is wanted as a whole. With our names that is a million of them, and only of the things and of the log's pieces there may ever be so many. Nobody asks for all of those at once.
+const MANY: usize = 160 << 20;
+
+/// So many strangers are remembered.
+const STRANGERS: usize = 1000;
+
+impl Target {
+    /// For whoever does all of its work again if something fails.
+    pub fn hand(&self, keys: &Keys) -> Hand {
+        self.hand_with(keys, 1)
+    }
+
+    /// For whoever asks for many things, and would have to begin with all of them again.
+    pub fn patient_hand(&self, keys: &Keys) -> Hand {
+        self.hand_with(keys, PATIENT)
+    }
+
+    pub fn hand_with(&self, keys: &Keys, tries: u32) -> Hand {
+        let way = match self {
+            Target::Folder(folder) => Way::Folder(Folder::new(folder.clone())),
+            Target::Bucket { egress, place } => Way::Bucket(Bucket::new(*egress, place.clone())),
+        };
+        Hand { way, tags: keys.tags(), strangers: BTreeSet::new(), tries }
+    }
+
+    pub fn is_folder(&self) -> bool {
+        matches!(self, Target::Folder(_))
+    }
+
+    /// For lines of the log.
+    pub fn text(&self) -> String {
+        match self {
+            Target::Folder(folder) => folder.display().to_string(),
+            Target::Bucket { place, .. } => place.text(),
+        }
+    }
+}
+
+impl Hand {
+    fn ask<T, F: FnMut(&mut Way) -> Result<T, Fault>>(&mut self, work: F) -> Result<T, Fault> {
+        let mut work = work;
+        let mut tries = 1;
+        loop {
+            match work(&mut self.way) {
+                Err(Fault::Away(_)) if tries < self.tries => {
+                    thread::sleep(Duration::from_millis((SECOND / 5) << tries.min(6)));
+                    tries += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Writes an object. When this returns it is there to stay. With `is_new` it doesn't take the place of another one, if whoever keeps it can promise that.
+    /// It is tried once, as a second try would find what the first one has written.
+    pub fn put(&mut self, name: &str, object: &[u8], is_new: bool) -> Result<(), Fault> {
+        let name = &names::tagged(&self.tags, name);
+        match &mut self.way {
+            Way::Folder(folder) => folder.put(name, object, is_new),
+            Way::Bucket(bucket) => bucket.put(name, object, is_new),
+        }
+    }
+
+    pub fn get(&mut self, name: &str, most: usize) -> Result<Vec<u8>, Fault> {
+        let name = names::tagged(&self.tags, name);
+        self.ask(|way| match way {
+            Way::Folder(folder) => folder.get(&name, most),
+            Way::Bucket(bucket) => bucket.get(&name, most),
+        })
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<(), Fault> {
+        let name = names::tagged(&self.tags, name);
+        self.ask(|way| match way {
+            Way::Folder(folder) => folder.delete(&name),
+            Way::Bucket(bucket) => bucket.delete(&name),
+        })
+    }
+
+    /// Some objects of ours whose names begin like this and come after `after`, in the order of their names. Whether there may be more behind the last one. What we haven't named isn't there for anybody.
+    pub fn list(&mut self, prefix: &str, after: &str) -> Result<(Vec<Found>, bool), Fault> {
+        self.list_behind(prefix, names::behind(after))
+    }
+
+    fn list_behind(&mut self, prefix: &str, after: String) -> Result<(Vec<Found>, bool), Fault> {
+        let mut after = after;
+        loop {
+            let (found, has_more) = self.ask(|way| match way {
+                Way::Folder(folder) => folder.list(prefix, &after),
+                Way::Bucket(bucket) => bucket.list(prefix, &after),
+            })?;
+            let last = found.iter().map(|one| &one.name).max().cloned();
+            let mut ours: Vec<Found> = Vec::with_capacity(found.len());
+            for one in found {
+                match names::untagged(&self.tags, &one.name) {
+                    Some(name) => ours.push(Found { name: name.to_string(), ..one }),
+                    None if self.strangers.len() < STRANGERS => drop(self.strangers.insert(one.name)),
+                    None => {}
+                }
+            }
+            if ours.windows(2).any(|two| two[0].name >= two[1].name) {
+                return Err(Fault::Refused("a list isn't in the order of its names".to_string()));
+            }
+            if !ours.is_empty() || !has_more {
+                return Ok((ours, has_more));
+            }
+            // A whole page of strangers.
+            after = last.filter(|last| *last > after).ok_or_else(|| Fault::Refused("a list says that it goes on, and doesn't".to_string()))?;
+        }
+    }
+
+    /// Calls `each` with some of them after the other, so that it never matters how many there are. `after` may be any text here.
+    pub fn list_each<F: FnMut(&mut Hand, Vec<Found>) -> Result<(), Fault>>(&mut self, prefix: &str, after: &str, each: F) -> Result<(), Fault> {
+        let mut each = each;
+        let mut after = after.to_string();
+        loop {
+            let (found, has_more) = self.list_behind(prefix, after)?;
+            let Some(last) = found.last() else { return Ok(()) };
+            after = names::behind(&last.name);
+            each(self, found)?;
+            if !has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The first one that comes after this text.
+    pub fn first_behind(&mut self, prefix: &str, after: &str) -> Result<Option<Found>, Fault> {
+        Ok(self.list_behind(prefix, after.to_string())?.0.into_iter().next())
+    }
+
+    /// All of them.
+    pub fn list_all(&mut self, prefix: &str) -> Result<Vec<Found>, Fault> {
+        let mut all: Vec<Found> = Vec::new();
+        let mut size = 0usize;
+        self.list_each(prefix, "", |_, found| {
+            size = found.iter().fold(size, |sum: usize, one: &Found| sum.saturating_add(one.name.len() + 64));
+            // Whoever sends more must not take all of the memory.
+            if size > MANY {
+                return Err(Fault::Refused(format!("there are far too many objects in {}", prefix)));
+            }
+            all.extend(found);
+            Ok(())
+        })?;
+        Ok(all)
+    }
+
+    /// Those that this one has come across, by their names there.
+    pub fn strangers(&self) -> &BTreeSet<String> {
+        &self.strangers
+    }
+
+    /// Removes what an attempt that was cut off has left. A bucket has nothing of the kind.
+    pub fn tidy(&mut self) {
+        if let Way::Folder(folder) = &mut self.way {
+            folder.tidy();
+        }
+    }
+
+    /// What time it is there, in milliseconds since 1970, as of the last answer. The times in a list are by that clock.
+    pub fn now_ms(&self) -> u64 {
+        match &self.way {
+            Way::Folder(_) => crate::when::now_ms(),
+            Way::Bucket(bucket) => bucket.now_ms(),
+        }
+    }
+}

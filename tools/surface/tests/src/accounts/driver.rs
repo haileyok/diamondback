@@ -173,8 +173,23 @@ impl Site {
         match self.pds.admit(&head) {
             Admit::Body { .. } => self.pds.handle(Request { head, body: RequestBody::Bytes(body.as_bytes().to_vec()) }, sender),
             Admit::Answer(response) | Admit::Refuse { response, .. } => sender.answer(response),
-            Admit::Stream => panic!("it wants the body as it comes"),
+            Admit::Stream | Admit::Either { .. } => panic!("it wants the body as it comes"),
         }
+        answer
+    }
+
+    /// A blob, as http hands it over: a long one as it comes.
+    fn upload(&self, token: &str, bytes: &[u8]) -> Receiver<Answered> {
+        let mut headers = Headers::new();
+        for (name, value) in [("Authorization", format!("Bearer {token}")), ("Content-Type", "video/mp4".into()), ("Content-Length", bytes.len().to_string())] {
+            assert!(headers.add(name, &value));
+        }
+        let path = "/xrpc/com.atproto.repo.uploadBlob".to_string();
+        let head = Head { method: Method::Post, target: path.clone(), path, query: Vec::new(), headers, peer: "127.0.0.1:1234".parse().unwrap(), client: Some(client("127.0.0.1")), upgrades: false, note: OnceLock::new() };
+        let Admit::Either { max } = self.pds.admit(&head) else { panic!("it wants something else") };
+        let body = if bytes.len() > max { RequestBody::Stream(http::Incoming::standin(bytes, true)) } else { RequestBody::Bytes(bytes.to_vec()) };
+        let (sender, answer) = http::Reply::standin();
+        self.pds.handle(Request { head, body }, sender);
         answer
     }
 
@@ -247,6 +262,21 @@ const SIGN_IN: &str = "/xrpc/com.atproto.server.createSession";
 fn refused(site: &Site) -> String {
     let line = site.world.server.refusals.line(Instant::now(), true).unwrap_or_default();
     line.strip_prefix("requests refused since the last such line: ").unwrap_or_default().to_string()
+}
+
+/// Whoever has sent hundreds of MB isn't told then that too many wait for the disk. A picture is.
+#[test]
+fn a_large_blob_waits_for_the_disk() {
+    let (proxy, address) = Proxy::start();
+    let site = Site::with_config(proxy, address, |config| config.blob_limit = 20 << 20, |_| ());
+    let token = site.world.account("alice").at("accessJwt");
+    let places = take_all(&site.world.server.disk, "127.0.0.1", 32);
+    let (status, name, message) = BUSY;
+    answer_of(site.upload(&token, &vec![1; 300_000])).is(status, name, message);
+    let blob = answer_of(site.upload(&token, &vec![2; 9_000_000])).ok();
+    assert_eq!((blob.at("blob/size"), blob.at("blob/mimeType")), ("9000000".into(), "video/mp4".into()));
+    drop(places);
+    answer_of(site.upload(&token, &vec![1; 300_000])).ok();
 }
 
 /// Strangers can have us ask servers of theirs, which take their time, and whoever has a session can make us ask the PLC directory. That keeps nobody from the mail
@@ -679,6 +709,25 @@ fn an_account_leaves_room_in_a_lane() {
     let busy = site.keep_busy(&server.counts, 2, 1, |_| server.counts.place(client("192.0.2.1"), Some(&did)));
     let _other = site.keep_busy(&server.counts, 1, 1, |_| server.counts.place(client("192.0.2.1"), Some("bob")));
     drop(busy);
+}
+
+/// A count of more than 20,000 things goes on behind the others in its own lane, with the place that it has.
+#[test]
+fn a_long_count_stays_in_its_lane() {
+    let mut made = Vec::new();
+    let site = Site::new(|world| {
+        made.push(world.account("alice"));
+        let number = world.server.store.account(&made[0].at("did")).unwrap();
+        let upload = |bytes: &[u8]| world.ask(&Ask::upload("com.atproto.repo.uploadBlob", "image/png", bytes).bearer(&made[0].at("accessJwt"))).ok();
+        let row = row(world, number, format!("f/{}", upload(b"one").at("blob/ref/$link")).as_bytes());
+        let cid = |i: u32| cbor::Cid::of(cbor::Codec::Raw, &i.to_be_bytes()).to_text();
+        put(world, number, (0..49_999).map(|i| (format!("f/{}", cid(i)).into_bytes(), row.clone())).collect());
+    });
+    let server = &site.world.server;
+    let _others = site.stop(&server.imports, 1);
+    let answer = site.begin_from("192.0.2.9", &[("Authorization", &format!("Bearer {}", made[0].at("accessJwt")))], Method::Get, "/xrpc/com.atproto.server.checkAccountStatus", "");
+    assert_eq!(answer_of(answer).ok().at("importedBlobs"), "50000");
+    until("the place is free", || server.counts.taken() == 0);
 }
 
 /// Many addresses with a few sign-ins each leave no place for anybody else. But somebody who has none gets one of theirs.

@@ -1,0 +1,355 @@
+//! What a backup needs of a store that is running (crates/backup/DESIGN.md): the log group by group, the names of files that never change, and a word before the log names
+//! new ones. Nothing here changes the store.
+
+#![dialect(Rust)]
+
+use crate::checkpoint::read_head;
+use crate::checkpoints;
+use crate::disk::{Disk, DiskFile, OpenError};
+use crate::engine::{Engine, Shared};
+use crate::fields::prefix_of;
+use crate::files::{Found, Kind, Table};
+use crate::group::{self, HEAD, PAGE};
+use crate::log::Segment;
+use crate::names;
+use crate::segment::HEADER;
+use crate::sum::{Secret, Sum};
+use crate::table::{PIECE, ROW};
+use crate::types::{Position, ReadError, Reads};
+use crate::view::View;
+use cbor::Cid;
+use std::io;
+use std::sync::Arc;
+
+/// Copies the store's files to another place while it runs. A copy of the log is good only with the files that it names. So whoever has written new ones gives them to `begin`, and has the log
+/// name them once `is_there` says so. Nobody has to: a piece of the log waits for files that aren't there yet, and with it all that comes behind.
+pub trait Copier: Send + Sync {
+    /// These files are on the disk now, with their names, and don't change any more. It doesn't wait for anything.
+    fn begin(&self, paths: &[String]);
+
+    /// Whether there is nothing to wait for: they are there, or they can't be brought there now.
+    fn is_there(&self, paths: &[String]) -> bool;
+
+    /// The batch before this position deletes an account. It may not be durable yet. Called on the thread of whoever submitted it.
+    fn deleted(&self, end: Position);
+}
+
+/// So many bytes of a repository, or of a checkpoint, are checked with one read.
+const AT_ONCE: usize = 1 << 20;
+
+/// The bytes of a segment's first page that aren't always zero.
+pub const FRONT: usize = 64;
+
+/// Some groups of the log, one behind the other, all in one of its files.
+pub struct Piece {
+    /// The front of the first page of that file.
+    pub front: Vec<u8>,
+    /// Where the file begins, and how long it is.
+    pub first: u64,
+    pub length: u64,
+    /// The positions of the first group and behind the last one.
+    pub start: u64,
+    pub end: u64,
+    /// How far the log was durable then. The last group may be in front of that: a file ends, or the piece would be too long.
+    pub durable: u64,
+    /// The groups, each without the zeros at its end.
+    pub bytes: Vec<u8>,
+    /// How many bytes of each there are.
+    pub groups: Vec<u32>,
+    /// Where the batches stand in `bytes`, from and to.
+    pub batches: Vec<(usize, usize)>,
+}
+
+/// What a read of the log came to.
+pub enum Shipped {
+    Piece(Piece),
+    /// Nothing behind this position is durable yet.
+    Nothing,
+    /// The log begins only here.
+    Gone(u64),
+    /// The log ends there, and goes on here (`jump`).
+    Jump(u64),
+}
+
+/// A store, for whoever copies it. It stays readable when the store is closed.
+pub struct Shipping<D: Disk> {
+    shared: Arc<Shared<D>>,
+}
+
+impl<D: Disk> Clone for Shipping<D> {
+    fn clone(&self) -> Shipping<D> {
+        Shipping { shared: self.shared.clone() }
+    }
+}
+
+impl<D: Disk> Engine<D> {
+    pub fn shipping(&self) -> Shipping<D> {
+        Shipping { shared: self.shared.clone() }
+    }
+}
+
+impl<D: Disk> Shipping<D> {
+    /// Where the log began when the store was made.
+    pub fn origin(&self) -> u64 {
+        self.shared.log.origin
+    }
+
+    /// An account as it is now.
+    pub fn view(&self, account: u32) -> Option<View<D>> {
+        self.shared.view(account, Reads::Wait)
+    }
+
+    /// The numbers of some accounts behind this one, in their order.
+    pub fn accounts_after(&self, account: u32, limit: usize) -> Vec<u32> {
+        let state = self.shared.state.lock().unwrap();
+        let Some(first) = account.checked_add(1) else { return Vec::new() };
+        state.accounts().from(first).take(limit).map(|(number, _)| *number).collect()
+    }
+
+    pub fn did(&self, account: u32) -> Option<String> {
+        self.shared.did(account)
+    }
+
+    /// A number that no other store has, and as secret as the store.
+    pub fn secret(&self) -> u64 {
+        self.shared.secret()
+    }
+
+    /// Everything before this position is on the disk.
+    pub fn durable(&self) -> u64 {
+        self.shared.log.durable()
+    }
+
+    /// Everything that was submitted so far is before this position. A view may show what isn't durable yet, and never anything behind this.
+    pub fn submitted(&self) -> u64 {
+        self.shared.state.lock().unwrap().applied()
+    }
+
+    /// Waits until that is so of this position, or the store is closed.
+    pub fn wait(&self, position: Position) {
+        let _ = self.shared.log.wait(position.0);
+    }
+
+    /// Where each file of the log begins, oldest first.
+    pub fn segments(&self) -> Vec<u64> {
+        self.shared.log.segments().iter().map(|segment| segment.first).collect()
+    }
+
+    /// The groups from this position on, which has to be the end of one, as many as fit into `most` bytes, but at least one. Each has the right sum, or it is an error.
+    pub fn read_log(&self, at: u64, most: usize) -> io::Result<Shipped> {
+        // Asked for before the files, so that all of it is in one of these, and none of it behind the groups of the last.
+        let durable = self.durable();
+        let segments = self.shared.log.segments();
+        if at >= durable {
+            return Ok(Shipped::Nothing);
+        }
+        let after = segments.partition_point(|segment| segment.first <= at);
+        let Some(segment) = after.checked_sub(1).and_then(|index| segments.get(index)) else {
+            return Ok(Shipped::Gone(segments.first().map_or(durable, |oldest| oldest.first)));
+        };
+        let next = segments.get(after).map(|next| next.first);
+        let stop = next.unwrap_or(durable).min(durable).min(segment.end);
+        // The next file begins just where this one ends, but for one that `jump` has made.
+        let jump = next.filter(|next| *next > segment.end);
+        if at >= stop {
+            return Ok(jump.map_or(Shipped::Nothing, Shipped::Jump));
+        }
+        let there = (stop - at) as usize;
+        let mut bytes = read(segment, at, there.min(most.max(PAGE) / PAGE * PAGE))?;
+        if let Some(size) = size_of(&bytes)
+            && size > bytes.len()
+            && size <= there
+        {
+            bytes = read(segment, at, size)?;
+        }
+        let secret = &self.shared.log.secret;
+        let mut piece = Piece { front: front(segment)?, first: segment.first, length: segment.file.length()?, start: at, end: at, durable, bytes: Vec::new(), groups: Vec::new(), batches: Vec::new() };
+        let mut from = 0;
+        while let Some((batches, size)) = group::read(secret, piece.end, &bytes[from..]) {
+            let mut behind = piece.bytes.len() + HEAD;
+            let mut length = HEAD;
+            for batch in &batches {
+                piece.batches.push((behind + 4, behind + 4 + batch.len()));
+                behind += 4 + batch.len();
+                length += 4 + batch.len();
+            }
+            piece.bytes.extend_from_slice(&bytes[from..from + length]);
+            piece.groups.push(length as u32);
+            from += size;
+            piece.end += size as u64;
+        }
+        if let Some(next) = jump
+            && piece.groups.is_empty()
+            && bytes.iter().all(|byte| *byte == 0)
+        {
+            return Ok(Shipped::Jump(next));
+        }
+        // What is left has to be a part of the next one, or the zeros at the end of a file in front of a jump.
+        let is_cut = bytes.len() < there && size_of(&bytes[from..]).is_none_or(|size| size > bytes.len() - from);
+        let is_end = jump.is_some() && bytes[from..].iter().all(|byte| *byte == 0);
+        if piece.groups.is_empty() || from < bytes.len() && !is_cut && !is_end {
+            return Err(io::Error::other(format!("the log can't be read at {}", piece.end)));
+        }
+        Ok(Shipped::Piece(piece))
+    }
+
+    /// The checkpoints that there are: where the replay begins, newest first.
+    pub fn checkpoints(&self) -> io::Result<Vec<u64>> {
+        // By their names, so that one that can't be opened is among them. Whoever copies them has to say so.
+        Ok(checkpoints::list(&self.shared.disk)?.0)
+    }
+
+    /// The file of this name in the store's folder. `None`: it isn't there any more.
+    pub fn open(&self, path: &str) -> io::Result<Option<D::File>> {
+        match self.shared.disk.open(path, Reads::Wait) {
+            Ok(file) => Ok(Some(file)),
+            Err(OpenError::Missing) => Ok(None),
+            Err(OpenError::Cold) => Err(io::Error::other("an open that may wait doesn't wait")),
+            Err(OpenError::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Whether the file at `at` is the account's file that has the name `path`: all of it is read, and each sum compared. An error says what can't be read, or isn't as the store has written it. What the store itself
+    /// couldn't read any more when it wrote the file is none.
+    pub fn look_over(&self, path: &str, at: &str) -> io::Result<()> {
+        let damaged = |what: &str| io::Error::other(format!("{what} can't be read, or isn't as it was written"));
+        let file = self.open(at)?.ok_or(io::Error::from(io::ErrorKind::NotFound))?;
+        let table = Table::open(file, self.secret(), Reads::Wait).map_err(|_| damaged("the head"))?;
+        let stamp = table.stamp();
+        if path.rsplit_once('/').and_then(|(_, name)| names::parse_file(name)) != Some((stamp.account, stamp.position, stamp.kind == Kind::Base)) {
+            return Err(io::Error::other("it is another file"));
+        }
+        let mut faults = 0;
+        read_all(&table, &mut 0, &mut faults).map_err(damaged)?;
+        if faults == 0 { Ok(()) } else { Err(damaged(&format!("{faults} of its values"))) }
+    }
+
+    /// Whether the store had to write this file without something that it couldn't read any more, as `View::has_lost`. `false` too if it can't be read itself.
+    pub fn is_with_loss(&self, path: &str) -> bool {
+        let Ok(Some(file)) = self.open(path) else { return false };
+        Table::open(file, self.secret(), Reads::Wait).is_ok_and(|table| matches!(table.stamp().kind, Kind::AsIs | Kind::Holed))
+    }
+
+    /// Whether a checkpoint is as the store has written it.
+    pub fn is_checkpoint_whole(&self, from: u64) -> bool {
+        self.has_its_sum(from).unwrap_or(false)
+    }
+
+    /// As `checkpoint::read` does it, piece by piece: with a million accounts it is large.
+    fn has_its_sum(&self, from: u64) -> io::Result<bool> {
+        let Some(file) = self.open(&names::checkpoint(from))? else { return Ok(false) };
+        let length = file.length()?;
+        if length % 4 != 0 {
+            return Ok(false);
+        }
+        let secret = Secret::new(self.secret());
+        let end = length.saturating_sub(8);
+        let mut sum = Sum::new(&secret);
+        let mut at = 0;
+        while at < end {
+            let bytes = read_at(&file, at, (end - at).min(AT_ONCE as u64) as usize)?;
+            if at == 0 && !read_head(&secret, &bytes).is_some_and(|(its, _)| its == from) {
+                return Ok(false);
+            }
+            // They are whole words, by the length above. `add` asks for that.
+            if bytes.len() % 4 != 0 {
+                return Ok(false);
+            }
+            sum.add(&bytes);
+            at += bytes.len() as u64;
+        }
+        Ok(at > 0 && read_at(&file, end, 8)? == sum.finish().to_le_bytes())
+    }
+}
+
+/// Reads all that a file has. An error is about something without which the rest can't be looked at.
+fn read_all<F: DiskFile>(table: &Table<F>, count: &mut u64, faults: &mut u64) -> Result<(), &'static str> {
+    let mut cursor = table.cursor(&[], false);
+    while let Some((key, found)) = table.next(&mut cursor, Reads::Wait).map_err(|_| "a page of keys")? {
+        *count += 1;
+        let Found::At { at, length, sum, .. } = found else { continue };
+        let is_right = if key.first() == Some(&ROW) {
+            // Without any bytes, and with another sum than none have: `Writer::lost`.
+            length == 0 || table.row(at, length, sum, Reads::Wait).is_ok()
+        } else if length == 0 {
+            // No record is that short. This is another one of these.
+            true
+        } else {
+            match table.block(at, length, sum, Reads::Wait) {
+                Ok((cid, bytes)) => {
+                    let copies = table.digests(prefix_of(&cid.digest), 0, 1, Reads::Wait).map_err(|_| "a page of digests")?;
+                    Cid::of(cid.codec, &bytes) == cid && !copies.0.is_empty()
+                }
+                Err(_) => false,
+            }
+        };
+        if !is_right {
+            *faults += 1;
+        }
+    }
+    let mut piece = 0;
+    loop {
+        let bytes = table.pieces(piece, AT_ONCE, Reads::Wait).map_err(|_| "the repository")?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        piece += bytes.len().div_ceil(PIECE) as u64;
+    }
+}
+
+fn front<F: DiskFile>(segment: &Arc<Segment<F>>) -> io::Result<Vec<u8>> {
+    let mut front = vec![0; FRONT];
+    segment.file.read(0, &mut front, Reads::Wait).map_err(|_| io::Error::other(format!("{} can't be read", names::segment(segment.first))))?;
+    Ok(front)
+}
+
+fn read_at<F: DiskFile>(file: &F, at: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; length];
+    file.read(at, &mut bytes, Reads::Wait).map_err(|_| io::Error::other("it can't be read"))?;
+    Ok(bytes)
+}
+
+fn read<F: DiskFile>(segment: &Arc<Segment<F>>, at: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; length];
+    let place = HEADER as u64 + (at - segment.first);
+    segment.file.read(place, &mut bytes, Reads::Wait).map_err(|_| io::Error::other(format!("the log can't be read at {at}")))?;
+    Ok(bytes)
+}
+
+/// What the head of a group says that it takes on the disk. Nobody has checked it.
+fn size_of(bytes: &[u8]) -> Option<usize> {
+    let taken = u64::from_le_bytes(*bytes.get(16..24)?.first_chunk::<8>()?);
+    if taken > group::LARGEST as u64 { None } else { Some(group::size_of(taken as usize)) }
+}
+
+impl<D: Disk> View<D> {
+    /// The paths of the account's files in this state. They stay as long as the view does.
+    pub fn file_names(&self) -> Vec<String> {
+        [&self.top, &self.base].into_iter().flatten().map(|kept| kept.path()).collect()
+    }
+
+    /// Whether the store had to write this account without something that it couldn't read any more. Then the files before these had more. An error: that can't be read either.
+    pub fn has_lost(&self) -> Result<bool, ReadError> {
+        match &self.top {
+            Some(top) => Ok(matches!(self.table(top, Reads::Wait)?.stamp().kind, Kind::AsIs | Kind::Holed)),
+            None => Ok(false),
+        }
+    }
+
+    /// Reads all that the account's files have, and compares each sum and each block's digest. Gives how many keys there are, and what is wrong, in words.
+    pub fn check(&self) -> (u64, Vec<String>) {
+        let mut count = 0;
+        let mut all = Vec::new();
+        for kept in [&self.top, &self.base].into_iter().flatten() {
+            let mut faults = 0;
+            let read = self.table(kept, Reads::Wait).map_err(|_| "the head").and_then(|table| read_all(&table, &mut count, &mut faults));
+            if faults > 0 {
+                all.push(format!("{faults} values in {} can't be read, or aren't as they were written", kept.path()));
+            }
+            if let Err(what) = read {
+                all.push(format!("{what} of {} can't be read, or isn't as it was written", kept.path()));
+            }
+        }
+        (count, all)
+    }
+}

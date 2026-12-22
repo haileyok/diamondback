@@ -31,6 +31,8 @@ struct Memory {
     state: AtomicU64,
     /// How many writes succeed, if not all do.
     writes: Option<AtomicUsize>,
+    /// This byte comes back as another one.
+    damaged: Option<usize>,
 }
 
 impl Memory {
@@ -61,7 +63,13 @@ impl DiskFile for Memory {
         let bytes = self.bytes.lock().unwrap();
         let at = at as usize;
         match bytes.get(at..at + buffer.len()) {
-            Some(part) => Ok(buffer.copy_from_slice(part)),
+            Some(part) => {
+                buffer.copy_from_slice(part);
+                if let Some(byte) = self.damaged.and_then(|damaged| buffer.get_mut(damaged.checked_sub(at)?)) {
+                    *byte ^= 0x10;
+                }
+                Ok(())
+            }
             None => Err(ReadError::Failed),
         }
     }
@@ -127,9 +135,58 @@ impl std::fmt::Debug for Said {
     }
 }
 
+/// How the writer of a large account goes about it.
+#[derive(Clone, Copy, Debug)]
+struct Large {
+    /// The caller knows where each record stands.
+    has_places: bool,
+    /// How much of the tables it writes at once
+    room: usize,
+}
+
 impl Model {
     fn write(&self, file: &impl DiskFile) -> io::Result<u64> {
-        let mut writer = Writer::new(file, SECRET, self.stamp)?;
+        self.write_with(Writer::new(file, SECRET, self.stamp)?)
+    }
+
+    /// The file by such a writer, and how much it had put aside
+    fn large_file(&self, large: Large) -> (Vec<u8>, u64) {
+        let file = Memory::default();
+        let mut writer = Writer::large(&file, SECRET, self.stamp, Box::new(|| Ok(Memory::default()))).unwrap();
+        if !large.has_places {
+            let length = self.write_with(writer).unwrap();
+            assert_eq!(length, file.length().unwrap());
+            return (file.bytes(), 0);
+        }
+        for block in &self.blocks {
+            writer.block(&block.cid, block.rev, &block.bytes).unwrap();
+        }
+        let mut places = BTreeMap::new();
+        for (key, record) in &self.records {
+            let Some(Block { cid, rev, bytes }) = record else {
+                writer.gone(key);
+                continue;
+            };
+            let place = *places.entry(cid.to_bytes()).or_insert_with(|| writer.end());
+            if place == writer.end() {
+                let at = writer.first(key, cid, *rev, bytes).unwrap();
+                places.insert(cid.to_bytes(), at);
+            } else {
+                writer.again(key, cid, *rev, bytes, place).unwrap();
+            }
+            let at = places[&cid.to_bytes()];
+            assert!(writer.read(at, 36 + bytes.len()).unwrap() == [&cid.to_bytes()[..], bytes].concat());
+        }
+        for (key, value) in &self.rows {
+            writer.row(key, value).unwrap();
+        }
+        let mut ending = writer.end_here().unwrap();
+        while !ending.go_on(large.room).unwrap() {}
+        assert_eq!(ending.length(), file.length().unwrap());
+        (file.bytes(), ending.aside())
+    }
+
+    fn write_with<F: DiskFile>(&self, mut writer: Writer<'_, F>) -> io::Result<u64> {
         for block in &self.blocks {
             writer.block(&block.cid, block.rev, &block.bytes)?;
         }
@@ -568,7 +625,15 @@ fn regions(bytes: &[u8]) -> Regions {
 
 fn try_all(plan: Plan) {
     let model = plan.model();
-    let bytes = model.file();
+    try_file(plan, &model, model.file());
+    if plan.records + plan.rows < 1000 || plan.seed % 4 == 1 {
+        for large in [Large { has_places: false, room: usize::MAX }, Large { has_places: true, room: 1 + plan.seed as usize * 1000 }] {
+            try_file(plan, &model, model.large_file(large).0);
+        }
+    }
+}
+
+fn try_file(plan: Plan, model: &Model, bytes: Vec<u8>) {
     let mut random = crate::random(plan.seed + 99);
     let mut asked = 0;
     for cold in [0, 100] {
@@ -579,7 +644,7 @@ fn try_all(plan: Plan) {
             Memory { cold, state, ..Memory::of(bytes.clone()) }
         };
         let table = ask(|reads| Table::open(file(), SECRET, reads)).ok().unwrap();
-        let mut check = Check::new(&table, &model, plan.bits < 64);
+        let mut check = Check::new(&table, model, plan.bits < 64);
         check.everything(&mut random);
         asked += check.asked;
     }
@@ -624,6 +689,54 @@ fn large_ones() {
     // Crowded digests: about 200 and 12 for each prefix, in a small part of the numbers.
     try_all(Plan { seed: 5, records: 50_000, bits: 8, size: 40, ..USUAL });
     try_all(Plan { seed: 6, records: 50_000, bits: 12, size: 40, ..USUAL });
+}
+
+/// So many that all tables are sorted on the disk. They have to say the same.
+#[test]
+fn tables_that_are_put_aside() {
+    let plan = Plan { seed: 31, kind: Kind::Top, records: 170_000, gone: 30_000, rows: 40_000, same: 40, size: 30, ..USUAL };
+    let model = plan.model();
+    for large in [Large { has_places: false, room: usize::MAX }, Large { has_places: true, room: 200_000 }] {
+        let (bytes, aside) = model.large_file(large);
+        assert!(!large.has_places || aside > 15_000_000, "{aside}");
+        try_file(plan, &model, bytes);
+    }
+}
+
+/// Whatever a byte becomes there while the file is written, nothing comes of the file.
+#[test]
+fn what_is_put_aside_is_as_it_was() {
+    let model = Plan { seed: 32, kind: Kind::Top, records: 170_000, gone: 30_000, rows: 40_000, same: 40, size: 30, ..USUAL }.model();
+    let (_, aside) = model.large_file(Large { has_places: true, room: usize::MAX });
+    assert!(aside > 5_000_000, "{aside}");
+    let mut random = crate::random(12);
+    for i in 0..12 {
+        // The first bytes and the last ones too
+        let damaged = match i {
+            0 | 1 => i,
+            2 | 3 => aside as usize + 1 - i,
+            _ => random() as usize % aside as usize,
+        };
+        let file = Memory::default();
+        let writer = Writer::large(&file, SECRET, model.stamp, Box::new(move || Ok(Memory { damaged: Some(damaged), ..Memory::default() }))).unwrap();
+        assert!(model.write_with(writer).is_err(), "{damaged} of {aside}");
+    }
+}
+
+/// The beginnings of the pages stand among these, and are the smaller part unless many keys begin alike.
+#[test]
+fn beginnings_that_are_put_aside_are_as_they_were() {
+    let mut model = Plan { seed: 33, kind: Kind::Top, records: 10, rows: 10, ..USUAL }.model();
+    let begins = "k".repeat(600);
+    model.rows = (0..8_000).map(|i| ([&[ROW][..], format!("{begins}{i:04}{}", "z".repeat(200)).as_bytes()].concat(), b"v".to_vec())).collect();
+    let (_, aside) = model.large_file(Large { has_places: true, room: usize::MAX });
+    // 257 pages take about a megabyte, and behind them stands what they begin with, 156 KB.
+    assert!(aside > 2 * (1_100 << 10), "{aside}");
+    for damaged in (0..aside as usize).step_by(100_000) {
+        let file = Memory::default();
+        let writer = Writer::large(&file, SECRET, model.stamp, Box::new(move || Ok(Memory { damaged: Some(damaged), ..Memory::default() }))).unwrap();
+        assert!(model.write_with(writer).is_err(), "{damaged} of {aside}");
+    }
 }
 
 /// Larger than the buffer, some of them several times

@@ -172,7 +172,8 @@ fn as_many_go_to_the_directory_as_a_code_has_uses() {
                 }
             }
             assert_eq!(refused, 20 - uses_left);
-            assert_eq!(world.server.holds.count() as u64, 3 * uses_left + 2 * refused);
+            // Those that were refused have let go of what they held before their answer went out.
+            assert_eq!(world.server.holds.count() as u64, 3 * uses_left);
             drop(jobs);
             assert_eq!(world.server.holds.count(), 0);
 

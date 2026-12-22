@@ -6,6 +6,7 @@ mod accounts;
 mod blobs;
 mod expected;
 mod hose;
+mod large_blobs;
 mod moving;
 mod next_file;
 mod oauth;
