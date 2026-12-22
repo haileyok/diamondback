@@ -494,3 +494,121 @@ fn an_export_along_the_files() {
     assert!(export(&world.view(Reads::Cached)) == whole);
     assert_eq!(*world.reports.lock().unwrap(), Vec::<String>::new());
 }
+
+/// Somebody who writes one record with each commit, into three collections by turns. What an export wants of the log stands all over it then, and it takes that with few reads.
+/// It gives the blocks in the order of a walk from the root, whether it reads them this way or another, and says of a damaged one what it says of any.
+#[test]
+fn an_export_of_single_commits() {
+    let mut options = Options::new();
+    options.segment_bytes = 2 << 20;
+    options.node_bytes = 0;
+    let mut world = World::with(9, options);
+    let write = |world: &mut World, number: usize| {
+        let kind = ["like", "like", "post", "like", "follow"][number % 5];
+        let value = world.value();
+        world.write(vec![(format!("app.bsky.feed.{kind}/{number:05}").into_bytes(), Some(value))], Vec::new());
+    };
+    for number in 0..1500 {
+        write(&mut world, number);
+        // Some are changed or deleted, so that not all that a commit brought is still wanted.
+        if number % 7 == 3 {
+            let key = world.records.keys().nth(world.random.below(world.records.len())).unwrap().clone();
+            let value = if number % 2 == 0 { Some(world.value()) } else { None };
+            world.write(vec![(key, value)], Vec::new());
+        }
+        // The same record under two keys is given once.
+        if number % 100 == 50 {
+            let value = world.records.values().next().unwrap().clone();
+            world.write(vec![(format!("app.bsky.feed.twin/{number:05}").into_bytes(), Some(value))], Vec::new());
+        }
+    }
+    while world.engine.sync() {}
+    let view = world.view(Reads::Cached);
+    let whole = |view: &View, room: usize| {
+        let (mut export, mut car) = (view.export(None), Vec::new());
+        while let Some(piece) = export.next(room, Reads::Wait)? {
+            car.extend(piece);
+        }
+        Ok::<_, ReadError>(car)
+    };
+    let before = world.disk.reads();
+    let car = whole(&view, 1 << 16).unwrap();
+    let reads = world.disk.reads() - before;
+
+    let mut wanted = vec![view.head().unwrap().commit];
+    let mut given = std::collections::BTreeSet::new();
+    fn walk(view: &View, cid: Cid, wanted: &mut Vec<Cid>, given: &mut std::collections::BTreeSet<[u8; 32]>) {
+        wanted.push(cid);
+        let node = store::node::read(&view.block(&cid).unwrap().unwrap()).unwrap();
+        node.left.into_iter().for_each(|cid| walk(view, cid, wanted, given));
+        for entry in node.entries {
+            if given.insert(entry.value.digest) {
+                wanted.push(entry.value);
+            }
+            entry.right.into_iter().for_each(|cid| walk(view, cid, wanted, given));
+        }
+    }
+    walk(&view, view.head().unwrap().data, &mut wanted, &mut given);
+    let blocks_in_order = blocks(&car);
+    println!("{} blocks with {reads} reads", blocks_in_order.len());
+    assert!(wanted.len() > 1500 && reads < 250, "{} blocks with {reads} reads", wanted.len());
+    assert!(blocks_in_order.iter().map(|(cid, _)| cid.clone()).eq(wanted.iter().map(|cid| cid.to_bytes().to_vec())));
+    assert!(blocks_in_order.iter().all(|(cid, block)| Cid::of(Codec::DagCbor, block).to_bytes()[..] == cid[..]));
+    for room in [1, 1000, 1 << 20] {
+        assert!(whole(&view, room).unwrap() == car, "with room for {room}");
+    }
+    // An event loop leaves that to a thread that may take its time.
+    let mut export = view.export(None);
+    assert!(matches!(export.next(1, Reads::Cached), Ok(Some(_))), "the commit");
+    assert_eq!(export.next(1 << 16, Reads::Cached), Err(ReadError::Cold));
+
+    // Only four at a time have so much in memory, and all give the same.
+    let begun = || {
+        let mut export = view.export(None);
+        assert!(matches!(export.next(1, Reads::Wait), Ok(Some(_))) && matches!(export.next(1, Reads::Wait), Ok(Some(_))));
+        export
+    };
+    let mut open: Vec<Export> = (0..6).map(|_| begun()).collect();
+    let held: Vec<usize> = open.iter().map(|export| export.held()).collect();
+    println!("{held:?} bytes held");
+    assert!(held[..4].iter().all(|size| *size == held[0]) && held[4] == held[5] && held[4] < held[0] * 9 / 10);
+    let mut rest = Vec::new();
+    while let Some(piece) = open[5].next(1 << 20, Reads::Wait).unwrap() {
+        rest.extend(piece);
+    }
+    assert!(car.ends_with(&rest) && car.len() - rest.len() < 5000);
+    open.remove(0);
+    assert_eq!(begun().held(), held[0]);
+
+    // One of them is damaged. What is in front of it still comes, and it doesn't.
+    let nodes: Vec<Cid> = wanted[1..].iter().filter(|cid| !given.contains(&cid.digest)).copied().collect();
+    for bad in [nodes[nodes.len() / 2], *wanted[1..].iter().rfind(|cid| given.contains(&cid.digest)).unwrap()] {
+        // Behind its CID. That alone stands in other blocks too, as a link.
+        let block = [&bad.to_bytes()[..], &view.block(&bad).unwrap().unwrap()].concat();
+        let mut places = Vec::new();
+        for path in world.disk.files().into_keys().filter(|path| path.starts_with("log/")) {
+            let bytes = world.disk.bytes(&path);
+            let mut from = 0;
+            while let Some(at) = bytes[from..].windows(block.len()).position(|part| part == block) {
+                places.push((path.clone(), from + at));
+                from += at + 1;
+            }
+        }
+        assert!(!places.is_empty());
+        for (path, at) in &places {
+            world.disk.flip(path, at + 40, 1);
+        }
+        assert_eq!(whole(&world.view(Reads::Cached), 1000), Err(ReadError::Failed));
+        let mut export = world.view(Reads::Cached).export(None);
+        let mut found = Vec::new();
+        while let Ok(Some(piece)) = export.next(1000, Reads::Wait) {
+            found.extend(piece);
+        }
+        let there = blocks(&found);
+        let index = wanted.iter().position(|cid| *cid == bad).unwrap();
+        assert!(there[..] == blocks_in_order[..index], "{} of {index} blocks in front of a damaged one", there.len());
+        for (path, at) in &places {
+            world.disk.flip(path, at + 40, 1);
+        }
+    }
+}

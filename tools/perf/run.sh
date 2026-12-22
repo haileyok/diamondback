@@ -12,6 +12,7 @@
 #   run.sh toggle [WRITES]       does a write get dearer the more there were? See toggle.go
 #   run.sh stop
 #
+# several.sh puts any number of builds beside each other, steps.sh counts instructions, and start.py says how long a start takes.
 # The pair comes from conformance/run.sh; cocoon is put beside it here. docs/PERFORMANCE.md has the results.
 #
 #   SCRATCH    builds and state (default $DIAMONDBACK_WORK/crypto/perf, see tools/paths.sh). It must be on a real disk.
@@ -26,6 +27,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$root/tools/paths.sh"
+# Without cocoon among the servers the harness is still its own.
+[[ -z $COCOON ]] || export HARNESS=${HARNESS:-$COCOON/conformance}
 SCRATCH=${SCRATCH:-$DIAMONDBACK_WORK/crypto/perf}
 SERVER=${SERVER:-$SCRATCH/build/target/release/diamondback}
 export CONF_NAME=${CONF_NAME:-crypto-perf} CONF_PORT=${CONF_PORT:-28500}

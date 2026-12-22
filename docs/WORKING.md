@@ -357,8 +357,12 @@ that only the proof refuses needs a value for which the goal is false, or it was
 ```bash
 tools/rig/build.py --real store build    # rustc, into $RIG
 tools/surface/life.py                    # one account's whole life, with kills between the scenes. It prints how many checks there were
+tools/surface/older.py OLD NEW           # what a program from before there were spaces leaves of them, and the newer one after it
 tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills
 tools/surface/goat.py --directory DID_METHOD_PLC   # what an owner does with goat, against the same. In a network of its own: it says how
+tools/moves/run.py PROGRAM               # accounts that move, with the tools that people use: tools/moves/README.md
+tools/reference-tests/run.py PROGRAM     # the reference's own tests, asked of this server: tools/reference-tests/README.md
+REFERENCE=CHECKOUT tools/moves/spaces.py PROGRAM   # a space between the reference PDS and us, read by the reference's own client library, with kills, and moved from one to the other. 3 minutes
 tools/oauth/library.py                   # apps that sign people in, by the reference's own client library. 10 s
 tools/oauth/browser.py                   # the sign-in page in Chromium, and other sites that try to use it. 20 s
 tools/oauth/library.py --slow 230        # files that take longer than an app's proof is good. 4 minutes, and nearly nothing for the processor

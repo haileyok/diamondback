@@ -33,7 +33,11 @@ mod many;
 #[cfg(test)]
 mod model;
 #[cfg(test)]
+mod names;
+#[cfg(test)]
 mod node;
+#[cfg(test)]
+mod nodes;
 #[cfg(test)]
 mod old_events;
 #[cfg(test)]

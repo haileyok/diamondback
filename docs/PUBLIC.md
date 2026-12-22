@@ -935,5 +935,8 @@ with everything else here: nothing in it is encrypted.
 **Pictures that have to go.** A record in a space can't be taken down by itself, only the whole account. A file can: `com.atproto.admin.updateSubjectStatus` for a blob works for whoever knows its CID, also if only a record in a space names it. The moderation service hears for a CID that it names whether the account has that file. That is meant, so that known unlawful
 pictures can be found and taken down wherever they are. It doesn't hear which space it is in.
 
+**Accounts from elsewhere.** Whoever reads in a space checks it with a key that the writer's DID document has (`#atproto_kem`). Every account here has one, and puts it there when it signs up or moves here. An account that came before its server knew of such keys may have none in its document, and then nobody can check what they get. `POST /operator/identities` with
+`"do": "publish"` puts it there for all whose DIDs this server may change (section 11), and `internal.pds.checkSpacesMigration` says of one account whether it's there.
+
 **Off again.** If you turn it off later, nobody can read what is in spaces here, also not their owners, until it's on again. Nothing is lost. Other servers are told nothing meanwhile, and what they should have heard ends after one to three days; they find it out by asking. An older program that knows nothing of spaces can lose a file: section 5, "An update of a quick
 tunnel's instance".

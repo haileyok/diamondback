@@ -652,6 +652,16 @@ fn a_did_that_ended_stays_so() {
     }
 }
 
+/// Whoever wants to leave a server that sends no mails hears so, and what they can do instead.
+#[test]
+fn a_code_that_never_comes() {
+    let world = World::with(|config| config.mail_from = None);
+    let (_, did, token) = someone(&world, "alice");
+    let walked = walk(&world, &Ask::poke(REQUEST).bearer(&token), |_, _| Act::Go);
+    walked.reply.is(400, "InvalidRequest", "This server sends no mails, so nobody can get a code from it. Its operator can put a key of yours into your DID instead, and with that you can move");
+    assert_eq!((walked.stops.len(), row(&world, world.server.store.account(&did).unwrap(), b"m/plc")), (0, None));
+}
+
 #[test]
 fn the_mail_goes_to_the_owner() {
     let world = World::new();
@@ -825,7 +835,7 @@ fn a_server_that_may_not_write_there_does_nothing() {
 fn session_of(did: &str) -> String {
     let now = crate::world::now_ms() / 1000;
     let claims = json(&format!(r#"{{"aud":"did:web:pds.test","sub":"{did}","scope":"com.atproto.access","iat":{now},"exp":{}}}"#, now + 60));
-    token::sign_hs256(b"a secret of the tests", &json(r#"{"typ":"at+jwt","alg":"HS256"}"#), &claims)
+    token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &json(r#"{"typ":"at+jwt","alg":"HS256"}"#), &claims)
 }
 
 #[test]

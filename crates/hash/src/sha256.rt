@@ -1,10 +1,12 @@
 //! SHA-256: FIPS 180-4, sections 4.1.2, 4.2.2, 5 and 6.2.
 
-use crate::words::{digest_of, words};
+use crate::words::digest_of;
 use std::marker::Model;
-use std::simd::{simd_swizzle, u32x4};
+use std::simd::{ToBytes, simd_swizzle, u8x16, u32x4, u64x2};
 
+ghost { from Prim.Native.Nat use bit_xor };
 ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened };
+ghost { from native.List use get_or };
 ghost { from std.List use map };
 
 /// Section 5.3.3: the first 32 bits of the fractions of the square roots of the first 8 primes.
@@ -43,35 +45,47 @@ const K: [[[u32; 4]; 4]; 4] = [
 /// Sixteen words of the schedule.
 type Words = [u32x4; 4];
 
-/// One round. `sum` is the round's constant plus its word of the schedule.
+/// One round. `sum` is the round's constant plus its word of the schedule, and `differ` has the bits in which b and c differ. It gives that for the next round too, whose b and c are this one's a and b.
+///
+/// `ch` and `maj` are written so that there is as little to do as can be, and the sums in an order in which what depends on the round before comes last.
 #[inline(always)]
-fn round(v: [u32; 8], sum: u32) -> [u32; 8]
-    ensures { result ≡ specs.sha256.round v sum }
+fn round(v: [u32; 8], differ: u32, sum: u32) -> ([u32; 8], u32)
+    requires { differ ≡ bit_xor (get_or v 1 0) (get_or v 2 0) }
+    ensures state { result.0 ≡ specs.sha256.round v sum }
+    ensures differ { result.1 ≡ bit_xor (get_or result.0 1 0) (get_or result.0 2 0) }
 {
     let [a, b, c, d, e, f, g, h] = v;
-    let big_sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-    let ch = (e & f) ^ (!e & g);
-    let t1 = h.wrapping_add(big_sigma1).wrapping_add(ch).wrapping_add(sum);
-    let big_sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-    let maj = (a & b) ^ (a & c) ^ (b & c);
-    let t2 = big_sigma0.wrapping_add(maj);
-    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+    let t1 = h.wrapping_add(sum).wrapping_add(!e & g).wrapping_add(e & f).wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25));
+    let next = a ^ b;
+    let maj = (next & differ) ^ b;
+    let new = t1.wrapping_add(maj).wrapping_add(a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22));
+    ([new, a, b, c, d.wrapping_add(t1), e, f, g], next)
 }
 
 #[inline(always)]
-fn four_rounds(v: [u32; 8], k: [u32; 4], w: u32x4) -> [u32; 8]
-    ensures { result ≡ specs.sha256.rounds v k w }
+fn four_rounds(v: [u32; 8], differ: u32, k: [u32; 4], w: u32x4) -> ([u32; 8], u32)
+    requires { differ ≡ bit_xor (get_or v 1 0) (get_or v 2 0) }
+    ensures state { result.0 ≡ specs.sha256.rounds v k w }
+    ensures differ { result.1 ≡ bit_xor (get_or result.0 1 0) (get_or result.0 2 0) }
 {
     let [s0, s1, s2, s3] = (u32x4::from_array(k) + w).to_array();
-    round(round(round(round(v, s0), s1), s2), s3)
+    let (v, differ) = round(v, differ, s0);
+    let (v, differ) = round(v, differ, s1);
+    let (v, differ) = round(v, differ, s2);
+    round(v, differ, s3)
 }
 
 #[inline(always)]
-fn sixteen_rounds(v: [u32; 8], k: &[[u32; 4]; 4], w: Words) -> [u32; 8]
-    ensures { result ≡ specs.sha256.rounds v (flattened k.now) (flattened w) }
+fn sixteen_rounds(v: [u32; 8], differ: u32, k: &[[u32; 4]; 4], w: Words) -> ([u32; 8], u32)
+    requires { differ ≡ bit_xor (get_or v 1 0) (get_or v 2 0) }
+    ensures state { result.0 ≡ specs.sha256.rounds v (flattened k.now) (flattened w) }
+    ensures differ { result.1 ≡ bit_xor (get_or result.0 1 0) (get_or result.0 2 0) }
 {
     let (&[k0, k1, k2, k3], [w0, w1, w2, w3]) = (k, w);
-    four_rounds(four_rounds(four_rounds(four_rounds(v, k0, w0), k1, w1), k2, w2), k3, w3)
+    let (v, differ) = four_rounds(v, differ, k0, w0);
+    let (v, differ) = four_rounds(v, differ, k1, w1);
+    let (v, differ) = four_rounds(v, differ, k2, w2);
+    four_rounds(v, differ, k3, w3)
 }
 
 #[inline(always)]
@@ -81,11 +95,30 @@ fn small_sigma0(x: u32x4) -> u32x4
     (x >> 7 | x << 25) ^ (x >> 18 | x << 14) ^ x >> 3
 }
 
+/// The small sigma of the first and the third lane, in the first and the third. Each is there twice, so a shift of the two as one number is a rotation of the lower one, which is one instruction and not three.
 #[inline(always)]
 fn small_sigma1(x: u32x4) -> u32x4
-    ensures { result ≡ map specs.sha256.small_sigma1 x }
+    requires { (get_or x 1 0 ≡ get_or x 0 0) × (get_or x 3 0 ≡ get_or x 2 0) }
+    ensures { (get_or result 0 0 ≡ specs.sha256.small_sigma1 (get_or x 0 0)) × (get_or result 2 0 ≡ specs.sha256.small_sigma1 (get_or x 2 0)) }
 {
-    (x >> 17 | x << 15) ^ (x >> 19 | x << 13) ^ x >> 10
+    let pairs = u64x2::from_le_bytes(x.to_le_bytes());
+    u32x4::from_le_bytes((pairs >> 17 ^ pairs >> 19).to_le_bytes()) ^ x >> 10
+}
+
+/// Of the last two lanes, in the first two. The others are 0.
+#[inline(always)]
+fn sigmas_of_last(x: u32x4) -> u32x4
+    ensures { result ≡ [ specs.sha256.small_sigma1 (get_or x 2 0), specs.sha256.small_sigma1 (get_or x 3 0), 0, 0 ] }
+{
+    simd_swizzle!(small_sigma1(simd_swizzle!(x, [2, 2, 3, 3])), u32x4::splat(0), [0, 2, 4, 4])
+}
+
+/// Of the first two lanes, in the last two.
+#[inline(always)]
+fn sigmas_of_first(x: u32x4) -> u32x4
+    ensures { result ≡ [ 0, 0, specs.sha256.small_sigma1 (get_or x 0 0), specs.sha256.small_sigma1 (get_or x 1 0) ] }
+{
+    simd_swizzle!(small_sigma1(simd_swizzle!(x, [0, 0, 1, 1])), u32x4::splat(0), [4, 4, 0, 2])
 }
 
 /// The four words of the schedule that follow these sixteen.
@@ -97,10 +130,9 @@ fn next_four(w: Words) -> u32x4
     ensures { result ≡ drop 16 (specs.sha256.extend 4 (flattened w)) }
 {
     let [a, b, c, d] = w;
-    let zero = u32x4::splat(0);
     let sum = a + small_sigma0(simd_swizzle!(a, b, [1, 2, 3, 4])) + simd_swizzle!(c, d, [1, 2, 3, 4]);
-    let sum = sum + small_sigma1(simd_swizzle!(d, zero, [2, 3, 4, 4]));
-    sum + small_sigma1(simd_swizzle!(sum, zero, [4, 4, 0, 1]))
+    let sum = sum + sigmas_of_last(d);
+    sum + sigmas_of_first(sum)
 }
 
 /// The sixteen words of the schedule that follow these.
@@ -120,20 +152,28 @@ fn sixteen_more(w: Words) -> Words
 pub(crate) fn compress_words(state: &mut [u32; 8], w: [u32; 16])
     ensures { state.new ≡ specs.sha256.compress state.old w }
 {
-    let [k0, k1, k2, k3] = &K;
     let [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15] = w;
-    let w = [
+    compress_lanes(state, [
         u32x4::from_array([w0, w1, w2, w3]),
         u32x4::from_array([w4, w5, w6, w7]),
         u32x4::from_array([w8, w9, w10, w11]),
         u32x4::from_array([w12, w13, w14, w15]),
-    ];
-    let v = sixteen_rounds(*state, k0, w);
+    ]);
+}
+
+/// The same, with four words to a vector. All rounds are in this one function, and none of them is a call: with the state in memory between them a block takes a tenth longer.
+#[inline(never)]
+fn compress_lanes(state: &mut [u32; 8], w: Words)
+    ensures { state.new ≡ specs.sha256.compress state.old (flattened w) }
+{
+    let [k0, k1, k2, k3] = &K;
+    let [_, b, c, _, _, _, _, _] = *state;
+    let (v, differ) = sixteen_rounds(*state, b ^ c, k0, w);
     let w = sixteen_more(w);
-    let v = sixteen_rounds(v, k1, w);
+    let (v, differ) = sixteen_rounds(v, differ, k1, w);
     let w = sixteen_more(w);
-    let v = sixteen_rounds(v, k2, w);
-    let [a, b, c, d, e, f, g, h] = sixteen_rounds(v, k3, sixteen_more(w));
+    let (v, differ) = sixteen_rounds(v, differ, k2, w);
+    let ([a, b, c, d, e, f, g, h], _) = sixteen_rounds(v, differ, k3, sixteen_more(w));
     let [a0, b0, c0, d0, e0, f0, g0, h0] = *state;
     *state = [
         a0.wrapping_add(a), b0.wrapping_add(b), c0.wrapping_add(c), d0.wrapping_add(d),
@@ -141,10 +181,19 @@ pub(crate) fn compress_words(state: &mut [u32; 8], w: [u32; 16])
     ];
 }
 
+/// Four words of a block. Each has its highest byte first, and a vector's lanes have the lowest first.
+#[inline(always)]
+fn four_words(bytes: &[u8; 16]) -> u32x4
+    ensures { result ≡ specs.sha256.words bytes.now }
+{
+    u32x4::from_le_bytes(simd_swizzle!(u8x16::from_array(*bytes), [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]))
+}
+
 fn compress(state: &mut [u32; 8], block: &[u8; 64])
     ensures { state.new ≡ specs.sha256.compress state.old (specs.sha256.words block.now) }
 {
-    compress_words(state, words(block));
+    let (parts, _) = block.as_chunks::<16>();
+    compress_lanes(state, [four_words(&parts[0]), four_words(&parts[1]), four_words(&parts[2]), four_words(&parts[3])]);
 }
 
 fn compress_all(state: &mut [u32; 8], blocks: &[[u8; 64]])

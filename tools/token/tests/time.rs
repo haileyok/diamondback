@@ -18,7 +18,7 @@ const TOKENS: usize = 300_000;
 fn time_says_nothing_about_the_signature() {
     let secret = b"a secret of some length";
     let key = HmacKey::new(secret);
-    let token = sign_hs256(secret, &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\"}"));
+    let token = sign_hs256(&HmacKey::new(secret), &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\"}"));
     let (signed, signature) = token.rsplit_once('.').unwrap();
     let wrong = |at: usize| {
         let mut bytes = encoding::base64url_decode(signature).unwrap();

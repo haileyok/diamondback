@@ -17,11 +17,15 @@ runs = [json.load(open(path)) for path in paths]
 everything = [sample for run in runs for sample in run["samples"] or []]
 samples = [sample for sample in everything if sample["round"] > 0]
 windows = [window for run in runs for window in run["load"] or []]
-names = [name for name in ("reference", "cocoon", "diamondback", "rattle") if any(name in run["whole_cpu_s"] for run in runs)]
-ORDER = """createRecord|putRecord|deleteRecord|applyWrites of 10|applyWrites of 200|createRecord, 16 clients|getRecord|getRecord, 16 clients|listRecords of 100
-describeRepo|getLatestCommit|getRepo of 10,000 records|getRepo of 10,000 records, one commit each|getRepo of 10,000 records, mixed
-getRepo after a write|getRepo after a write, one commit each|getRepo after a write, mixed|getBlob of 100 KB|uploadBlob of 1 MB|refreshSession, few sessions|refreshSession, many sessions|createSession|commit to 1 consumer
-commit to 100 consumers|commit of 16 clients to 100 consumers|catch-up, per commit"""
+# The one that the others are compared with comes last: `now`, or what several.sh or run.sh has called it.
+KNOWN = ["reference", "cocoon", "old", "main", "diamondback", "rattle", "now"]
+names = list(dict.fromkeys(name for run in runs for name in run["whole_cpu_s"]))
+names.sort(key=lambda name: KNOWN.index(name) if name in KNOWN else len(KNOWN) - 1)
+ORDER = """createRecord|putRecord|deleteRecord|applyWrites of 10|applyWrites of 200|createRecord, 16 clients|getRecord|getRecord, 16 clients|listRecords of 100|listRecords of 100, compressed
+describeRepo|resolveHandle|getLatestCommit|getRepo of 10,000 records|getRepo of 10,000 records, one commit each|getRepo of 10,000 records, mixed
+getRepo after a write|getRepo after a write, one commit each|getRepo after a write, mixed|getBlob of 100 KB|listBlobs of 500|uploadBlob of 1 MB
+getSession|getSession, OAuth with DPoP|getPreferences|putPreferences|a request to the AppView|refreshSession, few sessions|refreshSession, many sessions|createSession|commit to 1 consumer
+commit to 100 consumers|commit to 1,000 consumers|commit of 16 clients to 100 consumers|catch-up, per commit"""
 kinds = [kind for kind in ORDER.replace("\n", "|").split("|") if any(sample["kind"] == kind for sample in samples)]
 missing = {sample["kind"] for sample in samples} - set(kinds)
 assert not missing, f"ORDER doesn't have {missing}"
@@ -32,6 +36,8 @@ def number(value):
 
 
 def spread(values):
+    if not values:
+        return "–"
     return f"{number(statistics.median(values))} ({number(min(values))}–{number(max(values))})"
 
 
@@ -54,6 +60,9 @@ def requests():
         row = [kind] + [spread(of(name, kind)) for name in names]
         for name in others:
             theirs = of(name, kind)
+            if not theirs or not ours:
+                row.append("–")
+                continue
             row.append(f"{statistics.median(theirs) / statistics.median(ours):.1f} ({min(theirs) / max(ours):.1f}–{max(theirs) / min(ours):.1f})")
         if both:
             theirs = of("diamondback", kind)
@@ -70,8 +79,8 @@ def requests():
             # The kernel's clock for this has steps of 10 ms, so a few of them say nothing.
             row.append(f"{100 * system / (system + user):.0f}%" if system + user >= 200 else "")
         for key in ("wall_us", "bytes"):
-            row += [number(statistics.median(of(name, kind, key))) for name in names]
-        rows.append(row + [number(statistics.median(of(names[-1], kind, "side_us")))])
+            row += [number(statistics.median(of(name, kind, key))) if of(name, kind) else "–" for name in names]
+        rows.append(row + [number(statistics.median(of(names[-1], kind, "side_us") or [0]))])
     head = [f"{name}: {what}" for what in ("in the kernel", "wall, us", "bytes") for name in names]
     table(["Beside it", *head, "slot, us"], rows)
 

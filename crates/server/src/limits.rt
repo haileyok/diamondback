@@ -6,7 +6,7 @@ use crate::clock::{DAY, HOUR, MINUTE, now_ms, steady_ms};
 use crate::fault::Fault;
 use crate::lanes;
 use crate::obj;
-use crate::pay::{self, Payer};
+use crate::pay::{self, BRINGING, Payer};
 use crate::route::{Limit, Route, route_for};
 use crate::turn::Turn;
 use crate::weight::Weight;
@@ -95,6 +95,9 @@ pub fn exceeded() -> Fault {
 /// Every client's own limit.
 const ALL: u32 = 3000;
 const ALL_WINDOW: u64 = 5 * MINUTE;
+/// The same for files, apart from all else, and for each way by itself: 50 in a second. Somebody who moves an account sends or fetches thousands, one after the other or a few at once, and the
+/// tools for that leave out each one that is refused and go on. So here a limit has to be more than an honest client reaches on any line.
+const FILES: u32 = 15_000;
 
 /// How often a DID's document is asked for again because of tokens that didn't fit the one that we have, and those of all DIDs
 /// together. Anybody can send such tokens, from many addresses too, and a directory that hears too much from us might stop answering.
@@ -142,6 +145,15 @@ fn is_crawl(route: &Route, head: &Head) -> bool {
     route.nsid == "com.atproto.sync.getRepo" && !auth::is_by_app(head)
 }
 
+/// What a client's own limit goes by for this method: which window, and how much. An app's files count like all else, for the reason above.
+fn window_of(route: &Route, head: &Head, client: IpAddr) -> (String, u32) {
+    match route.nsid {
+        "com.atproto.sync.getBlob" if !auth::is_by_app(head) => (format!("fetches {}", client), FILES),
+        pay::UPLOAD if !auth::is_by_app(head) => (format!("sends {}", client), FILES),
+        _ => (format!("all {}", client), ALL),
+    }
+}
+
 impl Limits {
     pub fn new(is_on: bool) -> Limits {
         let windows = Windows { all: HashMap::with_hasher(RandomState::new()), sweep_at: 10_000 };
@@ -154,13 +166,15 @@ impl Limits {
             return None;
         }
         let mut counted = Counted::new();
-        counted.add(self.add(&format!("all {}", client), 1, ALL, ALL_WINDOW, steady_ms()));
+        let (name, most) = window_of(route, head, client);
+        counted.add(self.add(&name, 1, most, ALL_WINDOW, steady_ms()));
         if counted.is_over { Some(counted) } else { None }
     }
 
     /// Whether `count_client` would say no to one more. Counts nothing.
     pub fn is_client_full(&self, client: IpAddr, route: &Route, head: &Head) -> bool {
-        self.is_on && !is_crawl(route, head) && self.add(&format!("all {}", client), 0, ALL, ALL_WINDOW, steady_ms()).left == 0
+        let (name, most) = window_of(route, head, client);
+        self.is_on && !is_crawl(route, head) && self.add(&name, 0, most, ALL_WINDOW, steady_ms()).left == 0
     }
 
     /// Counts one more question about a DID that a wrong token causes, or a sign-up soon after there was no document, and says whether it may be asked. This is there to
@@ -298,6 +312,11 @@ impl Limits {
         !self.is_on || self.take_all(&mut Counted::new(), mails(name, &pay::by_password(account, epoch)), now)
     }
 
+    /// Counts one more upload as everybody's are, that was first taken for one that an account brings along. `false`: there were too many today.
+    pub fn count_upload(&self, turn: &Turn, payer: &Payer) -> bool {
+        !self.is_on || self.take_all(&mut Counted::new(), shares(route_for(pay::UPLOAD), turn.client, payer, &Json::Null), steady_ms())
+    }
+
     /// Counts against the method's limits, before it does anything. So whoever is over them can't keep us busy.
     pub fn count(&self, turn: &Turn, route: &Route, asker: Option<Payer>) -> Counted {
         let mut counted = Counted { asker, ..Counted::new() };
@@ -314,7 +333,8 @@ impl Limits {
         self.take_all(&mut counted, points.into_iter().chain(shares(route, turn.client, &payer, turn.input)).collect(), now);
         // `count_client` has counted this one, and may have done so when only its head was here. So it isn't over that limit, however many others have come since.
         if !is_crawl(route, turn.head) {
-            counted.add(Standing { is_over: false, ..self.add(&format!("all {}", turn.client), 0, ALL, ALL_WINDOW, now) });
+            let (name, most) = window_of(route, turn.head, turn.client);
+            counted.add(Standing { is_over: false, ..self.add(&name, 0, most, ALL_WINDOW, now) });
         }
         counted.has_come();
         counted
@@ -586,6 +606,11 @@ fn shares(route: &Route, client: IpAddr, payer: &Payer, input: &Json) -> Vec<Sha
             Share::one(format!("{} hour {}", name, client), 15, HOUR),
             Share::one(format!("{} day {}", name, client), 50, DAY),
         ],
+        // So nobody keeps us busy with files that then turn out to be named by no record.
+        Limit::Account { window, .. } if payer.brings() => {
+            let name = format!("{} brought", name);
+            payer.windows(BRINGING.day).map(|(whose, most)| Share { returns: true, ..Share::one(format!("{} {}", name, whose), most, window) }).collect()
+        }
         Limit::Account { most, window } => of_account(most, window),
         Limit::Sized { most: Some(most), .. } => of_account(most, HOUR),
     }
@@ -1067,15 +1092,19 @@ mod tests {
     /// An hour's end doesn't help either.
     #[test]
     fn a_day_with_many_new_passwords() {
-        let (write, import) = (find_route("com.atproto.repo.deleteRecord").unwrap(), find_route("com.atproto.repo.importRepo").unwrap());
-        // The same for whoever moves in
-        for (is_import, hour, day) in [(false, 5000, 35_000), (true, 30_000, 60_000)] {
+        // The same for whoever moves in, with records and with files
+        for (name, hour, day) in [("deleteRecord", 5000, 35_000), ("importRepo", 30_000, 60_000), ("uploadBlob", 25_000, 50_000)] {
+            let route = find_route(&format!("com.atproto.repo.{}", name)).unwrap();
             let limits = Limits::new(true);
             let mut now = 1000;
             let of_day: Vec<u32> = (0..4)
                 .map(|epoch| {
-                    let payer = if is_import { Payer::of_import(import, 1, epoch, false) } else { Payer::of_user(write, 1, epoch) };
-                    let purse = pay::purse_of(Some(&payer), if is_import { import } else { write });
+                    let payer = match name {
+                        "importRepo" => Payer::of_import(route, 1, epoch, false),
+                        "uploadBlob" => Payer::of_upload(route, 1, epoch, false),
+                        _ => Payer::of_user(route, 1, epoch),
+                    };
+                    let purse = pay::purse_of(Some(&payer), route);
                     let mut count = 0;
                     loop {
                         let passed = (0..hour / 100 + 1).filter(|_| limits.take_all(&mut Counted::new(), purse.shares(&payer, 100), now)).count() as u32 * 100;
@@ -1111,6 +1140,17 @@ mod tests {
         assert!(moving(0).len() == 6 && moving(0).iter().all(|name| !write.contains(name)));
         assert_eq!(moving(0)[4..], import[4..]);
         assert_eq!([0, 1, 2, 3].map(|at| moving(0)[at] == moving(1)[at]), [false, true, false, true]);
+        // So has whoever brings files, and none of what others upload.
+        let upload = names("com.atproto.repo.uploadBlob", "{}", 1, 1);
+        let route = find_route("com.atproto.repo.uploadBlob").unwrap();
+        let bringing = |epoch: u64| windows(route, "{}", 1, &Payer::of_upload(route, 1, epoch, false));
+        let brought: Vec<String> = bringing(0).into_iter().map(|share| share.name).collect();
+        assert!(brought.len() == 2 && brought.iter().all(|name| !upload.contains(name)), "{:?} and {:?}", brought, upload);
+        assert_eq!(windows(route, "{}", 1, &Payer::of_upload(route, 1, 0, true)).into_iter().map(|share| share.name).collect::<Vec<_>>(), upload);
+        // 50,000 in a day for each password, and twice that for all that the account has had, also if nothing is written for them.
+        let limits = Limits::new(true);
+        let passed = |epoch: u64, now: u64| (0..60_000).take_while(|_| limits.take_all(&mut Counted::new(), bringing(epoch), now)).count();
+        assert_eq!([passed(0, 1), passed(0, HOUR), passed(1, HOUR), passed(2, HOUR)], [50_000, 0, 50_000, 0]);
         let of_account = ["com.atproto.repo.createRecord", "com.atproto.repo.uploadBlob", "com.atproto.server.requestAccountDelete"];
         for method in of_account {
             assert_eq!(names(method, "{}", 1, 1), names(method, "{}", 2, 1));

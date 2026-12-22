@@ -121,6 +121,18 @@ whoever went back a version knows that nothing is lost. If only that byte is wro
 Overwriting changes no metadata, so the file system's journal has nothing to commit, and the drive is flushed once instead of twice (the cause is
 inferred, the times are measured). A third of the time is worth writing the log's bytes twice. The housekeeper writes the zeros, in the background.
 
+It writes them in pieces of 256 KB. The kernel keeps in one piece (a folio) what one call has written, and looks through all of it for each group that is written over a part of it later. So small pieces are good for writes, and large ones for whoever reads much of the log. CPU time in a C program,
+ext4, medians of three:
+
+| Filled by | a group of 8 KB, written and synced | 1 MB read, 128 KB at a time |
+|---|---|---|
+| 1 MB | 23.7 us | 65 to 66 us |
+| **256 KB** | 18.7 | 63 to 67 |
+| 64 KB | 18.1 | 72 to 77 |
+| 16 KB | | 98 to 100 |
+
+Each piece ends at a multiple of 256 KB, though the file's first page has its header. Otherwise the kernel can't keep it whole, and makes several small folios of it.
+
 **Starting one:**
 
 | Step | If it crashes after this step |
@@ -477,6 +489,10 @@ may wait reads them all together too.
 **Rows that were read lately stay in memory** (`rows.rt`, `Options::row_bytes`, 16 MB, values up to 1 KB). Nearly every request reads its account's row, and mostly nobody has changed it. An entry has the row, its value, and where that comes from: a place in the log, or
 the account's top. Neither ever says anything else, so a write has nothing to take out. A visitor chooses keys here, as with a handle that he asks for, so the maps have a random seed. In Rattle `HashMap::new()` doesn't. Whoever looks has the current source in hand, from the index, and an old view has its own.
 
+**Nodes that were written or read lately stay there too** (`nodes.rt`, `Options::node_bytes`, 8 MB, nodes up to 8 KB). A write goes from the root of the tree to its key's place, along eight nodes in a repo of 10,000 records, and mostly the write before it has made
+all of them. Each was a read of its own. An entry belongs to one account: a CID says what a node is, but not whose, and a repo that lacks one is damaged whoever else has it. Imports leave nothing here, nor does a walk that may wait for the disk, or they would push out all
+the others. Damage to a node that is in memory shows only when the housekeeper reads it, or after the next start.
+
 Measured (CPU time in us, the best of four runs by turns, and in brackets the median):
 
 | | one read for each | now |
@@ -491,6 +507,14 @@ Measured (CPU time in us, the best of four runs by turns, and in brackets the me
 
 An export's walk can't know all its nodes beforehand, as each comes from the one before. In a file `stream.rt` goes along them. In the log the nodes of one commit stand together, so if a node is less than 8 KB from the last one, the walk
 reads the 8 KB around it and keeps them (`Near` in `many.rt`). With commits of 200 records an export costs 0.79 times as much CPU with that. With a commit for each record, as most real accounts are, it gains nothing, and what it loses is within the noise. These are from 60 pairs.
+
+**What stands all over the log is read from its end to its beginning** (`gathered.rt`). Somebody who writes one record at a time has a commit for each, 8 KB from the next, and if he does that in several collections, neighbours by their keys aren't
+neighbours in the log. 10,000 likes, posts and follows by turns took an export 9,600 reads, and 58% of its CPU time. Now up to 16,384 records, or 4 MB of them, are looked up first, and read together with all that is between them wherever a gap costs less than a
+call: 10 KB. The nodes come along. Nobody knows their places before the nodes above them are read, but a node is never newer than the one above it, and stands right in front of the last record that was written beneath it. So whoever goes backwards knows of each node
+before he gets there. An event loop doesn't do such a thing, it hands the export to a thread (`Cold`). Until they are sent these records and nodes stay in memory, up to 8 MB, and `Export::held` counts them. So only four exports do this at a time, and the others take 512 KB at once.
+
+**With one collection and a commit for each record nothing is gathered.** There the order of the keys is that of the log. To read the 8 KB to the next record costs what a call costs (1.1 us, and 1.2 to copy them), and the tables that are needed to find the nodes come on top. 10,000 records took 55.4 million
+instructions of the program's own and 880 reads if gathered, and 49.2 million and 3,133 one after the other. In time that was the same (0.88 and 0.90 of what it took before, 25 turns on the same data), and nothing has to wait in memory.
 
 It was 32 KB first. That gained as much for large commits (0.8), but with a commit for each record it cost 1.05 times as much: the walk copied 29 MB more to save 500 calls. With those 32 KB an export of 10,000 records that came in one commit went from 14,600 us (16,500) to 10,000 (13,700).
 
@@ -562,8 +586,20 @@ A view takes both positions together under the lock, opens both files, and keeps
 with the old one, whose files live on without a name for as long as they are open.
 
 **What nothing names is garbage.** After the replay the index knows every current pair. The housekeeper lists the directories and removes every
-other file, also newer ones, which a crash left between steps 2 and 4. It does so before it writes its first file, because positions that a crash
-undid are used again, and a leftover could have the name that a new file needs.
+other file, also newer ones, which a crash left between steps 2 and 4. It does so before it writes its first file.
+
+**No two files ever have the same name**, whatever became of the first. A file is called by the account and by the position up to which it has it. Whoever keeps copies of these files elsewhere goes by the name, and a name that came again
+would have the copy of another file: with other contents, or as the continuation of another base. That could happen in two ways, and `Housekeeper::begin` closes both:
+
+- An attempt comes to nothing after its files are whole, as the disk doesn't take something behind that. Nobody writes anything, and the next attempt is at the same position, perhaps with a new base where the first had none. So an empty batch comes before a round
+  whenever nothing else has since the last one.
+- A crash undoes the last batches. Others come, and end at the same position. So each round waits until the last position that names a file is on the disk, and only then makes the first file. A process begins behind all that it finds.
+
+A round is of 500 accounts at the most (`Options::round`), however many are due, and it has the views of all of them from its beginning on. They copy nothing: a view shares the maps, which stay in the tail anyway until the new files are named, and the old files stay until then too. What
+others write to these accounts during the round goes to one new map for each, and into the next files. With one account of several GB among them that is as long as this one takes.
+
+This costs an empty page of the log and a sync for each round on a store where nobody writes, and nothing more than one wait for a sync elsewhere. With `bin/load` nothing else shows: two runs each before and after, of 5,000 accounts with 270 records at two writers' full speed, took 14 to 18 s for 100,000 commits,
+with 911 MB of memory at most, give or take 2, and 770 MB of files, give or take 5. With 40 accounts of 20,000 records the files took 50 MB more at their most, 730 MB, for the same time and memory. The disk of the random tests knows each name that a whole file ever had, over all crashes, and refuses it to another (`names.rs`, `Sim::create`).
 
 If the account was deleted meanwhile, step 4 gives `Conflict` and the new files are removed. If the disk is full, step 2 fails, the half-written file is
 removed, and the housekeeper tries again later.
@@ -705,6 +741,7 @@ By calculation, for more accounts than were measured:
 | open files: fences, handles | about 5 MB, 1.4 MB for one large account whose keys are all long | the same | `Options::open_files`, 4,096 |
 | events for consumers | 32 MB | the same | 32 MB |
 | rows that were read lately | 16 MB | the same | `Options::row_bytes`, 16 MB |
+| nodes that were written or read lately | 8 MB | the same | `Options::node_bytes`, 8 MB |
 
 `Options::tail_bytes` counts what the entries take, with the room that the maps and the older versions leave free. A test holds the count against an allocator that counts (`tail::a_map_takes_what_it_says`),
 and `tools/cost.py` measures it for both compilers:
@@ -1267,6 +1304,7 @@ Next would come: a new base and top have what every key had at their position.
 | `files`, `node`, `batch`, `tail`, `sum`, `limits` | the formats, damaged bytes, many equal digest prefixes, the largest groups |
 | `lives` | a host that lost its data and starts anew, and relays that still have a cursor from before; files from two times |
 | `revs` | records with the bytes of a node of the same tree that come and go, with one batch, several, files, a start or a checkpoint between any two commits: every block, and what came after each rev |
+| `names` | an attempt that came to nothing, and a crash in the middle of one: the next file has another name |
 | `waits` | a clock that is set while the housekeeper waits, or after he has waited; who needs the log's next file wakes him |
 | `lost` | events that can't be read any more: who hears of it and when, a disk that is away, slow or full or that comes and goes, damage that goes away again, and more than there is room for |
 | `shared`, `tails` | a reader's end gives what a copy of the map gives that was made then, whatever is written since, also by another thread; all maps of an account beside the plain ones that it had before, with new files, checkpoints and views in any order |
@@ -1287,6 +1325,28 @@ been there all the time. Of 13,600 new seeds of `crashes` 18 failed then: 13 by 
 The tests were tried with faults planted in the code, more than 100 of them, and new tests written for those that nobody noticed. What is left unnoticed is harmless, as far as reading tells: a second guard behind another one, a bound that may be one off, or work that is
 done twice. The last one was an export that doesn't check the sums of nodes that it reads together from the log, since a whole export compares each node with the records' keys and CIDs too. A fault that makes a test go on for ever has to fail it, so every loop over
 events or an export has a bound, and planted faults run under `tools/limited`.
+
+### What a relay gets when it catches up: not proved
+
+`export(since)` gives every block that came in after `since` (contract 14 of `view`). Only tests say that, and they do find it when it isn't so: one gave a node the `rev` of a record that had the same bytes, and then the walk left out what stands below. A theorem would be worth its while, and takes some weeks.
+For whoever wants to begin, the argument:
+
+1. A commit's `new_nodes` are the nodes that its tree has and the one before hadn't. A node's `rev` is that of the last commit that brought it.
+2. So a node whose `rev` isn't above `since` was in the tree at `since`: if it had gone and come back later, that commit would have brought it again.
+3. A node has the CIDs of all below it. So all below such a node was there too, and the walk may leave it out.
+4. A record's `rev` is that of the last commit that wrote its key. If it isn't above `since`, the key had this record then.
+
+What is there for it: `Tree::finish` in crates/mst has a contract for 1, that it gives the nodes that were added. `apply` and `Tails` have them for what one map says of a key after a batch, and `Table` for what a file says of a key (`Finds`) and that it has every entry by digest (`gives-all`).
+
+What is missing, from below:
+
+- that the caller hands on just what `finish` gave, which is in crates/repo and the server;
+- **that a block found by its digest has the `rev` of the node**, and not that of a record with the same bytes. `View::search` goes through the maps, the top and the base, and has no contract. Contracts about a key exist for the maps, and none about a digest across all of them;
+- that a view puts maps, top and base together rightly, also for a scan. That is open for all reads and not only here (above, "of a view, what comes after the log's maps");
+- that the housekeeper keeps each `rev` when he writes a new top or base (`pair.rt`, `TakesOver`);
+- the walk itself. export.rt is in the Rust dialect and has no contract. What it leaves out by 2 and 3 is one `if`, and what it does about records that have several keys, and about reads that have to come again, is most of the rest.
+
+The third is the largest part, and it would say something of every other read too. So it is the place to begin.
 
 ## Measured
 

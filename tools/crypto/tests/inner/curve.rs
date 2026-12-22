@@ -1,6 +1,6 @@
 //! Tests of what curve keeps to itself. check.sh compiles this as a module of the crate.
 
-use crate::group::{Affine, Group, multiply_base, multiply_both};
+use crate::group::{Affine, Group, multiply_base, multiply_both, multiply_prepared, rows_of};
 use crate::inverse::{Wide, carry, combine_modulo, settle, widen};
 use crate::limbs::{Limbs, from_bytes, to_bytes};
 use crate::modulus::Modulus;
@@ -205,4 +205,38 @@ fn check_table<G: Group>() -> usize {
 #[test]
 fn tables() {
     println!("k256 {}, p256 {}", check_table::<k256::Point>(), check_table::<p256::Point>());
+}
+
+/// The base point's rows are those that Go has made, and with the rows of any point the sums are the same as without.
+fn check_rows<G: Group>() {
+    let base = &G::row(0)[0];
+    for (index, row) in rows_of::<G>(base).unwrap().iter().enumerate() {
+        for (ours, theirs) in row.iter().zip(G::row(index)) {
+            assert!(ours.x == theirs.x && ours.y == theirs.y, "row {index}");
+        }
+    }
+    let order = G::order();
+    let edges = [[0; 4], [1, 0, 0, 0], [8, 0, 0, 0], order.half, order.negate([1, 0, 0, 0]), order.negate([8, 0, 0, 0])];
+    let mut number: Limbs = [3, 5, 7, 9];
+    let mut next = || {
+        number = order.mul(number, order.square_of_r);
+        number
+    };
+    let numbers: Vec<Limbs> = edges.into_iter().chain((0..10).map(|_| next())).collect();
+    for secret in [[1, 0, 0, 0], numbers[7], order.negate([1, 0, 0, 0])] {
+        let point = multiply_base::<G>(secret).unwrap();
+        let rows = rows_of::<G>(&point).unwrap();
+        for a in &numbers {
+            for b in &numbers {
+                let (one, other) = (multiply_both::<G>(*a, *b, &point).to_affine(), multiply_prepared::<G>(*a, *b, &rows).to_affine());
+                assert!(one.map(|it| (it.x, it.y)) == other.map(|it| (it.x, it.y)), "{a:x?} {b:x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_of_any_point() {
+    check_rows::<k256::Point>();
+    check_rows::<p256::Point>();
 }

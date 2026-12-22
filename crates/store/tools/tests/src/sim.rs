@@ -439,6 +439,8 @@ struct State {
     trace: VecDeque<String>,
     /// How many operations there were of each kind in each top folder, also before crashes.
     tally: BTreeMap<(What, String), usize>,
+    /// The names of accounts' files that were whole once, and synced. Somebody may have a copy of one, so no other file may ever have its name, whatever became of it.
+    spent: BTreeSet<String>,
 }
 
 /// What an operation has to do.
@@ -691,6 +693,7 @@ impl Sim {
             random: Random::new(seed),
             trace: VecDeque::new(),
             tally: BTreeMap::new(),
+            spent: BTreeSet::new(),
         })
     }
 
@@ -1001,6 +1004,7 @@ impl Disk for Sim {
     fn create(&self, path: &str) -> io::Result<SimFile> {
         let path = &self.full(path);
         let (mut state, turn) = begin(&self.shared, What::Create, path, String::new)?;
+        assert!(!state.spent.contains(path), "{path} was the name of another file");
         let (folder, name) = state.split(path)?;
         if state.folders[&folder].now.contains_key(name) {
             return Err(error(EXISTS));
@@ -1167,6 +1171,9 @@ impl DiskFile for SimFile {
                 return Err(error(IO));
             }
             content.sync();
+            if self.path.rsplit_once('/').is_some_and(|(_, name)| store::names::parse_file(name).is_some()) {
+                state.spent.insert(self.path.clone());
+            }
         }
         std::thread::sleep(Duration::from_micros(slow as u64 / 2));
         Ok(())

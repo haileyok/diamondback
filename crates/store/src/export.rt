@@ -4,8 +4,10 @@
 #![dialect(Rust)]
 
 use crate::apply::in_records;
+use crate::batch::CID;
 use crate::disk::Disk;
 use crate::files::Kind;
+use crate::gathered::{Gathered, are_scattered};
 use crate::kept::Kept;
 use crate::many::Near;
 use crate::node;
@@ -14,8 +16,11 @@ use crate::table::PIECE;
 use crate::types::{ReadError, Reads};
 use crate::view::{Merged, Placed, Source, View};
 use cbor::Cid;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The most that is read at once, whatever the caller has room for.
 const MOST: usize = 1 << 20;
@@ -27,6 +32,32 @@ const GIVEN: usize = 26;
 /// So many records are read together, or as many as have so many bytes.
 const RECORDS: usize = 128;
 const BYTES: usize = 128 << 10;
+
+/// The same if they stand all over the log. An event loop doesn't do that: it has other clients. The more there are, the more stand close to each other: with 512 KB an export of 10,000 likes, posts and follows by turns costs 1.3 times what it does
+/// with 4 MB.
+const SCATTERED: usize = 16 << 10;
+const SCATTERED_BYTES: usize = 4 << 20;
+
+/// All of that stays in memory until the client has taken it, with keys and nodes about twice as much. So only so many exports do it at a time, 32 MB together, and the others take less.
+const LARGE: usize = 4;
+const LESS: usize = 2 << 10;
+const LESS_BYTES: usize = 512 << 10;
+
+/// The right to be one of those.
+struct Large(Arc<AtomicUsize>);
+
+impl Large {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Large> {
+        let large = Large(count.clone());
+        if count.fetch_add(1, Ordering::Relaxed) < LARGE { Some(large) } else { None }
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct Export<D: Disk> {
     view: View<D>,
@@ -50,21 +81,25 @@ struct Walk<D: Disk> {
     records: Option<Merged<D>>,
     /// What `records` gave, and hasn't been used.
     coming: VecDeque<(Vec<u8>, Placed)>,
-    /// Those of these that were read already, the first ones.
-    blocks: VecDeque<Result<(Cid, Vec<u8>), ReadError>>,
-    /// How many bytes these have.
-    size: usize,
+    /// Those of these that were read already, the first ones: where in `bytes` the CID and the block stand.
+    blocks: VecDeque<Result<Range<usize>, ReadError>>,
+    bytes: Vec<u8>,
+    /// Nodes that were read along with them.
+    gathered: Gathered,
+    /// While these are many.
+    large: Option<Large>,
     /// Where the walk is in each of the account's files, for a whole export.
     streams: Vec<Stream>,
     /// What it has read of the log around the last node.
     near: Near,
     /// The first 16 bytes of each record's digest that was given, as one may have several keys. Two that differ and share them would take 2^64
     /// tries to find.
-    given: BTreeSet<[u8; 16]>,
+    given: HashSet<[u8; 16], RandomState>,
 }
 
 enum Item {
     Node(Cid),
+    /// The key is without `RECORD` in front.
     Record(Vec<u8>, Cid),
 }
 
@@ -93,6 +128,8 @@ impl<D: Disk> Export<D> {
                 return Ok(Some(pieces));
             }
             State::Walk(walk) => {
+                // A block more than there is room for, mostly.
+                out.reserve(room + 1024);
                 while out.len() < room {
                     match walk.step(&self.view, self.since, reads, &mut out) {
                         Ok(true) => {}
@@ -110,11 +147,12 @@ impl<D: Disk> Export<D> {
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
-    /// About how many bytes of memory it keeps until the next call. Most of it is for the digests of the records that were given.
+    /// About how many bytes of memory it keeps until the next call: what was read ahead, and the digests of the records that were given.
     pub fn held(&self) -> usize {
         let State::Walk(walk) = &self.state else { return 0 };
         let streams: usize = walk.streams.iter().map(Stream::held).sum();
-        walk.ahead.capacity() * size_of::<Item>() + walk.ahead.len() * KEY + walk.given.len() * GIVEN + walk.size + walk.near.held() + streams
+        let coming = walk.coming.len() * (size_of::<(Vec<u8>, Placed)>() + KEY) + walk.blocks.len() * size_of::<Result<Range<usize>, ReadError>>();
+        coming + walk.ahead.capacity() * size_of::<Item>() + walk.ahead.len() * KEY + walk.given.len() * GIVEN + walk.bytes.capacity() + walk.gathered.held() + walk.near.held() + streams
     }
 
     fn start(&mut self, out: &mut Vec<u8>, reads: Reads) -> Result<(), ReadError> {
@@ -135,9 +173,10 @@ impl<D: Disk> Export<D> {
             car::write_block(&head.commit, &commit, out);
             ahead.push(Item::Node(head.data));
         }
-        let records = if self.since.is_none() { Some(self.view.merged(in_records(b""), false, true)) } else { None };
-        let (coming, blocks, streams) = (VecDeque::new(), VecDeque::new(), Vec::new());
-        self.state = State::Walk(Walk { ahead, records, coming, blocks, size: 0, streams, near: Near::default(), given: BTreeSet::new() });
+        let records = if self.since.is_none() { Some(self.view.merged(in_records(b""), false, true, usize::MAX)) } else { None };
+        let (coming, blocks, bytes, gathered, streams) = (VecDeque::new(), VecDeque::new(), Vec::new(), Gathered::new(), Vec::new());
+        let given = HashSet::with_hasher(RandomState::new());
+        self.state = State::Walk(Walk { ahead, records, coming, blocks, bytes, gathered, large: None, streams, near: Near::default(), given });
         Ok(())
     }
 
@@ -157,54 +196,76 @@ impl<D: Disk> Export<D> {
 impl<D: Disk> Walk<D> {
     /// Gives the next block, or finds that it is an old one. Whether there may be more.
     fn step(&mut self, view: &View<D>, since: Option<u64>, reads: Reads, out: &mut Vec<u8>) -> Result<bool, ReadError> {
+        // The nodes that come before a record may be read with it.
+        let has_record = self.has_record(view, reads)?;
         let Some(item) = self.ahead.last() else {
             // No record may be left that the tree doesn't have.
-            return if self.has_record(view, reads)? { Err(view.differs(&self.coming[0].0)) } else { Ok(false) };
+            return if has_record { Err(view.differs(&self.coming[0].0)) } else { Ok(false) };
         };
         match item {
             Item::Node(cid) => {
                 let cid = *cid;
-                let block = if let Some(since) = since {
-                    let (placed, block) = view.needed(&cid, &mut self.near, reads)?;
-                    if placed.rev <= since {
-                        // Nothing beneath it can be newer.
-                        self.ahead.pop();
-                        return Ok(true);
-                    }
-                    block
+                let node = if let Some((range, node)) = self.gathered.take(&cid) {
+                    car::write_block(&cid, &self.bytes[range][CID..], out);
+                    node
                 } else {
-                    self.node(view, &cid, reads)?
+                    let block = if let Some(since) = since {
+                        let (placed, block) = view.needed(&cid, &mut self.near, reads)?;
+                        if placed.rev <= since {
+                            // Nothing beneath it can be newer.
+                            self.ahead.pop();
+                            return Ok(true);
+                        }
+                        block
+                    } else {
+                        self.node(view, &cid, reads)?
+                    };
+                    let node = node::read(&block).ok_or(ReadError::Failed)?;
+                    car::write_block(&cid, &block, out);
+                    node
                 };
-                let node = node::read(&block).ok_or(ReadError::Failed)?;
-                car::write_block(&cid, &block, out);
                 self.ahead.pop();
                 for entry in node.entries.into_iter().rev() {
                     self.ahead.extend(entry.right.map(Item::Node));
-                    self.ahead.push(Item::Record(in_records(&entry.key), entry.value));
+                    self.ahead.push(Item::Record(entry.key, entry.value));
                 }
                 self.ahead.extend(node.left.map(Item::Node));
             }
             Item::Record(key, cid) => {
-                let (key, cid) = (key.clone(), *cid);
                 let start = *cid.digest.first_chunk::<16>().unwrap();
-                let is_new = !self.given.contains(&start);
-                let alone;
-                let block = if let Some(since) = since {
+                if let Some(since) = since {
+                    let key = in_records(key);
                     let placed = view.find(&key, reads)?.ok_or_else(|| view.differs(&key))?;
-                    alone = if is_new && placed.rev > since { Some(view.fetch_by(&placed, reads)?) } else { None };
-                    alone.as_ref()
+                    if placed.rev > since && !self.given.contains(&start) {
+                        let (found, block) = view.fetch_by(&placed, reads)?;
+                        if found != *cid {
+                            return Err(view.differs(&key));
+                        }
+                        car::write_block(cid, &block, out);
+                        self.given.insert(start);
+                    }
                 } else {
-                    if !self.has_record(view, reads)? || self.coming[0].0 != key {
-                        return Err(view.differs(&key));
+                    if !has_record || self.coming[0].0[1..] != key[..] {
+                        return Err(view.differs(&in_records(key)));
                     }
-                    if is_new { Some(self.blocks[0].as_ref().map_err(|error| *error)?) } else { None }
-                };
-                if let Some((found, block)) = block {
-                    if *found != cid {
-                        return Err(view.differs(&key));
+                    // One that was given isn't looked at again, even if it can't be read.
+                    match &self.blocks[0] {
+                        Ok(range) => {
+                            let block = &self.bytes[range.clone()];
+                            if block[..CID] != cid.to_bytes() {
+                                if !self.given.contains(&start) {
+                                    return Err(view.differs(&in_records(key)));
+                                }
+                            } else if self.given.insert(start) {
+                                car::write_block(cid, &block[CID..], out);
+                            }
+                        }
+                        Err(error) => {
+                            if !self.given.contains(&start) {
+                                return Err(*error);
+                            }
+                        }
                     }
-                    car::write_block(&cid, block, out);
-                    self.given.insert(start);
                 }
                 self.coming.pop_front();
                 self.blocks.pop_front();
@@ -242,25 +303,63 @@ impl<D: Disk> Walk<D> {
 
     /// Whether there is another record. If so, the first of `coming` is the next one, and that of `blocks` is what it says.
     fn has_record(&mut self, view: &View<D>, reads: Reads) -> Result<bool, ReadError> {
-        let Some(records) = &mut self.records else { return Ok(false) };
         if !self.blocks.is_empty() {
             return Ok(true);
         }
+        let Some(records) = &mut self.records else { return Ok(false) };
+        self.large = None;
         // Some may be there already, if they were `Cold`.
-        let mut bytes: usize = self.coming.iter().map(|(_, placed)| placed.length as usize).sum();
-        while self.coming.len() < RECORDS && bytes < BYTES {
-            match view.step_by(records, reads)? {
-                Some((key, Some(placed))) => {
-                    bytes += placed.length as usize;
-                    self.coming.push_back((key, placed));
-                }
-                Some((_, None)) => {}
-                None => break,
+        let mut is_last = take(records, &mut self.coming, RECORDS, BYTES, view, reads)?;
+        let is_scattered = are_scattered(self.coming.iter().map(|(_, placed)| placed));
+        if is_scattered && !is_last {
+            if reads == Reads::Cached {
+                return Err(ReadError::Cold);
             }
+            self.large = Large::take(&view.shared.exports);
+            let (count, bytes) = if self.large.is_some() { (SCATTERED, SCATTERED_BYTES) } else { (LESS, LESS_BYTES) };
+            is_last = take(records, &mut self.coming, count, bytes, view, reads)?;
         }
         let places: Vec<Placed> = self.coming.iter().map(|(_, placed)| *placed).collect();
-        self.blocks = VecDeque::from(view.fetch_all(&places, reads)?);
-        self.size = bytes;
+        self.gathered = Gathered::new();
+        self.bytes.clear();
+        self.bytes.reserve(places.iter().map(|placed| CID + placed.length as usize).sum());
+        self.given.reserve(places.len());
+        self.blocks = VecDeque::from(if is_scattered {
+            // What is ahead begins with what has the next keys.
+            let last = if is_last { None } else { self.coming.back().map(|(key, _)| &key[1..]) };
+            let mut roots = Vec::new();
+            for item in self.ahead.iter().rev() {
+                match item {
+                    Item::Node(cid) => roots.push(*cid),
+                    Item::Record(key, _) => {
+                        if last.is_some_and(|last| key.as_slice() > last) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let (blocks, gathered) = view.gather(&places, &roots, last, reads, &mut self.bytes)?;
+            self.gathered = gathered;
+            blocks
+        } else {
+            view.fetch_into(&places, reads, &mut self.bytes)?
+        });
         Ok(!self.blocks.is_empty())
     }
+}
+
+/// Takes the next records, up to so many or so many bytes, with those that are there. Whether these are the last ones.
+fn take<D: Disk>(records: &mut Merged<D>, coming: &mut VecDeque<(Vec<u8>, Placed)>, count: usize, most: usize, view: &View<D>, reads: Reads) -> Result<bool, ReadError> {
+    let mut bytes: usize = coming.iter().map(|(_, placed)| placed.length as usize).sum();
+    while coming.len() < count && bytes < most {
+        match view.step_by(records, reads)? {
+            Some((key, Some(placed))) => {
+                bytes += placed.length as usize;
+                coming.push_back((key, placed));
+            }
+            Some((_, None)) => {}
+            None => return Ok(true),
+        }
+    }
+    Ok(false)
 }

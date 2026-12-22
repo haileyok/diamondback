@@ -2,8 +2,10 @@
 //! moment, two threads meet at about that point, again and again, each time a little earlier or later.
 
 use super::sessions::app_row;
-use super::steps::{put, quick_hash, ready, row, rows, somebodys, walk, Act};
-use crate::world::{Ask, Reply, World, reply};
+use super::status::{DOWN, order};
+use super::steps::{alone, put, quick_hash, ready, row, rows, somebodys, walk, Act};
+use crate::sync::Owner;
+use crate::world::{Ask, Reply, World, reply, service};
 use server::{Invite, Job, Step};
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,4 +288,56 @@ fn an_account_that_is_taken_down() {
         }
     };
     sign_in_during("alice-pass", 1, set(Some("x")), set(None));
+}
+
+/// Somebody else is faster, so the store refuses the batch and the request begins again. It then finds the account as it is, and not as it was when its token was first looked at.
+#[test]
+fn a_request_that_begins_again_looks_again() {
+    let methods = [
+        ("com.atproto.repo.createRecord", r#""repo":"DID","collection":"test.a.record","rkey":"mine","record":{"$type":"test.a.record"}"#),
+        ("com.atproto.repo.putRecord", r#""repo":"DID","collection":"test.a.record","rkey":"mine","record":{"$type":"test.a.record"}"#),
+        ("com.atproto.repo.deleteRecord", r#""repo":"DID","collection":"test.a.record","rkey":"first""#),
+        ("com.atproto.repo.applyWrites", r#""repo":"DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"test.a.record","rkey":"mine","value":{"$type":"test.a.record"}}]"#),
+        ("app.bsky.actor.putPreferences", r#""preferences":[]"#),
+    ];
+    for (method, body) in methods {
+        for change in ["another record", "off", "taken down", "another password"] {
+            let world = World::with(|config| config.appview = Some(service("did:web:view.zz")));
+            let alice = Owner::new(&world, "alice");
+            alice.put(&world, "test.a.record/first", "first");
+            let ask = Ask::post(method, &format!("{{{}}}", body.replace("DID", &alice.did))).bearer(&alice.token);
+            let mut others = match change {
+                "another record" => {
+                    let body = format!(r#"{{"repo":"{}","collection":"test.a.record","rkey":"theirs","record":{{"$type":"test.a.record"}}}}"#, alice.did);
+                    Ask::post("com.atproto.repo.createRecord", &body).bearer(&alice.token).job()
+                }
+                "off" => Ask::post("com.atproto.server.deactivateAccount", "{}").bearer(&alice.token).job(),
+                "taken down" => order(&alice.did, DOWN).job(),
+                _ => ready(&world, &Ask::post("com.atproto.admin.updateAccountPassword", &format!(r#"{{"did":"{}","password":"another-pass"}}"#, alice.did)).admin(), 1),
+            };
+            let server = world.server.clone();
+            world.server.store.standin_meanwhile(Box::new(move || {
+                assert!(matches!(alone(&server, &mut others), Step::Commit(..)));
+            }));
+            let reply = world.ask(&ask);
+            let has = |rkey: &str| alice.view(&world).record(format!("test.a.record/{rkey}").as_bytes()).unwrap().is_some();
+            let keys: Vec<&str> = ["first", "mine", "theirs"].into_iter().filter(|rkey| has(rkey)).collect();
+            let is_refused = |status: u16, name: &str| {
+                assert_eq!((reply.status, reply.at("error").as_str()), (status, name), "{method}, {change}");
+                assert_eq!(keys, ["first"], "{method}, {change}");
+            };
+            let is_write = method.starts_with("com.atproto.repo.");
+            match change {
+                "taken down" => is_refused(401, "AccountTakedown"),
+                "another password" => is_refused(400, "ExpiredToken"),
+                "off" if is_write => is_refused(401, "AccountDeactivated"),
+                _ => {
+                    assert_eq!(reply.status, 200, "{method}, {change}: {}", reply.text());
+                    let deleted = method.ends_with("deleteRecord");
+                    let wanted = [("first", !deleted), ("mine", is_write && !deleted), ("theirs", change == "another record")];
+                    assert!(keys.iter().eq(wanted.iter().filter(|key| key.1).map(|key| &key.0)), "{method}, {change}: {keys:?}");
+                }
+            }
+        }
+    }
 }

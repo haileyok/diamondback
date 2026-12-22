@@ -3,7 +3,11 @@
 use crate::account::{self, Found};
 use crate::answer;
 use crate::fault::Fault;
+use crate::limits;
+use crate::links;
 use crate::obj::{Obj, text_param};
+use crate::pay::{Payer, UPLOAD};
+use crate::route::route_for;
 use crate::rows::{self, Blob};
 use crate::sniff::sniff;
 use crate::spaces::blobs;
@@ -13,7 +17,7 @@ use cbor::{Cid, Codec};
 use http::{Body, Method, Response};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use store::{Reads, View};
+use store::{Reads, Record, View};
 
 /// Hashing more than this takes too long for an event loop.
 const LARGE: usize = 256 * 1024;
@@ -35,6 +39,15 @@ pub fn is_used(view: &View, cid: &Cid) -> Result<bool, Stop> {
 /// The first of the rows that say so.
 pub fn use_of(view: &View, cid: &Cid) -> Result<Option<Vec<u8>>, Stop> {
     Ok(view.scan_meta(&rows::blob_uses(cid), None, 1)?.pop().map(|row| row.0))
+}
+
+/// What a client says that doesn't know the type, or doesn't say what it knows.
+const NO_TYPES: [&str; 2] = ["*/*", "application/octet-stream"];
+
+/// The type that the record in this row of a use gives to the blob. Tools that move accounts send files without the type that the old server had for them, and the record still has it.
+fn type_by(view: &View, key: &[u8], cid: &Cid) -> Result<Option<String>, Stop> {
+    let Some((_, record)) = rows::use_of(key) else { return Ok(None) };
+    Ok(view.record(&record)?.and_then(|record: Record| links::type_in(&record.bytes, cid)))
 }
 
 /// com.atproto.repo.uploadBlob
@@ -61,6 +74,15 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
         None => blobs::use_of(&found.view, &cid)?,
     };
     let is_used = first_use.is_some();
+    // An account that moves here brings what its records name already, also once more if its first try was cut off. All else is an upload like any other.
+    if turn.facts.brings && !is_used {
+        let payer = Payer::of_user(route_for(UPLOAD), found.number, found.account.epoch);
+        if !turn.server.limits.count_upload(turn, &payer) {
+            return Err(limits::exceeded().into());
+        }
+        turn.facts.brings = false;
+        *turn.payer = Some(payer);
+    }
     if !is_used && known.as_ref().is_some_and(|known: &Blob| !known.is_temporary) && blobs::is_named(&found.view, &cid)? {
         // What named it was just deleted, and it goes in a moment (spaces/ended.rs). Then it can come again.
         return Err(Fault::busy().into());
@@ -77,8 +99,11 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     // once we write it, its file is too.
     turn.keep(found.number, &cid)?;
     let mime = match sniff(bytes) {
-        Some(mime) => mime,
-        None => turn.mime,
+        Some(mime) => mime.to_string(),
+        None => match &first_use {
+            Some(key) if NO_TYPES.contains(&turn.mime) => type_by(&found.view, key, &cid)?.unwrap_or_else(|| turn.mime.to_string()),
+            _ => turn.mime.to_string(),
+        },
     };
     let mut batch = turn::batch();
     let number = found.number;
@@ -99,7 +124,7 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
                     if let Some(key) = first_use {
                         batch.expect.push((number, key, found.version()));
                     }
-                    Blob { mime: mime.to_string(), size: bytes.len() as u64, is_temporary: true, by: None, created: turn.now, takedown: None, is_gone: false }
+                    Blob { mime: mime.clone(), size: bytes.len() as u64, is_temporary: true, by: None, created: turn.now, takedown: None, is_gone: false }
                 }
             };
             if is_used { blob.named() } else { Blob { by, created: turn.now, ..blob } }
@@ -111,7 +136,7 @@ pub fn upload(turn: &mut Turn) -> Result<Done, Stop> {
     let answer = Obj::new()
         .text("$type", "blob")
         .put("ref", Obj::new().text("$link", &cid.to_text()).done())
-        .text("mimeType", mime)
+        .text("mimeType", &mime)
         .number("size", bytes.len() as u64);
     found.write(turn, Obj::new().put("blob", answer.done()).response(), batch)
 }

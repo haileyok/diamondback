@@ -1370,7 +1370,7 @@ fn session(world: &World, did: &str, seconds: u64) -> String {
     let number = world.server.store.account(did).unwrap();
     let epoch = server::Account::read(&row(world, number, b"a/").unwrap()).unwrap().epoch;
     let claims = json(&format!(r#"{{"aud":"did:web:pds.test","sub":"{did}","scope":"com.atproto.access","epoch":{epoch},"iat":{now},"exp":{}}}"#, now + seconds));
-    token::sign_hs256(b"a secret of the tests", &json(r#"{"typ":"at+jwt","alg":"HS256"}"#), &claims)
+    token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &json(r#"{"typ":"at+jwt","alg":"HS256"}"#), &claims)
 }
 
 /// Whoever has stolen a session of an account that isn't active can begin an import of their own. A new password ends that, whether its request has noticed or not, and its owner doesn't have to

@@ -309,6 +309,31 @@ fn an_authority_who_has_moved() {
 
 // ---- What a syncer has to hear
 
+/// Two members go at once, and the list of members is published, which is a write of the authority's. None of the three takes another's place, and of several about the same writer the last one goes.
+#[test]
+fn each_writer_who_goes_is_told_of() {
+    let (world, alice, bob, space) = setup(&members(r#""publicRead":true,"publishMembers":true"#));
+    let carol = person(&world, "carol");
+    for one in [&bob, &carol] {
+        alice.invite(&world, &space, &one.did, true, true);
+        one.note(&world, &space, "a", "x");
+    }
+    world.deliver();
+    register(&world, &space, "t").ok();
+    told(&world);
+    bob.note(&world, &space, "b", "x");
+    alice.post(&world, "com.atproto.memberspace.removeMembers", &format!(r#"{{"space":"{space}","dids":["{}","{}"]}}"#, carol.did, bob.did)).ok();
+    world.deliver();
+    let heard = told(&world);
+    let mut all: Vec<(String, String)> = heard.iter().map(|one| (at(one, "update/repo"), at(one, "update/$type").rsplit('#').next().unwrap().to_string())).collect();
+    all.sort();
+    let mut expected = vec![(alice.did.clone(), "repoWrite".to_string()), (bob.did.clone(), "repoRemoved".to_string()), (carol.did.clone(), "repoRemoved".to_string())];
+    expected.sort();
+    assert_eq!(all, expected);
+    // In the space's order, though there was one about Bob before those
+    assert!(heard.iter().map(|one| at(one, "update/spaceRev")).is_sorted());
+}
+
 /// All who hear of the space so far have had their time.
 fn lapse(world: &World, authority: &Person) {
     change(world, &authority.did, RECEIVERS, "until", cbor::Value::Int(now_ms() as i64 - 1000));

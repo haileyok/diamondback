@@ -443,3 +443,80 @@ fn what_a_space_file_may_not_be() {
     assert_eq!(writers.len(), 3);
     assert!(writers[2].1 == alice.did.as_bytes());
 }
+
+
+/// A takedown, a deactivation and a new password while an import writes its parts. A taken-down account's import stops and leaves nothing; the others go on.
+#[test]
+fn what_an_account_becomes_in_the_middle() {
+    for (what, is_kept) in [("takedown", false), ("deactivate", true), ("password", false)] {
+        let world = World::new();
+        let alice = person(&world, "alice");
+        let space = alice.space(&world, "main", &members(""));
+        alice.note(&world, &space, "old", "x");
+        let before = alice.numbered(&world);
+        let file = file(&alice.did, &space, &notes(20, 1_000_000), true);
+        let mut job = alice.import("importRepo", &file).job();
+        let (mut reads, mut parts) = (Reads::Cached, 0);
+        let reply = loop {
+            match world.run(&mut job, reads) {
+                server::Step::Cold => reads = Reads::Wait,
+                server::Step::Again => {
+                    reads = Reads::Wait;
+                    parts += 1;
+                    if parts == 1 {
+                        match what {
+                            "takedown" => drop(world.ask(&Ask::post("com.atproto.admin.updateSubjectStatus", &format!(r#"{{"subject":{{"$type":"com.atproto.admin.defs#repoRef","did":"{}"}},"takedown":{{"applied":true}}}}"#, alice.did)).admin()).ok()),
+                            "deactivate" => drop(world.ask(&Ask::post("com.atproto.server.deactivateAccount", "{}").bearer(&alice.token)).ok()),
+                            _ => drop(world.ask(&Ask::post("com.atproto.admin.updateAccountPassword", &format!(r#"{{"did":"{}","password":"new-pass"}}"#, alice.did)).admin()).ok()),
+                        }
+                    }
+                }
+                server::Step::Receive => assert!(job.receive(&world.server).is_ok()),
+                server::Step::Commit(_, response) | server::Step::Answer(response) => break crate::world::reply(response),
+                _ => panic!("it wants something else at {what}"),
+            }
+        };
+        job.clean(&world.server);
+        assert!(parts >= 1, "{what}: only {parts} parts");
+        if is_kept {
+            assert_eq!((reply.status, records_in(&alice.file(&world, &space).body).len()), (200, 20), "{what}: {}", reply.text());
+        } else {
+            assert_ne!(reply.status, 200, "{what} let the import finish");
+            // What it wrote so far goes, as soon as nobody is at it.
+            world.deliver();
+            assert_eq!((alice.numbered(&world), rows(&world, 0, "z/").len()), (before.clone(), 0), "{what} left rows behind");
+        }
+    }
+}
+
+/// The space is deleted while the account's own repository in it is being imported. The import ends, and leaves nothing.
+#[test]
+fn the_space_is_deleted_in_the_middle() {
+    let world = World::new();
+    let alice = person(&world, "alice");
+    let space = alice.space(&world, "main", &members(""));
+    alice.note(&world, &space, "old", "x");
+    let file = file(&alice.did, &space, &notes(20, 1_000_000), true);
+    let mut job = alice.import("importRepo", &file).job();
+    let (mut reads, mut parts) = (Reads::Cached, 0);
+    let reply = loop {
+        match world.run(&mut job, reads) {
+            server::Step::Cold => reads = Reads::Wait,
+            server::Step::Again => {
+                reads = Reads::Wait;
+                parts += 1;
+                if parts == 1 {
+                    alice.post(&world, "com.atproto.space.deleteSpace", &format!(r#"{{"space":"{space}"}}"#)).ok();
+                }
+            }
+            server::Step::Receive => assert!(job.receive(&world.server).is_ok()),
+            server::Step::Commit(_, response) | server::Step::Answer(response) => break crate::world::reply(response),
+            _ => panic!("it wants something else"),
+        }
+    };
+    job.clean(&world.server);
+    assert_ne!(reply.status, 200, "the import finished into a deleted space: {}", reply.text());
+    world.deliver_at(now_ms() + 8 * HOUR);
+    // Nothing of the import is left; only the deleted space's own row, which goes after seven days.
+    assert!(alice.numbered(&world).iter().all(|key| !key.starts_with("z/g/") && !key.starts_with("z/r/") && !key.starts_with("z/h/")), "{:?}", alice.numbered(&world));
+}

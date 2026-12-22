@@ -4,7 +4,8 @@
 //
 // The directory (127.0.0.1:2582) is the reference's own server with an empty database in memory, so it refuses what the real one would. The follower (127.0.0.1:2584) knows nothing
 // but what the relay sends and what it then looks up itself: it takes no event that isn't signed with the key of the DID's document, it notices when a commit doesn't follow on the last
-// one, and it fetches a repository anew after a #sync. GET /?did=DID says what it thinks of an account, and what was wrong.
+// one, and it fetches a repository anew after a #sync. It leaves out those whose DIDs are in the file LARGE. GET /?did=DID says what it thinks of an account, and what was wrong.
+import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -46,12 +47,21 @@ const account = (did) => (accounts[did] ??= { did, handle: null, status: 'unknow
 async function identity(of) {
   const data = await resolver.did.resolveAtprotoData(of.did, true)
   of.server = data.pds
-  of.handle = (await resolver.handle.resolve(data.handle)) === of.did ? data.handle : 'handle.invalid'
+  // A server that has just been killed doesn't answer for the names below its own.
+  for (let tries = 0; tries < 5; tries++) {
+    of.handle = (await resolver.handle.resolve(data.handle).catch(() => undefined)) === of.did ? data.handle : 'handle.invalid'
+    if (of.handle === data.handle) break
+    await wait(1000)
+  }
 }
 
-/** All of the repository, from the server that the DID's document names. */
+/** All of the repository, from the server that the DID's document names. Of one that would take minutes to check only what its last commit is. */
 async function fetchAll(of) {
   await identity(of)
+  if (process.env.LARGE && (await readFile(process.env.LARGE, 'utf8').catch(() => '')).includes(of.did)) {
+    of.rev = (await (await fetch(`${of.server}/xrpc/com.atproto.sync.getLatestCommit?did=${of.did}`)).json()).rev
+    return
+  }
   const answer = await fetch(`${of.server}/xrpc/com.atproto.sync.getRepo?did=${of.did}`)
   if (!answer.ok) throw new Error(`getRepo: ${await answer.text()}`)
   const car = await readCarWithRoot(new Uint8Array(await answer.arrayBuffer()))
@@ -93,7 +103,8 @@ async function follow() {
     try {
       if (kind === 'account') of.status = event.active ? 'active' : event.status
       if (kind === 'identity') await identity(of)
-      if (kind === 'sync' && event.rev !== of.rev) await fetchAll(of)
+      // What came before the one that is here already is old by now.
+      if (kind === 'sync' && !(event.rev <= of.rev)) await fetchAll(of)
       if (kind === 'commit') await commit(of, event)
     } catch (error) {
       of.wrong.push(`#${kind}: ${error.message}`)

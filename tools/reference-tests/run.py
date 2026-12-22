@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Runs the reference PDS's own tests (packages/pds/tests) against diamondback, and says how many of those that can be asked of a server pass.
 
-    REFERENCE=CHECKOUT tools/reference-tests/run.py BINARY [--only FILE..] [--control] [--workers N] [--out FOLDER]
+    REFERENCE=CHECKOUT tools/reference-tests/run.py BINARY [--only FILE..] [--control] [--workers N] [--out FOLDER] [--keep]
 
-README.md says how to make CHECKOUT, which is only read. --control runs the same tests against the reference itself. With --only the files are named as in packages/pds/tests, and a part
+README.md says how to make CHECKOUT, which is only read. What the servers have written goes when they stop, and their logs if every test ended as expected, both not with --keep. --control runs the same tests against the reference itself. With --only the files are named as in packages/pds/tests, and a part
 of a name will do. All of it runs in a network with loopback and nothing else, together with a Postgres and a Redis in containers, for the AppView. The exit status is 1 if a test fails
 that verdicts.txt doesn't have, and 2 if one that it has passes by now.
 """
@@ -72,6 +72,7 @@ def main():
     parser.add_argument("--control", action="store_true")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--out", type=pathlib.Path, default=paths.WORK / "reference-tests")
+    parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve()
     shutil.rmtree(out / "servers", ignore_errors=True)
@@ -81,7 +82,7 @@ def main():
     if not (paths.REFERENCE / "packages/dev-env/dist/index.js").exists() or not vitest.exists():
         sys.exit(f"{paths.REFERENCE} isn't a checkout of the reference whose dev-env is built: see README.md")
     env = {name: value for name, value in os.environ.items() if not name.startswith("DIAMONDBACK_")}
-    env |= {"REFERENCE_TESTS": str(paths.REFERENCE.resolve()), "DIAMONDBACK_BINARY": str(args.binary.resolve()), "DIAMONDBACK_TRIES": str(out / "servers"), "DEV_INFRA": "off"}
+    env |= {"REFERENCE_TESTS": str(paths.REFERENCE.resolve()), "DIAMONDBACK_BINARY": str(args.binary.resolve()), "DIAMONDBACK_TRIES": str(out / "servers"), "DEV_INFRA": "off"} | ({"DIAMONDBACK_KEEP": "1"} if args.keep else {})
     env |= {"DB_POSTGRES_URL": "postgresql://pg:password@127.0.0.1:5432/postgres", "REDIS_HOST": "127.0.0.1:6379"}
     chosen = ["--project", "integration"] if args.control else ["--config", HERE / "vitest.config.mjs"]
     report, log = out / "report.json", out / "log"
@@ -91,7 +92,10 @@ def main():
         subprocess.run([*command, *(f"tests/{one}" for one in args.only)], cwd=pds, env=env, stdout=said, stderr=subprocess.STDOUT)
     if not report.exists():
         sys.exit(f"the tests didn't run: see {log}")
-    sys.exit(tell(json.loads(report.read_text()), args.control))
+    status = tell(json.loads(report.read_text()), args.control)
+    if not status and not args.keep:
+        shutil.rmtree(out / "servers", ignore_errors=True)
+    sys.exit(status)
 
 
 def tell(report, is_control):

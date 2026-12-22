@@ -36,7 +36,7 @@ impl State for V {
         self.0.head
     }
     fn cursor(&self, from: Vec<u8>, with_base: bool) -> Merged<Sim> {
-        self.0.merged(from, false, with_base)
+        self.0.merged(from, false, with_base, 3)
     }
     fn step(&self, cursor: &mut Merged<Sim>) -> Result<Option<(Vec<u8>, Option<(Placed, u64)>)>, ReadError> {
         Ok(self.0.step(cursor)?.map(|(key, placed)| (key, placed.map(|placed| (placed, placed.rev)))))
@@ -419,10 +419,16 @@ impl World {
         batch.commits = commits;
         let encoded = store::batch::encode(&self.shared().log.secret, &batch, None).unwrap();
         let events = batch.events.clone();
+        // With files of 64 KB for the log a few large commits together may be more than one of them holds.
+        let options = options(&self.time, self.has_house);
+        let has_room = encoded.bytes.len() <= store::log::Log::<<Sim as Disk>::File>::largest(&options.limits(), options.segment_bytes);
         let ticket = match self.engine().submit(batch) {
-            Ok(ticket) => ticket.0,
+            Ok(ticket) => {
+                assert!(has_room, "{} bytes in one batch", encoded.bytes.len());
+                ticket.0
+            }
             Err(error) => {
-                if error == SubmitError::Conflict || error == SubmitError::Malformed {
+                if error == SubmitError::Conflict || error == SubmitError::Malformed && has_room {
                     self.fail(&format!("refused: {error:?} {text}"));
                 }
                 return Err(error);
@@ -455,7 +461,10 @@ impl World {
             return None;
         }
         let number = *self.dice.pick(&numbers);
+        // As the housekeeper does: a name that no other file had, nor will have after a crash.
+        shared.touch().ok()?;
         let view = shared.begin_files(number)?;
+        shared.wait(store::Ticket(view.version)).ok()?;
         let position = view.version;
         if view.top.as_ref().is_some_and(|top| top.position == position) {
             return None;

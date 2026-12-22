@@ -544,6 +544,111 @@ fn what_records_name_is_written_down() {
     assert_eq!((has_file(&one), has_file(&two), has_file(&three)), (false, true, true));
 }
 
+/// Somebody who has posted pictures for years brings all of them on one day, though nobody may upload more than 1,000 otherwise. Only what a record names already counts so, and only until
+/// the account is active. What everybody has a day stays theirs.
+#[test]
+fn an_account_brings_all_of_its_files_at_once() {
+    const UPLOAD: &str = "com.atproto.repo.uploadBlob";
+    let world = World::with(|config| config.has_rate_limits = true);
+    let alice = Mover::new(&world, "alice");
+    // From another address each time, as an address has a limit of its own.
+    let send = |number: usize, bytes: &[u8]| {
+        let mut ask = Ask::upload(UPLOAD, "a/b", bytes).bearer(&alice.token);
+        ask.ip = format!("2001:db8:{:x}::1", number);
+        world.ask(&ask)
+    };
+    let policy = |reply: &Reply| reply.headers.get("ratelimit-policy").unwrap_or("none").to_string();
+    let left = |reply: &Reply| reply.headers.get("ratelimit-remaining").unwrap().parse::<u32>().unwrap();
+    let file = |number: usize| format!("picture {number}").into_bytes();
+    let count = 1300;
+    let records: Records = (0..13).map(|i| (format!("{NOTE}/{i:06}"), picture(&(0..100).map(|j| blob_cid(&file(100 * i + j))).collect::<Vec<_>>(), None))).collect();
+    done(alice.import(&world, &Elsewhere::with(&alice.did, &records).file()));
+
+    // What nothing names is an upload like any other.
+    for number in 0..1000 {
+        send(number, &[number as u8]).ok();
+    }
+    let over = send(1000, b"one more");
+    over.is(429, "RateLimitExceeded", "Rate Limit Exceeded");
+    // What the records name comes all the same, each once or more often.
+    for number in 0..count {
+        send(number, &file(number)).ok();
+    }
+    let again = send(0, &file(0));
+    assert_eq!((again.status, policy(&again)), (200, "15000;w=300".to_string()));
+    let status = alice.get(&world, STATUS, "").ok();
+    assert_eq!((status.at("expectedBlobs"), alice.get(&world, MISSING, "").ok().text()), (count.to_string(), r#"{"blobs":[]}"#.into()));
+    send(1, b"one more").is(429, "RateLimitExceeded", "Rate Limit Exceeded");
+
+    // It has cost nothing of what the account writes with: the 1,000 others did.
+    crate::accounts::steps::change(&world, &alice.did, |account| account.deactivated = None);
+    let create = format!(r#"{{"$type":"com.atproto.repo.applyWrites#create","collection":"{NOTE}","value":{{}}}}"#);
+    let body = format!(r#"{{"repo":"{}","validate":false,"writes":[{}]}}"#, alice.did, vec![create; 200].join(","));
+    let write = || {
+        let mut ask = Ask::post("com.atproto.repo.applyWrites", &body).bearer(&alice.token);
+        ask.ip = "2001:db8:ffff::1".into();
+        world.ask(&ask).ok()
+    };
+    // Each costs 600 points, and the answer names the limit that is nearest.
+    write();
+    let wrote = write();
+    assert_eq!((policy(&wrote), left(&wrote)), ("5000;w=3600".to_string(), 5000 - 1000 - 1200));
+    // An active account brings nothing any more.
+    send(2, &file(2)).is(429, "RateLimitExceeded", "Rate Limit Exceeded");
+}
+
+/// Tools that move accounts send files as `*/*`. The record knows better, for all that has no type of its own.
+#[test]
+fn a_file_has_the_type_that_its_record_gives_it() {
+    let world = World::new();
+    let alice = Mover::new(&world, "alice");
+    let blob = |mime: &str, bytes: &[u8], is_old: bool| {
+        let cid = blob_cid(bytes);
+        let mut members = vec![("mimeType".to_string(), Value::Text(mime.into()))];
+        if is_old {
+            members.push(("cid".into(), Value::Text(cid.to_text())));
+        } else {
+            members.extend([("$type".into(), Value::Text("blob".into())), ("ref".into(), Value::Link(cid)), ("size".into(), Value::Int(5))]);
+        }
+        cbor::map(members).unwrap()
+    };
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\0IDAT";
+    // What the record says, the file, what the request says, and what the type is then.
+    let cases: [(&str, &[u8], &str, &str); 9] = [
+        ("text/vtt", b"words", "*/*", "text/vtt"),
+        ("image/svg+xml", b"a drawing", "application/octet-stream", "image/svg+xml"),
+        // Who says one is believed, as anywhere.
+        ("text/vtt", b"other words", "text/plain", "text/plain"),
+        // And the file itself before all.
+        ("text/vtt", PNG, "*/*", "image/png"),
+        // Nobody can put these into a header.
+        ("text/vtt\r\nSet-Cookie: a=b", b"two lines", "*/*", "*/*"),
+        ("text/ä", b"a letter", "*/*", "*/*"),
+        ("text", b"one word", "application/octet-stream", "application/octet-stream"),
+        ("text/plain; charset=x", b"more", "*/*", "*/*"),
+        ("a/", b"half", "*/*", "*/*"),
+    ];
+    let mut records = Records::new();
+    for (i, (mime, bytes, _, _)) in cases.iter().enumerate() {
+        // The first thing in there is another file of another type.
+        let many = Value::Array(vec![blob("a/b", b"another", false), blob(mime, bytes, false)]);
+        records.insert(format!("{NOTE}/{i}"), encoded(&cbor::map(vec![("$type".into(), Value::Text(NOTE.into())), ("many".into(), many)]).unwrap()));
+    }
+    let old = cbor::map(vec![("$type".into(), Value::Text(NOTE.into())), ("old".into(), blob("audio/x-old", b"old", true))]).unwrap();
+    records.insert(format!("{NOTE}/old"), encoded(&old));
+    done(alice.import(&world, &Elsewhere::with(&alice.did, &records).file()));
+    let old: (&str, &[u8], &str, &str) = ("audio/x-old", b"old", "*/*", "audio/x-old");
+    let upload = |kind: &str, bytes: &[u8]| world.ask(&Ask::upload("com.atproto.repo.uploadBlob", kind, bytes).bearer(&alice.token)).ok().at("blob/mimeType");
+    // No record names this one.
+    assert_eq!(upload("*/*", b"unknown"), "*/*");
+    for (_, bytes, sent, wanted) in cases.into_iter().chain([old]) {
+        assert_eq!(upload(sent, bytes), wanted);
+        let got = alice.get(&world, "com.atproto.sync.getBlob", &format!("did={}&cid={}", alice.did, blob_cid(bytes).to_text()));
+        let kind = got.headers.get("content-type").unwrap();
+        assert_eq!((got.status, kind.trim_end_matches("; charset=utf-8")), (200, wanted));
+    }
+}
+
 /// A picture that is taken down, and an import with a record that names it. The record comes, as every record of a file does, and the picture doesn't.
 #[test]
 fn a_blob_that_is_taken_down_does_not_come_back_with_an_import() {

@@ -545,6 +545,8 @@ fn powers_in_words() {
         ("blob?accept=a/b.%C2%A0This%E2%80%AEc%0A", "Upload files of these types: a/b.%C2%A0this%E2%80%AEc%0A"),
         ("rpc:*?aud=did:web:a.zz%23b", "* Do anything as you that the service did:web:a.zz#b offers"),
         ("rpc:app.zz.a?aud=*", "* Ask any service as you for: app.zz.a"),
+        ("rpc:com.atproto.server.createAccount?aud=*", "! Open an account with your identity on any other server. That is how an account moves away"),
+        ("rpc:com.atproto.server.createAccount?aud=did:web:a.zz%23b", "! Open an account with your identity on the server did:web:a.zz#b. That is how an account moves away"),
         ("rpc?lxm=app.zz.a&lxm=app.zz.b&aud=did:web:a.zz%23b", "Ask the service did:web:a.zz#b as you for: app.zz.a, app.zz.b"),
         ("account:email", "See your email address"),
         ("account:email?action=manage", "! See your email address, and change it"),
@@ -557,6 +559,17 @@ fn powers_in_words() {
         ("nonsense", ""),
     ] {
         assert_eq!(said(scope), words.split('\n').filter(|line| !line.is_empty()).collect::<Vec<_>>(), "{scope}");
+    }
+    // Moving away stands at the top and alone, wherever it is among ten others, and however they are written.
+    let ten: Vec<String> = (0..10).map(|number| format!("app.zz.m{number}")).collect();
+    let apart: Vec<String> = ten.iter().map(|name| format!("rpc:{name}?aud=*")).collect();
+    let (before, after) = apart.split_at(5);
+    let leaves = "rpc:com.atproto.server.createAccount?aud=*";
+    let together = format!("rpc?lxm={}&lxm=com.atproto.server.createAccount&lxm={}&aud=*", ten[..5].join("&lxm="), ten[5..].join("&lxm="));
+    for scope in [format!("atproto {} {leaves} {}", before.join(" "), after.join(" ")), format!("atproto {together}")] {
+        let all = said(&scope);
+        assert!(all[0] == "! Open an account with your identity on any other server. That is how an account moves away", "{all:?}");
+        assert_eq!(all[1..], [format!("* Ask any service as you for: {}", ten.join(", ")), "See which account this is: its handle and its DID".into()]);
     }
     let all = said("transition:generic");
     assert!(all.len() == 3 && all[0].starts_with("! Create, change and delete anything") && all[1].starts_with("* ") && all[2].ends_with("but not your Bluesky chats"), "{all:?}");

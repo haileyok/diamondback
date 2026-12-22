@@ -179,7 +179,7 @@ through the notes for uploads every 5 minutes also removes old `o/q/` rows, whos
 
 A grant is found by the account's number and its own id, in the account's rows. The refresh token has both; from an access token's DID we take the number that it has now. So an account that was deleted and made again with the same DID has none of the old grants.
 
-**In memory**, all lost with the process, and some 70 MB together when all of it is full. **Measured** by `tools/oauth/memory.py`, which fills the real tables, each in a process of its own, for the build of rustc and for Rattle's:
+**In memory**, all lost with the process, and some 75 MB together when all of it is full. **Measured** by `tools/oauth/memory.py`, but for the keys, which fills the real tables, each in a process of its own, for the build of rustc and for Rattle's:
 
 | | Bound | MB when full: rustc | Rattle, -O3 | |
 |---|---|---|---|---|
@@ -189,8 +189,9 @@ A grant is found by the account's number and its own id, in the account's rows. 
 | requests that wait for somebody else's question (`crowds.rt`), for as long as that takes, 7 seconds at most | 1,536, and 150 from one address | about 4 KB each by our reckoning, so 6. Not measured. What came over the network http counts | | |
 | tokens of spaces that are good once, delegations and attestations: 16 bytes of SHA-256 over kind, issuer and `jti` | 100,352 for each minute in which they end, and 14,336 of those that last longer than two minutes, all together. Beyond that 503 | about 9 by its size, not measured | | until they end, an hour at most. Anybody can make many that last an hour, so those can't take the room of the usual ones. See "Spaces" for what is left of them after a start |
 | assertions that were used: 16 bytes of SHA-256 over app and `jti` | 114,688 for each minute in which they end, three of those at once. Beyond that 503 | 7, and 8 while the third grows | 7 | up to 3 minutes. The same table as for proofs |
+| keys that have signed three right requests or more (`often.rt`): 256 multiples of each, 16 KB | 257 keys. The ones go that nobody has used while 128 others came | 4, by reckoning | 4, the same | a key counts only once its signature was right |
 
-So some 70 MB at most. All of these tables have random keys (`RandomState`): strangers choose what is in them, and Rattle's std gives a table the same keys in every process otherwise. A table of the standard library has 2^n places of 17 bytes for this and fills 7 of 8, so the bounds are the most that fit before it doubles; Rattle's is as large.
+So some 74 MB at most. All of these tables have random keys (`RandomState`): strangers choose what is in them, and Rattle's std gives a table the same keys in every process otherwise. A table of the standard library has 2^n places of 17 bytes for this and fills 7 of 8, so the bounds are the most that fit before it doubles; Rattle's is as large.
 458,752 proofs in a minute are 7,600 requests a second that apps make with right proofs. An address may make 10 a second, so it takes hundreds of them to fill the table; then apps get a 503 for up to three minutes, and sessions of createSession notice nothing.
 
 ## Fetching what a stranger names
@@ -319,10 +320,18 @@ missing (`METHODS_TABLE=FILE`), and it fails if the file says something else. Wh
 | updateHandle; the three for PLC operations | `identity:handle`; `identity:*` |
 | what goes on to another server, preferences, push | `rpc` for the method and the service, `did:web:..#name`, that `Atproto-Proxy` names or the settings do. getFeed needs getFeedSkeleton too. Nobody is asked anything before that, not even for a DID's document |
 | com.atproto.space.*, com.atproto.memberspace.* | `space`, for the space that the request is about. Its handler asks, once it knows which one that is. Those that other servers call take no app at all, and none of them takes an app password |
-| getServiceAuth | the same for `lxm` and `aud`. Without `lxm`, for `com.atproto.admin.*`, for createAccount and for what servers tell each other about spaces no app gets a token, whatever it may: the page doesn't say what that would mean. Nor for whatever takes the moderation service's word at this server, which is getPreferences today |
+| getServiceAuth | the same for `lxm` and `aud`. Without `lxm`, for `com.atproto.admin.*` and for what servers tell each other about spaces no app gets a token, whatever it may: the page doesn't say what that would mean. For createAccount it takes a scope that names it, see below. Nor for whatever takes the moderation service's word at this server, which is getPreferences today |
 | app passwords, requestAccountDelete, deleteAccount, activateAccount, requestEmailUpdate, updateEmail | no app does that |
 
 A refusal is 403 `ScopeMissingError` and names the scope in the reference's spelling: `Missing required scope "repo:app.bsky.feed.post?action=create"`. An app that asks for exactly that gets in: `what_each_method_needs` does so for every method.
+
+**Moving away with an app.** Web pages that move accounts sign in at the old server with OAuth, and ask for `rpc:com.atproto.server.createAccount?aud=*` and `identity:*`. A token for createAccount proves to another server that whoever has it speaks for this DID. So:
+
+- It takes a scope that names the method (`CREATE_ACCOUNT` in crates/oauth). `transition:generic` and `rpc:*?aud=..` say nothing of it on the page, and a permission set is left without it when it is read, since its owner may change the set after somebody has allowed it.
+- The page has a line of its own for it, among those that are marked and before all others, however many methods the app names in the same scope.
+- **What an app can do with that alone:** open an account elsewhere with this DID. It stays off there, as the DID's document still names this server, and nobody who follows the account sees anything of it. Its owner can have it deleted there, or go there with it.
+- **With `identity:*` as well** it can ask for the mail with the code, and with the code have the operation signed that takes the account away for good. The code stays with whoever reads the mail.
+- The token is for that one method and for the server that it names, for a minute or as long as the app asks, an hour at the most. It isn't bound to the app's access, as no other server could look that up. But nobody gets a new one once the access has ended, by `/account`, a new password or a takedown (`nobody_leaves_with_an_app_that_is_out`).
 
 **While a request is under way**, somebody may end the app's access. `auth.rt` notes which row of the grant it saw (`Turn::grant`), and each batch of the request expects that row and the account's as they were (`Job::submit`). If one has changed, the handler starts again. If the
 grant is gone, too old or of another epoch, the answer is 401 and nothing is written. If the app has only refreshed, or its token's hour has ended since the head of the request came, the request goes on: it began while the token was good. The file of an importRepo may come for hours. That goes on after the grant's two weeks too, and ends within two seconds once the grant is gone (`a_file_ends_with_its_app`). An app that changes the account all the
@@ -351,6 +360,8 @@ One function checks a proof, for all endpoints: `typ` is `dpop+jwt`, `alg` is ES
 
 **Nonces** are `HMAC(key, minute)`, with a key that each process draws. Those of the last, this and the next minute are good, and the next one is given out: so between 1 and 3 minutes, and at most 5 is what the profile allows. Since the key goes with the process, no
 proof from before a restart is good after it, though the memory of used ones is gone. The nonce, not `iat`, is what says that a proof is new, so a client's wrong clock does no harm within 3 minutes. That is the reference's reckoning too.
+**The signature** is most of what a request with a proof costs, and an app signs each of its requests with one key for as long as somebody is signed in. So a key that has signed three gets a table of its multiples, as the program has one of the base point
+(`often.rt`, `curve::PreparedKey`), and from then on a check takes a third of the work: no more doublings but four. To make the table takes a little more than one check, so a stranger who comes with a new key each three requests makes us work a third more than before.
 The minutes go by the time that passes, and not by the clock (DESIGN.md, "Which clock"). So no nonce is good again because somebody has set the clock back, and no app needs another one for that.
 What was used is forgotten with the minute of its nonce. Which minute that is goes by the latest look that anybody here has had, since another request may look, forget a minute and be done while this one still checks a signature. Whose minute is forgotten hears `use_dpop_nonce`.
 
@@ -413,7 +424,7 @@ For each the answer, and the test that is to fail if it is taken out. The tests 
 | **The page makes little of an app that wants much in spaces**, or names the reader's DID as if it were somebody else's | what is for all spaces is marked, as at the reference, and a DID that lives here stands there with its handle | `the_page_warns_as_much_as_the_references`, `powers_in_spaces_in_words`, `whose_spaces_the_page_says_they_are` |
 | **An app that says it is another one**, to a space that lets in some apps only | the attestation is signed with a key of that very app, for this host, and good once | `attestations_as_the_reference_sees_them` (its word on 55), `an_attestation_counts_once`, `an_attestation_from_before_the_start`, `an_app_with_a_new_key` |
 | **Attestations as a way to have us ask others**, or to fill our memory | the bounds of metadata, and nobody is asked for one that is wrong by its text. Those that last long have little room of their own | `what_is_wrong_at_once_has_us_ask_nobody`, `an_app_that_may_not_come`, `what_goes_wrong_here_uses_nothing_up`, `long_ones_leave_room_for_the_usual` |
-| **An app makes itself something that outlives it**: a password, a token for all methods, an account elsewhere | no app gets any of these. What it does get is under "What a token leaves behind" | `what_each_method_needs`, `tokens_for_other_servers`, `a_service_token_ends_with_its_app` |
+| **An app makes itself something that outlives it**: a password, a token for all methods, an account elsewhere | no app gets the first two, and the third only by a scope that names createAccount, which the page says first ("Moving away with an app"). What else it gets is under "What a token leaves behind" | `what_each_method_needs`, `tokens_for_other_servers`, `a_service_token_ends_with_its_app` |
 | **An app of the moderation service's account makes itself a moderator** of this server, if that account is here | no token for a method that takes that service's word, neither from getServiceAuth nor by `atproto-proxy`. App passwords neither | `an_app_is_no_moderator`, `an_app_password_is_no_moderator` |
 | **An app that keeps the owner out** by changing the account without a pause | apps wait for the right of way, as sessions do | `an_app_that_changes_the_account_all_the_time` |
 | **An app that uses up what its person may write or do in an hour**, with requests that it isn't allowed | "Who pays" above | `what_an_app_may_not_costs_its_person_nothing` (every method of the table, with the limits on), `an_app_that_may_write_nothing_pays_by_itself` |
@@ -493,8 +504,7 @@ For `conformance/allow.yaml`, each with its reason:
 - The page has the DID of whoever has a space, and the handle only of those who live here. A type of spaces is there by its name, and not by its title.
 - A permission for the spaces of `self` is for nobody's until the DID stands there, also for a request that would say `self` itself. No method does.
 - A client attestation needs a document that names its own URL, at https. One that was made before the start of our process is refused, and so is a delegation token.
-- No app gets a token of getServiceAuth without `lxm`, for `com.atproto.admin.*`, for createAccount or for `com.atproto.space.*`, `memberspace.*` and `managedspace.*`: 400 `InvalidRequest` "insufficient access to request a service auth token for ..", whatever its scope. So a tool that moves an account
-  to another server can't do so with OAuth here. It needs the account's password.
+- No app gets a token of getServiceAuth without `lxm`, for `com.atproto.admin.*` or for `com.atproto.space.*`, `memberspace.*` and `managedspace.*`: 400 `InvalidRequest` "insufficient access to request a service auth token for ..", whatever its scope. For createAccount it gets one only by a scope that has its name, and not by `transition:generic`.
 - Nor does an app get one for getPreferences at this server, which takes the moderation service's word. That holds for app passwords too.
 - What an app has put up and no record names goes when the app ends ("What a token leaves behind"), so `importedBlobs` of checkAccountStatus gets smaller then.
 - A token of getServiceAuth for this server that an app asked for has one more claim, `grant`, and ends with the app.

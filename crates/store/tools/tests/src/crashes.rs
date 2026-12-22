@@ -124,6 +124,7 @@ fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, steady: &Arc
         keep_events_ms: busy(100_000),
         event_bytes: *random.pick(&[1, 3000, 1 << 20]),
         row_bytes: 3000,
+        node_bytes: *random.pick(&[0, 5000, 1 << 20]),
         forget_after_ms: busy(200_000),
         base_bytes: 6000,
         checkpoint_bytes: busy(100 << 10),
@@ -300,6 +301,7 @@ impl Run {
         let mut answer = self.engine().submit(batch.clone());
         self.counts.full += (answer == Err(SubmitError::Full)) as usize;
         self.counts.not_yet += (answer == Err(SubmitError::NotYet)) as usize;
+        let mut not_yet = 0;
         for _ in 0..if self.options.by_hand { 4 } else { 0 } {
             if !answer.is_err_and(crate::is_for_later) {
                 return answer;
@@ -314,8 +316,9 @@ impl Run {
                 return answer;
             }
             answer = self.engine().submit(batch.clone());
-            // There is a file now, or the disk hasn't taken it.
-            self.must(if answer == Err(SubmitError::NotYet) { Err("there is still no next file".into()) } else { Ok(()) }, "submit");
+            // There is a file now, or the disk hasn't taken it. An old segment may have ended with that one meanwhile, and these are so small that a large batch doesn't fit behind its empty batch.
+            not_yet = if answer == Err(SubmitError::NotYet) { not_yet + 1 } else { 0 };
+            self.must(if not_yet > 1 { Err("there is still no next file".into()) } else { Ok(()) }, "submit");
             self.pass(6000);
         }
         for _ in 0..if self.options.by_hand { 0 } else { 20_000 } {

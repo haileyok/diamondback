@@ -4,7 +4,7 @@ An [atproto](https://atproto.com) Personal Data Server written in [Rattle](https
 contracts are checked by a proof assistant.
 
 It does what a PDS does: accounts, repositories, blobs, the firehose, OAuth, moving accounts in and out. It links no C and no database. The HTTP server, the
-storage engine, the hashes, the curves and the parsers are all here, in Rattle, and what comes out is one static binary of about 8 MB.
+storage engine, the hashes, the curves and the parsers are all here, in Rattle, and what comes out is one static binary of about 9.5 MB.
 
 > [!WARNING]
 > **This is an experiment. Don't put an account on it that you'd be sorry to lose.** Rattle is a research preview without a security audit, and says itself that it
@@ -31,7 +31,7 @@ All 112 methods of the reference PDS. We compare the two request by request, in 
 | Blobs | uploads, reads, limits for each account |
 | Sync | the firehose with backfill, `getRepo` and the other exports, asking relays to crawl |
 | Identity | `did:plc` and `did:web`, handle changes, PLC operations, recovery keys, new signing keys, and moving all accounts to another address of the server |
-| Moving | accounts in and out, with their repositories, blobs and preferences |
+| [Moving](docs/MOVING.md) | accounts in and out, with their repositories, blobs and preferences, by goat, by curl or by a web page |
 | OAuth | any app, as in the reference, or only those that you name; permission sets; a page where people see which apps have access and end it |
 | Spaces | records that only some may read, with members, syncers and credentials, and their move to another server. Off unless you turn it on |
 | Other services | requests passed on to an AppView or a moderation service, service tokens |
@@ -69,27 +69,27 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 
 - **Signatures.** Most of `curve` is proved. That a signature which we make passes a check of it isn't, as that takes the mathematics of the curves. Tests cover it, with vectors that others made.
 - **`server`, `http`, `oauth` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
-- **Much of `store`.** 340 of its 702 functions have a contract.
+- **Much of `store`.** 340 of its 729 functions have a contract.
 
 [docs/STATUS.md](docs/STATUS.md) says for each crate what is proved, what is only tested, and which faults and limits are known.
 
 ## How fast it is
 
-CPU time for one request in microseconds, the median, measured on 2026-12-18. The cocoon in this table is a development version that isn't published yet:
+CPU time for one request in microseconds, the median, measured on 2026-12-22. The cocoon in this table is a development version that isn't published yet:
 
 | | reference PDS | [cocoon](https://github.com/haileyok/cocoon) | diamondback | less than the reference |
 |---|---|---|---|---|
-| `createRecord` | 8,674 | 684 | 197 | 44 times |
-| `createRecord`, 16 clients at once | 5,848 | 425 | 101 | 58 times |
-| `applyWrites` of 200 | 258,351 | 9,593 | 2,139 | 121 times |
-| `getRecord` | 1,244 | 102 | 32 | 39 times |
-| `listRecords` of 100 | 4,103 | 331 | 136 | 30 times |
-| `getRepo`, once the data are in the account's files | 206,806 | 13,902 | 9,259 | 22 times |
-| `getRepo`, all written within the last day | 206,806 | 13,902 | 30,904 | 6.7 times |
-| `uploadBlob` of 1 MB | 8,444 | 4,107 | 4,472 | 1.9 times |
+| `createRecord` | 6,109 | 587 | 168 | 36 times |
+| `createRecord`, 16 clients at once | 4,055 | 452 | 99 | 41 times |
+| `applyWrites` of 200 | 200,284 | 8,646 | 1,947 | 103 times |
+| `getRecord` | 984 | 93 | 30 | 33 times |
+| `listRecords` of 100 | 2,820 | 230 | 122 | 23 times |
+| `getRepo`, once the data are in the account's files | 165,112 | 10,423 | 7,604 | 22 times |
+| `getRepo`, all written within the last day | 165,112 | 10,423 | 19,372 | 8.5 times |
+| `uploadBlob` of 1 MB | 5,069 | 3,727 | 3,965 | 1.3 times |
 
-`createSession` is only 2 times cheaper, as nearly all of it is password hashing. The export of an account that has just been written costs twice what it costs cocoon. The server has grown since that
-day and hasn't been measured again. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the ranges and the rest.
+`createSession` is only 1.8 times cheaper, as nearly all of it is password hashing, and an upload is mostly SHA-256. The export of an account that has just been written costs nearly twice what it costs cocoon.
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the ranges and the rest.
 
 ## Getting started
 
@@ -182,7 +182,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 | `INVITE_REQUIRED` | `true` | whether a sign-up needs a code |
 | `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
 | `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
-| `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. **New, and still under review:** don't turn it on for people whom you don't know yet |
+| `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. New, and nobody from outside this project has looked at it yet |
 | `RATE_LIMITS` | `true` | whether clients are limited |
 | `LOOKUPS_ACCOUNTS_ONLY` | `false` | whether records and handles from elsewhere are looked up only for people who are signed in. Good for a public server |
 | `ANY_SERVICE` | `false` | whether an `atproto-proxy` header may name any service, and not only those below |
@@ -276,6 +276,8 @@ vectors/       test files that other implementations made
 | `conformance/run.sh diff SERVER` | the same requests to the reference and to us, and every difference |
 | `tools/surface/life.py` | one account's whole life, with the server killed between the scenes |
 | `tools/surface/dids.py` | DIDs, handles and keys against the PLC directory's own server, while accounts move to another address and get other keys, with kills in between |
+| `tools/moves/run.py` | accounts move between this server and the reference with goat, with the commands of docs/MOVING.md, with the script of Bluesky's documentation and with web tools, while somebody follows them through a relay |
+| `tools/reference-tests/run.py` | the reference's own tests, asked of this server |
 | `tools/oauth/library.py`, `browser.py` | sign-ins with the reference's own client library, and in a real browser |
 | `tools/rig/crash.py` | kills at random moments under load, and whether anything that was confirmed is lost |
 | `tools/net/attack/` | hostile clients: slow ones, half-sent requests, floods, random bytes |
@@ -290,6 +292,7 @@ A test is only as good as what it notices. So we planted hundreds of faults in t
 - [docs/MEMORY-SAFETY.md](docs/MEMORY-SAFETY.md): the proof about memory, and what it rests on
 - [docs/SURFACE.md](docs/SURFACE.md): each endpoint, and where we differ from others
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the measurements
+- [docs/MOVING.md](docs/MOVING.md): bringing an account here and taking one away, step by step
 - [docs/PUBLIC.md](docs/PUBLIC.md): running it where strangers can reach it
 - [docs/INTERFACES.md](docs/INTERFACES.md) and [docs/WORKING.md](docs/WORKING.md): for whoever works on it
 - [crates/server/OAUTH.md](crates/server/OAUTH.md) and the `DESIGN.md` of `server`, `store` and `http`: why each part is as it is

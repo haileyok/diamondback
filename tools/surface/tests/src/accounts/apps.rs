@@ -633,7 +633,7 @@ fn a_token_that_does_not_say_it() {
     let parsed = |text: String| json::parse(text.as_bytes(), &Limits::RECORD).unwrap_or_else(|_| panic!("{text}"));
     let access = |scope: &str, more: &str| {
         let claims = parsed(format!(r#"{{"scope":"com.atproto.{scope}","aud":"did:web:pds.test","sub":"{did}","iat":{now},"exp":{}{more}}}"#, now + 7200));
-        token::sign_hs256(b"a secret of the tests", &parsed(r#"{"typ":"at+jwt","alg":"HS256"}"#.to_string()), &claims)
+        token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &parsed(r#"{"typ":"at+jwt","alg":"HS256"}"#.to_string()), &claims)
     };
     for scope in ["appPass", "appPassPrivileged"] {
         is_revoked(&go(&world, &session_of(&access(scope, ""))));

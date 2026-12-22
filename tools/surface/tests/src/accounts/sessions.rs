@@ -365,7 +365,7 @@ fn refresh_tokens_that_lead_nowhere() {
     let forged = |sub: &str, jti: &str| {
         let part = |text: &str| json::parse(text.as_bytes(), &Limits::RECORD).unwrap_or_else(|_| panic!("{text}"));
         let claims = format!(r#"{{"scope":"com.atproto.refresh","aud":"did:web:pds.test","sub":"{sub}","jti":"{jti}","iat":1,"exp":4102444800}}"#);
-        token::sign_hs256(b"a secret of the tests", &part(r#"{"typ":"refresh+jwt","alg":"HS256"}"#), &part(&claims))
+        token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &part(r#"{"typ":"refresh+jwt","alg":"HS256"}"#), &part(&claims))
     };
     is_revoked(&go(&world, &refresh(&forged(&did, &jti(&bob)))));
     is_revoked(&go(&world, &refresh(&forged(&did, &"x".repeat(1500)))));
@@ -750,7 +750,7 @@ fn what_an_older_program_gave() {
     said.retain(|member| member.0 != "epoch");
     assert_eq!(said.len() + 1, known);
     let header = json::parse(&base64url_bytes(access.split('.').next().unwrap()), &Limits::RECORD).ok().unwrap();
-    let older = token::sign_hs256(&world.server.config.session_secret, &header, &Json::Object(said));
+    let older = token::sign_hs256(&hash::HmacKey::new(&world.server.config.session_secret), &header, &Json::Object(said));
     let who = |token: &str| go(&world, &Ask::get("com.atproto.server.getSession", "").bearer(token));
     is_revoked(&who(&older));
     assert!(claims(&session.at("refreshJwt")).get("epoch").is_none());

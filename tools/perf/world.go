@@ -218,7 +218,10 @@ func (w *World) prepare(s *Server) error {
 	if _, err := s.post("com.atproto.repo.putRecord", a.Access, object{"repo": a.DID, "collection": profiles, "rkey": "self", "record": record}, &out); err != nil {
 		return err
 	}
-	return w.same(w.cids, "profile", out.CID)
+	if err := w.same(w.cids, "profile", out.CID); err != nil {
+		return err
+	}
+	return w.prepareMore(s)
 }
 
 // ---- Kinds of requests
@@ -433,9 +436,11 @@ func (w *World) groups() [][]Kind {
 		})}},
 		{w.hose("commit to 1 consumer", 1, n(200), alone(n(200), creates), clear(n(200)))},
 		{w.hose("commit to 100 consumers", 100, n(100), alone(n(100), creates), clear(n(100)))},
+		{w.hose("commit to 1,000 consumers", 1000, n(50), alone(n(50), creates), clear(n(50)))},
 		{w.hose("commit of 16 clients to 100 consumers", 100, crowded/crowd*crowd, crowdCreates(crowded), crowdClear(crowded))},
 		{w.catchUp("catch-up, per commit", missed/crowd*crowd, crowdCreates(missed), crowdClear(missed))},
 	}
+	kinds = append(kinds, w.more()...)
 	for _, repo := range w.repos {
 		export := func(s *Server, _, _ int) (size int64, err error) {
 			s.export, err = s.raw("GET", "/xrpc/com.atproto.sync.getRepo?did="+s.accounts[repo.account].DID, "", "", nil)

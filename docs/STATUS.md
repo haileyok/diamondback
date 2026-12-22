@@ -24,17 +24,17 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | encoding | pass | 304 | **proved**, all 26 functions |
 | cbor | pass | 286 | **proved**, 34 of 35. The other one prints an error for a log (`Debug`), has no contract, and is only shown to be safe |
 | car | pass | 75 | **proved**, 8 of 9, and the ninth is a `Debug` too |
-| hash | pass | 235 | **proved**, all 41: SHA-256, SHA-1, HMAC, PBKDF2 and the keyed tag |
-| curve | pass | 406 | **not proved.** 129 of 164 pass their trial. 16 have no contract. Of the other 19 it is shown that they don't overflow or leave their arrays, but not that what they return is right: the inverses, the formulas for adding points, and multiplying one. [curve/DESIGN.md](../crates/curve/DESIGN.md) has the list, and what each one takes |
+| hash | pass | 251 | **proved**, all 45: SHA-256, SHA-1, HMAC, PBKDF2 and the keyed tag |
+| curve | pass | 409 | **not proved.** 134 of 173 pass their trial. 16 have no contract. Of the other 23 it is shown that they don't overflow or leave their arrays, but not that what they return is right: the inverses, the formulas for adding points, and multiplying one. [curve/DESIGN.md](../crates/curve/DESIGN.md) has the list, and what each one takes |
 | password | pass | 141 | **proved**, all 18 |
 | syntax | pass | 351 | **proved**, all 93 |
-| token | pass | 166 | **proved**, 28 of 31. What `milliseconds` and `expires` return isn't said, nor `Debug` |
+| token | pass | 166 | **proved**, 29 of 32. What `milliseconds` and `expires` return isn't said, nor `Debug` |
 | mst | pass | 2,061 | **proved**, all 79 |
 | repo | pass | 692 | **proved**, all 18 |
 | json | pass | 1,544 | **proved**, all 102: 97 have a contract and 2 go by their trait's. 3 that write error messages have none, and are only shown to be safe and to end |
 | lexicon | pass, against the reference's own answers to 1,319 records, 12,084 queries and 4,822 bodies | 463 | **proved**, all 94: 81 have a contract, and 13 in `load.rt` have none. What is left open: whether a schema is what its document says |
 | http_wire | pass | 951 | **proved**, all 56. What the contracts leave open: why a head is refused, and whether at once or only at the limit |
-| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,468 | **proved**, but that says less here than for the others: 340 of its 703 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
+| store | pass, with a disk that crashes, tears, fails, fills up and changes bytes, and on real files | 2,468 | **proved**, but that says less here than for the others: 340 of its 729 functions have a contract and do what it says, and the others have none. Of these, the ones in the plain modules are shown to be safe. In those of the Rust dialect an overflow or a bad index isn't ruled out, and stops the program with a panic |
 | space | pass | 371 | **proved**, but that says less here than for most others: 69 of its 190 functions have a contract and do what it says, those of the set hash, and of archives in general and of a repo's. The other 121, among them all of tokens, MACs and signed requests, have none. They are shown to be safe and to end, whatever a stranger sends |
 | gzip | pass | 124 | **not proved.** 14 of 114 passed a trial |
 | http | pass, also against real sockets | - | no contracts |
@@ -189,8 +189,15 @@ program that Rattle's compiler makes with `--checked`. The harness isn't public 
 What still differs is on purpose: `conformance/allow.yaml` has each difference with its reason. [RESULTS.md](../conformance/RESULTS.md) has the names. M2's scenarios don't
 ask for 16 of the methods, so scripts compare those with the reference: `tools/surface/admin.py` and `tools/surface/apps.py`.
 
-**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 260 checks. `tools/surface/move.py` moves an account between two servers, with a space: 180 checks. `tools/surface/crawl.py` looks at how the
+**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 260 checks. `tools/surface/move.py` moves an account between two servers, with a space: 180 checks. `tools/surface/older.py` runs a program from before there were spaces on data that have some, and the newer one after it: 66 checks. `tools/surface/crawl.py` looks at how the
 server asks relays to crawl it: 29 checks. All pass with both builds.
+
+**Moving, with the tools that people use:** `tools/moves/run.py` takes accounts from the reference to this server, back, and from one of ours to the other, with goat, with the script of Bluesky's documentation, with the requests of the page Airport, with PDS MOOver's own code in Chromium, and with
+the commands of [MOVING.md](MOVING.md) as they stand there. A relay and somebody behind it say what others see of it. 55 moves with some 2,900 checks: `did:plc` and `did:web`, handles of one's own, accounts that were taken down, kills between any two steps, there and back, without the old server, to a server that no
+relay has ever read, and with 5,000 pictures. All go well. What the tests found on the way is mended: apps couldn't move an account at all, the 1,001st file of a day was refused, files without a signature lost their type, and an account could stay `deactivated` for others after it had come. No real account
+has moved with them, and no server on the internet was in it.
+
+**The reference's own tests** (`tools/reference-tests/run.py`): 583 of the 635 that can be asked of a server pass. The other 52 differ on purpose, and `verdicts.txt` there says why for each.
 
 **DIDs, handles and keys** against the PLC directory's own server, which refuses what the real one would: `tools/surface/dids.py`, 198 checks, with the server moved to another name, given another rotation key and killed 6 times on the way, and all accounts given
 other keys with two kills. `tools/surface/goat.py` does what an owner does, with the tool that people have for it: 41 checks. `deploy/check-connected --only again` moves an instance to another name with indigo's relay and an AppView behind it, which show what people write there after what they wrote before.

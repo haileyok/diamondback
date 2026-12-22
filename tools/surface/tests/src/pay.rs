@@ -497,6 +497,29 @@ fn fill(world: &World, did: &str, token: &str, method: &str) -> Reply {
     }
 }
 
+/// Somebody who moves an account sends or fetches thousands of files in a few minutes, and the tools go on without one that is refused. So files have windows of their own, one for each way,
+/// and what else comes from that address goes on beside them. An app's are the usual ones, as its proofs cost us something.
+#[test]
+fn files_have_windows_of_their_own() {
+    let world = world();
+    let (_, did, _) = someone(&world, "alice");
+    let describe = Ask::get("com.atproto.server.describeServer", "");
+    let fetch = Ask::get("com.atproto.sync.getBlob", &format!("did={did}&cid=bafkreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a"));
+    // It is refused for want of a session, and counts all the same.
+    let send = Ask::upload(UPLOAD, "a/b", b"hello");
+    for (ask, status) in [(&fetch, 400), (&send, 401)] {
+        for number in 0..15_000 {
+            assert_eq!(world.ask(ask).status, status, "{number}");
+        }
+        is_over(&world.ask(ask), "15000;w=300");
+    }
+    // The sign-up came from there too.
+    for number in 1..3000 {
+        assert_eq!(world.ask(&describe).status, 200, "{number}");
+    }
+    is_over(&world.ask(&describe), "3000;w=300");
+}
+
 /// So an owner with a new password deletes at once what a thief has posted, and nobody fills the disk by new passwords of their own.
 #[test]
 fn all_passwords_together_have_twice_as_much_room() {

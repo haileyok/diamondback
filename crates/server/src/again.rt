@@ -1,0 +1,73 @@
+//! What others have to know of an account that has become active is said twice: at once, and a minute later.
+//!
+//! When an account moves, the new server says that it is active and the old one that it is off, within a moment. Others hear the two over two connections, in no order, and may take the
+//! old server's word for the last. A minute later that is over: the DID names the new server, and nobody listens to the old one any more. So ours is the last word then.
+//!
+//! And a server may be so new that this is the first that anybody hears of it. A relay that we have just asked to come begins with what happens from then on, so it has missed what it was asked for.
+//!
+//! The batch that activates the account has a row of owner 0 that says so, and the one with the events takes it away. So a restart loses nothing.
+
+use crate::clock::{self, MINUTE};
+use crate::frames;
+use crate::pay::{self, Free};
+use crate::rows::{self, Account};
+use crate::status;
+use crate::turn::{Server, batch};
+use say::say;
+use store::{Batch, Reads, SubmitError, Version};
+
+/// How long the old server's word may be on its way.
+const AFTER: u64 = MINUTE;
+/// How many rows are read at a time.
+const PAGE: usize = 100;
+
+/// For the batch that activates the account.
+pub fn owe(account: u32, did: &str, now: u64, batch: &mut Batch) {
+    batch.meta.push((0, rows::again_key(account), Some(rows::again_row(now + AFTER, did))));
+}
+
+/// Says what is due.
+pub fn sweep(server: &Server, now: u64) {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let Some(root) = server.store.view(0, Reads::Wait) else { return };
+        let Ok(found) = root.scan_meta(rows::AGAIN, last.as_deref(), PAGE) else {
+            say!("can't read which accounts others should hear of once more");
+            return;
+        };
+        for (key, value) in &found {
+            let is_early = rows::read_again(value).is_some_and(|(due, _)| !clock::has_come(due, now, AFTER));
+            if !is_early && !tell(server, now, (key, value), root.version()) {
+                return;
+            }
+        }
+        match found.last() {
+            Some((key, _)) if found.len() == PAGE => last = Some(key.clone()),
+            _ => return,
+        }
+    }
+}
+
+/// The same three events as `status::activate` has, if the account is still active. `false`: the store takes nothing more.
+fn tell(server: &Server, now: u64, row: (&[u8], &[u8]), version: Version) -> bool {
+    let (key, value) = row;
+    let mut batch = batch();
+    batch.expect.push((0, key.to_vec(), version));
+    batch.meta.push((0, key.to_vec(), None));
+    if let (Some(number), Some((_, did))) = (rows::again_of(key), rows::read_again(value))
+        && let Some(view) = server.store.view(number, Reads::Wait)
+        && let Ok(Some(row)) = view.meta(rows::ACCOUNT)
+        && let Some(account) = Account::read(&row)
+        && account.status().is_none()
+    {
+        batch.expect.push((number, rows::ACCOUNT.to_vec(), view.version()));
+        batch.events.push(frames::account(number, &did, None, &clock::iso(now), now));
+        batch.events.push(frames::identity(number, &did, Some(&account.handle), clock::datetime(now).as_str(), now));
+        match status::sync_at(now, number, &did, &view) {
+            Ok(event) => batch.events.push(event),
+            Err(_) => say!("can't read the last commit of {}, so others don't hear of it once more", did),
+        }
+    }
+    // If something of the account has changed meanwhile, the next one looks again.
+    matches!(pay::submit_free(server, Free::Sweep, batch), Ok(_) | Err(SubmitError::Conflict))
+}

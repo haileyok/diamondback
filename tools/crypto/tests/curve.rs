@@ -1,6 +1,6 @@
 //! curve against the reference's own code (noble), Go (atmos and crypto/ecdsa), RFC 6979 and atproto's fixtures.
 
-use curve::{Curve, PublicKey, SecretKey};
+use curve::{Curve, PreparedKey, PublicKey, SecretKey};
 use hash::sha256;
 
 #[path = "common/mod.rs"]
@@ -36,6 +36,14 @@ fn plus(number: [u8; 32], small: i64) -> [u8; 32] {
 }
 
 /// noble signs as RFC 6979 says, so ours have to be the same bytes.
+/// What the key says, which it says too with a table of its multiples.
+fn malleable(key: &PublicKey, digest: &[u8; 32], signature: &[u8]) -> bool {
+    let says = key.verify_malleable(digest, signature);
+    let prepared = PreparedKey::new(key).unwrap();
+    assert!(prepared.key() == key && prepared.verify_malleable(digest, signature) == says, "with a table it is {}", !says);
+    says
+}
+
 #[test]
 fn signs_as_the_reference_does() {
     let mut done = 0;
@@ -51,7 +59,7 @@ fn signs_as_the_reference_does() {
         let again = PublicKey::from_did_key(words[5]).unwrap();
         assert!(again == public && again.curve() == key.curve() && key.to_bytes() == fixed(words[1]));
         assert!(public == PublicKey::from_compressed(key.curve(), &fixed(words[4])).unwrap());
-        assert!(again.verify(&digest, &signature) && again.verify_malleable(&digest, &signature));
+        assert!(again.verify(&digest, &signature) && malleable(&again, &digest, &signature));
         done += 1;
     }
     println!("{done} signatures, the same bytes as the reference's");
@@ -100,7 +108,7 @@ fn agrees_with_the_reference() {
         let (digest, signature) = (sha256(&unhex(words[2])), unhex(words[3]));
         let strict = <&[u8; 64]>::try_from(signature.as_slice()).is_ok_and(|signature| public.verify(&digest, signature));
         assert_eq!(strict, words[4] == "1", "strict: {line}");
-        assert_eq!(public.verify_malleable(&digest, &signature), words[5] == "1", "malleable: {line}");
+        assert_eq!(malleable(&public, &digest, &signature), words[5] == "1", "malleable: {line}");
         *counts.entry((strict, words[5] == "1")).or_insert(0) += 1;
     }
     println!("(strict, malleable): {counts:?}");
@@ -123,7 +131,7 @@ fn agrees_on_chosen_digests() {
             "check" => {
                 let key = PublicKey::from_compressed(curve(words[1]), &fixed(words[2])).unwrap();
                 assert_eq!(key.verify(&digest, &fixed(words[4])), words[5] == "1", "strict: {line}");
-                assert_eq!(key.verify_malleable(&digest, &unhex(words[4])), words[6] == "1", "malleable: {line}");
+                assert_eq!(malleable(&key, &digest, &unhex(words[4])), words[6] == "1", "malleable: {line}");
                 words[5..].join(" ")
             }
             other => panic!("unknown kind {other}"),
@@ -169,7 +177,7 @@ fn rfc_6979() {
         let signature = key.sign(&digest);
         assert_eq!(hex(&signature[..32]), r);
         let theirs = fixed(&[r, s].concat());
-        assert!(key.public().verify_malleable(&digest, &theirs));
+        assert!(malleable(&key.public(), &digest, &theirs));
         // `sample` has the higher s in the RFC, and `test` the lower.
         assert_eq!(key.public().verify(&digest, &theirs), message == "test");
         assert_eq!(hex(&signature[32..]) == s, message == "test");

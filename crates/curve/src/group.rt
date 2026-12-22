@@ -5,6 +5,7 @@ use crate::modulus::Modulus;
 use std::hint::black_box;
 
 ghost { from native.List use get_elem? };
+ghost { from std.List use map };
 
 /// A point that isn't at infinity, with its coordinates as its curve's field keeps them.
 #[derive(Clone, Copy)]
@@ -64,6 +65,10 @@ pub(crate) trait Group: Copy {
     /// This branches on whether the point is at infinity.
     fn to_affine(self) -> Option<Affine>
         ensures { elim result [ Some affine ↦ IsKept affine × (at affine ≡ point self) | None ↦ point self ≡ specs.infinity ] };
+
+    /// The same of many public points, with one inversion for all of them. `None` if one of them is at infinity.
+    fn all_to_affine(points: &[Self]) -> Option<Vec<Affine>>
+        ensures { elim result [ Some all ↦ specs.AreStored at IsKept (map point points.now) all | None ↦ ⊤ ] };
 
     /// Whether the point has this x-coordinate. For public points. `verify` needs the range.
     fn has_x(self, x: Limbs) -> bool
@@ -355,4 +360,72 @@ pub(crate) fn multiply_both<G: Group>(a: Limbs, b: Limbs, other: &Affine) -> G
         }
     }
     sum.add(&base)
+}
+
+/// How many rows a point's multiples have, as `Group::row` has them for the base point.
+const ROWS: usize = 32;
+
+/// Row i has 1 to 8 times 256 ^ i times this public point. `None` never comes: no multiple of a point below the order is at infinity.
+pub(crate) fn rows_of<G: Group>(point: &Affine) -> Option<Vec<[Affine; 8]>>
+    requires { G-Group.IsKept point.now }
+    ensures {
+        elim result [
+          | Some rows ↦ specs.AreRows G-Group.curve G-Group.at G-Group.IsKept (G-Group.at point.now) rows
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut all = Vec::with_capacity(8 * ROWS);
+    let mut first = G::from_affine(point);
+    'rows: for _ in 0..ROWS {
+        let mut multiple = first;
+        all.push(multiple);
+        'multiples: for _ in 1..8 {
+            multiple = multiple.add(&first);
+            all.push(multiple);
+        }
+        // 8 times the first by now, and the next row begins with 256 times it.
+        first = multiple.double().double().double().double().double();
+    }
+    let all = G::all_to_affine(&all)?;
+    let mut rows = Vec::with_capacity(ROWS);
+    let (chunks, _) = all.as_chunks::<8>();
+    'chunks: for row in chunks {
+        rows.push(*row);
+    }
+    Some(rows)
+}
+
+/// `a` times the base point plus `b` times the point that the rows are of. For public numbers: this branches on them. With `rows` that `rows_of` didn't make it gives anything.
+pub(crate) fn multiply_prepared<G: Group>(a: Limbs, b: Limbs, rows: &[[Affine; 8]]) -> G
+    requires a { specs.value a < G-Group.curve.n }
+    requires b { specs.value b < G-Group.curve.n }
+    requires rows { specs.HoldsPoints G-Group.IsKept rows.now }
+    ensures {
+        (point : specs.Point) → specs.AreRows G-Group.curve G-Group.at G-Group.IsKept point rows.now
+        → G-Group.point result
+          ≡ specs.add G-Group.curve (specs.multiple G-Group.curve (specs.value a) G-Group.curve.base) (specs.multiple G-Group.curve (specs.value b) point)
+    }
+{
+    let ((flip_a, a), (flip_b, b)) = (halved(a, &G::order()), halved(b, &G::order()));
+    let (a, b) = (Digits::of(a), Digits::of(b));
+    let mut sum = G::zero();
+    let mut at = 64;
+    while at > 0 {
+        at -= 1;
+        // As in `multiply_both`: the odd digits first, from 63 down to 1, and then the even ones.
+        let index = if at >= 32 { 2 * at - 63 } else { 2 * at };
+        if at == 31 {
+            sum = sum.double().double().double().double();
+        }
+        let (size, negative) = a.at(index);
+        if size != 0 {
+            sum = sum.add_affine(&G::negate_affine(negative ^ flip_a, &G::row(index / 2)[size as usize - 1]));
+        }
+        let (size, negative) = b.at(index);
+        if size != 0 && let Some(row) = rows.get(index / 2) {
+            sum = sum.add_affine(&G::negate_affine(negative ^ flip_b, &row[size as usize - 1]));
+        }
+    }
+    sum
 }

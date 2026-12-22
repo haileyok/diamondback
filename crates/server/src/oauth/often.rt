@@ -1,0 +1,120 @@
+//! Keys with which apps have signed several requests lately. An app signs each request with the same key for as long as somebody is signed in, and to check that is most of what the
+//! request costs. With a table of the key's multiples it takes a third of the time.
+
+use curve::PreparedKey;
+use oauth::Jwk;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::sync::{Arc, Mutex};
+use token::{Signed, TokenError};
+
+/// So many keys in each half. A table has 16 KB, so all of them 4 MB.
+const MOST: usize = 128;
+
+/// A key gets a table with its third proof. To make one takes a little longer than to check a signature.
+const SEVERAL: u32 = 3;
+
+/// By the thumbprint, which no two keys share. Strangers choose their keys, so these have a random seed.
+type Keys = HashMap<String, Known, RandomState>;
+
+#[derive(Clone)]
+struct Known {
+    count: u32,
+    prepared: Option<Arc<PreparedKey>>,
+}
+
+pub struct Often(Mutex<Halves>);
+
+/// When the young ones are too many, they become the old ones, and the old ones go.
+struct Halves {
+    young: Keys,
+    old: Keys,
+}
+
+impl Often {
+    pub fn new() -> Often {
+        Often(Mutex::new(Halves { young: Keys::default(), old: Keys::default() }))
+    }
+
+    /// What `Signed::verify` says. Only a key whose signature is right is counted, so nobody can fill this with anything else.
+    pub fn verify(&self, signed: &Signed, jwk: &Jwk) -> Result<(), TokenError> {
+        let known = self.known(&jwk.thumbprint);
+        if let Some(prepared) = known.as_ref().and_then(|known| known.prepared.as_ref()) {
+            return signed.verify_prepared(prepared);
+        }
+        signed.verify(&jwk.key)?;
+        let count = known.map_or(0, |known| known.count) + 1;
+        let prepared = if count >= SEVERAL { PreparedKey::new(&jwk.key).map(Arc::new) } else { None };
+        self.0.lock().unwrap().put(jwk.thumbprint.clone(), Known { count, prepared });
+        Ok(())
+    }
+
+    fn known(&self, thumbprint: &str) -> Option<Known> {
+        let mut halves = self.0.lock().unwrap();
+        if let Some(known) = halves.young.get(thumbprint) {
+            return Some(known.clone());
+        }
+        let (thumbprint, known) = halves.old.remove_entry(thumbprint)?;
+        halves.put(thumbprint, known.clone());
+        Some(known)
+    }
+}
+
+impl Halves {
+    fn put(&mut self, thumbprint: String, known: Known) {
+        self.young.insert(thumbprint, known);
+        if self.young.len() > MOST {
+            self.old = std::mem::take(&mut self.young);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curve::{Curve, SecretKey};
+    use encoding::base64url_encode;
+    use hash::sha256;
+
+    /// A key, and what it says of a number.
+    fn signed(secret: &SecretKey, number: usize) -> String {
+        let header = base64url_encode(b"{\"alg\":\"ES256\"}");
+        let text = format!("{header}.{}", base64url_encode(format!("{{\"number\":{number}}}").as_bytes()));
+        let signature = secret.sign(&sha256(text.as_bytes()));
+        format!("{text}.{}", base64url_encode(&signature))
+    }
+
+    fn jwk(secret: &SecretKey) -> Jwk {
+        let key = secret.public();
+        Jwk { key, thumbprint: key.to_did_key() }
+    }
+
+    /// Whatever is known of a key, each signature is taken or refused as if it were the first.
+    #[test]
+    fn a_table_says_what_the_key_says() {
+        let secrets: Vec<SecretKey> = (1..=MOST as u8).chain([200, 201]).map(|byte| SecretKey::from_bytes(Curve::P256, &[byte.max(1); 32]).unwrap()).collect();
+        let (one, other) = (&secrets[0], &secrets[1]);
+        let often = Often::new();
+        let check = |token: &str, jwk: &Jwk| often.verify(&token::parse_signed(token).ok().unwrap(), jwk).is_ok();
+        let tables = || often.known(&jwk(one).thumbprint).is_some_and(|known| known.prepared.is_some());
+        for number in 0..6 {
+            assert_eq!(tables(), number >= SEVERAL as usize);
+            // Another key's, or of something else.
+            assert!(!check(&signed(other, number), &jwk(one)));
+            let (mine, next) = (signed(one, number), signed(one, number + 1));
+            let mixed = format!("{}.{}", mine.rsplit_once('.').unwrap().0, next.rsplit_once('.').unwrap().1);
+            assert!(!check(&mixed, &jwk(one)));
+            assert_eq!(tables(), number >= SEVERAL as usize, "what was refused has been counted");
+            assert!(check(&mine, &jwk(one)));
+        }
+        // Those of one half push out those that nobody has used since the half before.
+        for _ in 0..2 {
+            for secret in &secrets[1..] {
+                assert!(check(&signed(secret, 1), &jwk(secret)));
+            }
+        }
+        assert!(!tables());
+        let halves = often.0.lock().unwrap();
+        assert!(halves.young.len() <= MOST && halves.old.len() <= MOST + 1);
+    }
+}

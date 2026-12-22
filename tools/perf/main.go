@@ -11,6 +11,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -18,7 +19,9 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -61,6 +64,10 @@ func main() {
 	seed := flag.Uint64("seed", 1, "for the order")
 	small := flag.Bool("small", false, "a tenth of the records and requests, to try it out")
 	get := flag.String("get", "", "only ask for this address, for run.sh to see that a server is up")
+	divide := flag.Int("divide", 0, "like -small, with so many times fewer requests")
+	flag.StringVar(&steps, "steps", "", "count instructions instead, with sampler/steps.c, whose OUT this is")
+	hold := flag.String("connections", "", "only say how much memory so many open connections take, such as 1000,10000, see hold.go")
+	fill := flag.Int("fill", 0, "only give an account so many records, see hold.go")
 	toggle := flag.Int("toggle", 0, "do only so many writes to one account, see toggle.go")
 	flag.Parse()
 	if *get != "" {
@@ -84,7 +91,10 @@ func main() {
 	if len(servers) == 0 {
 		log.Fatal("no servers: NAME=URL=HOSTNAME=PID[,PID...]")
 	}
-	w := newWorld(*small)
+	w := newWorld(*small || *divide > 0)
+	if *divide > 0 {
+		w.divide = *divide
+	}
 	// "big" is there for other kinds too. The reference takes some minutes for each of the others, so they are only made if someone asks for them.
 	for i, repo := range repos {
 		isAsked := *only == "" || slices.Contains(strings.Split(*only, ";"), repo.export()) || slices.Contains(strings.Split(*only, ";"), repo.afterWrite())
@@ -98,6 +108,22 @@ func main() {
 			log.Fatalf("%s: %v", s.Name, err)
 		}
 		log.Printf("%s has its accounts and records, in %.1f s", s.Name, time.Since(start).Seconds())
+	}
+
+	if *hold != "" || *fill > 0 {
+		for _, s := range servers {
+			if *hold != "" {
+				if err := s.connections(*hold); err != nil {
+					log.Fatalf("%s: %v", s.Name, err)
+				}
+			}
+			if *fill > 0 {
+				if err := w.fill(s, *fill); err != nil {
+					log.Fatalf("%s: %v", s.Name, err)
+				}
+			}
+		}
+		return
 	}
 
 	if *toggle > 0 {
@@ -136,7 +162,15 @@ func main() {
 					if *only != "" && !slices.Contains(strings.Split(*only, ";"), k.name) && !k.isNeeded {
 						continue
 					}
+					if s.lacks[k.name] {
+						continue
+					}
 					sample, err := measure(s, k, round)
+					if err != nil && strings.Contains(err.Error(), "MethodNotImplemented") {
+						log.Printf("%s has no %s", s.Name, k.name)
+						s.lacks[k.name] = true
+						continue
+					}
 					if err != nil {
 						log.Fatalf("%s, %s, round %d: %v", s.Name, k.name, round, err)
 					}
@@ -166,6 +200,34 @@ func main() {
 	}
 }
 
+var steps string
+
+// count tells sampler/steps.c to begin, or to end, and then gives what it wrote a name of its own.
+func count(signal syscall.Signal, name string) error {
+	if steps == "" {
+		return nil
+	}
+	text, err := os.ReadFile(steps + ".pid")
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	if err != nil {
+		return err
+	}
+	if err := syscall.Kill(pid, signal); err != nil || name == "" {
+		time.Sleep(50 * time.Millisecond)
+		return err
+	}
+	for range 1000 {
+		if os.Rename(steps, steps+"."+name) == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("steps wrote nothing")
+}
+
 // A Kind of request. `before` and `after` aren't measured.
 type Kind struct {
 	name     string
@@ -186,12 +248,18 @@ func measure(s *Server, k Kind, round int) (Sample, error) {
 	s.pin() // Threads that are new since.
 	user, system := s.ticks()
 	from, side, cpu, start := monotonic(), s.side(), s.cpu(), time.Now()
+	if err := count(syscall.SIGUSR1, ""); err != nil {
+		return Sample{}, err
+	}
 	bytes, err := k.run(s, round)
 	wall := time.Since(start)
 	if err != nil {
 		return Sample{}, err
 	}
 	s.settle() // What the server still does for these requests counts.
+	if err := count(syscall.SIGUSR2, fmt.Sprintf("%s.%d", strings.ReplaceAll(k.name, " ", "_"), k.requests)); err != nil {
+		return Sample{}, err
+	}
 	cpu, side = s.cpu()-cpu, s.side()-side
 	user2, system2 := s.ticks()
 	until := monotonic()

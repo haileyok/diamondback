@@ -590,7 +590,7 @@ fn the_next_file_does_not_come() {
 #[test]
 fn half_of_the_next_segment() {
     let (mut whole, mut spares) = (0, 0);
-    for changes in 0..12 {
+    for changes in 0..24 {
         let world = World::new(8, small());
         world.disk.fill(changes);
         world.engine.keep();
@@ -607,7 +607,7 @@ fn half_of_the_next_segment() {
         assert!(!has_spare || world.disk.bytes("log/spare").len() as u64 == world.options.segment_bytes);
         spares += has_spare as usize;
     }
-    assert!(0 < whole && whole < spares && spares < 12, "{whole}, {spares}");
+    assert!(0 < whole && whole < spares && spares < 24, "{whole}, {spares}");
 }
 
 /// The disk takes no file of one account, say since it is large and there isn't much room. The others get theirs all the same.
@@ -731,7 +731,10 @@ fn a_damaged_byte() {
     let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut as_is = 0;
     for seed in crate::seeds(0, 240) {
-        let mut world = World::new(20_000 + seed, small());
+        // Nodes that stay in memory hide the damage until the next start.
+        let mut options = small();
+        options.node_bytes = 0;
+        let mut world = World::new(20_000 + seed, options);
         for _ in 0..4 {
             let ms = (world.random)() % DAY;
             world.some_time(40, ms);

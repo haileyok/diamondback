@@ -369,7 +369,7 @@ fn ours(world: &World, method: &str, kind: &str, did: &str, changes: &[(&str, Op
         usual.push(("jti", "\"known\"".to_string()));
     }
     let header = claims(&[("typ", format!("\"{kind}\"")), ("alg", "\"HS256\"".to_string())], &[]);
-    said(world, method, &token::sign_hs256(b"a secret of the tests", &header, &claims(&usual, changes)))
+    said(world, method, &token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &header, &claims(&usual, changes)))
 }
 
 /// What createAccount says to a token that a stranger's key signed.

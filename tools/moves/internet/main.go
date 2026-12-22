@@ -207,6 +207,8 @@ func web() error {
 		began, number := time.Now(), requests.Add(1)
 		body := &counted{ReadCloser: r.Body}
 		r.Body = body
+		// Or Go closes the request's body as soon as the answer begins, and takes that for a mistake if it hasn't seen the body's end yet. Then the answer is cut off.
+		http.NewResponseController(w).EnableFullDuplex()
 		out := &answer{ResponseWriter: w}
 		serve(out, r)
 		line, _ := json.Marshal(map[string]any{"number": number, "at": began.UTC().Format("15:04:05.000"), "ms": time.Since(began).Milliseconds(), "host": r.Host, "method": r.Method, "path": r.URL.RequestURI(),

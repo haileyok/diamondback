@@ -37,6 +37,8 @@ def build(work):
     env = os.environ | {"CGO_ENABLED": "0"}
     for name, folder, package, more in (("internet", HERE / "internet", ".", env), ("egress", paths.ROOT / "conformance", "./egress", env), ("relay", INDIGO, "./cmd/relay", os.environ | {"GOFLAGS": "-mod=readonly"})):
         subprocess.run([*paths.GENTLY, "go", "build", "-p", "4", "-trimpath", "-o", work / name, package], cwd=folder, env=more, check=True)
+    # It makes repositories of any size, and says what is in one.
+    subprocess.run([*paths.GENTLY, "go", "build", "-o", work / "import", "."], cwd=os.environ.get("IMPORT_TOOL", paths.ROOT / "tools/import"), env=env, check=True)
 
 
 def resolvers():
@@ -52,6 +54,8 @@ def enter_box(folder):
         shutil.rmtree(folder)
     (folder / "home").mkdir(parents=True)
     name = f"moves-{os.getpid()}"
+    # Whoever stops this one stops all of it.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     # It ends by itself if nobody is left to end it.
     subprocess.run(["docker", "run", "--detach", "--rm", "--name", name, "--network", "none", "redis:7.0-alpine", "sleep", "7200"], check=True, stdout=subprocess.DEVNULL)
     try:
@@ -192,7 +196,7 @@ class Network:
     def others(self):
         """The directory, the relay, and who follows it."""
         self.set_places({f"plc.{DOMAIN}": DIRECTORY, f"relay.{DOMAIN}": RELAY, f"view.{DOMAIN}": FOLLOWER, f"mod.{DOMAIN}": FOLLOWER})
-        self.run("others", ["node", HERE / "others.mjs", paths.REFERENCE.resolve(), DOMAIN], self.trusts)
+        self.run("others", ["node", HERE / "others.mjs", paths.REFERENCE.resolve(), DOMAIN], self.trusts | {"LARGE": str(self.folder / "large")})
         (self.folder / "relay").mkdir()
         self.run("relay", [self.work / "relay", "serve"], self.trusts | {
             "RELAY_PLC_HOST": f"https://plc.{DOMAIN}", "DATABASE_URL": f"sqlite://{self.folder}/relay/relay.sqlite", "RELAY_PERSIST_DIR": f"{self.folder}/relay/events", "RELAY_API_BIND": f"127.0.0.1:{RELAY}",
@@ -281,6 +285,11 @@ class Server(Site):
 
     def did(self):
         return self.xrpc("com.atproto.server.describeServer")["did"]
+
+    def most_memory(self):
+        """In MB, since it was started."""
+        status = pathlib.Path(f"/proc/{self.network.programs[self.name].pid}/status").read_text()
+        return int(status.partition("VmHWM:")[2].split()[0]) >> 10
 
     def invite(self):
         """A code for one account, or None if nobody needs one here."""

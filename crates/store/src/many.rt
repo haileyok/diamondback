@@ -26,7 +26,26 @@ impl<D: Disk> View<D> {
     /// What `fetch_by` says of each of these, in their order. A value that is damaged is `Failed` by itself. `Cold` is said of all of them.
     pub(crate) fn fetch_all(&self, all: &[Placed], reads: Reads) -> Result<Each<(Cid, Vec<u8>)>, ReadError> {
         let block = |bytes: &[u8]| Some((Cid::from_bytes(&bytes[..CID])?, bytes[CID..].to_vec()));
-        self.joined(all, CID, reads, block, |placed| self.fetch_by(placed, reads))
+        self.joined(all, CID, reads, block, |placed| self.with_cid(placed, reads))
+    }
+
+    /// The same, but the CID and the block of each go behind what `out` has, and the answer is where.
+    pub(crate) fn fetch_into(&self, all: &[Placed], reads: Reads, out: &mut Vec<u8>) -> Result<Each<Range<usize>>, ReadError> {
+        let block = |bytes: &[u8]| {
+            let from = out.len();
+            out.extend_from_slice(bytes);
+            Some(from..out.len())
+        };
+        self.joined(all, CID, reads, block, |placed| self.with_cid(placed, reads))
+    }
+
+    /// What `fetch_by` gives, as it stands in the file.
+    pub(crate) fn with_cid(&self, placed: &Placed, reads: Reads) -> Result<Vec<u8>, ReadError> {
+        let (cid, block) = self.fetch_by(placed, reads)?;
+        let mut bytes = Vec::with_capacity(CID + block.len());
+        bytes.extend_from_slice(&cid.to_bytes());
+        bytes.extend_from_slice(&block);
+        Ok(bytes)
     }
 
     /// The same for `fetch_row_by`.
@@ -34,15 +53,15 @@ impl<D: Disk> View<D> {
         self.joined(all, 0, reads, |bytes| Some(bytes.to_vec()), |placed| self.fetch_row_by(placed, reads))
     }
 
-    /// `front` is how many bytes stand in front of each value and count for its sum. Whatever doesn't come out right with the others, `alone` is asked
-    /// for. So it also says what is wrong.
+    /// `front` is how many bytes stand in front of each value and count for its sum. Whatever doesn't come out right this way, `alone` is asked
+    /// for. So it also says what is wrong. `make` gets what is in front too.
     fn joined<T>(
         &self,
         all: &[Placed],
         front: usize,
         reads: Reads,
-        make: impl Fn(&[u8]) -> Option<T>,
-        alone: impl Fn(&Placed) -> Result<T, ReadError>,
+        mut make: impl FnMut(&[u8]) -> Option<T>,
+        alone: impl Fn(&Placed) -> Result<Vec<u8>, ReadError>,
     ) -> Result<Each<T>, ReadError> {
         let end_of = |placed: &Placed| placed.at.saturating_add(front as u64 + placed.length as u64);
         let mut order: Vec<usize> = (0..all.len()).collect();
@@ -73,7 +92,7 @@ impl<D: Disk> View<D> {
             }
             let (run, others) = rest.split_at(count);
             rest = others;
-            let bytes = if count == 1 {
+            let bytes = if end > most || end == start {
                 None
             } else {
                 let length = (end - start) as usize;
@@ -101,7 +120,8 @@ impl<D: Disk> View<D> {
                     Some(value) => Ok(value),
                     None => match alone(placed) {
                         Err(ReadError::Cold) => return Err(ReadError::Cold),
-                        result => result,
+                        Err(error) => Err(error),
+                        Ok(value) => make(&value).ok_or(ReadError::Failed),
                     },
                 });
             }
@@ -111,7 +131,7 @@ impl<D: Disk> View<D> {
     }
 
     /// What one read of the log may give that has `at` in it: what is synced, in one file. Nothing, if that isn't synced.
-    fn readable(&self, at: u64) -> Range<u64> {
+    pub(crate) fn readable(&self, at: u64) -> Range<u64> {
         let after = self.segments.partition_point(|segment| segment.first <= at);
         let segment = after.checked_sub(1).and_then(|index| self.segments.get(index));
         segment.map_or(0..0, |segment| segment.first..segment.end.min(self.shared.log.durable()))

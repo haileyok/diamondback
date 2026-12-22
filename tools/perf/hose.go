@@ -117,8 +117,8 @@ func listen(s *Server, commits int, cursor int64) (*Consumer, error) {
 	if cursor >= 0 {
 		query = fmt.Sprintf("?cursor=%d", cursor)
 	}
-	fmt.Fprintf(connection, "GET /xrpc/com.atproto.sync.subscribeRepos%s HTTP/1.1\r\nHost: %s\r\nX-Forwarded-For: 198.51.100.%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", query, s.Host, 1+len(s.consumers))
+	fmt.Fprintf(connection, "GET /xrpc/com.atproto.sync.subscribeRepos%s HTTP/1.1\r\nHost: %s\r\nX-Forwarded-For: 198.51.%d.%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", query, s.Host, 100+len(s.consumers)/250, 1+len(s.consumers)%250)
 	in := bufio.NewReader(connection)
 	res, err := http.ReadResponse(in, nil)
 	if err != nil {

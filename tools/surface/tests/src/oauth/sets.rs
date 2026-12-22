@@ -69,6 +69,18 @@ fn what_a_set_lists_as_the_reference_sees_it() {
     assert_eq!((good, bad, milder), (33, 16, vec!["a title that is a number".to_string(), "something wrong beside it".to_string()]));
 }
 
+/// Whoever has the set may change it tomorrow, so an account doesn't move away by what one lists, not even by one under the method's own name.
+#[test]
+fn no_set_moves_an_account_away() {
+    let id = "com.atproto.server.authFull";
+    let listed = |methods: &str| {
+        let set = Arc::new(Set::read(id, &value(&lexicon(id, &format!(r#"{{"type":"permission","resource":"rpc","aud":"*","lxm":[{methods}]}}"#)))).unwrap());
+        expand(&format!("atproto include:{id}"), &[(id.to_string(), set)]).unwrap()
+    };
+    assert_eq!(listed(r#""com.atproto.server.createAccount","com.atproto.server.getSession""#), "rpc:com.atproto.server.getSession?aud=* atproto");
+    assert_eq!(listed(r#""com.atproto.server.createAccount""#), "atproto");
+}
+
 /// How much there may be.
 #[test]
 fn how_much_a_set_lists() {

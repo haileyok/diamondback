@@ -73,6 +73,8 @@ pub(crate) struct Queue<F> {
     has_failed: bool,
     /// Why it was stopped, until the sync thread has heard of it.
     mistake: Option<io::Error>,
+    /// How many wait in `Log::wait`. Mostly nobody does, and to wake nobody is a call of the system too.
+    waiters: usize,
 }
 
 /// Sizes that the owner may choose.
@@ -149,6 +151,7 @@ impl<F: DiskFile> Log<F> {
             is_closed: false,
             has_failed: false,
             mistake: None,
+            waiters: 0,
         };
         Log {
             secret: file.secret,
@@ -205,10 +208,21 @@ impl<F: DiskFile> Log<F> {
         if kind == Use::Normal && queue.waiting > self.limits.waiting {
             return Err(SubmitError::Full);
         }
-        self.put(&mut queue, bytes, events, kind)
+        let (start, end, wakes) = self.put(&mut queue, bytes, events, kind)?;
+        drop(queue);
+        self.wake(wakes);
+        Ok((start, end))
     }
 
-    fn put(&self, queue: &mut Queue<F>, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64), SubmitError>
+    /// The sync thread takes the queue's lock first of all, so nobody wakes it who still has that: it would only run into it.
+    fn wake(&self, wakes: bool) {
+        if wakes {
+            self.work.notify_one();
+        }
+    }
+
+    /// The last answer is whether the sync thread has to be woken.
+    fn put(&self, queue: &mut Queue<F>, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64, bool), SubmitError>
         requires { AreInside (map place_of events.now) bytes }
     {
         let length = bytes.len();
@@ -222,11 +236,7 @@ impl<F: DiskFile> Log<F> {
         queue.end = group.start + room_of(group.length);
         queue.waiting += length;
         queue.is_used |= matches!(kind, Use::Normal | Use::Deletion);
-        if queue.is_idle {
-            queue.is_idle = false;
-            self.work.notify_one();
-        }
-        Ok((start, end))
+        Ok((start, end, std::mem::replace(&mut queue.is_idle, false)))
     }
 
     /// Begins a new file, unless nothing was said since the last one was begun. Its first batch is this empty one.
@@ -239,7 +249,9 @@ impl<F: DiskFile> Log<F> {
             return Ok(None);
         }
         queue.begin(LENGTH, &self.limits, &self.clock)?;
-        let (start, _) = self.put(&mut queue, Vec::new(), &[], Use::Empty)?;
+        let (start, _, wakes) = self.put(&mut queue, Vec::new(), &[], Use::Empty)?;
+        drop(queue);
+        self.wake(wakes);
         Ok(Some(start))
     }
 
@@ -272,6 +284,23 @@ impl<F: DiskFile> Log<F> {
                 return Err(ReadError::Failed);
             }
         }
+    }
+
+    /// The same into the first `length` bytes of `out`, which grows if it has to. For one who reads much and wants a little of it: a new vector would be filled with zeros each time.
+    pub fn read_over(&self, segments: &Segments<F>, at: u64, length: usize, out: &mut Vec<u8>, reads: Reads) -> Result<(), ReadError> {
+        if out.len() < length {
+            out.resize(length, 0);
+        }
+        if length > 0 && at < self.durable() {
+            let after = segments.partition_point(|segment| segment.first <= at);
+            let segment = after.checked_sub(1).and_then(|index| segments.get(index)).ok_or(ReadError::Failed)?;
+            if at + length as u64 > segment.end {
+                return Err(ReadError::Failed);
+            }
+            return segment.file.read(HEADER as u64 + (at - segment.first), &mut out[..length], reads);
+        }
+        out[..length].copy_from_slice(&self.read(segments, at, length, reads)?);
+        Ok(())
     }
 
     /// Writes and syncs the next group. With `wait` it waits until there is one.
@@ -323,7 +352,9 @@ impl<F: DiskFile> Log<F> {
             queue.waiting -= group.batches.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
         }
         queue.wants_next |= begins;
-        self.moved.notify_all();
+        if queue.waiters > 0 {
+            self.moved.notify_all();
+        }
         Written::Until(synced, begins)
     }
 
@@ -334,7 +365,9 @@ impl<F: DiskFile> Log<F> {
             if queue.has_failed || (queue.is_closed && queue.groups.is_empty()) {
                 return Err(failed());
             }
+            queue.waiters += 1;
             queue = self.moved.wait(queue).unwrap();
+            queue.waiters -= 1;
         }
         Ok(())
     }

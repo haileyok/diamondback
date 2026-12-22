@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -333,7 +333,10 @@ export async function create({ socket: given, ...asked }, overrides = {}) {
     news.close()
     servers.delete(port)
     await end()
+    if (!process.env.DIAMONDBACK_KEEP) rmSync(settings.DATA, { recursive: true, force: true })
     await wayOut.stop()
+    // Its log stays. The data of all servers would be 17 GB.
+    rmSync(join(folder, 'data'), { recursive: true, force: true })
   } }) // prettier-ignore
 }
 

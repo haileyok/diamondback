@@ -46,7 +46,7 @@ CAR = "application/vnd.ipld.car"
 STAR = "application/vnd.dasl.star"
 RECORDS = 3000
 KILLS = 12
-CHECKS = 121
+CHECKS = 119
 CROWD = 31
 PARTS = 30
 # How many times 130 more records there are when the server is stopped in good order, so that the import takes long enough

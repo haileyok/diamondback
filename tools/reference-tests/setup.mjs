@@ -3,7 +3,7 @@
 //
 //   REFERENCE_TESTS      a checkout of github.com/bluesky-social/atproto, built
 //   DIAMONDBACK_BINARY   the program
-//   DIAMONDBACK_TRIES    a folder for its data and its logs
+//   DIAMONDBACK_TRIES    a folder for its data and its logs. The data goes when a server stops, unless there is DIAMONDBACK_KEEP
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 

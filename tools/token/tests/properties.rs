@@ -61,7 +61,7 @@ fn reads_what_it_signed() {
         let header = hs256_header(if i % 2 == 0 { "at+jwt" } else { "refresh+jwt" });
         let subject = any_text(random);
         let claims = claims(random, &[("sub", Json::Text(subject))]);
-        let token = sign_hs256(key.as_bytes(), &header, &claims);
+        let token = sign_hs256(&HmacKey::new(key.as_bytes()), &header, &claims);
         let Ok(read) = verify_hs256(&HmacKey::new(key.as_bytes()), &token) else { panic!("{token}") };
         assert!(read == (header.clone(), claims.clone()), "{token}");
         writeln!(out, "hs {} {} {} {}", hex(key.as_bytes()), hex(token.as_bytes()), hex(written(&header).as_bytes()), hex(written(&claims).as_bytes())).unwrap();
@@ -156,7 +156,7 @@ fn a_key_is_as_good_as_its_secret() {
     let secrets: Vec<_> = (1..200).map(|length| random.bytes(length)).collect();
     let keys: Vec<_> = secrets.iter().map(|secret| HmacKey::new(secret)).collect();
     for (i, secret) in secrets.iter().enumerate() {
-        let token = sign_hs256(secret, &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\"}"));
+        let token = sign_hs256(&HmacKey::new(secret), &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\"}"));
         for (j, key) in keys.iter().enumerate() {
             let ours = verify_hs256(key, &token).map(|_| ());
             assert_eq!(ours.is_ok(), i == j, "signed with {} bytes, checked with {}", i + 1, j + 1);
@@ -204,7 +204,7 @@ fn a_key_is_neither_printed_nor_copied() {
 fn no_other_text_passes() {
     let secret = b"a secret";
     let key = &HmacKey::new(secret);
-    let token = sign_hs256(secret, &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\",\"exp\":1}"));
+    let token = sign_hs256(&HmacKey::new(secret), &hs256_header("at+jwt"), &parsed("{\"sub\":\"did:plc:x\",\"exp\":1}"));
     assert!(verify_hs256(key, &token).is_ok());
     let mut tried = 0;
     for at in 0..token.len() {
@@ -264,7 +264,7 @@ fn a_changed_service_token_is_refused() {
 #[test]
 fn survives_anything() {
     let random = &mut Random(3);
-    let good = sign_hs256(b"k", &hs256_header("at+jwt"), &parsed("{\"iss\":\"a\",\"aud\":\"b\",\"exp\":1}"));
+    let good = sign_hs256(&HmacKey::new(b"k"), &hs256_header("at+jwt"), &parsed("{\"iss\":\"a\",\"aud\":\"b\",\"exp\":1}"));
     let mut texts: Vec<String> = vec![".".repeat(3_000_000), "A".repeat(3_000_000), format!("{good}{}", "A".repeat(3_000_000)), "é.é.é".into(), "🦋".into()];
     for _ in 0..20_000 {
         let length = random.below(40);

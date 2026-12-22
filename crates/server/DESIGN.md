@@ -254,6 +254,7 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `u/<code>\0<did>` | at | who used it. It stays when that account is deleted |
 | `v/<account>/<created>/<code>` | empty | this code is that account's to give to others. The operator writes any text there, so `account` is its SHA-256 in hex. `created` has 16 hex digits, so the oldest comes first. Codes that are nobody's (`admin`) have none, and neither has a code from an older program. So getAccountInviteCodes and what getAccountInfo says of `invites` leave those out. disableInviteCodes doesn't go by these rows, but looks at every `i/` |
 | `g/<did>` | operation, sent, claimed, tries, next, said | a DID that we made, which the PLC directory may have and no account has yet, or ever will. See "PLC operations" |
+| `w/<account>` | when, did | the account has just become active, and others hear so once more at that time (again.rt). See "Who leaves goes without a word" |
 | `y/<account>` | did, handle, tries, next, refused, waited, said | a warning that is due: the account has another address without a code from the one before, which has to hear of it. See "An address that changes without a code". `account` has 8 hex digits |
 | `r/<name>` | as `h/` | which account a code for a new password is for. "Codes in mails" says what `name` is |
 | `b/<created>/<account>/<cid>` | empty | a note to look at this upload 6 hours after it came. `created` has 16 hex digits, so they are in that order |
@@ -330,7 +331,7 @@ No row gets another time because of a doubt. It would be the time of a clock tha
 
 | Row | If the clock was a year ahead when it was written | If the clock is behind now, and the row is right |
 |---|---|---|
-| a next try: `g/`, `y/`, `k/a`, `k/r/`, `z/t/`, `z/y/` | due at once | tried once more than it should be |
+| a next try, or to say it once more: `g/`, `w/`, `y/`, `k/a`, `k/r/`, `z/t/`, `z/y/` | due at once | tried once more than it should be |
 | what another server has to hear (`z/t/`, `z/y/`) | tried until the process has seen a day go by, or three, and four times at least | the same |
 | a sign-up's DID that has no account (`g/`) | its end goes out ten minutes after that was noticed | nothing, for ten minutes: the sign-up may be under way. One of an earlier process isn't, and goes on at once |
 | an operation that was sent (`k/i/`) | asked at once what became of it | the same. Whoever is still at it holds the DID, and that keeps others away |
@@ -403,6 +404,8 @@ is 0, and **no method takes a token with another one** (`auth::access`, which ev
 - **A request that is under way when the sessions end writes nothing any more.** `auth::access` notes when it saw the row (`Turn::session`), and each batch of that run expects the row to be the same since (`Job::submit`). If it isn't, the handler starts again, and
   the token is refused. So it holds for every method that writes, whatever it expects itself, and also for the moment between the look at the token and the method's own look at the account. What only reads needs none of this: an answer that was right when the
   sessions ended could have come a moment before. Nor does a request that goes on to another server. Its token lives for a minute.
+- **The account that the token was checked with goes on to the method** (`Turn::checked`), if that asks for it with `account::own`: those that write records, getSession and the preferences do. Before, each of them read the row two or three times. A method that has waited for something or holds a name takes
+  `account::find`, as the row may be another one by then.
 - **A service token for this very server** (`aud`) is such a token too. getServiceAuth makes it for up to an hour, so that a service can upload a blob for somebody, for instance. It has the epoch as an access token does (`service::sign`), that of the session that asks and not what the account has a moment later, and all that is said here holds for it:
   `auth::proven` compares it if the token was signed with the key that only we have for the account. Without that, whoever had the session of the moderation service, if that has its account here, could take accounts down for an hour after its new password. What
   another server signed says no epoch and needs none, as those sessions aren't ours to end; nor does what the moderation service signs with its own key (`#atproto_labeler`). Tokens for other servers don't say an epoch either: it's nobody's business there. If an app
@@ -829,6 +832,10 @@ ends a password its uploads count for nobody. For that this batch needs to say n
 that is still so (`has_ended`). An app's access can also end by its time, and its row stays then, so for a grant that is looked at too (`grants::has_run_out`). A takedown of the account and its end raise the epoch too, and end all sessions, so uploads go with them as well. The rows, their notes and their files go right after that, by the thread that cleans up after the request
 (`Done::ended`, `staged::clear`), a hundred with each batch, and cost nobody points. Where no request ends it, or the process ends before that, the sweeper finds them: it looks at all that wait at its start and every 5 minutes (`clear_all`). If the store takes nothing at that moment, or others of the same account come first 30 times (6 of 80 revokes beside 24 uploads at once on a slowed machine), they stay until its next round, but only on the disk. A round is cheap: with 100,000 waiting uploads in 50 accounts it took 0.7 s of that thread's time right after a kill, with cold reads.
 
+**What an account brings along** (`pay::BRINGING`). Somebody who moves here has thousands of files, and nobody wants to wait for a day with every thousand of them while the account is off. So while the account isn't active a file that one of its records names costs neither one of the day's uploads nor a point for
+writing, but one of 25,000 an hour and 50,000 a day that are there for nothing else. Which file it is nobody knows before it is here. So such a request counts there first (`pay::asker`), and `blob::upload` counts it once more, as everybody's, if no record names the file. It doesn't have to be missing: whoever sends all of them again after
+a try that was cut off gets on too, and that takes no room. The repository has to be here first, as before that no record names anything. How much that can be is bounded by what the records name, by `DIAMONDBACK_ACCOUNT_BLOBS` and by `DIAMONDBACK_KEEP_FREE`; without the second one account can take 260 GB a day.
+
 **A revoked app password gives back the room, but not the requests.** The points for writing, uploadBlob's 1,000 a day and importRepo's 20 an hour are the account's, whichever of its programs has used them up ("What an account writes"). So an owner who throws out
 an app that has used up the day may still get a 429 `RateLimitExceeded` for up to 24 hours, for a picture as for a post. They can't begin anew with a revocation: whoever holds the owner's session could make and revoke app passwords for ever, and have a whole day
 with each. **The way out at once is a new password.** It begins all of them anew, and there is as much as before for the owner, as all that the account has had together may be twice as much.
@@ -847,7 +854,7 @@ upload that then isn't taken after all, for that reason or another, removes its 
 temporary, and from when. An account that is deleted takes its notes along. An import may bring a record between the look of an upload at what names its blob and its batch. Then the blob counts as waiting although a record names it, until the
 sweeper looks or the record goes. The other way round the only record that names it may go in that moment, and at a blob without a row it leaves no sign. So the batch of the upload expects the `x/` row that it found, or the blob would be there for good and nobody would name it.
 
-**What all blobs of an account take** has a limit if an operator sets one: `DIAMONDBACK_ACCOUNT_BLOBS`, in bytes. The setting and the error's name are ours. Without the setting there is no limit, and only that of requests holds an account back, which is 1,000 uploads or 5 GB a day (`BLOB_LIMIT` is 5 MiB). An upload that doesn't
+**What all blobs of an account take** has a limit if an operator sets one: `DIAMONDBACK_ACCOUNT_BLOBS`, in bytes. The setting and the error's name are ours. Without the setting there is no limit, and only that of requests holds an account back, which is 1,000 uploads or 5 GB a day (`BLOB_LIMIT` is 5 MiB), and for one that moves here what its records name, 50,000 or 260 GB a day. An upload that doesn't
 fit gets a 400, `AccountBlobsFull`, whose message says how much there may be and what to do. Bluesky's app shows an upload's message as it is, and it tries a 5xx again, which would be of no use here.
 
 - `all` in the row `b/` is the sum of `size` over the account's `f/` rows, waiting ones and those that records name alike. That is what the files take: a blob has one row, however many records name it and however often it is uploaded.
@@ -990,7 +997,7 @@ with a new password twice a day for three days the bold row takes 3.99 GB at any
 | ten programs with an app password each, which sign in and post every ten minutes from one address | **no: 300 a day of 1,440** | the same | the reference's |
 | somebody deletes 10,000 old posts one by one | in 2 hours, with two waits | 5,000 points an hour | the reference's |
 | somebody puts 3,000 accounts into a list | in an hour, with one wait | 5,000 points an hour | the reference's |
-| somebody moves here with 28 MB of records and 3,000 pictures | in 48 hours, with three waits | twice 1,000 uploads a day, once 5,000 points an hour | the reference's |
+| somebody moves here with 28 MB of records and 3,000 pictures | 16 times | 50,000 files a day that its records name | **ours alone**. By the reference's 1,000 uploads a day it takes 48 hours, with three waits |
 
 So nobody who behaves hears a no from us that the reference wouldn't say, but for `DIAMONDBACK_ACCOUNT_BLOBS`, where it is set. With 2 GB an account is full after 2,000 pictures of 1 MB, which is one a day for five and a half years, and **whoever has more than that
 elsewhere can't bring all of it here.** The two uses that don't fit are those of programs that sign in anew for each post. The reference refuses them too, so whoever writes such a program has met that already; a session that is renewed is what they need. A sign-in that
@@ -1142,6 +1149,10 @@ For imports in parts (moving/large.rs) it was 62 mistakes in large.rt and what b
 **Who leaves goes without a word.** goat and the scripts turn the account on at the new server and off here right after that. Events of two servers reach whoever listens in no order, and nobody hears of the account's state again until it changes. So our "deactivated" must not come behind the
 new server's "active". Nobody needs it: what a server says of an account counts for nothing once the DID names another. `status::has_moved` asks for the DID's document first, and if that names another server the batch has no event. That question must not be what stops somebody from turning
 their account off: it takes 3 s at the most, and a job whose question finds no place goes on without the answer (`Facts::can_miss`). `tools/moves/run.py --only "at once"` moves accounts one after the other, with a directory that is some way off, and looks who is off afterwards.
+
+**Who comes is announced twice.** The old server may be one that does send its "deactivated" at that moment. So whatever activateAccount has turned on has a row `w/<account>` in the same batch, and a minute later `again::sweep` sends #account, #identity and #sync once more, if the account is still active
+then, and takes the row away. By then the DID has named this server for long enough that nobody takes the old one's word. It also helps a new server whose first account moves in: a relay that has just been asked to come has no cursor of ours and begins with what happens from then on, so it
+misses the events for which it was asked. Whoever has the repository sees by the rev that it's the same.
 
 ## The way through to other servers
 
@@ -1494,7 +1505,7 @@ One thread (`spaces/courier.rs`) sends what other servers have to hear, through 
 **Whose turn it is.** 64 messages are under way at the most, 4 to one server, and 16 of one account, be they updates or have a row. 16 of the 64 places are for accounts that have none under way, so a few busy ones with slow syncers don't make all others wait. `due` passes by the messages that can't go now, 2,000 notes at a time, and goes on behind them the next time.
 To which server a message with a row goes turns out when its job asks; if that server has its four, the message stands by until one of them is through.
 
-Updates have no row and wait in memory, 1,000 of one authority and 10,000 of all, and one for each space and syncer: a newer one takes the place of the one that waits. It names the rev before it, so the syncer sees that it has missed something, and listWriters has it. Over the 1,000 the oldest are lost, which comes to the same.
+Updates have no row and wait in memory, 1,000 of one authority and 10,000 of all, and one for each space, syncer and writer: a newer one of the same writer takes the place of the one that waits. It names the rev before it, so the syncer sees that it has missed something, and listWriters has it. Over the 1,000 the oldest are lost, which comes to the same.
 
 The courier asks through the egress proxy, as everything does. How often one host is asked for a file, or for a DID's document, is that proxy's business and that of did.rs.
 
@@ -1552,6 +1563,11 @@ credential then and isn't told of writes |
 | between the deletion of an account and the end of its messages | their rows went with the account, and the notes go when their time comes |
 | while a write here is still to be told to an authority that is moving | the row `z/t/`: the courier asks for the document anew, and tells the server that it names |
 | while a message is under way | it goes out again. Whoever gets it twice sees the same rev |
+
+### After a restore
+
+The data are from some time ago then, and syncers and hosts of spaces may know something newer of an account. A syncer asks for what came after a rev, and would hear nothing before the next write. So each repository in a space gets a new rev, later than any from the time that is lost, with the records that there are, and its host is told
+(`spaces::restored::again`). Whoever has something newer sees that the hash is another one, and fetches all of it. The log gets no operation. What the authority's list has lost comes back with each writer's next write.
 
 ## What the tests of accounts notice
 

@@ -1,0 +1,230 @@
+//! What a walk wants of the log if the account's commits stand far apart in it, as those of somebody who writes one record at a time do. Then nearly each block would be a read
+//! of its own, 13,000 for 10,000 records, and most of an export's time went there.
+//!
+//! So many records are read together, in the order of the log, and the tree's nodes with them. Nobody knows where these are before the nodes above them are read. But a node is as
+//! new as the newest record beneath it, and one of the same commit stands right in front of that. So this goes through the log from its end to the beginning, and finds a node's place
+//! before it gets there.
+
+#![dialect(Rust)]
+
+use crate::batch::{self, CID};
+use crate::disk::Disk;
+use crate::many::Each;
+use crate::node::{self, Node};
+use crate::types::{ReadError, Reads};
+use crate::view::{Placed, Source, View};
+use cbor::Cid;
+use std::collections::hash_map::RandomState;
+use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
+
+/// To read this many bytes for nothing costs less than another call of the system: that is about 1.1 us, and 10 KB more take 1.05.
+const GAP: u64 = 10 << 10;
+
+/// No read gives more than this, but for a block that is larger.
+const SPAN: u64 = 128 << 10;
+
+/// So much in front of a record is read too, for the nodes of its commit.
+const NODES: u64 = 4 << 10;
+
+/// Nodes aren't kept beyond this. What is left is read when the walk gets there.
+const MOST: usize = 4 << 20;
+
+/// About what an entry of a node takes beside its key, and what a node does.
+const ENTRY: usize = 160;
+const NODE: usize = 128;
+
+/// The nodes that were found, and what they say.
+pub(crate) struct Gathered {
+    /// By digest. The place is that of the CID and the block in `bytes` of the walk.
+    nodes: HashMap<[u8; 32], (Range<usize>, Node), RandomState>,
+    /// About how many bytes these take.
+    size: usize,
+}
+
+/// One that is on its way.
+struct Wanted {
+    cid: Cid,
+    placed: Placed,
+}
+
+impl Gathered {
+    pub fn new() -> Gathered {
+        Gathered { nodes: HashMap::with_hasher(RandomState::new()), size: 0 }
+    }
+
+    pub fn take(&mut self, cid: &Cid) -> Option<(Range<usize>, Node)> {
+        self.nodes.remove(&cid.digest)
+    }
+
+    pub fn held(&self) -> usize {
+        self.size
+    }
+}
+
+fn end_of(placed: &Placed) -> u64 {
+    placed.at.saturating_add(CID as u64 + placed.length as u64)
+}
+
+/// Whether these, which are next to each other by their keys, stand all over the log, because of what else the account has written, such as its other collections.
+///
+/// If each is a commit of its own but they come one after the other, to gather them gains nothing: a call for each costs what the 8 KB to the next cost. An export of 1,000 posts took 28% more
+/// instructions with it.
+pub(crate) fn are_scattered<'a>(places: impl Iterator<Item = &'a Placed>) -> bool {
+    let (mut first, mut last, mut before) = (u64::MAX, 0, 0u64);
+    let (mut count, mut others, mut gaps) = (0, 0, 0);
+    for placed in places {
+        if placed.source == Source::Log {
+            first = first.min(placed.at);
+            last = last.max(placed.at);
+            gaps += (placed.at.abs_diff(before) > GAP) as u64;
+            before = placed.at;
+            count += 1;
+        } else {
+            others += 1;
+        }
+    }
+    count >= 8 && count > others && (last - first) / count > NODES && gaps > count / 8
+}
+
+impl<D: Disk> View<D> {
+    /// The CID and the block of each of these, in their order and one behind the other in `bytes`, so that whoever takes them in turn reads that from front to back. Behind them the nodes
+    /// beneath `roots` that the log has, but only those with keys up to `last`, which has no `RECORD` in front. `None`: all.
+    pub(crate) fn gather(
+        &self,
+        places: &[Placed],
+        roots: &[Cid],
+        last: Option<&[u8]>,
+        reads: Reads,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(Each<Range<usize>>, Gathered), ReadError> {
+        let log = &self.shared.log;
+        let mut found: Each<Range<usize>> = places.iter().map(|_| Err(ReadError::Failed)).collect();
+        // The places in the log, and those of the nodes that are still to be read. The last one comes first.
+        let mut order: Vec<(u64, usize)> = Vec::with_capacity(places.len());
+        let mut elsewhere = Vec::new();
+        let (mut starts, mut size) = (Vec::with_capacity(places.len()), 0);
+        for (index, placed) in places.iter().enumerate() {
+            if placed.source == Source::Log { order.push((placed.at, index)) } else { elsewhere.push(index) }
+            starts.push(size);
+            size += CID + placed.length as usize;
+        }
+        bytes.resize(size, 0);
+        order.sort_unstable();
+        let (mut nodes, mut wanted) = (BinaryHeap::new(), Vec::new());
+        for cid in roots {
+            self.want(*cid, &mut nodes, &mut wanted);
+        }
+        let mut gathered = Gathered::new();
+        let mut window = Vec::new();
+        loop {
+            let (in_order, in_nodes) = (order.last().copied(), nodes.peek().copied());
+            let top = match (in_order, in_nodes) {
+                (None, None) => break,
+                (Some((at, index)), None) => &places[index],
+                (Some((at, index)), Some((other, _))) if at >= other => &places[index],
+                (_, Some((_, index))) => &wanted[index].placed,
+            };
+            let there = self.readable(top.at);
+            let end = end_of(top);
+            let least = there.start.max(end.saturating_sub(SPAN)).min(top.at);
+            let mut start = top.at;
+            for &(at, index) in order.iter().rev() {
+                if at < least || end_of(&places[index]).saturating_add(GAP) < start {
+                    break;
+                }
+                start = start.min(at);
+            }
+            start = start.saturating_sub(NODES).max(least);
+            let length = (end - start) as usize;
+            // Something else is wrong with it, or it isn't on the disk yet. Then each is asked for by itself, which also says what is wrong.
+            let is_there = end <= there.end
+                && match log.read_over(&self.segments, start, length, &mut window, reads) {
+                    Ok(()) => true,
+                    Err(ReadError::Cold) => return Err(ReadError::Cold),
+                    Err(ReadError::Failed) => false,
+                };
+            loop {
+                let (in_order, in_nodes) = (order.last().copied(), nodes.peek().copied());
+                let (index, is_node) = match (in_order, in_nodes) {
+                    (None, None) => break,
+                    (Some((_, index)), None) => (index, false),
+                    (Some((at, index)), Some((other, _))) if at >= other => (index, false),
+                    (_, Some((_, index))) => (index, true),
+                };
+                let placed = if is_node { wanted[index].placed } else { places[index] };
+                if placed.at < start || end_of(&placed) > end {
+                    break;
+                }
+                if is_node { nodes.pop().map(drop) } else { order.pop().map(drop) };
+                let inside = &window[..if is_there { length } else { 0 }];
+                let block = inside.get((placed.at - start) as usize..(end_of(&placed) - start) as usize);
+                let block = block.filter(|block| batch::is_whole(&log.secret, block, placed.sum));
+                let alone;
+                let block = match block {
+                    Some(block) => block,
+                    None => match self.with_cid(&placed, reads) {
+                        Ok(block) => {
+                            alone = block;
+                            &alone[..]
+                        }
+                        Err(ReadError::Cold) => return Err(ReadError::Cold),
+                        // A record is said to be damaged when the walk gets there, and so is a node.
+                        Err(ReadError::Failed) => continue,
+                    },
+                };
+                if !is_node {
+                    let range = starts[index]..starts[index] + block.len();
+                    bytes[range.clone()].copy_from_slice(block);
+                    found[index] = Ok(range);
+                    continue;
+                }
+                let cid = wanted[index].cid;
+                // Another block with the same first 8 bytes of a digest is for the walk to look into.
+                let node = if block[..CID] == cid.to_bytes() { node::read(&block[CID..]) } else { None };
+                let Some(node) = node else { continue };
+                let range = bytes.len()..bytes.len() + block.len();
+                bytes.extend_from_slice(block);
+                if gathered.size < MOST {
+                    if let Some(left) = node.left {
+                        self.want(left, &mut nodes, &mut wanted);
+                    }
+                    for entry in &node.entries {
+                        if last.is_some_and(|last| entry.key.as_slice() > last) {
+                            break;
+                        }
+                        if let Some(right) = entry.right {
+                            self.want(right, &mut nodes, &mut wanted);
+                        }
+                    }
+                }
+                gathered.size += NODE + node.entries.iter().map(|entry| ENTRY + entry.key.len()).sum::<usize>();
+                gathered.nodes.insert(cid.digest, (range, node));
+            }
+        }
+        if !elsewhere.is_empty() {
+            let others: Vec<Placed> = elsewhere.iter().map(|&index| places[index]).collect();
+            let mut read = Vec::new();
+            for (index, range) in elsewhere.into_iter().zip(self.fetch_into(&others, reads, &mut read)?) {
+                found[index] = range.map(|range| {
+                    let to = starts[index]..starts[index] + range.len();
+                    bytes[to.clone()].copy_from_slice(&read[range]);
+                    to
+                });
+            }
+        }
+        Ok((found, gathered))
+    }
+
+    /// Puts a node on the list, if the log has it.
+    fn want(&self, cid: Cid, nodes: &mut BinaryHeap<(u64, usize)>, wanted: &mut Vec<Wanted>) {
+        for which in (0..self.tail.len()).rev() {
+            if let Some(copy) = self.tail.last_copy(which, crate::fields::prefix_of(&cid.digest), None) {
+                let placed = Placed { source: Source::Log, at: copy.at, length: copy.length, rev: copy.rev, sum: copy.sum };
+                nodes.push((placed.at, wanted.len()));
+                wanted.push(Wanted { cid, placed });
+                return;
+            }
+        }
+    }
+}

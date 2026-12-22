@@ -8,6 +8,7 @@ mod memory;
 mod moving;
 mod notices;
 mod preparing;
+mod restored;
 mod review;
 mod secrets;
 mod switched;

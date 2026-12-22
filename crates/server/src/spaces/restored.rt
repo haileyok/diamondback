@@ -1,0 +1,53 @@
+//! What others may know better after a restore: the data are from some time ago, and in the seconds or hours that are lost accounts have written in spaces.
+//!
+//! A syncer asks for what came after a rev, and a space's host knows the newest rev of each writer. Both may have one from the time that is lost, and would hear nothing before the next write.
+//! So each repository in a space gets a new rev, later than any from that time, with the same records, and its host is told. Whoever has something newer sees that the hash is another one, and
+//! fetches all of it. The log gets no operation, as there was none. A space's own rev goes on with that, since each writer that is told of changes it.
+
+use crate::clock::DAY;
+use crate::rows as keys;
+use crate::spaces::rows::{Repo, Space, Tries, Unheard};
+use crate::spaces::unreadable;
+use crate::turn::{Server, Stop};
+use store::{Batch, View};
+
+/// How many spaces go into one batch. The row of a repository has 2 KB.
+const PAGE: usize = 500;
+
+/// Puts that into the batch for the account's first spaces behind `after`. Gives where to go on, or `None` if that were all. The courier finds what is due by itself.
+pub fn again(server: &Server, view: &View, account: u32, now: u64, after: Option<Vec<u8>>, batch: &mut Batch) -> Result<Option<Vec<u8>>, Stop> {
+    let page = view.scan_meta(keys::SPACES, after.as_deref(), PAGE)?;
+    let last = if page.len() == PAGE { page.last().map(|row| row.0.clone()) } else { None };
+    for (key, row) in page {
+        let known = Space::read(&key, &row).ok_or_else(|| unreadable("a space"))?;
+        let (Some(number), Some(data), None) = (known.number, known.data, known.deleted) else { continue };
+        let place = keys::space_repo_key(data);
+        let Some(row) = view.meta(&place)? else { continue };
+        let repo = Repo::read(&row).ok_or_else(|| unreadable("a repository in a space"))?;
+        let next = Repo { rev: server.next_rev(repo.rev)?, ..repo };
+        batch.expect.push((account, place.clone(), view.version()));
+        batch.meta.push((account, place, Some(next.write())));
+        let tries = Tries { count: 0, due: now, ends: now + DAY };
+        put_unheard(view, account, number, &Unheard { space: known.name, rev: next.rev, data: next.hash.digest(), tries }, batch)?;
+    }
+    Ok(last)
+}
+
+/// The host of a space has to hear this. Whatever it hadn't heard yet of the same repository, this is newer.
+pub fn put_unheard(view: &View, account: u32, number: u32, unheard: &Unheard, batch: &mut Batch) -> Result<(), Stop> {
+    let key = keys::space_unheard_key(number);
+    forget_unheard(view, account, &key, batch)?;
+    batch.meta.push((0, keys::due_key(unheard.tries.due, account, &key), Some(Vec::new())));
+    batch.meta.push((account, key, Some(unheard.write())));
+    Ok(())
+}
+
+pub fn forget_unheard(view: &View, account: u32, key: &[u8], batch: &mut Batch) -> Result<(), Stop> {
+    batch.expect.push((account, key.to_vec(), view.version()));
+    let Some(row) = view.meta(key)? else { return Ok(()) };
+    if let Some(known) = Unheard::read(&row) {
+        batch.meta.push((0, keys::due_key(known.tries.due, account, key), None));
+    }
+    batch.meta.push((account, key.to_vec(), None));
+    Ok(())
+}

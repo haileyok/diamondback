@@ -89,6 +89,8 @@ struct InMap {
     which: usize,
     from: Vec<u8>,
     entries: VecDeque<(Vec<u8>, Entry)>,
+    /// How many it takes next.
+    chunk: usize,
     is_done: bool,
 }
 
@@ -301,7 +303,7 @@ impl<D: Disk> View<D> {
         {
             return self.noted(Err(ReadError::Failed), || keys_of(top));
         }
-        let mut merged = self.merged(from, reverse, true);
+        let mut merged = self.merged(from, reverse, true, limit);
         let (mut keys, mut places) = (Vec::new(), Vec::new());
         let (mut left, mut gone) = (bytes, 0);
         while keys.len() < limit {
@@ -631,12 +633,14 @@ impl<D: Disk> View<D> {
         Err(ReadError::Failed)
     }
 
-    /// All keys from `from` on, or with `reverse` those below it from the last one down. Without the base only what the log and the top say.
-    pub(crate) fn merged(&self, from: Vec<u8>, reverse: bool, with_base: bool) -> Merged<D> {
+    /// All keys from `from` on, or with `reverse` those below it from the last one down. Without the base only what the log and the top say. `count`: how many the caller wants, if
+    /// that is few.
+    pub(crate) fn merged(&self, from: Vec<u8>, reverse: bool, with_base: bool, count: usize) -> Merged<D> {
         let maps = (0..self.tail.len()).rev().map(|which| InMap {
             which,
             from: from.clone(),
             entries: VecDeque::new(),
+            chunk: count.clamp(1, CHUNK),
             is_done: false,
         });
         let files = self.files().filter(|(_, source)| with_base || *source == Source::Top).map(|(kept, source)| InFile {
@@ -665,26 +669,33 @@ impl<D: Disk> View<D> {
             part.is_done = part.entry.is_none();
         }
         // The newest one that has the next key wins.
-        let mut best: Option<(&Vec<u8>, Option<Placed>)> = None;
-        let in_maps = merged.maps.iter().filter_map(|part| part.entries.front()).map(|(key, entry)| (key, in_log(entry)));
-        let in_files = merged.files.iter().filter_map(|part| {
-            let (key, found) = part.entry.as_ref()?;
-            Some((key, in_file(part.source, found)))
-        });
-        for (key, placed) in in_maps.chain(in_files) {
-            let is_better = best.as_ref().is_none_or(|(other, _)| if merged.reverse { key > *other } else { key < *other });
+        let mut best: Option<(usize, &Vec<u8>)> = None;
+        let in_maps = merged.maps.iter().map(|part| part.entries.front().map(|(key, _)| key));
+        let in_files = merged.files.iter().map(|part| part.entry.as_ref().map(|(key, _)| key));
+        for (which, key) in in_maps.chain(in_files).enumerate() {
+            let Some(key) = key else { continue };
+            let is_better = best.is_none_or(|(_, other)| if merged.reverse { key > other } else { key < other });
             if is_better {
-                best = Some((key, placed));
+                best = Some((which, key));
             }
         }
-        let Some((key, placed)) = best else { return Ok(None) };
-        let key = key.clone();
-        for part in &mut merged.maps {
+        let Some((which, _)) = best else { return Ok(None) };
+        let count = merged.maps.len();
+        let next = if which < count {
+            merged.maps[which].entries.pop_front().map(|(key, entry)| (key, in_log(&entry)))
+        } else {
+            let part = &mut merged.files[which - count];
+            let source = part.source;
+            part.entry.take().map(|(key, found)| (key, in_file(source, &found)))
+        };
+        let Some((key, placed)) = next else { return Ok(None) };
+        // What older ones say of it doesn't count any more. The newer ones don't have it.
+        for part in merged.maps.iter_mut().skip(which + 1) {
             if part.entries.front().is_some_and(|(other, _)| *other == key) {
                 part.entries.pop_front();
             }
         }
-        for part in &mut merged.files {
+        for part in merged.files.iter_mut().skip((which + 1).saturating_sub(count)) {
             if part.entry.as_ref().is_some_and(|(other, _)| *other == key) {
                 part.entry = None;
             }
@@ -740,8 +751,9 @@ impl InMap {
             return;
         }
         let mut entries = Vec::new();
-        tail.take_from(self.which, &self.from, reverse, CHUNK, &mut entries);
-        self.is_done = entries.len() < CHUNK;
+        tail.take_from(self.which, &self.from, reverse, self.chunk, &mut entries);
+        self.is_done = entries.len() < self.chunk;
+        self.chunk = CHUNK;
         if let Some((last, _)) = entries.last() {
             self.from = last.clone();
             if !reverse {
@@ -780,8 +792,18 @@ impl<D: Disk> Blocks for ViewBlocks<'_, D> {
     ghost fails = { λ _ _ _. ⊤ };
 
     fn get(&self, cid: &Cid) -> Result<Vec<u8>, BlockError> {
-        match self.view.find_block_by(cid, self.view.reads) {
-            Ok(Some((_, bytes))) => Ok(bytes),
+        let (view, nodes) = (self.view, &self.view.shared.nodes);
+        if let Some(node) = nodes.get(view.owner, cid) {
+            return Ok(node.to_vec());
+        }
+        match view.find_block_by(cid, view.reads) {
+            Ok(Some((_, bytes))) => {
+                // A walk through all of a tree may wait for the disk, and would leave no room for the others.
+                if view.reads == Reads::Cached {
+                    nodes.put(view.owner, cid, &bytes);
+                }
+                Ok(bytes)
+            }
             Ok(None) => Err(BlockError::Missing),
             Err(ReadError::Cold) => Err(BlockError::Cold),
             Err(ReadError::Failed) => Err(BlockError::Failed),

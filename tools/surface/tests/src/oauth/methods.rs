@@ -625,10 +625,10 @@ fn how_long_a_token_lasts() {
 
 /// The same token, but good until then, in whole seconds, and when that is.
 pub fn with_end(token: &str, end: i64) -> (String, u64) {
-    let secret = hash::hmac_sha256(b"a secret of the tests", b"oauth access");
-    let mut read = oauth::Access::read(token, &hash::HmacKey::new(&secret)).unwrap();
+    let key = hash::HmacKey::new(&hash::hmac_sha256(b"a secret of the tests", b"oauth access"));
+    let mut read = oauth::Access::read(token, &key).unwrap();
     read.ends = (end / 1000 * 1000) as u64;
-    (read.text("https://pds.test", "did:web:pds.test", &secret), read.ends)
+    (read.text("https://pds.test", "did:web:pds.test", &key), read.ends)
 }
 
 /// It is good for what began while it was. Otherwise an app would have to know how long we take.
@@ -1249,7 +1249,8 @@ fn tokens_for_other_servers() {
     let alice = world.ask(&get_session().bearer(&own(&world))).ok();
     let (all, named) = (
         allowed(&world, "atproto transition:generic transition:chat.bsky"),
-        allowed(&world, "atproto rpc:*?aud=did:web:a.zz%23x rpc:com.atproto.admin.updateSubjectStatus?aud=* rpc:com.atproto.server.createAccount?aud=*"),
+        // The two that aren't written as the method is are other names, and say nothing on the page.
+        allowed(&world, "atproto rpc:*?aud=did:web:a.zz%23x rpc:com.atproto.admin.updateSubjectStatus?aud=* rpc:com.atproto.server.CreateAccount?aud=*"),
     );
     let ask = |method: &str| Ask::get(SERVICE_AUTH, &if method.is_empty() { "aud=did:web:a.zz#x".into() } else { format!("aud=did:web:a.zz#x&lxm={method}") });
     let insufficient = "insufficient access to request a service auth token for";
@@ -1268,6 +1269,74 @@ fn tokens_for_other_servers() {
     world.ask(&ask("com.atproto.admin.updateSubjectStatus").bearer(&own(&world))).ok();
     let elsewhere = Ask::get(SERVICE_AUTH, "aud=did:web:b.zz#x&lxm=com.example.thing");
     go(&world, &elsewhere, &named).is(403, "ScopeMissingError", "Missing required scope \"rpc:com.example.thing?aud=did:web:b.zz%23x\"");
+}
+
+const LEAVE: &str = "rpc:com.atproto.server.createAccount?aud=*";
+
+fn leaves(aud: &str) -> Ask {
+    Ask::get(SERVICE_AUTH, &format!("aud={aud}&lxm=com.atproto.server.createAccount"))
+}
+
+/// Somebody moves to another server with an app that signs in here, such as a web page for that. It gets the token for it only if the page has said so to them: `tokens_for_other_servers`
+/// has what doesn't count. What it gets is good for that one method, and for the server that it names.
+#[test]
+fn an_app_that_moves_an_account_away() {
+    let world = world();
+    let alice = world.ask(&get_session().bearer(&own(&world))).ok();
+    // On the page it is the first of all, and marked, also among ten others.
+    let others: Vec<String> = (0..10).map(|number| format!("rpc:com.example.get{number}?aud=*")).collect();
+    let scope = format!("atproto {} {LEAVE}", others.join(" "));
+    let app = format!("http://localhost?{}", form(&[("scope", &scope)]));
+    let page = super::pages::page(&world, &app, &request_uri(&world, &app, &scope, "x")).ok().text();
+    let first = page.find("<li").expect("no list");
+    let words = r#"<li class="grave"><strong>Careful:</strong> Open an account with your identity on any other server. That is how an account moves away</li>"#;
+    assert!(page[first..].starts_with(words), "{page}");
+    let token = allowed(&world, &format!("atproto transition:generic {LEAVE}"));
+    let before = now_ms() / 1000;
+    let claims = claims(&world, &alice, &go(&world, &leaves("did:web:new.zz"), &token).ok().at("token"));
+    let text = |name: &str| dig(&claims, name).and_then(|it| it.text().map(str::to_string));
+    assert_eq!((text("aud"), text("lxm"), text("iss")), (Some("did:web:new.zz".into()), Some("com.atproto.server.createAccount".into()), Some(alice.at("did"))));
+    let Some(Json::Number(ends)) = dig(&claims, "exp") else { panic!("no end") };
+    let ends: u64 = ends.parse().unwrap();
+    assert!((before + 59..=before + 62).contains(&ends), "{ends} and {before}");
+    go(&world, &Ask::get(SERVICE_AUTH, &format!("aud=did:web:new.zz&lxm=com.atproto.server.createAccount&exp={}", before + 3700)), &token).is(400, "BadExpiration", "cannot request a token with an expiration more than an hour in the future");
+    // Nowhere but where the person allowed it, and never here.
+    let one = allowed(&world, "atproto rpc:com.atproto.server.createAccount?aud=did:web:new.zz%23atproto_pds");
+    go(&world, &leaves("did:web:new.zz#atproto_pds"), &one).ok();
+    go(&world, &leaves("did:web:other.zz#atproto_pds"), &one).is(403, "ScopeMissingError", "Missing required scope \"rpc:com.atproto.server.createAccount?aud=did:web:other.zz%23atproto_pds\"");
+    // Nor does it help there that the app may do much else.
+    for more in ["transition:generic", "rpc:*?aud=did:web:other.zz%23atproto_pds"] {
+        let both = allowed(&world, &format!("atproto {more} rpc:com.atproto.server.createAccount?aud=did:web:new.zz%23atproto_pds"));
+        go(&world, &leaves("did:web:new.zz#atproto_pds"), &both).ok();
+        let insufficient = "insufficient access to request a service auth token for the following method: com.atproto.server.createAccount";
+        go(&world, &leaves("did:web:other.zz#atproto_pds"), &both).is(400, "InvalidRequest", insufficient);
+    }
+    go(&world, &leaves("did:web:pds.test"), &token).is(400, "InvalidRequest", "may not generate createAccount tokens for this server");
+}
+
+/// It is over with the app's access: once its person ends that, with a new password, and for an account that is taken down, also if a grant were left.
+#[test]
+fn nobody_leaves_with_an_app_that_is_out() {
+    for how in ["ended at /account", "a new password", "taken down", "nothing"] {
+        let world = world();
+        let token = allowed(&world, &format!("atproto {LEAVE}"));
+        go(&world, &leaves("did:web:new.zz"), &token).ok();
+        match how {
+            "ended at /account" => {
+                let list = super::list::seen_from(&world, "198.51.100.9", "alice.pds.test", "alice-pass", "");
+                assert!(list.text().contains("Open an account with your identity on any other server."), "{}", list.text());
+                assert_eq!(super::list::end_from(&world, "198.51.100.9", &list).unwrap().status, 200);
+            }
+            "a new password" => {
+                let body = format!(r#"{{"did":"{}","password":"from-the-operator"}}"#, did_of(&world, "alice"));
+                walk(&world, &Ask::post("com.atproto.admin.updateAccountPassword", &body).admin(), |_, _| Act::Go).reply.ok();
+            }
+            "taken down" => change(&world, &did_of(&world, "alice"), |account| account.takedown = Some("x".into())),
+            _ => {}
+        }
+        let reply = go(&world, &leaves("did:web:new.zz"), &token);
+        assert_eq!(reply.status, if how == "nothing" { 200 } else { 401 }, "{how}: {}", reply.text());
+    }
 }
 
 /// A feed is asked for by the AppView, with a token that it gets from us. Until the app may, nobody hears of it.
@@ -1347,7 +1416,7 @@ fn what_an_app_may_not_costs_its_person_nothing() {
         // By the account. The others are the address's.
         let standing = |reply: Reply| {
             let [policy, left] = ["ratelimit-policy", "ratelimit-remaining"].map(|name| reply.headers.get(name).unwrap_or("").to_string());
-            (!["3000;w=300", "6000;w=300"].contains(&policy.as_str())).then(|| format!("{policy} {left}"))
+            (!["3000;w=300", "6000;w=300", "15000;w=300"].contains(&policy.as_str())).then(|| format!("{policy} {left}"))
         };
         let left: Vec<(String, String)> =
             methods.iter().filter_map(|ask| Some((ask.nsid.clone(), world.pass(&ask.clone().bearer(&own)).err().and_then(standing)?))).collect();

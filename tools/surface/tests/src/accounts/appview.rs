@@ -193,7 +193,7 @@ fn whoever_waits_for_an_account_can_register() {
         r#"{{"scope":"com.atproto.signupQueued","aud":"did:web:pds.test","sub":"{}","iat":1,"exp":4102444800}}"#,
         alice.at("did")
     );
-    let queued = token::sign_hs256(b"a secret of the tests", &part(r#"{"typ":"at+jwt","alg":"HS256"}"#), &part(&claims));
+    let queued = token::sign_hs256(&hash::HmacKey::new(b"a secret of the tests"), &part(r#"{"typ":"at+jwt","alg":"HS256"}"#), &part(&claims));
     let request = sent(&world, &push(REGISTER, VIEW).bearer(&queued));
     assert_eq!(token(&world, &alice, &request), (VIEW.into(), REGISTER.into()));
     for ask in [push(UNREGISTER, VIEW).bearer(&queued), feed(URI, &queued)] {

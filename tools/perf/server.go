@@ -25,8 +25,11 @@ type Server struct {
 	accounts  map[string]*Account
 	export    []byte
 	consumers []*Consumer
-	cursor    int64  // from before the commits that catchUp made
-	passed    []byte // the hash of their events
+	cursor    int64           // from before the commits that catchUp made
+	passed    []byte          // the hash of their events
+	blobs     int             // how many the account has that is asked for its list
+	app       *App            // nil if the server lets none in
+	lacks     map[string]bool // kinds that it doesn't know
 }
 
 type Account struct {
@@ -40,7 +43,7 @@ func newServer(words string, core int) (*Server, error) {
 	if len(parts) != 4 {
 		return nil, fmt.Errorf("%q isn't NAME=URL=HOSTNAME=PID[,PID...]", words)
 	}
-	s := &Server{Name: parts[0], URL: parts[1], Host: parts[2], core: core, accounts: map[string]*Account{}}
+	s := &Server{Name: parts[0], URL: parts[1], Host: parts[2], core: core, accounts: map[string]*Account{}, lacks: map[string]bool{}}
 	for i, text := range strings.Split(parts[3], ",") {
 		pid, err := strconv.Atoi(text)
 		if err != nil {

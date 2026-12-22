@@ -65,6 +65,8 @@ pub struct Housekeeper<D: Disk> {
     checkpoints: Option<Vec<Kept>>,
     /// When to try the next one, after the disk didn't take one.
     checkpoint_ms: u64,
+    /// No file of an account has the name of a position behind this one, be it of this process or of one before it.
+    named: u64,
     /// The end of the last batch that said something, and where the log ended after an empty one followed on it.
     touched: (u64, u64),
     /// A segment that the store has forgotten, and whose name may still be there.
@@ -136,7 +138,7 @@ impl<D: Disk> Housekeeper<D> {
             patience_ms: options.patience_ms,
         };
         Housekeeper {
-            chores: Chores::new(shared),
+            chores: Chores::new(shared.clone()),
             rules,
             is_swept: false,
             folders: BTreeSet::new(),
@@ -149,6 +151,7 @@ impl<D: Disk> Housekeeper<D> {
             files_ms: 0,
             checkpoints: None,
             checkpoint_ms: 0,
+            named: shared.figures().end,
             touched: (0, 0),
             dropped: None,
             losses: Losses::new(),
@@ -182,7 +185,7 @@ impl<D: Disk> Housekeeper<D> {
         pause.min(losses_ms)
     }
 
-    /// Removes what a crash left among the accounts' files. It comes before the first new one, as a position that a crash undid is used again.
+    /// Removes what a crash left among the accounts' files, before the first new one comes.
     fn sweep(&mut self) {
         let shared = self.chores.shared.clone();
         let mut named = BTreeSet::new();
@@ -273,11 +276,21 @@ impl<D: Disk> Housekeeper<D> {
 
         let mut pairs = Vec::new();
         let mut is_refused = false;
-        for need in &due {
+        let begun = match self.begin(&due) {
+            Ok(Some(begun)) => begun,
+            nothing => {
+                if let Err(error) = nothing {
+                    self.chores.trouble(FILES, &error);
+                }
+                is_refused = true;
+                Vec::new()
+            }
+        };
+        for (need, view) in &begun {
             if !self.chores.look() {
                 break;
             }
-            match self.write_account(need, &segments, now) {
+            match self.write_account(need, view, &segments, now) {
                 Ok(pair) => pairs.extend(pair),
                 Err(error) => {
                     self.chores.trouble(FILES, &error);
@@ -287,6 +300,8 @@ impl<D: Disk> Housekeeper<D> {
                 }
             }
         }
+        // Old files go once nobody reads them any more.
+        drop(begun);
         is_refused |= !self.name(pairs);
         self.remove_retired();
         if is_refused {
@@ -301,15 +316,44 @@ impl<D: Disk> Housekeeper<D> {
         if more { Outcome::More } else { Outcome::Rest }
     }
 
+    /// The states of these accounts of which files are to be written, but for those that are gone. Files are called by the position up to which they have their account, and somebody may have a
+    /// copy of them, whatever became of them here. So no two ever get the same name:
+    ///
+    /// - An attempt that came to nothing may have been at just this position, with another plan. So the log goes on first, unless it has since.
+    /// - A crash may undo the last batches, and then others come to their positions. So these are on the disk before a file is called by one.
+    ///
+    /// `None`: the log takes nothing now, and so it wouldn't take their names either.
+    fn begin(&mut self, due: &[Need]) -> io::Result<Option<Vec<(Need, View<D>)>>> {
+        let shared = self.chores.shared.clone();
+        let end = shared.figures().end;
+        if end <= self.named {
+            let mut touched = shared.touch();
+            if matches!(touched, Err(SubmitError::NotYet) | Err(SubmitError::Full)) && self.chores.look() {
+                touched = shared.touch();
+            }
+            let Ok(Ticket(after)) = touched else { return Ok(None) };
+            // That says nothing, so it's no reason for a checkpoint.
+            self.touched = (if end == self.touched.1 { self.touched.0 } else { end }, after);
+        }
+        let mut begun = Vec::with_capacity(due.len());
+        for need in due {
+            match shared.begin_files(need.account) {
+                Some(view) => {
+                    self.named = self.named.max(view.version);
+                    begun.push((*need, view));
+                }
+                None => drop(self.faults.remove(&need.account)),
+            }
+        }
+        shared.wait(Ticket(self.named))?;
+        Ok(Some(begun))
+    }
+
     /// Writes the files of an account, and doesn't wait for the disk to have them. An error is the disk's. Without one there may still be nothing: the
     /// account is gone, or something in it can't be read and it is tried again later.
-    fn write_account(&mut self, need: &Need, segments: &[(u64, u64)], now: u64) -> io::Result<Option<Pair<D::File>>> {
+    fn write_account(&mut self, need: &Need, view: &View<D>, segments: &[(u64, u64)], now: u64) -> io::Result<Option<Pair<D::File>>> {
         let shared = self.chores.shared.clone();
         let account = need.account;
-        let Some(view) = shared.begin_files(account) else {
-            self.faults.remove(&account);
-            return Ok(None);
-        };
         // A new file never has the name of one that counts. It can't come to that, and if it did, the old one would be gone.
         if [&view.top, &view.base].into_iter().flatten().any(|kept| kept.position >= view.version) {
             return Ok(None);
@@ -321,7 +365,7 @@ impl<D: Disk> Housekeeper<D> {
         let has_base = view.base.is_some();
         // One that can't be opened says so to whoever asks for something in it.
         let size = view.base.as_ref().map(|_| base.as_ref().map_or(0, |base| base.car_length()));
-        let seen = Seen { view: &view, chores: &self.chores, base, is_holed: kind == Some(Kind::Holed), reads: Cell::new(0) };
+        let seen = Seen { view, chores: &self.chores, base, is_holed: kind == Some(Kind::Holed), reads: Cell::new(0) };
         let work = Work { seen, need, segments, now, rules: &self.rules, folders: RefCell::new(&mut self.folders) };
 
         let mut plan = policy::plan(size, need.forget, !self.keeps_base.contains_key(&account), now, &self.rules);
@@ -681,7 +725,7 @@ impl<D: Disk> State for Seen<'_, D> {
     }
 
     fn cursor(&self, from: Vec<u8>, with_base: bool) -> Merged<D> {
-        self.view.merged(from, false, with_base)
+        self.view.merged(from, false, with_base, usize::MAX)
     }
 
     fn step(&self, cursor: &mut Merged<D>) -> Result<Option<(Vec<u8>, Option<(Placed, u64)>)>, ReadError> {

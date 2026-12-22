@@ -28,7 +28,7 @@ A turn of a loop (`turn_until_stopped` in event_loop.rt):
 5. ends those whose time is up, by a wheel of 64 turns of a second, and if places are short says who of its own may go. That comes last, so that nobody is blamed for a loop that was late. If there were more than 512 events, somebody's bytes may still be
    unread, so places then wait for a turn with fewer, but for a second at most.
 
-Other threads reach a loop by its mailbox alone. Whoever posts first after the loop has gone to sleep writes to its eventfd, and later ones don't, so a group of answers costs one system call.
+Other threads reach a loop by its mailbox alone. Whoever posts first after the loop has gone to sleep writes to its eventfd, and later ones don't, so a group of answers costs one system call. Nobody reads the eventfd: epoll tells of each write once (`EPOLLET`).
 
 **Locks.** Each is held for a few moves of memory, and never while a handler, a source or a callback runs: a mailbox's, a pipe's (a body that comes in, `Pipe` in body.rt), that of `Stop`, of a `Client`'s own loop, the list
 of loops that run, and what the loops have said in a round about places (`Places` in places.rt). `Stop::stop` posts to the mailboxes under its lock. Otherwise nobody takes a second one. A connection itself has no lock, since only its loop has it.

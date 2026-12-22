@@ -160,6 +160,72 @@ fn an_account_that_is_on_again() {
     world.ask(&Ask::get("com.atproto.identity.resolveHandle", "handle=alice.pds.test")).ok();
 }
 
+/// The server that an account comes from says at nearly the same moment that it is off there, and that may be what others hear last.
+#[test]
+fn others_hear_a_minute_later_that_it_is_on() {
+    const SOON: u64 = 60_000;
+    let world = World::new();
+    let (_, token, did) = alice(&world);
+    let number = world.server.store.account(&did).unwrap();
+    let from = std::cell::Cell::new(world.events().len());
+    let off = || world.ask(&Ask::post(DEACTIVATE, "{}").bearer(&token)).ok();
+    let on = || walk(&world, &Ask::poke(ACTIVATE).bearer(&token), |_, _| Act::Go).reply.ok();
+    // What others heard since the last time, once this has looked at that moment, and whether something is still to be said
+    let heard = |now: u64| {
+        if now > 0 {
+            server::sweep_again(&world.server, now);
+        }
+        // What others hear of an account goes with it, but for that it's gone.
+        from.set(from.get().min(world.events().len()));
+        let all = news(&world, &did, from.get());
+        from.set(from.get() + all.len());
+        (all, row(&world, 0, format!("w/{number:08x}").as_bytes()).is_some())
+    };
+    let all = || vec!["#account active".to_string(), "#identity alice.pds.test".into(), format!("#sync {}", head(&world, &did).rev.to_text())];
+
+    // Who has always been here isn't said to be here.
+    on();
+    assert_eq!(heard(now_ms() + 2 * SOON), (vec![], false));
+
+    off();
+    on();
+    assert_eq!((heard(0).0.len(), heard(now_ms() + SOON - 5000)), (4, (vec![], true)));
+    // With what it has written since.
+    world.ask(&write(&token, &did)).ok();
+    heard(0);
+    assert_eq!(heard(now_ms() + SOON), (all(), false));
+    assert_eq!(heard(now_ms() + 9 * SOON), (vec![], false));
+
+    // A row from a clock that was a year ahead waits for nobody.
+    off();
+    on();
+    assert_eq!(heard(now_ms() - 365 * 24 * 3_600_000).1, false);
+
+    // It counts from the last time.
+    off();
+    on();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let first = now_ms();
+    off();
+    on();
+    heard(0);
+    assert_eq!(heard(first + SOON - 1), (vec![], true));
+    assert_eq!(heard(now_ms() + SOON), (all(), false));
+
+    // Whatever has happened to it meanwhile, nobody hears that it is on if it isn't.
+    for end in [Ask::post(DEACTIVATE, "{}").bearer(&token), order(&did, DOWN), Ask::post("com.atproto.admin.deleteAccount", &format!(r#"{{"did":"{did}"}}"#)).admin()] {
+        let session = go(&world, &sign_in("alice.pds.test", "alice-pass")).ok().at("accessJwt");
+        world.ask(&Ask::post(DEACTIVATE, "{}").bearer(&session)).ok();
+        walk(&world, &Ask::poke(ACTIVATE).bearer(&session), |_, _| Act::Go).reply.ok();
+        world.ask(&end).ok();
+        assert!(heard(0).1);
+        assert_eq!(heard(now_ms() + SOON), (vec![], false));
+        if end.body == order(&did, DOWN).body {
+            world.ask(&order(&did, UP)).ok();
+        }
+    }
+}
+
 /// Once the DID names another server, that one's news count, and events of two servers come in no order.
 #[test]
 fn an_account_that_has_moved_goes_off_without_a_word() {

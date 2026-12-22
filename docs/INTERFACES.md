@@ -154,6 +154,7 @@ impl PublicKey { pub fn from_compressed(curve: Curve, bytes: &[u8; 33]) -> Optio
     pub fn from_sec1(curve: Curve, bytes: &[u8]) -> Option<PublicKey>; }     // 33 or 65 bytes, as older DID documents have them
 impl SecretKey { pub fn shared_x(&self, other: &PublicKey) -> Option<[u8; 32]>; }                // ECDH (SEC 1, 3.3.1): the x of the point that both sides reach. None: the keys are on two curves
 impl PublicKey { pub fn to_uncompressed(&self) -> [u8; 65]; }                                    // 4, x and y
+pub struct PreparedKey;                                         // new(&PublicKey), key(), verify_malleable(digest, signature): a public key with 16 KB of its multiples, for one that signs often. A check takes a third of the time
 
 // ---- password. scrypt, N 16384, r 8, p 1, 64 bytes
 pub fn hash_password(password: &[u8], salt: &[u8; 16]) -> String;            // "salthex:hashhex". scrypt's salt is the 32 hex *characters*,
@@ -162,7 +163,7 @@ pub fn verify_password(password: &[u8], stored: &str) -> bool;               // 
 
 // ---- token. Shapes and signatures here; whose key, and what a scope allows, is the server's business
 pub enum TokenError { Malformed, WrongAlgorithm, BadSignature }
-pub fn sign_hs256(key: &[u8], header: &Json, claims: &Json) -> String;
+pub fn sign_hs256(key: &HmacKey, header: &Json, claims: &Json) -> String;
 pub fn verify_hs256(key: &HmacKey, token: &str) -> Result<(Json, Json), TokenError>;     // header, claims. Doesn't look at the clock
 pub struct ServiceToken { .. }                                  // parsed but not verified: header(), claims(), issuer(), to find the key with
 pub fn parse_service(token: &str) -> Result<ServiceToken, TokenError>;      // checks the header, and that the claims are an object
@@ -378,6 +379,7 @@ pub struct Wanted<'a> { pub method: &'a str, pub url: &'a str, pub token: Option
 pub struct Proof { pub thumbprint: String, pub mark: [u8; 16], pub minute: u64 }
 pub enum Bad { Invalid(&'static str), Nonce(&'static str), OtherKey }
 pub fn check_proof(proof: &str, wanted: &Wanted, nonces: &Nonces) -> Result<Proof, Bad>;
+pub fn check_proof_with(proof, wanted, nonces, verify: impl FnOnce(&Signed, &Jwk) -> Result<(), TokenError>) -> Result<Proof, Bad>;    // for an app that signs one request after another (PreparedKey)
     // says nothing about whether the proof was used before: the caller refuses one whose mark was there, until Nonces::is_past(minute, now)
 pub enum Known { Local(Client), At(String) }                    // Known::read(client_id) -> Result<Known, &'static str>: an app on the user's own machine, or the URL to fetch
 pub struct Client { pub id: String, pub redirects: Vec<String>, .. }   // Client::read(id, &metadata) -> Result<Client, String>; declares(scope), size()
@@ -386,7 +388,7 @@ pub struct Params { .. }                                        // Params::read(
 pub struct Request { .. }                                       // seal(&HmacKey) -> Option<String>: the request_uri. Request::open(uri, client_id, &HmacKey, lives, now) -> Option<Request>; back(issuer, &[(name, value)]) -> String: where the browser goes with the answer
 pub struct Code { .. }                                          // Code::of(request, did, &HmacKey), text(), read(text), is_by(did, &key): the same code for the same request and account, always
 pub struct Refresh { pub account: u32, pub grant: [u8; 8], pub count: u32 }   // text(&HmacKey) and Refresh::read(text, &key)
-pub struct Access { .. }                                        // text(issuer, audience, secret) and Access::read(text, &key): what the token says, not whether it is still good
+pub struct Access { .. }                                        // text(issuer, audience, &key) and Access::read(text, &key): what the token says, not whether it is still good
 pub struct Exchange { pub client: String, pub given: Given }    // Exchange::read(&Json) -> Result<Exchange, Refusal>: what comes to the token endpoint, for a code or for a refresh token
 pub fn is_answer(challenge: &str, verifier: &str) -> bool;      // PKCE, S256
 pub fn read_form(text: &[u8]) -> Result<Json, &'static str>;          // as the JSON object that could have been sent instead. No field twice

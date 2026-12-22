@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
 """Accounts move into and out of diamondback with the tools that people use, in a network of stand-ins without a way out.
 
-    REFERENCE=CHECKOUT INDIGO=CHECKOUT tools/moves/run.py PROGRAM [--only WORD..] [--list] [--folder PATH]
+    REFERENCE=CHECKOUT INDIGO=CHECKOUT [MOOVER=CHECKOUT] tools/moves/run.py PROGRAM [--only WORD..] [--list] [--folder PATH] [--keep]
 
 There are the reference PDS (REFERENCE, a built checkout as for tools/reference-tests), two servers of ours, each behind its egress proxy, the PLC directory's own server, Bluesky's relay
 (INDIGO, a checkout of github.com/bluesky-social/indigo), and somebody who follows the network through that relay and checks what it says (others.mjs). The tools are goat, which has to
-be on the PATH, and the script from Bluesky's documentation (script.mjs).
+be on the PATH, the script from Bluesky's documentation (script.mjs), and, with MOOVER, a checkout of the web page PDS MOOver (https://tangled.org/baileytownsend.dev/pds-moover) with its
+dependencies, that one's own code in a browser, which signs in at the old server by OAuth (moover.mjs).
 
 Each move is looked at from all sides when it is over: every record, blob and preference, the DID's document and its handle, sessions, who is active and who isn't, what the relay and the
 one behind it think, and a post that is written afterwards. The exit status is 1 if something was wrong.
+Then all states and logs stay in PATH/run. Otherwise only PATH/report.txt does, unless there is --keep.
 """
 
 import argparse
+import collections
 import dataclasses
 import hashlib
 import json
 import os
 import pathlib
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -38,6 +44,8 @@ PREFERENCES = [
     {"$type": "app.bsky.actor.defs#personalDetailsPref", "birthDate": "1990-05-05T00:00:00.000Z"},
     {"$type": "app.bsky.actor.defs#mutedWordsPref", "items": [{"id": "3l2sdkfk", "value": "spoiler", "targets": ["content"], "actorTarget": "all"}]},
 ]  # fmt: skip
+# A picture as far as anybody looks who only wants to know what it is
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\0IDAT"
 LETTERS = "234567abcdefghijklmnopqrstuvwxyz"
 
 
@@ -174,6 +182,12 @@ class World:
         def upload(data, kind):
             return server.xrpc(R + "uploadBlob", data, token, kind=kind)["blob"]
 
+        def flush():
+            # No server keeps many files that no record names yet.
+            for start in range(0, len(writes), 200):
+                server.xrpc(R + "applyWrites", {"repo": did, "writes": writes[start : start + 200], "validate": False}, token)
+            writes.clear()
+
         def write(record, collection, rkey):
             return {"$type": R + "applyWrites#create", "collection": collection, "rkey": rkey, "value": {"$type": collection} | record}
 
@@ -181,15 +195,18 @@ class World:
         writes.append(write({"subject": self.bob.did, "createdAt": NOW}, FOLLOW, tid(0)))
         writes.append(write({"subject": {"uri": self.post["uri"], "cid": self.post["cid"]}, "createdAt": NOW}, LIKE, tid(0)))
         for i in range(blobs):
-            picture = upload(b"\x89PNG\r\n\x1a\n" + hashlib.sha256(f"{person.name}{i}".encode()).digest() * (3000 + i), "image/png")
+            picture = upload(PNG + hashlib.sha256(f"{person.name}{i}".encode()).digest() * (3000 + i if blobs < 100 else 30 + i % 300), "image/png")
             embed = {"$type": "app.bsky.embed.images", "images": [{"image": picture, "alt": ""}]}
             writes.append(write({"text": f"picture {i}", "createdAt": NOW, "embed": embed}, POST, tid(1_000_000 + i)))
+            if len(writes) >= 200:
+                flush()
         avatar = upload(b"\xff\xd8\xff\xe0" + person.name.encode() * 5000, "image/jpeg")
         text = upload(f"just words of {person.name}, and no picture".encode(), "text/plain")
         writes.append(write({"displayName": person.name, "description": "é ü 漢字 🦎", "avatar": avatar}, PROFILE, "self"))
+        captions = upload(f"WEBVTT\n\n00:00.000 --> 00:01.000\n{person.name}\n".encode(), "text/vtt")
+        writes.append(write({"captions": [{"lang": "en", "file": captions}]}, "com.example.video", "one"))
         writes.append(write({"file": text, "deep": {"a": [1, {"b": None}]}, "large": 2**53 - 1}, "com.example.anything", "self:with.odd~key_"))
-        for start in range(0, len(writes), 200):
-            server.xrpc(R + "applyWrites", {"repo": did, "writes": writes[start : start + 200], "validate": False}, token)
+        flush()
         server.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES}, token)
         person.app_password = server.xrpc(S + "createAppPassword", {"name": "a bot"}, token)["password"]
 
@@ -213,7 +230,7 @@ class World:
         """Waits until whoever follows the relay knows this account's last commit, and gives that."""
         latest = person.server.xrpc(Y + "getLatestCommit", did=person.did)
         try:
-            self.network.wait(lambda: (self.network.seen(person.did) or {}).get("rev") == latest["rev"], "the relay", 30)
+            self.network.wait(lambda: (self.network.seen(person.did) or {}).get("rev") == latest["rev"], "the relay", 90)
         except TimeoutError:
             pass
         return latest
@@ -279,7 +296,8 @@ def with_goat(move):
     if ran.returncode:
         raise Refused(f"goat account migrate: {ran.stderr.strip()[-400:]}")
     # It goes on after a blob that it can't move, with nothing but a line.
-    move.case.is_so("goat has nothing to warn of", [line for line in ran.stderr.splitlines() if "WARN" in line], [])
+    warnings = [line for line in ran.stderr.splitlines() if "WARN" in line]
+    move.case.is_so(f"goat has nothing to warn of ({len(warnings)} lines)", warnings[-1:], [])
 
 
 def with_goat_steps(move, is_new=True, pause=None):
@@ -354,6 +372,111 @@ def like_airport(move):
     with_script(move, "airport")
 
 
+# ---- The commands of docs/MOVING.md
+
+PAGE_OF_WORDS = HERE.parent.parent / "docs/MOVING.md"
+
+
+def commands(heading):
+    """What is to be typed in this part of the page."""
+    text = PAGE_OF_WORDS.read_text()
+    _, found, rest = text.partition(f"\n{heading}\n")
+    if not found:
+        raise Wrong(f"{PAGE_OF_WORDS.name} has no {heading}")
+    level = heading.partition(" ")[0]
+    # A single # may be a comment in there.
+    part = re.split(rf"\n#{{2,{len(level)}}} ", rest)[0]
+    return "\n".join(re.findall(r"```bash\n(.*?)```", part, re.DOTALL))
+
+
+def type_in(world, person, script, values, folder):
+    """Runs them as they stand there. Only what somebody would write in for themselves is written in: the lines that set one of `values`, or ask for it."""
+    left = set(values)
+
+    def set_one(line):
+        name = line["name"] or line["asked"]
+        if name not in values:
+            raise Wrong(f"the page wants a {name}")
+        left.discard(name)
+        value = values[name]
+        return f"{name}={value if value.startswith('$(') else shlex.quote(value)}"
+
+    script = re.sub(r"^(?:(?P<name>[A-Z_]+)=(?!\$\(|'|\").*|read -rsp '[^']*' (?P<asked>[A-Z_]+))$", set_one, script, flags=re.MULTILINE)
+    if left:
+        raise Wrong(f"the page doesn't ask for {left}")
+    home = world.network.folder / "home" / f"goat-{person.name}"
+    home.mkdir(exist_ok=True)
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("ATP_", "GOAT_"))} | world.network.trusts | {"CURL_CA_BUNDLE": world.network.trusts["SSL_CERT_FILE"]}
+    env |= dict.fromkeys(("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"), str(home)) | {"ATP_PLC_HOST": f"https://plc.{DOMAIN}"}
+    ran = subprocess.run(["bash", "-euxo", "pipefail", "-c", script], cwd=folder, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    (folder / "said").write_text(f"{ran.stdout}\n{ran.stderr}")
+    if ran.returncode:
+        raise Refused(f"the page's commands: {ran.stdout[-300:]} {ran.stderr[-1500:]}")
+    return ran
+
+
+def with_page(heading):
+    def tool(move):
+        world, person = move.world, move.person
+        folder = world.network.folder / "home" / f"page-{person.name}-{move.target.name}"
+        folder.mkdir()
+        script = commands(heading)
+        code = shlex.join([sys.executable, "-B", str(HERE / "code.py"), str(world.network.folder), person.email, "PLC", str(world.network.last_mail())])
+        values = {"OLD": move.source.url, "NEW": move.target.url, "WHO": person.handle, "NEW_HANDLE": move.handle, "EMAIL": move.email, "INVITE": move.invite or "", "OLD_PASSWORD": person.password, "NEW_PASSWORD": move.password, "CODE": f"$({code})"}
+        if "OWN_KEY" in script:
+            _, values["OWN_KEY"] = world.new_key()
+        ran = type_in(world, person, script, values, folder)
+        move.case.is_so("nothing is said to be missing", [line for line in ran.stdout.splitlines() if "missing" in line or line.startswith("bafkrei")], [])
+        if "OWN_KEY" in values:
+            keys = world.network.site("plc").ask("GET", f"/{person.did}/data").json()["rotationKeys"]
+            move.case.is_so("their own key comes first in the DID", keys[0], values["OWN_KEY"])
+
+    return tool
+
+
+BY_PAGE = {"in one command": with_page("## With goat, in one command"), "step by step": with_page("## With goat, step by step"), "with curl": with_page("## With curl")}
+
+
+MOOVER = os.environ.get("MOOVER")
+PAGE = f"mover.{DOMAIN}"
+
+
+def with_moover(move):
+    """PDS MOOver's code in Chromium, on a page of another origin. It signs in at the old server by OAuth, and has no password of it."""
+    person, network = move.person, move.world.network
+    network.put_file(PAGE, "/moover.js", (network.work / "moover.js").read_text())
+    network.put_file(PAGE, "/index.html", '<!doctype html><title>a mover</title><script src="/moover.js"></script>')
+    network.put_file(PAGE, "/oauth/callback/index.html", '<!doctype html><title>a mover</title><script src="/moover.js"></script>')
+    network.put_file(PAGE, "/oauth-client-metadata.json", json.loads((network.work / "moover.json").read_text()))
+    move.before = network.last_mail()
+    given = {
+        "page": f"https://{PAGE}/", "did": person.did, "password": person.password, "old": move.source.kind, "picture": str(network.folder / f"moover-{person.name}.png"), "code": [sys.executable, "-B", str(HERE / "code.py"), str(network.folder), person.email, "PLC", str(move.before)],
+        "more": {"plc": f"https://plc.{DOMAIN}", "appview": f"did:web:view.{DOMAIN}", "newUrl": move.target.url, "newHandle": move.handle, "newEmail": move.email, "newPassword": move.password, "inviteCode": move.invite},
+    }  # fmt: skip
+    ran = subprocess.run(["node", HERE / "moover.mjs", "move", paths.REFERENCE.resolve()], input=json.dumps(given), env=os.environ | network.trusts, capture_output=True, text=True)
+    if ran.returncode:
+        raise Refused(f"moover.mjs: {ran.stderr.strip()[:1200]}")
+    found = json.loads(ran.stdout)
+    (network.folder / f"moover-{person.name}.json").write_text(json.dumps(found, indent=1))
+    if "error" in found:
+        raise Refused(f"PDS MOOver: {found['error'][:1500]} {found['complaints'][:5]}")
+    is_so = move.case.is_so
+    is_so("the app got what it needs", found["has"])
+    is_so("PDS MOOver has missed nothing", (found["missing"], found["left"], found["old"]), ([], 0, "deactivated"))
+    if move.source.kind == "ours":
+        is_so("the page says first what can take the account away", sorted(one.split(". ")[0] for one in found["words"][:3]), sorted(LOSES))
+
+
+LOSES = ["Careful: Open an account with your identity on any other server", "Careful: Change your identity", "Careful: Turn your account off and on"]
+
+
+def build_moover(work):
+    """The page's script, and what the page says of itself as an app."""
+    subprocess.run(["node", HERE / "moover.mjs", "build", paths.REFERENCE.resolve(), MOOVER, work / "moover.js"], check=True)
+    scopes = subprocess.run(["node", HERE / "moover.mjs", "metadata", paths.REFERENCE.resolve(), MOOVER, f"https://{PAGE}"], check=True, stdout=subprocess.PIPE, text=True).stdout
+    (work / "moover.json").write_text(scopes.replace("did:web:api.bsky.app", f"did:web:view.{DOMAIN}"))
+
+
 # ---- What has to be so afterwards
 
 
@@ -368,7 +491,10 @@ def remember(world, person):
     preferences = person.server.xrpc("app.bsky.actor.getPreferences", token=person.token)["preferences"]
     # The server makes this one from the birth date, and nobody can store it. A session from a takedown sees it without the birth date.
     preferences = [one for one in preferences if one["$type"] != "app.bsky.actor.defs#declaredAgePref"]
-    return has | {"preferences": preferences, "token": person.token}
+    # Of thousands of blobs only each 50th or so is fetched.
+    fetched = has["blobs"][:: 1 + len(has["blobs"]) // 100]
+    kinds = {cid: person.server.xrpc(Y + "getBlob", token=person.token, fine=False, did=person.did, cid=cid).headers.get("content-type") for cid in fetched}
+    return has | {"preferences": preferences, "token": person.token, "kinds": kinds, "heard": len((world.network.seen(person.did) or {"events": []})["events"])}
 
 
 def look_back(case, move, before):
@@ -399,9 +525,12 @@ def look(case, move, before, is_gone=False, is_back=False):
         is_so("the new repository", after["wrong"], None)
     is_so("all records", after["records"] == before["records"])
     is_so("all blobs are listed", [one for one in after["blobs"] if one in before["blobs"]] if is_back else after["blobs"], before["blobs"])
-    for cid in before["blobs"]:
+    for cid, kind in before["kinds"].items():
         blob = target.xrpc(Y + "getBlob", fine=False, did=did, cid=cid)
         is_so(f"the blob {cid}", blob.status == 200 and cid_text(cid_of(RAW, blob.body)) == cid)
+        # goat sends files as */*. The reference keeps that for all that it doesn't know by its first bytes, and here the record says what it is.
+        found = blob.headers.get("content-type")
+        is_so(f"the type of the blob {cid}", kind if "*/*" in (kind, found if target.kind == "theirs" else "") else found, kind)
     is_so("no missing blobs", target.xrpc(R + "listMissingBlobs", token=new.token)["blobs"], [])
     preferences = target.xrpc("app.bsky.actor.getPreferences", token=new.token)["preferences"]
     is_so("the preferences", [one for one in preferences if one["$type"] != "app.bsky.actor.defs#declaredAgePref"], before["preferences"])
@@ -428,6 +557,19 @@ def look(case, move, before, is_gone=False, is_back=False):
     # The old server, unless there is none any more
     if not is_gone:
         look_back(case, move, before)
+
+    # What the old server says may reach others last, and a relay may not have been there yet. So ours says everything once more after a minute.
+    wanted = ("account active", "identity", "sync") if target.kind == "ours" else ("account active", "identity")
+
+    def is_known():
+        seen = world.network.seen(did) or {"events": []}
+        return seen.get("status") == "active" and set(wanted) <= set(seen["events"][before["heard"] :])
+
+    try:
+        world.network.wait(is_known, "what an account's first moment here says", 5)
+    except TimeoutError:
+        world.network.wait(is_known, "what an account's first moment here says", 90)
+        case.notes.append("others knew of it only after a minute")
 
     # A post from the new server, and what the others think
     here = {"repo": did, "collection": POST, "record": {"$type": POST, "text": "here I am", "createdAt": NOW}}
@@ -462,6 +604,9 @@ def simple(source, target, tool, prepare=None, handle=None, is_web=False):
         before = remember(world, person)
         move = Move(this, person, world.server(target), handle and handle(person))
         tool(move)
+        if tool is with_moover:
+            # No app sees the birth date, and the page goes on without it.
+            before["preferences"] = [one for one in before["preferences"] if one["$type"] != "app.bsky.actor.defs#personalDetailsPref"]
         look(this, move, before)
 
     return run
@@ -469,6 +614,8 @@ def simple(source, target, tool, prepare=None, handle=None, is_web=False):
 
 WAYS = [("theirs", "ours"), ("ours", "theirs"), ("ours", "second")]
 TOOLS = {"goat migrate": with_goat, "goat's steps": with_goat_steps, "the script": with_script, "Airport's requests": like_airport}
+if MOOVER:
+    TOOLS["PDS MOOver"] = with_moover
 for source, target in WAYS:
     for word, tool in TOOLS.items():
         CASES[f"{source} to {target} with {word}"] = simple(source, target, tool)
@@ -477,6 +624,39 @@ for source, target in WAYS:
     for how in ("dns", "file"):
         prepare = lambda world, person, how=how: world.own_handle(person, how)  # noqa: E731
         CASES[f"{source} to {target}, a handle of one's own by {how}"] = simple(source, target, with_goat, prepare, lambda person: person.handle)
+
+
+for source, target in WAYS:
+    for word, tool in BY_PAGE.items():
+        CASES[f"the page, {word}: {source} to {target}"] = simple(source, target, tool)
+
+
+def the_page_without_the_old_server(this):
+    """What it says to do before one goes, and then what to do when the old server is gone."""
+    world, network = this.world, this.world.network
+    for kind in ("theirs", "ours"):
+        old = Server(network, f"page-{kind}", kind, world.ours.binary if kind == "ours" else None)
+        network.crawl(old)
+        person = world.sign_up(old, "alice")
+        world.live(person)
+        folder = network.folder / "home" / f"page-alone-{kind}"
+        folder.mkdir()
+        secret, public = world.new_key()
+        code = shlex.join([sys.executable, "-B", str(HERE / "code.py"), str(network.folder), person.email, "PLC", str(network.last_mail())])
+        type_in(world, person, commands("## Before you go"), {"OLD": old.url, "WHO": person.handle, "OLD_PASSWORD": person.password, "OWN_KEY": public, "CODE": f"$({code})"}, folder)
+        before = remember(world, person)
+        network.end(old.name)
+        for name in (old.host, f".{old.host}"):
+            del network.places[name]
+        network.set_places({})
+        move = Move(this, person, world.ours)
+        values = {"NEW": move.target.url, "DID": person.did, "NEW_HANDLE": move.handle, "EMAIL": move.email, "INVITE": "", "NEW_PASSWORD": move.password, "OWN_SECRET": secret}
+        type_in(world, person, commands("### The old server is gone, or sends no code"), values, folder)
+        # There is no copy of the preferences.
+        look(this, move, before | {"preferences": []}, is_gone=True)
+
+
+CASES["the page, without the old server"] = the_page_without_the_old_server
 
 
 def there_and_back(source, target, tool):
@@ -667,6 +847,126 @@ def without_the_old_server(this):
 CASES["without the old server"] = without_the_old_server
 
 
+def to_a_new_server(this):
+    """Whoever moves is the first at a server that no relay has ever read. Nobody else asks one to come."""
+    world, network = this.world, this.world.network
+    for source in ("theirs", "ours"):
+        person = world.sign_up(world.server(source), "alice")
+        world.live(person, posts=3)
+        before = remember(world, person)
+        move = Move(this, person, Server(network, f"unknown-to-{source}", "ours", world.ours.binary))
+        with_goat(move)
+        look(this, move, before)
+        network.end(move.target.name)
+
+
+CASES["to a server that nobody knows yet"] = to_a_new_server
+
+
+def many_blobs(source, target, count=5000):
+    """An account with thousands of pictures. Where they come from there are no limits, as nobody uploads so many in a day. Where they go there are."""
+
+    def run(this):
+        world, network = this.world, this.world.network
+        without = {"RATE_LIMITS": "false"} if source == "ours" else {"RATE_LIMITS_ENABLED": "false"}
+        old = Server(network, f"rich-{source}-{target}", source, world.ours.binary if source == "ours" else None, more=without)
+        network.crawl(old)
+        person = world.sign_up(old, "rich")
+        began = time.monotonic()
+        world.live(person, posts=10, blobs=count)
+        this.notes.append(f"{count} uploads and the posts with them took {time.monotonic() - began:.0f} s")
+        before = remember(world, person)
+        new = world.server(target)
+        if target == "theirs":
+            # The reference takes 1,000 uploads a day from an account, whether or not it moves in. So this one has no limits.
+            new = Server(network, "roomy", "theirs", more={"RATE_LIMITS_ENABLED": "false"})
+            network.crawl(new)
+        move, began, first = Move(this, person, new), time.monotonic(), network.last_request()
+        with_goat(move)
+        this.notes.append(f"the move took {time.monotonic() - began:.0f} s")
+        answers = collections.Counter(one["status"] for one in network.requests(first) if "uploadBlob" in one["path"])
+        this.notes.append(f"what the uploads were answered: {dict(answers)}")
+        status = move.target.xrpc(S + "checkAccountStatus", token=move.arrived().sign_in())
+        this.notes.append(f"of {status['expectedBlobs']} blobs {status['importedBlobs']} are here")
+        look(this, move, before)
+
+    return run
+
+
+for source, target in WAYS:
+    CASES[f"{source} to {target}, 5,000 blobs"] = many_blobs(source, target)
+
+
+def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000))):
+    """An account with a million records, as life would have made them, and no blobs. What it cost is in the notes."""
+
+    def run(this):
+        world, network = this.world, this.world.network
+        # Without that the reference takes no more than its largest upload.
+        roomy = {"RATE_LIMITS_ENABLED": "false", "MAX_REPO_IMPORT_SIZE": 2 << 30}
+        name = f"{source}-{target}-{this.name.rpartition(' ')[2].lower()}"
+        old = Server(network, f"vast-{name}", source, world.ours.binary if source == "ours" else None, more={"RATE_LIMITS": "false"} if source == "ours" else roomy)
+        network.crawl(old)
+        person = world.sign_up(old, "vast")
+        with open(network.folder / "large", "a") as file:
+            file.write(person.did + "\n")
+        importer, car = network.work / "import", network.folder / "vast.car"
+        took = {}
+
+        def step(what, do):
+            began = time.monotonic()
+            found = do()
+            took[what] = round(time.monotonic() - began, 1)
+            return found
+
+        def contents(server, token):
+            car.write_bytes(server.xrpc(Y + "getRepo", token=token, did=person.did))
+            said = subprocess.run([importer, "sum", "-file", car], check=True, stdout=subprocess.PIPE, text=True).stdout
+            # Its commit is another one at each server.
+            return said.split(":")[1].split()[0], said.split()[-1], server.xrpc(S + "checkAccountStatus", token=token)["indexedRecords"]
+
+        subprocess.run([importer, "make", "-shape", "words", "-records", str(records), "-did", person.did, "-file", car], check=True, stdout=subprocess.DEVNULL)
+        old.xrpc(S + "deactivateAccount", {}, person.token)
+        step("into the old server", lambda: old.xrpc(R + "importRepo", car.read_bytes(), person.token, kind=CAR))
+        old.xrpc(S + "activateAccount", b"", person.token)
+        old.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES}, person.token)
+        old.xrpc(R + "createRecord", {"repo": person.did, "collection": POST, "record": {"$type": POST, "text": "that was a lot", "createdAt": NOW}}, person.token)
+        world.is_known(person)
+        before = step("the old server's export", lambda: contents(old, person.token))
+        this.notes.append(f"{before[2]} records, {car.stat().st_size >> 20} MB")
+
+        new = world.server(target)
+        if target == "theirs":
+            new = Server(network, f"roomy-{name}", "theirs", more=roomy)
+            network.crawl(new)
+        move, first = Move(this, person, new), network.last_request()
+        step(f"the move to {target}", lambda: tool(move))
+        this.notes.append(f"seconds: {took}. The new server had {move.target.most_memory()} MB at the most, and the old one {old.most_memory()}")
+        for one in network.requests(first):
+            if "Repo" in one["path"] and one["ms"] > 1000:
+                this.notes.append(f"{one['host']}{one['path'].partition('?')[0]}: {one['status']} after {one['ms'] / 1000:.0f} s, {one['sent'] >> 20} MB in, {one['got'] >> 20} MB out")
+        new = move.arrived()
+        new.sign_in()
+        this.is_so("everything is there", contents(new.server, new.token), before)
+        this.is_so("active at the new server, and nowhere else", (new.server.xrpc(Y + "getRepoStatus", did=person.did)["active"], old.xrpc(Y + "getRepoStatus", did=person.did)["active"]), (True, False))
+        made = new.server.xrpc(R + "createRecord", {"repo": person.did, "collection": POST, "record": {"$type": POST, "text": "here I am", "createdAt": NOW}}, new.token)
+        this.is_so("whoever follows the relay knows the last commit", (world.network.seen(person.did) or {}).get("rev") if world.is_known(new) and made else None, new.server.xrpc(Y + "getLatestCommit", did=person.did)["rev"])
+        network.end(old.name)
+        if target == "theirs":
+            network.end(move.target.name)
+
+    return run
+
+
+# These take minutes each, and run only if they are asked for.
+LARGE = {}
+for source, target in WAYS:
+    for word, tool in {"migrate": with_goat, "curl": BY_PAGE["with curl"], "script": with_script}.items():
+        LARGE[f"a million records: {source} to {target} with {word}"] = large(source, target, tool)
+    if MOOVER:
+        LARGE[f"a million records: {source} to {target} with MOOver"] = large(source, target, with_moover)
+
+
 def at_once(this):
     """Many moves, one after the other, with everybody as far away as they are for most. Both servers have news of the account at nearly the same moment, and it has to end as active."""
     world, network = this.world, this.world.network
@@ -674,18 +974,25 @@ def at_once(this):
         network.set_far(name, far)
     try:
         for source, target in WAYS:
-            lost = []
+            moved = []
             for _ in range(int(os.environ.get("AT_ONCE", 12))):
                 person = world.sign_up(world.server(source), "quick")
                 move = Move(this, person, world.server(target))
                 with_goat(move)
-                lost.append(person.did)
+                moved.append(person.did)
+
+            def lost():
+                return [did for did in moved if (network.seen(did) or {}).get("status") != "active"]  # noqa: B023
+
             time.sleep(8)
-            states = [(network.seen(did) or {}).get("status") for did in lost]
+            if first := lost():
+                # Ours says so once more after a minute.
+                this.notes.append(f"{source} to {target}: {len(first)} of {len(moved)} were off for others at first")
+                time.sleep(70)
+            states = [(network.seen(did) or {}).get("status") for did in moved]
             this.is_so(f"{source} to {target}: active for whoever follows the relay", (states.count("active"), "of", len(states)), (len(states), "of", len(states)))
-            for did in lost:
-                if (network.seen(did) or {}).get("status") != "active":
-                    this.notes.append(f"{did}: {' '.join(network.seen(did)['events'])}")
+            for did in lost():
+                this.notes.append(f"{did}: {' '.join(network.seen(did)['events'])}")
     finally:
         for name in ("plc", "ours", "second", "theirs"):
             network.set_far(name, 0)
@@ -700,33 +1007,46 @@ def main():
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--folder", type=pathlib.Path, default=paths.WORK / "moves")
+    parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
     if args.list or not args.binary:
-        return print(*CASES, sep="\n")
-    folder, work = args.folder.resolve() / "run", args.folder.resolve() / "programs"
+        return print(*CASES, *LARGE, sep="\n")
+    folder, work, report = args.folder.resolve() / "run", args.folder.resolve() / "programs", args.folder.resolve() / "report.txt"
     if net.IN_BOX not in os.environ:
         work.mkdir(parents=True, exist_ok=True)
         net.build(work)
-        sys.exit(net.enter_box(folder))
+        if MOOVER:
+            build_moover(work)
+        report.write_text("")
+        status = net.enter_box(folder)
+        if not status and not args.keep:
+            shutil.rmtree(folder)
+        sys.exit(status)
+
+    def say(line):
+        print(line, flush=True)
+        with open(report, "a") as file:
+            file.write(line + "\n")
+
     world, bad, checks = World(folder, work, args.binary.resolve()), [], 0
-    chosen = [name for name in CASES if not args.only or any(word in name for word in args.only)]
-    for name in chosen:
+    chosen = {name: run for name, run in (CASES | LARGE).items() if any(word in name for word in args.only) or not args.only and name in CASES}
+    for name, run in chosen.items():
         this, began = Case(world, name), time.monotonic()
         try:
-            CASES[name](this)
+            run(this)
         except (Refused, Wrong, TimeoutError) as error:
             this.wrong.append(str(error))
         except Exception:  # noqa: BLE001
             this.wrong.append(traceback.format_exc())
         checks += this.checks
-        print(f"{'WRONG' if this.wrong else 'ok   '}  {name} ({this.checks} checks, {time.monotonic() - began:.1f} s)", flush=True)
+        say(f"{'WRONG' if this.wrong else 'ok   '}  {name} ({this.checks} checks, {time.monotonic() - began:.1f} s)")
         for one in this.wrong:
-            print(f"         {one}", flush=True)
+            say(f"         {one}")
         for one in this.notes:
-            print(f"         note: {one}", flush=True)
+            say(f"         note: {one}")
         if this.wrong:
             bad.append(name)
-    print(f"{len(chosen) - len(bad)} of {len(chosen)} moves went well, {checks} checks. The logs are in {folder}")
+    say(f"{len(chosen) - len(bad)} of {len(chosen)} moves went well, {checks} checks." + (f" The logs are in {folder}" if bad or args.keep else ""))
     sys.exit(1 if bad else 0)
 
 

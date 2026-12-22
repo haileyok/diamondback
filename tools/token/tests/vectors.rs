@@ -40,7 +40,7 @@ fn signs_as_the_reference_does() {
         match line[0].as_str() {
             "sign-hs" => {
                 let (header, claims) = (parsed(&text(&line[2])), parsed(&text(&line[3])));
-                assert_eq!(sign_hs256(&bytes(&line[1]), &header, &claims), text(&line[4]));
+                assert_eq!(sign_hs256(&HmacKey::new(&bytes(&line[1])), &header, &claims), text(&line[4]));
                 let kind = header.get("typ").and_then(|kind| kind.text()).unwrap();
                 assert_eq!(written(&hs256_header(kind)), text(&line[2]));
                 counts.0 += 1;
