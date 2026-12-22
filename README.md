@@ -218,7 +218,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 |---|---|---|
 | `LISTEN` | `127.0.0.1:2583` | has to be on loopback |
 | `CLIENT_HEADER` | | the header in which the proxy in front names the client, such as `CF-Connecting-IP`. **Set it behind a proxy,** or all visitors together have the limits of one |
-| `BLOB_LIMIT` | 5 MB | the largest upload, in bytes. A video in a post may have 300 MB, so set `300000000` if people come here from Bluesky's servers, and `ACCOUNT_BLOBS` with it: an account may upload 1,000 files a day, whatever their size |
+| `BLOB_LIMIT` | 5 MB | the largest upload, in bytes. A video in a post may have 300 MB, and `300000000` lets them in, with `ACCOUNT_BLOBS` beside it, as an account may upload 1,000 files a day. **Not yet, unless you know everybody who has an account:** above 8 MB, a few small packed uploads can still be unpacked to so much that the server runs out of memory. That is being mended |
 | `ACCOUNT_BLOBS` | no limit | bytes of blobs for one account |
 | `ACCOUNT_DATA` | a twenty-fifth of the disk, from 500 MB to 10 GB | bytes on the disk for one account's records and settings, beside its blobs. 1 GB is some 1.8 million records. An import, and the file that it comes from, may have no more either, and may take four times as much for a moment. An account that has more keeps it, and can write nothing new |
 | `FILES_MEMORY` | 256 MB | memory for what the server knows of the accounts' files that it has open. Besides, an import of a repository takes 200 MB at the most, or 240 for a million records, and all that come at once 600 MB, whatever is in them |
