@@ -2,6 +2,8 @@
 
 > [!WARNING]
 > **Known since 2026-12-22, and being mended:** on a server where somebody writes at every moment, without a pause of a second, and with a bucket that takes a while for each request, no new checkpoint gets into the backup as long as that goes on. Then a restore goes back to the last one from before, and a server that was itself restored has none until its first pause. A server with a few accounts has such pauses all the time. `check-backup` says which moment could be restored.
+>
+> **And if the very first request to a bucket takes more than three seconds,** as with one that has just been made, the backup may stay at `starting` for good, and nothing is backed up. `/operator/backup` says so. Begin again with another `BACKUP_PREFIX` then.
 
 The server can copy all that it keeps to a folder or to an S3-compatible bucket while it runs, a second behind, and `diamondback restore` makes a data folder from that again. [crates/backup/DESIGN.md](../crates/backup/DESIGN.md) says how it works and why it is right.
 
