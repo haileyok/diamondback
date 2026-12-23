@@ -304,6 +304,7 @@ Others see a new handle within minutes. Some keep the old one for up to a day.
 - **Files.** A server lets an account upload so many in a day, 1,000 for instance, and may count those that an account brings with it too. Then go on with the files of `missing-blobs` the next day.
   Here those that your records name don't count for that, up to 50,000 a day. The largest upload is a setting of each server, and `describeServer` doesn't say it. Here it is 5 MB if the
   operator hasn't changed it, and larger videos are refused with a 413, `request entity too large`. A proxy in front of the server may take less than the server does (100 MB with Cloudflare for most). Then let [the server fetch them](#the-new-server-fetches-it).
+  Of files over 8 MB a diamondback takes two at a time from an account. A tool that sends more at once has the others wait for up to 25 seconds, and what is refused then is among `missing-blobs`. So on a slow line send one or two at a time: of six files of 20 MB at once all came through with 30 Mbit/s, and two with 10. The commands here send one after the other.
 - **The repository** goes in one request, whatever its size. If the server is behind a proxy such as Cloudflare's, that has a limit of its own for one request, which is 100 MB for most. A million records are about 330 MB. A diamondback
   takes 5 GB. A very large repository may be more than another server takes, so ask its operator before you begin: they may have a setting for it. Nothing is lost if it is refused, as you are still where you were.
 - **Patience.** `goat repo import` waits for 5 minutes, and so does everything that is made with Node's `fetch`, unless it says otherwise. `curl` waits for as long as it takes. If the client has given up, look at
@@ -325,7 +326,8 @@ jq . pull.json
 At the end `state` has to be `done`, and `missing` in `blobs` 0. If something is in the way, `problem` says what, and `nextTryAt` when it tries again. You can turn your computer off meanwhile and ask later. `stopPull` ends it, and what has come stays. An answer
 with `MethodNotImplemented` means that this server doesn't do it.
 
-**If `fetched` stays as it is while `nextTryAt` gets later and later**, end it with `stopPull` and go on with step 3, which brings the files that aren't here yet. Some servers have their files at another address and send whoever asks there, or send large ones without saying how long they are, and from those this server may not get them.
+**Some servers have their files at another address** and send whoever asks there. This server doesn't go there, so the pull ends as `failed` once the repository is here. Go on with step 3, which brings the files. If `fetched` stays as it is while `nextTryAt` gets later and later, end the pull with `stopPull` and do the same.
+A diamondback from before 2026-12-24 does that with such servers, and with those that send large files without saying how long they are.
 
 With goat it is the same: create the account (step 1), start the pull with curl, and go on with step 5.
 

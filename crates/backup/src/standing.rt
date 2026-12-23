@@ -202,7 +202,12 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
         let Some(next) = last.checked_add(1) else { return Ok(Look::Refused("there are no more numbers for lives there. Begin another backup (DIAMONDBACK_BACKUP_PREFIX)".to_string())) };
         // These data may come from another copy than this one, which was behind that, or has numbered its lives in another way. Then what came before isn't here, and all that our log has goes out.
         let Some(at) = jump.map(|jump| jump.from) else { return claim(common, hand, us, next, first, None, &jumps, &store) };
-        return match base_in(&History::read(hand, &common.keys)?, at) {
+        let base = base_in(&History::read(hand, &common.keys)?, at);
+        let is_ours = match &base {
+            Some(base) => is_line_ours(common, hand, &claims, base)? == Some(true),
+            None => false,
+        };
+        return match base.filter(|_| is_ours) {
             Some(base) => claim(common, hand, us, next, first, Some(base), &[], &store),
             None => claim(common, hand, us, next, first, Some(Base { life: 0, at }), &jumps, &store),
         };
@@ -242,13 +247,21 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
             pieces.retain(|piece| *piece != newest);
             continue;
         };
-        match is_same(common, &theirs) {
-            Ok(true) => {}
-            Ok(false) => return Ok(Look::Older(older.to_string())),
+        match is_same(common, &theirs, theirs.end) {
+            Ok(Some(true) | None) => {}
+            Ok(Some(false)) => return Ok(Look::Older(older.to_string())),
             Err(why) => return Ok(Look::Wait(why)),
         }
         whole = theirs.whole;
         break;
+    }
+    // An earlier program took a life for the one before this one by the positions alone.
+    if let Some(base) = claimed.base.filter(|base| base.life > 0 && ours < first)
+        && is_line_ours(common, hand, &claims, &base)? == Some(false)
+        && let Some(next) = last.checked_add(1)
+    {
+        common.say(&format!("NOTHING THAT IS IN THE BACKUP SINCE {} CAN BE COUNTED ON: life {} of it goes on from what another server had written, and not from what this one has. So it begins anew, with all that this server has", first, last));
+        return claim(common, hand, us, next, first, Some(Base { life: 0, at: base.at }), &jumps, &store);
     }
     let at = reached(&pieces, &jumps, known.unwrap_or(oldest));
     let (whole, unread) = sign.map_or((whole, Vec::new()), |(sign, _)| (sign.whole.max(whole), sign.unread.into_iter().map(|one| (one, Held::Nothing)).chain(sign.held).collect()));
@@ -328,7 +341,7 @@ pub fn cut_off(common: &Common, hand: &mut Hand, life: u32) -> Result<Option<u64
     Ok(Some(ours).filter(|ours| there < *ours))
 }
 
-/// The life here whose log has this position, if a store could be made that ends there. No position is ever given to two logs.
+/// The life here whose log has this position, if a store could be made that ends there. That says nothing of what is in front of it: an older copy may have gone on by itself, and then two logs have this position (`is_ours`).
 fn base_in(history: &History, at: u64) -> Option<Base> {
     let (&life, _) = history.lives.iter().rev().find(|(_, life)| life.claim.first <= at)?;
     if history.ways(&Point { life, at, time_ms: 0, sure_ms: 0 }).is_empty() { None } else { Some(Base { life, at }) }
@@ -337,25 +350,70 @@ fn base_in(history: &History, at: u64) -> Option<Base> {
 /// The most that one object of the log may have.
 pub const PIECE: usize = 48 << 20;
 
-/// Whether our log has the same bytes there, or nothing any more.
-fn is_same(common: &Common, theirs: &Piece) -> Result<bool, String> {
+/// `is_ours`, and also of the lives that this one goes on from, one from the other, as far as our log reaches back. An earlier program may have taken one of them for the one before the next by the positions alone.
+fn is_line_ours(common: &Common, hand: &mut Hand, claims: &history::Claims, base: &Base) -> Result<Option<bool>, Fault> {
+    let ours = common.shipping.segments().first().copied().unwrap_or(0);
+    let said = is_ours(common, hand, base)?;
+    let mut base = *base;
+    while let Some(claim) = claims.by_life.get(&base.life).and_then(|its| its.first()).map(|(_, claim)| claim)
+        && let Some(before) = claim.base.filter(|before| before.life > 0 && before.life < base.life && ours < claim.first)
+    {
+        if is_ours(common, hand, &before)? == Some(false) {
+            return Ok(Some(false));
+        }
+        base = before;
+    }
+    Ok(said)
+}
+
+/// Whether the log of that life is ours up to where a later one goes on from it. Two servers with one history never write the same again once they have parted, so the last piece says it. `None`: nobody can tell, as our log
+/// doesn't have that any more or can't be read there, or the piece is damaged.
+fn is_ours(common: &Common, hand: &mut Hand, base: &Base) -> Result<Option<bool>, Fault> {
+    let (prefix, mut after) = (names::pieces(base.life), names::before_piece(base.life, base.at.saturating_sub(PIECE as u64)));
+    let mut its: Vec<names::Piece> = Vec::new();
+    loop {
+        let (found, has_more) = hand.list(&prefix, &after)?;
+        let Some(last) = found.last().map(|one| one.name.clone()) else { break };
+        let pieces: Vec<names::Piece> = found.iter().filter_map(|one| names::Piece::read(&one.name)).collect();
+        its.extend(pieces.iter().filter(|piece| piece.start < base.at && piece.end >= base.at));
+        if !has_more || pieces.iter().any(|piece| piece.start >= base.at) {
+            break;
+        }
+        after = last;
+    }
+    for piece in its {
+        let object = match hand.get(&piece.name(), PIECE) {
+            Err(Fault::Missing) => continue,
+            other => other?,
+        };
+        if let Some(theirs) = common.keys.open(&piece.name(), object).and_then(|text| Piece::read(&text)) {
+            return Ok(is_same(common, &theirs, base.at).unwrap_or(None));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether our log has the same there, up to this position. `None`: it has nothing of that any more.
+fn is_same(common: &Common, theirs: &Piece, until: u64) -> Result<Option<bool>, String> {
     let mut at = theirs.start;
     let mut from = 0;
-    while at < theirs.end {
-        match common.shipping.read_log(at, theirs.end.saturating_sub(at) as usize) {
+    while at < until {
+        match common.shipping.read_log(at, until.saturating_sub(at) as usize) {
             Ok(Shipped::Piece(ours)) => {
-                if theirs.bytes.get(from..from + ours.bytes.len()) != Some(ours.bytes.as_slice()) {
-                    return Ok(false);
+                // Two servers may both have written an empty batch there, one of them at the beginning of a new file.
+                if ours.first != theirs.first || theirs.bytes.get(from..from + ours.bytes.len()) != Some(ours.bytes.as_slice()) {
+                    return Ok(Some(false));
                 }
                 from += ours.bytes.len();
                 at = ours.end;
             }
-            Ok(Shipped::Gone(_)) => return Ok(true),
-            Ok(Shipped::Nothing | Shipped::Jump(_)) => return Ok(false),
+            // A piece is of one file, so if our log begins in the middle of it that is another file.
+            Ok(Shipped::Gone(to)) => return Ok(if to < until { Some(false) } else { None }),
+            Ok(Shipped::Nothing | Shipped::Jump(_)) => return Ok(Some(false)),
             Err(error) => return Err(format!("our own log can't be read: {}", error)),
         }
     }
-    Ok(at == theirs.end)
+    Ok(Some(at == until))
 }
 
 /// Begins a life. Whoever has written a claim looks at all of them, so of two that do it at once at least one sees the other.

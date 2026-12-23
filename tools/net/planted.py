@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/net/planted.py FOLDER [NUMBER..]: plants a mistake at a time in how crates/http makes room for new clients and reads behind a request (places.rt, connection.rt and event_loop.rt), and says which tests notice it.
+"""tools/net/planted.py FOLDER [NUMBER..]: plants a mistake at a time in how crates/http makes room for new clients and reads behind a request (places.rt, connection.rt and event_loop.rt), or says that a body broke off (body.rt), and says which tests notice it.
 FOLDER gets a copy of the tree, and the programs. Some 60 s for each. crates/http has no contracts, so nothing but these tests can."""
 import pathlib, shutil, subprocess, sys
 
@@ -11,11 +11,12 @@ TESTS = [
     "unfinished_requests_make_room", "who_makes_room_first", "who_keeps_a_place", "idle_clients_make_room", "loops_share_places", "loops_share_clients", "loops_share_memory", "a_loop_that_sleeps_gives_memory_back", "a_client_has_less_while_memory_is_short", "nobody_waits_for_a_busy_loop", "a_late_handler_blames_nobody", "connections_of_one_client",
     "who_reads_nothing_goes_first", "who_was_not_read_has_time", "answers_are_the_last_while_places_are_short", "small_requests_make_room", "who_reads_earlier_answers_keeps_its_place",
     "slow_clients_get_all_before_a_reset", "a_reset_waits_for_nobody_for_long", "who_sends_on_gets_the_answer", "who_only_pauses_is_not_read",
-    "what_is_read_ahead_counts", "bodies_that_turn_out_to_be_long",
+    "what_is_read_ahead_counts", "bodies_that_turn_out_to_be_long", "a_body_that_nobody_reads_yet",
 ]  # fmt: skip
 PLACES, CONNECTION, LOOP, SERVING, SYS, BODY = "places.rt", "connection.rt", "event_loop.rt", "serving.rt", "sys.rt", "body.rt"
 # Not here: a loop that is asked who may go has to say so before it sleeps (`asked` in `turn_until_stopped`). Without that the others go on without it 0.1 s later, and no test sees that.
 # Nor `incoming.is_none()` in `may_be_stuck`: what is read of a body that is passed on would wait in the inbox, under the same limit, until its queue has room.
+# Nor `queue.call = None` where a body is dropped: it only lets go of what the call holds.
 PLANTS = [
     ("whoever is slowest goes, however many places the others have", PLACES, "u64::MAX - places as u64, it.order", "0, it.order"),
     ("whoever has the fewest places goes first", PLACES, "u64::MAX - places as u64, it.order", "places as u64, it.order"),
@@ -95,6 +96,8 @@ PLANTS = [
     ("its connection never reads on", BODY, "        queue.pieces.push_back(bytes);\n        queue.writer_waits = true;\n", "        queue.pieces.push_back(bytes);\n"),
     ("one that is short is read as it comes too", SERVING, "if matches!(framing, Framing::Length(length) if length > max as u64) { Admit::Stream }", "if max > 0 { Admit::Stream }"),
     ("one that says that it is long is gathered up to there", SERVING, "Admit::Either { max } => if matches!(framing, Framing::Length(length) if length > max as u64) { Admit::Stream } else { Admit::Body { max } },", "Admit::Either { max } => Admit::Body { max },"),
+    ("nobody hears that a body broke off which isn't read yet", BODY, "            queue.call.take()\n", "            None::<Box<dyn FnOnce() + Send>>\n"),
+    ("whoever asks after that isn't told", BODY, "            if queue.failure.is_none() {\n                queue.call =", "            if true {\n                queue.call ="),
 ]
 
 

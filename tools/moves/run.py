@@ -39,6 +39,8 @@ import network as net  # noqa: E402
 from data import RAW, cid_of, cid_text  # noqa: E402
 from network import DOMAIN, HERE, Refused, Server, paths  # noqa: E402
 
+import devices  # noqa: E402
+
 S, R, I, Y = "com.atproto.server.", "com.atproto.repo.", "com.atproto.identity.", "com.atproto.sync."
 CAR = "application/vnd.ipld.car"
 POST, LIKE, FOLLOW, PROFILE = "app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.graph.follow", "app.bsky.actor.profile"
@@ -54,6 +56,10 @@ PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\
 # How large the video of a post may be (app.bsky.embed.video), in bytes
 VIDEO = 300_000_000
 LETTERS = "234567abcdefghijklmnopqrstuvwxyz"
+
+
+# With what status a server says no to a password, or wants a code beside it
+REFUSES = {"ours": (401,), "theirs": (401,), "cocoon": (400, 401)}
 
 
 def tid(number):
@@ -81,8 +87,11 @@ class Person:
     key: str = ""
     is_taken_down: bool = False
     app_password: str = ""
-    # Whether signing in takes a code from a mail too
+    # Whether signing in takes a code too, and what shows one if it isn't a mail
     has_factor: bool = False
+    device: object = None
+    # The type of each file, by CID, as the records say it
+    kinds: dict = dataclasses.field(default_factory=dict)
 
     def sign_in(self):
         more = ({"allowTakendown": True} if self.is_taken_down else {}) | ({"authFactorToken": self.sign_in_code()} if self.has_factor else {})
@@ -91,12 +100,14 @@ class Person:
         return self.token
 
     def sign_in_code(self):
-        """From the mail that somebody gets who tries it without one."""
+        """From the mail that somebody gets who tries it without one, or from their device."""
+        if self.device:
+            return self.device()
         before = self.server.network.last_mail()
         answer = self.server.xrpc(S + "createSession", {"identifier": self.did, "password": self.password}, fine=False)
-        if answer.status != 401 or answer.json()["error"] != "AuthFactorTokenRequired":
+        if answer.status not in REFUSES[self.server.kind] or answer.json()["error"] != "AuthFactorTokenRequired":
             raise Wrong(f"no code is asked for: {answer}")
-        return self.server.network.code(self.email, "sign-in", before)
+        return self.server.network.code(self.email, self.server.words["sign-in"], before)
 
 
 class Wrong(Exception):
@@ -140,7 +151,10 @@ class World:
             self.entryway = net.Entryway(self.network)
             for server in self.entryway.behind:
                 self.network.crawl(server)
-        return self.entryway.behind[0] if name == "social" else {"theirs": self.theirs, "ours": self.ours, "second": self.second}[name]
+        if name == "cocoon" and name not in self.more:
+            self.more[name] = Server(self.network, name, "cocoon")
+            self.network.crawl(self.more[name])
+        return self.more[name] if name == "cocoon" else self.entryway.behind[0] if name == "social" else {"theirs": self.theirs, "ours": self.ours, "second": self.second}[name]
 
     # ---- Accounts
 
@@ -153,7 +167,8 @@ class World:
             # The document is the owner's. A key of their own signs the first token.
             person.did = f"did:web:{name}.people.{DOMAIN}"
             person.key, public = self.new_key()
-            self.set_document(person, server, public)
+            # A cocoon that finds its own address in there wants to have the key already.
+            self.set_document(person, Server.nowhere if server.kind == "cocoon" else server, public)
             token = self.goat(person, "account", "service-auth-offline", "--atproto-signing-key", person.key, "--iss", person.did, "--lxm", S + "createAccount", "--aud", server.did()).strip()
             made = server.xrpc(S + "createAccount", body | {"did": person.did}, token)
         else:
@@ -196,7 +211,7 @@ class World:
     def confirm(self, person):
         before = self.network.last_mail()
         person.server.xrpc(S + "requestEmailConfirmation", b"", person.token)
-        code = self.network.code(person.email, "confirm", before)
+        code = self.network.code(person.email, person.server.words["confirm"], before)
         person.server.xrpc(S + "confirmEmail", {"email": person.email, "token": code}, person.token)
 
     def second_factor(self, person):
@@ -210,7 +225,9 @@ class World:
         server, did, token = person.server, person.did, person.token
 
         def upload(data, kind):
-            return server.xrpc(R + "uploadBlob", data, token, kind=kind)["blob"]
+            blob = server.xrpc(R + "uploadBlob", data, token, kind=kind)["blob"]
+            person.kinds[blob["ref"]["$link"]] = kind
+            return blob
 
         def flush():
             # No server keeps many files that no record names yet.
@@ -238,12 +255,17 @@ class World:
         writes.append(write({"file": text, "deep": {"a": [1, {"b": None}]}, "large": 2**53 - 1}, "com.example.anything", "self:with.odd~key_"))
         flush()
         server.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES}, token)
-        person.app_password = server.xrpc(S + "createAppPassword", {"name": "a bot"}, token)["password"]
+        made = server.xrpc(S + "createAppPassword", {"name": "a bot"}, token, fine=False)
+        if made.status == 200:
+            person.app_password = made.json()["password"]
+        elif server.kind != "cocoon":
+            raise Refused(f"createAppPassword: {made}")
 
     def film(self, person, length):
         """A post with a video of so many bytes."""
         data = b"\0\0\0\x18ftypmp42" + random.Random(person.name).randbytes(length - 12)
         video = person.server.xrpc(R + "uploadBlob", data, person.token, kind="video/mp4")["blob"]
+        person.kinds[video["ref"]["$link"]] = "video/mp4"
         record = {"$type": POST, "text": "a video", "createdAt": NOW, "embed": {"$type": "app.bsky.embed.video", "video": video}}
         person.server.xrpc(R + "createRecord", {"repo": person.did, "collection": POST, "record": record}, person.token)
 
@@ -457,17 +479,20 @@ def type_in(world, person, script, values, folder):
     return ran
 
 
-def with_page(heading, more=None, instead=None):
-    """`more` is another part of the page, whose lines go in before step 4, or take the place of the steps from the first of `instead` up to the second."""
+def with_page(heading, more=None, instead=None, change=None):
+    """`more` is another part of the page, whose lines go in before step 4, or take the place of the steps from the first of `instead` up to the second. `change` makes something else of the lines."""
 
     def tool(move):
         world, person = move.world, move.person
         folder = world.network.folder / "home" / f"page-{person.name}-{move.target.name}"
+        while folder.exists():
+            folder = folder.with_name(folder.name + "-again")
         folder.mkdir()
         script = commands(heading)
         if more:
             start, end = (script.index(f"\n# {step}. ") for step in instead or (4, 4))
             script = script[:start] + f"\n{commands(more)}" + script[end:]
+        script = change(script) if change else script
         code = shlex.join([sys.executable, "-B", str(HERE / "code.py"), str(world.network.folder), person.email, "PLC", str(world.network.last_mail())])
         values = {"OLD": move.source.told, "NEW": move.target.told, "SIGN_IN_CODE": person.sign_in_code() if person.has_factor else "", "NEW_SIGN_IN_CODE": "", "WHO": person.handle, "NEW_HANDLE": move.handle, "EMAIL": move.email, "INVITE": move.invite or "", "OLD_PASSWORD": person.password, "NEW_PASSWORD": move.password, "CODE": f"$({code})"}
         if "PIECE=" in script:
@@ -476,11 +501,17 @@ def with_page(heading, more=None, instead=None):
             _, values["OWN_KEY"] = world.new_key()
         ran = type_in(world, person, script, values, folder)
         move.case.is_so("nothing is said to be missing", [line for line in ran.stdout.splitlines() if "missing" in line and '"missing": 0' not in line or line.startswith("bafkrei")], [])
-        if "OWN_KEY" in values:
+        if "OWN_KEY" in values and "signPlcOperation" in script:
             keys = world.network.site("plc").ask("GET", f"/{person.did}/data").json()["rotationKeys"]
             move.case.is_so("their own key comes first in the DID", keys[0], values["OWN_KEY"])
 
     return tool
+
+
+def is_there(script):
+    """The first step with curl for somebody who has an account at the new server already."""
+    start, end = script.index("NEW_DID=$(ask"), script.index('AT_NEW="Authorization')
+    return script[:start] + script[end:]
 
 
 BY_PAGE = {"in one command": with_page("## With goat, in one command"), "step by step": with_page("## With goat, step by step"), "with curl": with_page("## With curl")}
@@ -503,7 +534,7 @@ def with_moover(move):
         "more": {"plc": f"https://plc.{DOMAIN}", "appview": f"did:web:view.{DOMAIN}", "newUrl": move.target.told, "newHandle": move.handle, "newEmail": move.email, "newPassword": move.password, "inviteCode": move.invite},
     }  # fmt: skip
     if person.has_factor:
-        given["signInCode"] = [sys.executable, "-B", str(HERE / "code.py"), str(network.folder), person.email, "sign-in", str(move.before)]
+        given["signInCode"] = ["echo", person.device()] if person.device else [sys.executable, "-B", str(HERE / "code.py"), str(network.folder), person.email, person.server.words["sign-in"], str(move.before)]
     ran = subprocess.run(["node", HERE / "moover.mjs", "move", paths.REFERENCE.resolve()], input=json.dumps(given), env=os.environ | network.trusts, capture_output=True, text=True)
     if ran.returncode:
         raise Refused(f"moover.mjs: {ran.stderr.strip()[:1200]}")
@@ -545,7 +576,14 @@ def remember(world, person):
     # Of thousands of blobs only each 50th or so is fetched.
     fetched = has["blobs"][:: 1 + len(has["blobs"]) // 100]
     kinds = {cid: person.server.xrpc(Y + "getBlob", token=person.token, fine=False, did=person.did, cid=cid).headers.get("content-type") for cid in fetched}
-    return has | {"preferences": preferences, "token": person.token, "kinds": kinds, "heard": len((world.network.seen(person.did) or {"events": []})["events"])}
+    if person.server.kind == "cocoon":
+        # Here the records decide what type a file has.
+        kinds = {cid: person.kinds.get(cid, kind) for cid, kind in kinds.items()}
+    # Whose keys speak for the DID as long as the account is here
+    said = person.server.xrpc(I + "getRecommendedDidCredentials", token=person.token, fine=False)
+    # A did:web has no rotation keys.
+    keys = [*said.json().get("rotationKeys", []), *said.json()["verificationMethods"].values()] if said.status == 200 else []
+    return has | {"keys": keys, "preferences": preferences, "token": person.token, "kinds": kinds, "heard": len((world.network.seen(person.did) or {"events": []})["events"])}
 
 
 def look_back(case, move, before):
@@ -554,7 +592,12 @@ def look_back(case, move, before):
     status = source.xrpc(Y + "getRepoStatus", did=did)
     is_so("off at the old server", (status["active"], status.get("status")), (False, "takendown" if person.is_taken_down else "deactivated"))
     late = {"repo": did, "collection": POST, "record": {"$type": POST, "text": "too late", "createdAt": NOW}}
-    is_so("nobody can write at the old server", source.xrpc(R + "createRecord", late, before["token"], fine=False).status in (400, 401, 403))
+    answer = source.xrpc(R + "createRecord", late, before["token"], fine=False)
+    if source.kind == "cocoon":
+        # It lets accounts that are off go on writing (https://github.com/haileyok/cocoon/pull/185).
+        case.notes.append(f"the old server answers a write with {answer.status}")
+    else:
+        is_so("nobody can write at the old server", answer.status in (400, 401, 403))
 
 
 def look(case, move, before, is_gone=False, is_back=False, has_spaces=False):
@@ -567,15 +610,15 @@ def look(case, move, before, is_gone=False, is_back=False, has_spaces=False):
     new.sign_in()
     account = target.xrpc(S + "checkAccountStatus", token=new.token)
     numbers = {"activated": True, "validDid": True, "indexedRecords": len(before["records"]), "expectedBlobs": len(before["blobs"]), "importedBlobs": len(before["blobs"])}
-    if target.kind == "theirs" and is_back:
+    if target.kind != "ours" and is_back:
         # There may be more from before.
         numbers = {name: numbers[name] for name in ("activated", "validDid", "indexedRecords")}
-    if target.kind == "theirs" and has_spaces:
+    if target.kind != "ours" and has_spaces:
         # The files of spaces count there too.
         numbers["importedBlobs"] += 2
     is_so("the new server's numbers", {name: account[name] for name in numbers}, numbers)
     after = world.contents(target, person)
-    if target.kind == "ours":
+    if target.kind != "theirs":
         is_so("the new repository", after["wrong"], None)
     is_so("all records", after["records"] == before["records"])
     is_so("all blobs are listed", [one for one in after["blobs"] if one in before["blobs"]] if is_back else after["blobs"], before["blobs"])
@@ -584,36 +627,45 @@ def look(case, move, before, is_gone=False, is_back=False, has_spaces=False):
         is_so(f"the blob {cid}", blob.status == 200 and cid_text(cid_of(RAW, blob.body)) == cid)
         # goat sends files as */*. Here the record says what a file is that doesn't show it by its first bytes. Elsewhere that is up to the server.
         found = blob.headers.get("content-type")
-        is_so(f"the type of the blob {cid}", kind if "*/*" in (kind, found if target.kind == "theirs" else "") else found, kind)
+        if "cocoon" in (person.server.kind, target.kind):
+            # A record doesn't say in what letters a text is.
+            kind, found = kind.partition(";")[0], found.partition(";")[0]
+            found = kind if target.kind == "cocoon" and found == "application/octet-stream" else found
+        is_so(f"the type of the blob {cid}", kind if "*/*" in (kind, found if target.kind != "ours" else "") else found, kind)
     is_so("no missing blobs", target.xrpc(R + "listMissingBlobs", token=new.token)["blobs"], [])
     preferences = target.xrpc("app.bsky.actor.getPreferences", token=new.token)["preferences"]
     is_so("the preferences", [one for one in preferences if one["$type"] != "app.bsky.actor.defs#declaredAgePref"], before["preferences"])
     session = target.xrpc(S + "getSession", token=new.token)
     is_so("the session's handle, address and DID", (session["handle"], session["email"], session["did"]), (move.handle, move.email.lower(), did))
-    is_so("the session can be refreshed", target.xrpc(S + "refreshSession", b"", new.refresh)["did"], did)
+    refreshed = target.xrpc(S + "refreshSession", b"", new.refresh)
+    is_so("the session can be refreshed", refreshed["did"], did)
+    new.token, new.refresh = refreshed["accessJwt"], refreshed["refreshJwt"]
     if person.app_password:
         answer = target.xrpc(S + "createSession", {"identifier": did, "password": person.app_password}, fine=False)
-        is_so("the old app password is nothing here", answer.status, 401)
+        is_so("the old app password is nothing here", answer.status in REFUSES[target.kind])
     is_so("the old session is nothing here", target.xrpc(S + "getSession", token=before["token"], fine=False).status in (400, 401))
 
     # Who the account is
     document = world.document(did)
     server = next(one for one in document["service"] if one["id"].endswith("#atproto_pds"))["serviceEndpoint"]
-    is_so("the DID's server and handle", (server, document["alsoKnownAs"][0]), (target.url, f"at://{move.handle}"))
+    # cocoon puts other names into the DID of an account for a program.
+    names = [one for one in document["alsoKnownAs"] if one.startswith("at://") or person.server.kind != "cocoon"]
+    is_so("the DID's server and handle", (server, names[0]), (target.url, f"at://{move.handle}"))
     described = target.xrpc(R + "describeRepo", repo=did)
     is_so("the new server describes it", (described["handle"], described["handleIsCorrect"]), (move.handle, True))
     is_so("the handle leads to the DID", target.xrpc(I + "resolveHandle", handle=move.handle)["did"], did)
     if did.startswith("did:plc:"):
-        keys = world.network.site("plc").ask("GET", f"/{did}/data").json()["rotationKeys"]
+        data = world.network.site("plc").ask("GET", f"/{did}/data").json()
         wanted = target.xrpc(I + "getRecommendedDidCredentials", token=new.token)["rotationKeys"]
-        is_so("the new server may sign for the DID", set(wanted) <= set(keys))
+        is_so("the new server may sign for the DID", set(wanted) <= set(data["rotationKeys"]))
+        is_so("the old server has no say in the DID any more", [key for key in [*data["rotationKeys"], *data["verificationMethods"].values()] if key in before["keys"]], [])
 
     # The old server, unless there is none any more
     if not is_gone:
         look_back(case, move, before)
 
     # What the old server says may reach others last, and a relay may not have been there yet. So ours says everything once more after a minute.
-    wanted = ("account active", "identity", "sync") if target.kind == "ours" else ("account active", "identity")
+    wanted = ("account active", "identity", "sync") if target.kind != "theirs" else ("account active", "identity")
 
     def is_known():
         seen = world.network.seen(did) or {"events": []}
@@ -639,7 +691,7 @@ def look(case, move, before, is_gone=False, is_back=False, has_spaces=False):
     now = world.contents(target, person)
     is_so("the repository after the post", (now["wrong"], now["records"] == records), (None, True))
     is_so("the relay's own word", (relay["active"], relay.get("rev")), (True, latest["rev"]))
-    is_so("the post is found by the handle", target.xrpc(R + "getRecord", repo=move.handle, collection=POST, rkey=made["uri"].rpartition("/")[2])["cid"], made["cid"])
+    is_so("the post is found by the handle", target.xrpc(R + "getRecord", repo=did if target.kind == "cocoon" else move.handle, collection=POST, rkey=made["uri"].rpartition("/")[2])["cid"], made["cid"])
     return new
 
 
@@ -684,13 +736,76 @@ for source, target in WAYS:
     for word, tool in BY_PAGE.items():
         CASES[f"the page, {word}: {source} to {target}"] = simple(source, target, tool)
 
+# From cocoon, another PDS, and to it
+FROM_COCOON = [("cocoon", "ours"), ("ours", "cocoon")] if net.COCOON else []
+for source, target in FROM_COCOON:
+    for word, tool in (TOOLS | {f"the page, {word}": tool for word, tool in BY_PAGE.items()}).items():
+        CASES[f"{source} to {target} with {word}"] = simple(source, target, tool)
+    CASES[f"{source} to {target}, a did:web"] = simple(source, target, with_goat_steps, is_web=True)
+    CASES[f"{source} to {target}, a confirmed address"] = simple(source, target, with_goat, World.confirm)
+    for how in ("dns", "file"):
+        CASES[f"{source} to {target}, a handle of one's own by {how}"] = simple(source, target, with_goat, lambda world, person, how=how: world.own_handle(person, how), lambda person: person.handle)
+
 # From bsky.social, or rather from what stands in for it here (entryway.mjs)
 FACTOR = {"goat migrate": with_goat, "the script": with_script, **{f"the page, {word}": tool for word, tool in BY_PAGE.items()}} | ({"PDS MOOver": with_moover} if MOOVER else {})
 for word, tool in (TOOLS | {f"the page, {word}": tool for word, tool in BY_PAGE.items()}).items():
     CASES[f"from bsky.social to ours with {word}"] = simple("social", "ours", tool)
-for source, target in [("social", "ours"), *WAYS]:
+for source, target in [("social", "ours"), *WAYS, *FROM_COCOON]:
     for word, tool in FACTOR.items():
         CASES[f"a code to sign in: {source} to {target} with {word}"] = simple(source, target, tool, World.second_factor)
+
+
+def aside(source, target, tool):
+    """The old server has its files elsewhere, and sends whoever wants one there."""
+
+    def run(this):
+        network, old = this.world.network, this.world.server(source)
+
+        def by_then(move):
+            network.set_way(old.name, aside=1)
+            try:
+                first = network.last_request()
+                tool(move)
+                this.is_so("they were sent there", any(one["host"].startswith("aside.") for one in network.requests(first)))
+            finally:
+                network.set_way(old.name)
+
+        simple(source, target, by_then)(this)
+
+    return run
+
+
+for source, target in [("theirs", "ours"), *FROM_COCOON[:1]]:
+    for word, tool in FACTOR.items():
+        if tool is with_moover:
+            # An app sends its token along, which a browser doesn't take to another address. It says which files it hasn't got.
+            continue
+        CASES[f"files elsewhere: {source} to {target} with {word}"] = aside(source, target, tool)
+
+
+def left_behind(source, target):
+    """The account has moved, but its files haven't. The page says how they come after it."""
+
+    def run(this):
+        def without_files(script):
+            return script[: script.index("\n# 3. ")] + script[script.index("\n# 4. ") :]
+
+        def only_files(script):
+            return "\n".join([script.partition("\n# 1. ")[0], commands("### Files that stayed behind"), script[script.index("\n# 3. ") : script.index("\n# 4. ")]])
+
+        def tool(move):
+            with_page("## With curl", change=without_files)(move)
+            missing = move.target.xrpc(R + "listMissingBlobs", token=move.arrived().sign_in())["blobs"]
+            this.is_so("no file has come at first", len(missing), 6)
+            with_page("## With curl", change=only_files)(move)
+
+        simple(source, target, tool)(this)
+
+    return run
+
+
+for source, target in [("social", "ours"), *WAYS, *FROM_COCOON]:
+    CASES[f"files that stayed behind: {source} to {target}, by the page with curl"] = left_behind(source, target)
 
 
 def with_spaces(source, target, tool):
@@ -703,7 +818,7 @@ def with_spaces(source, target, tool):
             if name not in world.more:
                 world.more[name] = Server(network, name, "ours", world.ours.binary, more={"SPACES": "true"})
                 network.crawl(world.more[name])
-        old, new = ({"theirs": world.theirs, "ours": world.more["vault"], "second": world.more["strongbox"]}[one] for one in (source, target))
+        old, new = ({"theirs": world.theirs, "cocoon": "cocoon" in (source, target) and world.server("cocoon"), "ours": world.more["vault"], "second": world.more["strongbox"]}[one] for one in (source, target))
         alice = world.sign_up(old, "alice")
         # Bob is always somewhere else.
         bob = world.sign_up(world.more["strongbox"] if source == "theirs" else world.theirs, "bob")
@@ -771,16 +886,16 @@ def with_spaces(source, target, tool):
     return run
 
 
-for source, target in WAYS:
+for source, target in WAYS + FROM_COCOON:
     CASES[f"spaces, by the page with curl: {source} to {target}"] = with_spaces(source, target, with_page("## With curl", "### An account with spaces"))
     if MOOVER:
         CASES[f"spaces, with PDS MOOver: {source} to {target}"] = with_spaces(source, target, with_moover)
 
 
-def the_page_without_the_old_server(this):
+def the_page_without_the_old_server(this, kinds=("theirs", "ours")):
     """What it says to do before one goes, and then what to do when the old server is gone."""
     world, network = this.world, this.world.network
-    for kind in ("theirs", "ours"):
+    for kind in kinds:
         old = Server(network, f"page-{kind}", kind, world.ours.binary if kind == "ours" else None)
         network.crawl(old)
         person = world.sign_up(old, "alice")
@@ -803,6 +918,8 @@ def the_page_without_the_old_server(this):
 
 
 CASES["the page, without the old server"] = the_page_without_the_old_server
+if net.COCOON:
+    CASES["the page, without the old server, a cocoon"] = lambda this: the_page_without_the_old_server(this, ["cocoon"])
 
 
 def there_and_back(source, target, tool):
@@ -814,12 +931,14 @@ def there_and_back(source, target, tool):
         world.live(person)
         before = remember(world, person)
         away = Move(this, person, world.server(target))
-        with_goat(away)
+        # With curl each file goes with its type.
+        (BY_PAGE["with curl"] if target == "cocoon" else with_goat)(away)
         abroad = look(this, away, before)
         # They live there for a while: something new, something gone, something changed.
         ask = abroad.server.xrpc
         abroad.sign_in()
         picture = ask(R + "uploadBlob", b"\xff\xd8\xff\xe0" + os.urandom(20_000), abroad.token, kind="image/jpeg")["blob"]
+        abroad.kinds[picture["ref"]["$link"]] = "image/jpeg"
         embed = {"$type": "app.bsky.embed.images", "images": [{"image": picture, "alt": ""}]}
         ask(R + "createRecord", {"repo": person.did, "collection": POST, "record": {"$type": POST, "text": "from abroad", "createdAt": NOW, "embed": embed}}, abroad.token)
         ask(R + "deleteRecord", {"repo": person.did, "collection": POST, "rkey": tid(3)}, abroad.token)
@@ -838,7 +957,7 @@ def there_and_back(source, target, tool):
     return run
 
 
-for source, target in [*WAYS, ("second", "ours")]:
+for source, target in [*WAYS, ("second", "ours"), *FROM_COCOON]:
     CASES[f"{source} to {target} and back"] = there_and_back(source, target, lambda move: with_goat_steps(move, is_new=False))
 BACK = with_page("## With goat, step by step", "### Back to a server where you were before", (1, 2))
 CASES["ours to theirs and back, by the page"] = there_and_back("ours", "theirs", BACK)
@@ -874,14 +993,14 @@ def taken_down(source, target):
     return run
 
 
-for source, target in WAYS:
+for source, target in WAYS + FROM_COCOON:
     CASES[f"{source} to {target}, taken down"] = taken_down(source, target)
 
 
-def nothing_in_it(this):
+def nothing_in_it(this, ways=WAYS):
     """Accounts without a single record, and with a few that are hard to carry."""
     world = this.world
-    for source, target in WAYS:
+    for source, target in ways:
         person = world.sign_up(world.server(source), "empty")
         person.server.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES[:1]}, person.token)
         before = remember(world, person)
@@ -904,14 +1023,20 @@ def nothing_in_it(this):
 
 
 CASES["nothing in it, and strange things"] = nothing_in_it
+if net.COCOON:
+    CASES["nothing in it, and strange things: cocoon to ours"] = lambda this: nothing_in_it(this, [("cocoon", "ours")])
+    CASES["nothing in it, and strange things: ours to cocoon"] = lambda this: nothing_in_it(this, [("ours", "cocoon")])
 
 
 def with_an_app_password(this):
     """Whoever has only that can't take the account away, and hears so before anything has changed."""
     world = this.world
-    for source, target in WAYS:
+    for source, target in WAYS + FROM_COCOON:
         person = world.sign_up(world.server(source), "alice")
         world.live(person, posts=3)
+        if not person.app_password:
+            this.notes.append(f"{source} has no app passwords")
+            continue
         theirs = dataclasses.replace(person, password=person.app_password)
         try:
             with_goat(Move(this, theirs, world.server(target)))
@@ -945,14 +1070,14 @@ def interrupted(source, target):
     return run
 
 
-for source, target in WAYS:
+for source, target in WAYS + FROM_COCOON:
     CASES[f"{source} to {target}, with kills"] = interrupted(source, target)
 
 
-def without_the_old_server(this):
+def without_the_old_server(this, kinds=("theirs", "ours")):
     """The old server is gone for good. They have a file of their repository, their blobs, and a rotation key of their own in the directory."""
     world, network = this.world, this.world.network
-    for kind in ("theirs", "ours"):
+    for kind in kinds:
         old = Server(network, f"gone-{kind}", kind, world.ours.binary if kind == "ours" else None)
         network.crawl(old)
         person = world.sign_up(old, "alice")
@@ -976,8 +1101,9 @@ def without_the_old_server(this):
         target = world.ours
         signing, signing_public = world.new_key()
 
-        def operation(*changes):
-            (folder / "operation.json").write_text(goat("plc", "update", *changes, person.did))  # noqa: B023
+        def operation(*changes, keys=None):
+            changed = json.loads(goat("plc", "update", *changes, person.did)) | (keys or {})  # noqa: B023
+            (folder / "operation.json").write_text(json.dumps(changed))  # noqa: B023
             (folder / "signed.json").write_text(goat("plc", "sign", "--plc-signing-key", secret, "operation.json"))  # noqa: B023
             goat("plc", "submit", "--did", person.did, "signed.json")  # noqa: B023
 
@@ -992,12 +1118,15 @@ def without_the_old_server(this):
             goat("blob", "upload", file)
         target.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES}, move.arrived().sign_in())
         recommended = json.loads(goat("account", "plc", "recommended"))
-        operation("--atproto-key", recommended["verificationMethods"]["atproto"], "--pds", target.url, "--handle", move.handle, "--add-rotation-key", recommended["rotationKeys"][0])
+        # goat takes no other key of the old server out of it, such as the one for spaces.
+        operation("--pds", target.url, "--handle", move.handle, keys={"rotationKeys": [public, *recommended["rotationKeys"]], "verificationMethods": recommended["verificationMethods"]})
         goat("account", "activate")
         look(this, move, before, is_gone=True)
 
 
 CASES["without the old server"] = without_the_old_server
+if net.COCOON:
+    CASES["without the old server, a cocoon"] = lambda this: without_the_old_server(this, ["cocoon"])
 
 
 def to_a_new_server(this):
@@ -1101,6 +1230,8 @@ def pulled(source, how="", blobs=40):
 
         if how == "slow":
             network.set_way(old.name, far=400, rate=200_000)
+        elif how == "without lengths":
+            network.set_way(old.name, unsaid=1)
         elif how in ("away", "killed"):
             network.set_way(old.name, far=100, rate=4_000_000)
         if how == "by the page":
@@ -1210,6 +1341,39 @@ CASES["from bsky.social: who says what"] = who_says_what
 CASES["from bsky.social: turned off later"] = off_at_the_entryway
 
 
+def pulled_aside(source):
+    """The old server has its files elsewhere. This server doesn't go there, and says so at once. What it has fetched is of use all the same."""
+
+    def run(this):
+        world, network = this.world, this.world.network
+        target = Server(network, f"puller-{source}-aside", "ours", world.ours.binary, more={"PULL": "true"})
+        network.crawl(target)
+        old = world.server(source)
+        person = world.sign_up(old, "alice")
+        world.live(person)
+        before = remember(world, person)
+        move = Move(this, person, target)
+        with_account(move)
+        new = move.arrived()
+        new.sign_in()
+        network.set_way(old.name, aside=1)
+        try:
+            target.xrpc(PULL + "startPull", b"", new.token)
+            state = network.wait(lambda: (one := target.xrpc(PULL + "getPull", token=new.token))["state"] != "running" and one, "the end of it", 30)
+            this.is_so("it ends, and says why", (state["state"], state["repository"]["isHere"], "to another address" in state["problem"]), ("failed", True, True))
+            with_page("## With curl", change=is_there)(move)
+        finally:
+            network.set_way(old.name)
+        look(this, move, before)
+        network.end(target.name)
+
+    return run
+
+
+for source in ("theirs", *(["cocoon"] if net.COCOON else [])):
+    CASES[f"fetched by the new server, files elsewhere: {source} to ours"] = pulled_aside(source)
+
+
 def past_a_proxy(this):
     """A proxy in front of the new server takes less at once than the repository has. goat ends there, and nothing has changed for anybody. Then the new server fetches everything, by a way that has no such proxy."""
     world, network = this.world, this.world.network
@@ -1261,8 +1425,8 @@ def in_pieces(this):
 
 CASES["in pieces, by the page"] = in_pieces
 
-for source in ("theirs", "ours"):
-    for how in ("", "by the page", "slow", "away", "killed"):
+for source in ("theirs", "ours", *(["cocoon"] if net.COCOON else [])):
+    for how in ("", "by the page", "slow", "away", "killed", "without lengths"):
         CASES[f"fetched by the new server{', ' if how else ''}{how}: {source} to ours"] = pulled(source, how)
 CASES["fetched by the new server, from nowhere"] = pulled_from_nowhere
 
@@ -1297,7 +1461,7 @@ def many_blobs(source, target, count=5000):
     return run
 
 
-for source, target in WAYS:
+for source, target in WAYS + FROM_COCOON:
     CASES[f"{source} to {target}, 5,000 blobs"] = many_blobs(source, target)
 
 
@@ -1322,6 +1486,7 @@ def with_video(source, target, tool):
 
 
 for source, target, word, tool in (
+    *((("cocoon", "ours", "the page, with curl", BY_PAGE["with curl"]), ("cocoon", "ours", "the new server fetching it", with_pull)) if net.COCOON else ()),
     ("theirs", "ours", "goat migrate", with_goat),
     ("theirs", "ours", "the page, with curl", BY_PAGE["with curl"]),
     ("theirs", "ours", "the new server fetching it", with_pull),
@@ -1331,8 +1496,8 @@ for source, target, word, tool in (
     CASES[f"a video of 300 MB: {source} to {target} with {word}"] = with_video(source, target, tool)
 
 
-def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)), is_narrow=False):
-    """An account with a million records, as life would have made them, and no blobs. What it cost is in the notes. `is_narrow`: the new server stands behind a proxy that takes 100 MB at once, and
+def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)), is_narrow=False, blobs=0):
+    """An account with a million records, as life would have made them, and no blobs, or so many. What it cost is in the notes. `is_narrow`: the new server stands behind a proxy that takes 100 MB at once, and
     waits 100 s for an answer."""
 
     def run(this):
@@ -1340,7 +1505,7 @@ def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)
         # Imports have a setting of their own there.
         roomy = {"RATE_LIMITS_ENABLED": "false", "MAX_REPO_IMPORT_SIZE": 2 << 30} | ({"NODE_OPTIONS": os.environ["NODE_OPTIONS_THERE"]} if "NODE_OPTIONS_THERE" in os.environ else {})
         name = f"{source}-{target}-{this.name.rpartition(' ')[2].lower()}"
-        old = Server(network, f"vast-{name}", source, world.ours.binary if source == "ours" else None, more={"RATE_LIMITS": "false"} if source == "ours" else roomy)
+        old = Server(network, f"vast-{name}", source, world.ours.binary if source == "ours" else None, more={"RATE_LIMITS": "false"} if source == "ours" else roomy if source == "theirs" else {})
         network.crawl(old)
         person = world.sign_up(old, "vast")
         with open(network.folder / "large", "a") as file:
@@ -1355,7 +1520,12 @@ def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)
             return found
 
         def contents(server, token):
-            car.write_bytes(server.xrpc(Y + "getRepo", token=token, did=person.did))
+            data = server.xrpc(Y + "getRepo", token=token, did=person.did)
+            car.write_bytes(data)
+            if "cocoon" in (source, target):
+                # Here it's about what the tree has, and not about what else is in the file.
+                records, wrong = net.modules().verify(data, person.did, world.signer(person.did))
+                return len(records), hashlib.sha256(repr(sorted(records.items())).encode()).hexdigest(), wrong
             said = subprocess.run([importer, "sum", "-file", car], check=True, stdout=subprocess.PIPE, text=True).stdout
             # Its commit is another one at each server.
             return said.split(":")[1].split()[0], said.split()[-1], server.xrpc(S + "checkAccountStatus", token=token)["indexedRecords"]
@@ -1366,12 +1536,27 @@ def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)
         old.xrpc(S + "activateAccount", b"", person.token)
         old.xrpc("app.bsky.actor.putPreferences", {"preferences": PREFERENCES}, person.token)
         old.xrpc(R + "createRecord", {"repo": person.did, "collection": POST, "record": {"$type": POST, "text": "that was a lot", "createdAt": NOW}}, person.token)
+        if blobs:
+            step(f"{blobs} blobs into the old server", lambda: world.live(person, posts=0, blobs=blobs))
+
+        def files(server, token):
+            cids, cursor = [], ""
+            while (page := server.xrpc(Y + "listBlobs", token=token, did=person.did, limit=1000, **({"cursor": cursor} if cursor else {})))["cids"]:
+                cids, cursor = cids + page["cids"], page.get("cursor")
+                if not cursor:
+                    break
+            return sorted(cids)
+
+        there = files(old, person.token)
         world.is_known(person)
         before = step("the old server's export", lambda: contents(old, person.token))
-        this.notes.append(f"{before[2]} records, {car.stat().st_size >> 20} MB")
+        this.notes.append(f"{old.xrpc(S + 'checkAccountStatus', token=person.token)['indexedRecords']} records, {car.stat().st_size >> 20} MB")
 
         new = world.server(target)
-        if target == "theirs":
+        if blobs and target == "ours":
+            new = Server(network, f"roomy-{name}", "ours", world.ours.binary, more={"PULL": "true"})
+            network.crawl(new)
+        elif target == "theirs":
             new = Server(network, f"roomy-{name}", "theirs", more=roomy)
             network.crawl(new)
         elif is_narrow:
@@ -1387,11 +1572,15 @@ def large(source, target, tool, records=int(os.environ.get("RECORDS", 1_000_000)
         new = move.arrived()
         new.sign_in()
         this.is_so("everything is there", contents(new.server, new.token), before)
+        this.is_so("and all blobs", (len(there) >= blobs, files(new.server, new.token)), (True, there))
+        for cid in there:
+            blob = new.server.xrpc(Y + "getBlob", fine=False, did=person.did, cid=cid)
+            this.is_so(f"the blob {cid}", blob.status == 200 and cid_text(cid_of(RAW, blob.body)) == cid)
         this.is_so("active at the new server, and nowhere else", (new.server.xrpc(Y + "getRepoStatus", did=person.did)["active"], old.xrpc(Y + "getRepoStatus", did=person.did)["active"]), (True, False))
         made = new.server.xrpc(R + "createRecord", {"repo": person.did, "collection": POST, "record": {"$type": POST, "text": "here I am", "createdAt": NOW}}, new.token)
         this.is_so("whoever follows the relay knows the last commit", (world.network.seen(person.did) or {}).get("rev") if world.is_known(new) and made else None, new.server.xrpc(Y + "getLatestCommit", did=person.did)["rev"])
         network.end(old.name)
-        if move.target.name not in ("theirs", "ours", "second"):
+        if move.target.name not in ("theirs", "ours", "second", "cocoon"):
             network.end(move.target.name)
 
     return run
@@ -1409,13 +1598,23 @@ if net.IMPORT_TOOL.exists():
     LARGE["a million records: ours to a narrow one, fetched"] = large("ours", "ours", with_page("## With curl", "### The new server fetches it", (2, 4)), is_narrow=True)
 
 
-def at_once(this):
+if net.IMPORT_TOOL.exists():
+    for source, target in FROM_COCOON:
+        for word, tool in {"migrate": with_goat, "curl": BY_PAGE["with curl"], "script": with_script}.items():
+            LARGE[f"200,000 records and 2,000 blobs: {source} to {target} with {word}"] = large(source, target, tool, 200_000, blobs=2000)
+    if net.COCOON:
+        LARGE["200,000 records and 2,000 blobs: cocoon to ours, fetched"] = large("cocoon", "ours", with_page("## With curl", "### The new server fetches it", (2, 4)), 200_000, blobs=2000)
+
+
+def at_once(this, ways=WAYS):
     """Many moves, one after the other, with everybody as far away as they are for most. Both servers have news of the account at nearly the same moment, and it has to end as active."""
     world, network = this.world, this.world.network
-    for name, far in (("plc", 60), ("ours", 25), ("second", 25), ("theirs", 25)):
+    for source, target in ways:
+        world.server(source), world.server(target)
+    for name, far in (("plc", 60), ("ours", 25), ("second", 25), ("theirs", 25), ("cocoon", 25)):
         network.set_way(name, far=far)
     try:
-        for source, target in WAYS:
+        for source, target in ways:
             moved = []
             for _ in range(int(os.environ.get("AT_ONCE", 12))):
                 person = world.sign_up(world.server(source), "quick")
@@ -1436,11 +1635,210 @@ def at_once(this):
             for did in lost():
                 this.notes.append(f"{did}: {' '.join(network.seen(did)['events'])}")
     finally:
-        for name in ("plc", "ours", "second", "theirs"):
+        for name in ("plc", "ours", "second", "theirs", "cocoon"):
             network.set_way(name)
 
 
 CASES["at once"] = at_once
+if net.COCOON:
+    CASES["at once: cocoon to ours"] = lambda this: at_once(this, [("cocoon", "ours")])
+
+
+# ---- What cocoon has and others haven't
+
+
+def with_device(kind, tool):
+    """Signing in takes a code from an authenticator app, a YubiKey or a sheet of paper, and no mail comes."""
+
+    def run(this):
+        world = this.world
+        person = world.sign_up(world.server("cocoon"), "alice")
+        world.live(person, posts=3)
+        person.has_factor, person.device = True, kind(person)
+        before = remember(world, person)
+        mails = len(world.network.mails(person.email))
+        move = Move(this, person, world.ours)
+        tool(move)
+        if tool is with_moover:
+            before["preferences"] = [one for one in before["preferences"] if one["$type"] != "app.bsky.actor.defs#personalDetailsPref"]
+        this.is_so("the only mail from the old server is the one with the code for the DID", [one["subject"] for one in world.network.mails(person.email)[mails:] if "PLC" not in one["subject"] and one["from"].endswith(person.server.host)], [])
+        look(this, move, before)
+
+    return run
+
+
+def from_elsewhere(this):
+    """They have come to cocoon from the reference before, and move on to ours. Nobody whom they have left has a say in their DID."""
+    world = this.world
+    person = world.sign_up(world.theirs, "alice")
+    world.live(person)
+    before = remember(world, person)
+    first = Move(this, person, world.server("cocoon"))
+    BY_PAGE["with curl"](first)
+    here = look(this, first, before)
+    before = remember(world, here)
+    second = Move(this, here, world.ours)
+    BY_PAGE["with curl"](second)
+    look(this, second, before)
+
+
+def off_before(source, target, tool, sees):
+    """The account is off already when they go. Others hear nothing of its files then, but its owner does."""
+
+    def run(this):
+        world = this.world
+        person = world.sign_up(world.server(source), "alice")
+        world.live(person)
+        before = remember(world, person)
+        person.server.xrpc(S + "deactivateAccount", {}, person.token)
+        move = Move(this, person, world.server(target))
+        try:
+            tool(move)
+        except Refused as error:
+            this.is_so("somebody who doesn't say who they are gets nothing", sees, False)
+            this.notes.append(str(error)[-300:])
+            this.is_so("the DID is where it was", world.home(person.did), person.server.url)
+            # On again where it was, and then by the page once more
+            person.sign_in()
+            person.server.xrpc(S + "activateAccount", b"", person.token)
+            with_page("## With curl", change=is_there)(move)
+        else:
+            this.is_so("its owner gets everything", sees)
+        look(this, move, before)
+
+    return run
+
+
+def broken_off(source, target):
+    """They stop after each step of the page, and begin once more with an account that is at the new server already."""
+
+    def run(this):
+        world = this.world
+        for step in range(2, 8):
+            person = world.sign_up(world.server(source), "alice")
+            world.live(person, posts=20)
+            before = remember(world, person)
+            move = Move(this, person, world.server(target))
+            with_page("## With curl", change=lambda script, step=step: script[: script.index(f"\n# {step}. ")])(move)
+            status = person.server.xrpc(Y + "getRepoStatus", did=person.did)["active"]
+            this.is_so(f"active at the old server before step {step}", status)
+            if step == 7:
+                # The DID names the new server by now. Beginning anew ends at the sixth step, and the seventh is all that is left.
+                try:
+                    with_page("## With curl", change=is_there)(move)
+                    this.wrong.append("a second operation went through")
+                except Refused as error:
+                    this.notes.append(f"all of it again after step 6: {str(error)[-250:]}")
+                with_page("## With curl", change=lambda script: "\n".join([is_there(script).partition("\n# 2. ")[0].replace("OLD=$(", "_=$("), script[script.index("\n# 7. ") :]]))(move)
+            else:
+                with_page("## With curl", change=is_there)(move)
+            look(this, move, before)
+
+    return run
+
+
+def a_long_life(source, target, tool, seed=0):
+    """Years with things written, changed, deleted and written again, the same thing under several keys, and files that no record names any more."""
+
+    def run(this):
+        world, chance = this.world, random.Random(seed)
+        person = world.sign_up(world.server(source), "old")
+        world.live(person, posts=50)
+        ask, token, did, keys = person.server.xrpc, person.token, person.did, []
+
+        def picture():
+            """One of 12. It goes when the last record that names it does, so it is sent each time."""
+            blob = ask(R + "uploadBlob", b"\xff\xd8\xff\xe0" + f"{person.name} {chance.randrange(12)}".encode() * 900, token, kind="image/jpeg")["blob"]
+            person.kinds[blob["ref"]["$link"]] = "image/jpeg"
+            return blob
+
+        def thing():
+            """One of few, so that many are the same."""
+            collection = chance.choice((POST, LIKE, "com.example.thing"))
+            record = {"$type": collection, "text": f"{chance.randrange(6)}", "createdAt": NOW}
+            if chance.random() < 0.3:
+                record["embed"] = {"$type": "app.bsky.embed.images", "images": [{"image": picture(), "alt": ""}]}
+            return collection, record
+
+        for number in range(700):
+            what, (collection, record) = chance.random(), thing()
+            if what < 0.5 or not keys:
+                keys.append((collection, tid(2_000_000 + chance.randrange(1 << 40))))
+                ask(R + "createRecord", {"repo": did, "collection": collection, "rkey": keys[-1][1], "record": record, "validate": False}, token)
+            elif what < 0.7:
+                collection, rkey = chance.choice(keys)
+                ask(R + "putRecord", {"repo": did, "collection": collection, "rkey": rkey, "record": record | {"$type": collection}, "validate": False}, token)
+            elif what < 0.95:
+                collection, rkey = keys.pop(chance.randrange(len(keys)))
+                ask(R + "deleteRecord", {"repo": did, "collection": collection, "rkey": rkey}, token)
+            else:
+                gone, new = [keys.pop() for _ in range(min(len(keys), 5))], [(thing(), tid(3_000_000 + chance.randrange(1 << 40))) for _ in range(9)]
+                writes = [{"$type": R + "applyWrites#delete", "collection": collection, "rkey": rkey} for collection, rkey in gone]
+                writes += [{"$type": R + "applyWrites#create", "collection": collection, "rkey": rkey, "value": record} for (collection, record), rkey in new]
+                keys += [(collection, rkey) for (collection, _), rkey in new]
+                ask(R + "applyWrites", {"repo": did, "writes": writes, "validate": False}, token)
+        before = remember(world, person)
+        this.is_so("the old server has what was written", {f"{collection}/{rkey}" for collection, rkey in keys} <= set(before["records"]))
+        # The file that people get has what is there now, and perhaps more.
+        move = Move(this, person, world.server(target))
+        tool(move)
+        look(this, move, before)
+
+    return run
+
+
+def an_agent(this):
+    """An account that somebody made for a program. It can't change its DID itself, but whoever holds the key that comes first there can."""
+    world, network = this.world, this.world.network
+    old = Server(network, "agency", "cocoon")
+    # The setting names the account that may make others.
+    owner = world.sign_up(old, "owner")
+    old.more["AGENT_PRINCIPALS"] = owner.did
+    old.again()
+    network.crawl(old)
+    # The relay tries again after some seconds, and hears only what comes from then on.
+    time.sleep(6)
+    secret, public = world.new_key()
+    made = old.xrpc("at.hailey.cocoon.createAgent", {"handle": f"helper.{old.host}", "recoveryKey": public}, owner.sign_in())
+    agent = Person("helper", old, made["handle"], f"helper@mail.{DOMAIN}", made["password"], made["did"])
+    agent.sign_in()
+    world.live(agent, posts=5)
+    before = remember(world, agent)
+    move = Move(this, agent, world.ours)
+    try:
+        BY_PAGE["with curl"](move)
+        this.wrong.append("it has moved itself")
+    except Refused as error:
+        this.notes.append(str(error)[-300:])
+    this.is_so("it is where it was", world.home(agent.did), old.url)
+    # By now it has an account at the new server, with all that belongs to it.
+    folder = network.folder / "home" / "the-owner-of-the-agent"
+    folder.mkdir()
+    script = commands("### The old server is gone, or sends no code")
+    sign_in = next(line for line in script.splitlines() if line.startswith("goat account login"))
+    aliases = [one for one in world.document(agent.did)["alsoKnownAs"] if not one.startswith("at://")]
+    values = {"NEW": move.target.url, "DID": agent.did, "NEW_HANDLE": move.handle, "EMAIL": move.email, "INVITE": "", "NEW_PASSWORD": move.password, "OWN_SECRET": secret}
+    type_in(world, agent, "\n".join([script.partition("\n# 1. ")[0], sign_in, script[script.index("\n# 4. ") :]]), values, folder)
+    old.xrpc(S + "deactivateAccount", {}, before["token"])
+    this.is_so("whose agent it is still stands in the DID", [one for one in world.document(agent.did)["alsoKnownAs"] if not one.startswith("at://")], aliases)
+    look(this, move, before)
+    network.end(old.name)
+
+
+if net.COCOON:
+    for word, kind in (("an authenticator app", devices.App), ("a YubiKey", devices.YubiKey), ("a backup code", devices.Paper)):
+        for tool_word, tool in FACTOR.items():
+            CASES[f"{word} to sign in: cocoon to ours with {tool_word}"] = with_device(kind, tool)
+    CASES["theirs to cocoon to ours"] = from_elsewhere
+    CASES["an agent: cocoon to ours"] = an_agent
+    CASES["ours to cocoon and back, by the page with curl"] = there_and_back("ours", "cocoon", with_page("## With curl", change=is_there))
+    CASES["cocoon to ours and back, by the page with curl"] = there_and_back("cocoon", "ours", with_page("## With curl", change=is_there))
+    CASES["cocoon to ours and back, by the page"] = there_and_back("cocoon", "ours", BACK)
+for source, target in FROM_COCOON or [("theirs", "ours")]:
+    CASES[f"broken off after each step: {source} to {target}"] = broken_off(source, target)
+    CASES[f"off already: {source} to {target}, by the page with curl"] = off_before(source, target, BY_PAGE["with curl"], False)
+    for seed in range(int(os.environ.get("LIVES", 1))):
+        CASES[f"a long life: {source} to {target}, {seed}"] = a_long_life(source, target, BY_PAGE["with curl"], seed)
 
 
 def main():

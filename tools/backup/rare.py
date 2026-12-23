@@ -2,7 +2,7 @@
 """What hardly ever happens to a backup, each made on purpose, with a bucket that takes its time.
 
     tools/rig/build.py --real store build
-    tools/backup/rare.py [--binary FILE] [held] [hushed] [holes] [nothing]
+    tools/backup/rare.py [--binary FILE] [held] [hushed] [holes] [nothing] [apart]
     tools/backup/plants.py gives-up && tools/backup/rare.py --binary $RIG/../plants/gives-up ended
 
   held     two servers begin with one place in the same seconds, and the claim of the first is there only when the second has gone on. So there are two, and only the second one's counts
@@ -10,7 +10,9 @@
   holes    somebody has removed two parts of the log. The server sends it once more, and is killed when it has mended the first. The next one has to see the second, and to call nothing safe before that is there
 
   nothing  something in front of the bucket says 404 to everything for a while, as some do when what is behind them starts again: to a server that runs, and to one that begins. Nothing of that is a word of the bucket
-  ended    the same with a program whose thread ends at such an answer, as ours did once. Then it has to say so at once. Only if it is asked for
+  apart    an older copy is put back while the bucket is away. After ten seconds the server goes on, and people write. Then the bucket is back, the next start is refused, and somebody says `renumber`, as the log tells. What a
+           restore brings after that has to be what this server has, though the old one had written something else at the same positions
+  ended    the same as `nothing` with a program whose thread ends at such an answer, as ours did once. Then it has to say so at once. Only if it is asked for
 
 The exit status is 0 if all went as expected.
 """
@@ -297,6 +299,60 @@ async def nothing(binary):
     await place.close()
 
 
+async def records(its):
+    """The status and the texts of the first account."""
+    client, account = its.client(), its.accounts[0]
+    answer = await client.get("com.atproto.repo.listRecords", repo=account.did, collection=NOTE, limit=100)
+    client.close()
+    return answer.status, sorted(record["value"]["text"] for record in answer.json().get("records", []))
+
+
+async def apart(binary):
+    place = Place("apart")
+    await place.open()
+    its = site("apart", binary)
+    await its.begin(1, **place.settings)
+    await write(its, 5, 100)
+    await until(its, "it is well", lambda it: it["state"] == "well")
+    await end(its)
+    data, copy = its.folder / "data", its.folder / "copy"
+    shutil.copytree(data, copy)
+    await its.start()
+    await write(its, 20, 100)
+    await asyncio.sleep(2)
+    await end(its)
+    shutil.rmtree(data)
+    copy.rename(data)
+    await place.close()
+    took = await its.start()
+    check(took > 9, f"without the bucket the older copy is served, after {took:.1f} s")
+    await write(its, 8, 100)
+    await asyncio.sleep(1)
+    await end(its)
+    await place.open()
+    mark = its.server.log.stat().st_size
+    check(await its.server.start() is None and any("OLDER THAN ITS BACKUP" in line for line in said(its, mark)), "with the bucket it is refused")
+    process = await asyncio.create_subprocess_exec(str(binary), "renumber", str(data), "--old-has-ended", env=dict(its.server.environment), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    text = (await process.communicate())[0].decode()
+    check(process.returncode == 0, f"renumber{'' if process.returncode == 0 else ': ' + text}")
+    await its.start()
+    await write(its, 5, 100)
+    begun = datetime.datetime.now(datetime.timezone.utc)
+    await until(its, "it is well again", lambda it: it["state"] == "well" and it["safeAt"] > f"{begun + datetime.timedelta(seconds=1):%Y-%m-%dT%H:%M:%S}")
+    there = await records(its)
+    check(there[0] == 200 and len(there[1]) == 18, f"it has what the copy had, what it wrote by itself, and what came since: {there[0]}, {len(there[1])} records")
+    await end(its)
+    status, text, _ = await restore(its, "again")
+    if check(status == 0 and "NOT THE NEWEST" not in text, f"a restore works{'' if status == 0 else ': ' + text}"):
+        shutil.rmtree(data)
+        (its.folder / "again").rename(data)
+        await its.start()
+        again = await records(its)
+        check(again == there, f"and brings the same: {again[0]}, {len(again[1])} records")
+        await end(its, signal.SIGKILL)
+    await place.close()
+
+
 async def ended(binary):
     place = Place("ended")
     await place.open()
@@ -318,10 +374,10 @@ async def ended(binary):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=pathlib.Path, default=ends.RIG / "target/debug/diamondback")
-    parser.add_argument("which", nargs="*", metavar="NAME", help="held, hushed, holes, nothing, or all four; or ended")
+    parser.add_argument("which", nargs="*", metavar="NAME", help="held, hushed, holes, nothing, apart, or all five; or ended")
     args = parser.parse_args()
-    for work in (held, hushed, holes, nothing, ended):
-        if work.__name__ in (args.which or ["held", "hushed", "holes", "nothing"]):
+    for work in (held, hushed, holes, nothing, apart, ended):
+        if work.__name__ in (args.which or ["held", "hushed", "holes", "nothing", "apart"]):
             await work(args.binary)
     print(f"{checks[0]} checks went as expected, {checks[1]} didn't")
     sys.exit(1 if checks[1] else 0)

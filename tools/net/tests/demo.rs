@@ -166,6 +166,9 @@ pub struct Demo {
     pub taken: Arc<AtomicU64>,
     pub consumers_gone: Arc<AtomicUsize>,
     pub failed_reads: Arc<AtomicU64>,
+    /// Requests whose body nobody reads yet, and the names of those that broke off.
+    pub unread: Mutex<Vec<(Reply, Incoming)>>,
+    pub broken: Arc<Mutex<Vec<String>>>,
 }
 
 impl Demo {
@@ -194,6 +197,8 @@ impl Demo {
             taken: Arc::new(AtomicU64::new(0)),
             consumers_gone: Arc::new(AtomicUsize::new(0)),
             failed_reads: Arc::new(AtomicU64::new(0)),
+            unread: Mutex::new(Vec::new()),
+            broken: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -214,7 +219,7 @@ impl Handler for Demo {
             head.note.set(word.repeat(number(head, "times", 1))).unwrap();
         }
         match head.path.as_str() {
-            "/upload" | "/through" | "/drop" | "/hold-body" | "/hold-upload" | "/noted-stream" => Admit::Stream,
+            "/upload" | "/through" | "/drop" | "/hold-body" | "/hold-upload" | "/noted-stream" | "/not-yet" => Admit::Stream,
             "/either" => Admit::Either { max: number(head, "max", 100_000) },
             "/refuse" => Admit::Answer(Response::text(401, "no")),
             _ => Admit::Body { max: number(head, "max", 100_000) },
@@ -306,6 +311,12 @@ impl Handler for Demo {
             ("/either", RequestBody::Bytes(bytes)) => {
                 let sum = bytes.iter().fold(0u64, |sum, &it| sum.wrapping_mul(31).wrapping_add(it as u64));
                 reply.answer(Response::text(200, &format!("at once: {} {sum}", bytes.len())));
+            }
+            // Nobody reads the body before a test says so, and meanwhile it is told if that breaks off.
+            ("/not-yet", RequestBody::Stream(body)) => {
+                let (broken, name) = (self.broken.clone(), head.query_value("name").unwrap_or("").to_string());
+                body.line().when_broken(Box::new(move || broken.lock().unwrap().push(name)));
+                self.unread.lock().unwrap().push((reply, body));
             }
             ("/upload" | "/either", RequestBody::Stream(mut body)) => {
                 let (streamed, failed) = (self.streamed.clone(), self.failed_reads.clone());

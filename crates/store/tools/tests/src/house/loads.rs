@@ -163,6 +163,10 @@ fn a_smaller_key_after_so_many_pages() {
 struct Slow(Mutex<Vec<String>>);
 
 impl store::ship::Copier for Slow {
+    fn may_begin(&self) -> bool {
+        true
+    }
+
     fn begin(&self, paths: &[String]) {
         self.0.lock().unwrap().extend(paths.iter().cloned());
     }

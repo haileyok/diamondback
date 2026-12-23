@@ -279,6 +279,31 @@ fn a_large_blob_waits_for_the_disk() {
     answer_of(site.upload(&token, &vec![1; 300_000])).ok();
 }
 
+/// Six at once from one account, of which two find a place: no thread waits for the others, and each gets in. What the server ends for hears so at once.
+#[test]
+fn large_blobs_of_one_account_wait_for_each_other() {
+    let (proxy, address) = Proxy::start();
+    let site = Site::with_config(proxy, address, |config| config.blob_limit = 20 << 20, |_| ());
+    let made = site.world.account("alice");
+    let (token, account) = (made.at("accessJwt"), site.world.server.store.account(&made.at("did")).unwrap());
+    for round in 0..6u8 {
+        let answers: Vec<_> = (0..6).map(|number| site.upload(&token, &vec![1 + 6 * round + number; 9_000_000])).collect();
+        answers.into_iter().for_each(|answer| drop(answer_of(answer).ok()));
+    }
+    let uploads = &site.world.server.uploads;
+    until("nobody has a place", || uploads.count() == 0);
+    assert_eq!(uploads.waiting(), 0);
+    let places = [1, 2].map(|_| uploads.take(client("127.0.0.1"), account, 0, server::steady_ms()).unwrap());
+    let waits = site.upload(&token, &vec![100; 9_000_000]);
+    until("it waits", || uploads.waiting() == 1);
+    site.pds.hurry();
+    let (status, name, message) = BUSY;
+    answer_of(waits).is(status, name, message);
+    answer_of(site.upload(&token, &vec![101; 9_000_000])).is(status, name, message);
+    drop(places);
+    answer_of(site.upload(&token, &vec![102; 9_000_000])).ok();
+}
+
 /// Strangers can have us ask servers of theirs, which take their time, and whoever has a session can make us ask the PLC directory. That keeps nobody from the mail
 /// that gets the account back.
 #[test]

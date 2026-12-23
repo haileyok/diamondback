@@ -37,6 +37,8 @@ struct Queue {
     /// Set while the connection waits.
     writer: Waker,
     writer_waits: bool,
+    /// Called if it is cut short (`Line`).
+    call: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Queue {
@@ -96,6 +98,7 @@ impl Pipe {
             reader_waits: false,
             writer,
             writer_waits: false,
+            call: None,
         })))
     }
 
@@ -170,8 +173,15 @@ impl Pipe {
 
     /// It was cut short. If that is said twice, the first reason counts.
     pub fn fail(&self, error: ClientError) {
-        self.0.lock().unwrap().failure.get_or_insert_with(|| error);
+        let call = {
+            let mut queue = self.0.lock().unwrap();
+            queue.failure.get_or_insert_with(|| error);
+            queue.call.take()
+        };
         self.tell();
+        if let Some(call) = call {
+            call();
+        }
     }
 
     /// Fails, and throws away what waits here.
@@ -211,6 +221,11 @@ impl Incoming {
         Incoming { pipe, parked: None }
     }
 
+    /// For somebody who doesn't read it yet, and wants to hear if nobody is there any more who sends it.
+    pub fn line(&self) -> Line {
+        Line(self.pipe.clone())
+    }
+
     /// The next piece, for a thread that may wait. `Ok(None)` is the end, and `Err` a body that was cut short.
     pub fn read(&mut self) -> io::Result<Option<Arc<Vec<u8>>>> {
         self.read_until(None)
@@ -232,6 +247,24 @@ impl Incoming {
             }
         };
         next_piece(&mut || self.next(FULL), &parked, until)
+    }
+}
+
+/// Where a body comes from.
+pub struct Line(Arc<Pipe>);
+
+impl Line {
+    /// Calls this once if the body is cut short, and at once if it has been. It is called on an event loop's thread, so it only hands something on. **A client that closes its end isn't always noticed:** while nobody
+    /// reads, what it had sent before that stands in its own kernel, and the end behind it. A reset is noticed, and so is a body of less than fits in here.
+    pub fn when_broken(self, call: Box<dyn FnOnce() + Send>) {
+        {
+            let mut queue = self.0.0.lock().unwrap();
+            if queue.failure.is_none() {
+                queue.call = if queue.is_dropped { None } else { Some(call) };
+                return;
+            }
+        }
+        call();
     }
 }
 
@@ -336,6 +369,7 @@ impl Drop for Incoming {
         let writer = {
             let mut queue = self.pipe.0.lock().unwrap();
             queue.is_dropped = true;
+            queue.call = None;
             queue.clear();
             if queue.has_ended || queue.failure.is_some() { None } else { Some(queue.writer.clone()) }
         };

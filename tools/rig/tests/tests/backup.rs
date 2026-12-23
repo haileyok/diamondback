@@ -29,7 +29,7 @@ mod whole {
     use backup::names::{self, List, Part};
     use backup::refetch::refetch;
     use backup::seal::Keys;
-    use backup::texts::{Alive, Claim};
+    use backup::texts::{Alive, Base, Claim};
     use backup::{Backup, Held, Jump, Kind, Rows, Settings, Target, checking};
     use cbor::{Cid, Codec};
     use std::collections::BTreeMap;
@@ -55,8 +55,9 @@ mod whole {
     }
 
     fn jumps_of(view: &View) -> Result<Vec<Jump>, ReadError> {
-        Ok(view.meta(b"jump")?.into_iter().map(|row| {
-            let numbers: Vec<u64> = std::str::from_utf8(&row).unwrap().split(' ').map(|number| number.parse().unwrap()).collect();
+        let row = view.meta(b"jump")?.unwrap_or_default();
+        Ok(std::str::from_utf8(&row).unwrap().lines().map(|line| {
+            let numbers: Vec<u64> = line.split(' ').map(|number| number.parse().unwrap()).collect();
             Jump { life: numbers[0] as u32, from: numbers[1], to: numbers[2] }
         }).collect())
     }
@@ -104,7 +105,9 @@ mod whole {
 
         pub fn write(&mut self, batch: Batch) {
             let batch_rows = batch.meta.clone();
+            let until = Instant::now() + Duration::from_secs(60);
             let ticket = loop {
+                assert!(Instant::now() < until, "the store takes nothing any more");
                 match self.store.submit(batch.clone()) {
                     Ok(ticket) => break ticket,
                     Err(store::SubmitError::NotYet | store::SubmitError::Full) => std::thread::sleep(Duration::from_millis(5)),
@@ -197,7 +200,10 @@ mod whole {
     /// What the server's own rows say of it.
     fn mark(begun: &Begun) -> Result<(), String> {
         let jump = begun.jump;
-        begun.store.submit(Batch { meta: vec![(0, b"jump".to_vec(), Some(format!("{} {} {}", jump.life, jump.from, jump.to).into_bytes()))], ..empty() }).unwrap();
+        // Each of them stays, as in the program, but for one that was cut off.
+        let before = begun.store.view(0, Reads::Wait).map_or(vec![], |view| jumps_of(&view).unwrap());
+        let row = before.iter().filter(|its| its.from != jump.from).chain([&jump]).map(|jump| format!("{} {} {}\n", jump.life, jump.from, jump.to)).collect::<String>().into_bytes();
+        begun.store.submit(Batch { meta: vec![(0, b"jump".to_vec(), Some(row))], ..empty() }).unwrap();
         while begun.store.sync() {}
         begun.finish()
     }
@@ -736,6 +742,497 @@ mod whole {
             }
         }
         store.close().unwrap();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Lets the housekeeper begin when it is told to.
+    struct Word(std::sync::atomic::AtomicBool);
+
+    impl store::ship::Copier for Word {
+        fn may_begin(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn begin(&self, _paths: &[String]) {}
+        fn is_there(&self, _paths: &[String]) -> bool {
+            true
+        }
+        fn deleted(&self, _end: Position) {}
+    }
+
+    /// Each file with what it has. Of the log's mark and of the lock nobody says that they stay.
+    fn bytes_of(store: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let names = objects(store).into_iter().map(|path| path.strip_prefix(store).unwrap().to_path_buf());
+        names.filter(|name| !name.ends_with("log/mark") && !name.ends_with("LOCK")).map(|name| (name.clone(), std::fs::read(store.join(&name)).unwrap())).collect()
+    }
+
+    /// Writes until the store says `NotYet` or `Full`, and gives which, with what it has taken.
+    fn until_it_stops(store: &Store, rows: &mut BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>, round: &mut u32) -> store::SubmitError {
+        loop {
+            *round += 1;
+            let its = [(1 + *round % 5, format!("w/{round}").into_bytes(), Some((0..3000u32).map(|n| (n.wrapping_mul(2654435761).wrapping_add(*round * 7919) >> 13) as u8).collect::<Vec<u8>>()))];
+            match store.submit(Batch { meta: its.to_vec(), ..empty() }) {
+                Ok(_) => rows.extend(its.map(|(owner, key, value)| ((owner, key), value))),
+                Err(error) => return error,
+            }
+            assert!(*round < 100_000, "it takes everything and lets go of nothing");
+        }
+    }
+
+    /// A store whose housekeeper may not begin yet takes writes until it is full, does nothing by itself, and closes at once. Once it is told, it goes on.
+    #[test]
+    fn a_store_that_waits_for_the_word() {
+        for (name, options) in [("next", Options { tail_bytes: 64 << 20, ..small() }), ("tail", Options { segment_bytes: 8 << 20, ..small() })] {
+            for ends in ["told", "closed", "by-hand"] {
+                let place = place(&format!("word-{name}-{ends}"));
+                let folder = place.join("store");
+                let mut rows = BTreeMap::new();
+                let mut round = 0;
+                {
+                    let store = Store::open(&folder, &options).unwrap();
+                    for number in 1..6 {
+                        assert_eq!(store.reserve_account(), number);
+                        let account = vec![(number, format!("did:plc:{number:024}"))];
+                        while store.submit(Batch { accounts: account.clone(), ..empty() }).is_err() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    store.close().unwrap();
+                }
+                let word = std::sync::Arc::new(Word(false.into()));
+                let store = Store::open(&folder, &Options { copier: Some(word.clone()), by_hand: ends == "by-hand", ..options.clone() }).unwrap();
+                let is_quiet = || {
+                    let there: Vec<PathBuf> = bytes_of(&folder).into_keys().collect();
+                    there.iter().all(|name| name.starts_with("log") && !name.ends_with("next"))
+                };
+                let begun = Instant::now();
+                let error = until_it_stops(&store, &mut rows, &mut round);
+                println!("{name} {ends}: {error:?} after {round} batches, {:?}", begun.elapsed());
+                if ends == "by-hand" {
+                    // Whoever has no threads says himself when.
+                    let until = Instant::now() + Duration::from_secs(20);
+                    while !matches!(store.submit(Batch { meta: vec![(1, b"after".to_vec(), Some(b"it".to_vec()))], ..empty() }), Ok(_)) {
+                        assert!(Instant::now() < until);
+                        while store.sync() {}
+                        store.keep();
+                    }
+                    rows.insert((1, b"after".to_vec()), Some(b"it".to_vec()));
+                } else {
+                    // However often somebody calls the housekeeper.
+                    for _ in 0..300 {
+                        until_it_stops(&store, &mut rows, &mut round);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(is_quiet(), "it has begun");
+                    if ends == "told" {
+                        word.0.store(true, std::sync::atomic::Ordering::Release);
+                        let begun = Instant::now();
+                        for number in 0..500 {
+                            let row = [(2, format!("after/{number}").into_bytes(), Some(vec![7; 3000]))];
+                            while store.submit(Batch { meta: row.to_vec(), ..empty() }).is_err() {
+                                assert!(begun.elapsed() < Duration::from_secs(20), "it takes nothing any more");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            rows.extend(row.map(|(owner, key, value)| ((owner, key), value)));
+                            if number == 0 {
+                                println!("   it takes writes again {:?} after the word", begun.elapsed());
+                            }
+                        }
+                    }
+                }
+                let begun = Instant::now();
+                store.close().unwrap();
+                assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+                assert!(ends != "closed" || is_quiet());
+                drop(store);
+                let store = Store::open(&folder, &options).unwrap();
+                holds(&store, &rows);
+                store.close().unwrap();
+                std::fs::remove_dir_all(&place).unwrap();
+            }
+        }
+    }
+
+    /// As `an_older_copy_that_is_refused_stays_as_it_was`, but byte by byte, with a copy that was made while the server wrote, and with one that was closed.
+    #[test]
+    fn a_refused_copy_byte_by_byte() {
+        for is_closed in [true, false] {
+            let (place, target, first, mut server) = place_with_server(if is_closed { "bytes" } else { "bytes-torn" }, 3);
+            let older = place.join("older");
+            if is_closed {
+                let rows = server.stop();
+                copy_all(&first, &older);
+                server = Server::start(&first, &target).unwrap();
+                server.rows = rows;
+            } else {
+                // Somebody copies the files of a server that runs, and gets a half of the group that is on its way.
+                copy_all(&first, &older);
+                let log = objects(&older.join("store/log")).into_iter().filter(|path| path.file_name().unwrap().len() > 10).next_back().unwrap();
+                let bytes = std::fs::read(&log).unwrap();
+                let end = bytes.iter().rposition(|byte| *byte != 0).unwrap();
+                let mut torn = bytes.clone();
+                // A part of a group that was on its way, behind the last one.
+                let at = (end + 1).next_multiple_of(4096);
+                torn[at + 100..at + 3000].fill(77);
+                std::fs::write(&log, torn).unwrap();
+            }
+            fill(&mut server, 1..11, 3);
+            server.settle();
+            server.stop();
+            let look = |folder: &Path| {
+                let store = Store::open(folder, &Options { by_hand: true, ..small() }).unwrap();
+                let end = store.shipping().durable();
+                store.close().unwrap();
+                end
+            };
+            // Where it ends for whoever renumbers it without a start before.
+            copy_all(&older, &place.join("look"));
+            let end = look(&place.join("look/store"));
+            let before = bytes_of(&older.join("store"));
+            let start = |millis: u64| {
+                let backup = Backup::new(Some(settings(&target)));
+                let store = backup.open_store(&older.join("store"), Options { segment_age_ms: 0, tail_bytes: 4 << 10, checkpoint_age_ms: 0, keep_events_ms: 0, mark_ms: 10, ..small() }).unwrap();
+                std::thread::sleep(Duration::from_millis(millis));
+                let why = backup.start(&store, &older.join("store"), "pds.test", &[("session", b"secret")], &rows_of(&older)).unwrap_err();
+                assert!(why.contains("OLDER THAN ITS BACKUP"), "{why}");
+            };
+            // More than once, and the store closes as it is dropped.
+            for millis in [300, 0, 50] {
+                start(millis);
+            }
+            let after = bytes_of(&older.join("store"));
+            let changed: Vec<String> = before.keys().chain(after.keys()).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|name| before.get(*name) != after.get(*name))
+                .map(|name| format!("{}: {:?} and {:?} bytes", name.display(), before.get(name).map(Vec::len), after.get(name).map(Vec::len))).collect();
+            println!("closed {is_closed}: changed {changed:?}");
+            assert_eq!(look(&older.join("store")), end);
+            assert_eq!(renumber(&target, &older, true).unwrap().from, end);
+            if is_closed {
+                assert!(changed.iter().all(|what| what.contains("CLAIM-") || what.contains("log/next")), "{changed:?}");
+            }
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+    }
+
+    /// An older copy that ran for a while without its backup, as when the bucket was away, and wrote things of its own. Meanwhile the old server had gone on behind the copy for `old` rounds, and the copy for `own`. Then somebody
+    /// said `renumber`. Gives the target, the copy and what it has.
+    fn a_copy_of_its_own(place: &Path, first: &Path, target: &Path, server: Server, old: u32, own: u32, touches: bool) -> (PathBuf, BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>, Jump) {
+        let rows = server.stop();
+        let copy = place.join("copy");
+        copy_all(first, &copy);
+        let mut server = Server::start_with(first, target, if touches { Options { tail_bytes: 4 << 10, ..small() } } else { small() }, 0).unwrap();
+        if touches {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        server.rows = rows.clone();
+        for round in 0..old {
+            fill(&mut server, 1..11, 3 + round);
+        }
+        server.settle();
+        server.stop();
+        // The copy, with nobody that it asks. Without a round it is as it was, but for a new file of the log.
+        let options = Options { segment_age_ms: if own == 0 { 0 } else { 6 * 3_600_000 }, ..small() };
+        let mut alone = Server { folder: copy.clone(), target: place.join("nowhere"), store: Store::open(&copy.join("store"), &options).unwrap(), backup: Backup::new(None), rows };
+        for round in 0..own {
+            for number in 1..11 {
+                alone.write(Batch { meta: vec![(number, format!("own/{round}").into_bytes(), Some(format!("of the copy, {number} {round}").into_bytes()))], ..empty() });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        alone.store.close().unwrap();
+        let rows = std::mem::take(&mut alone.rows);
+        drop(alone);
+        assert!(Server::start(&copy, target).is_err_and(|why| why.contains("OLDER THAN ITS BACKUP")), "{old} {own}: an older copy goes on");
+        let jump = renumber(target, &copy, true).unwrap();
+        (copy, rows, jump)
+    }
+
+    /// What a restore of the newest point has that isn't as this server had it. A row of the old server is as wrong as one that is missing.
+    fn wrong_in_a_restore(target: &Path, to: &Path, rows: &BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>) -> Result<(), String> {
+        let restored = bring_back(target, to, None)?;
+        if !restored.is_newest {
+            return Err(format!("not the newest: {:?}", restored.short));
+        }
+        drop(restored);
+        let store = Store::open(&to.join("store"), &small()).map_err(|error| error.to_string())?;
+        let mut there = BTreeMap::new();
+        for number in 1..11 {
+            let view = store.view(number, Reads::Wait).ok_or(format!("account {number} is gone"))?;
+            for prefix in [&b"r/"[..], b"own/"] {
+                for (key, _) in view.scan_meta(prefix, None, 100_000).map_err(|error| format!("account {number}: {error:?}"))? {
+                    there.insert((number, key.clone()), view.meta(&key).map_err(|error| format!("account {number}: {error:?}"))?);
+                }
+            }
+        }
+        store.close().unwrap();
+        let wanted: BTreeMap<_, _> = rows.iter().filter(|(_, value)| value.is_some()).map(|(key, value)| (key.clone(), value.clone())).collect();
+        let name = |key: Option<&(u32, Vec<u8>)>| key.map(|(owner, key)| format!("{} of {owner}", String::from_utf8_lossy(key)));
+        let lacks = name(wanted.iter().find(|(key, value)| there.get(*key) != Some(*value)).map(|(key, _)| key));
+        let foreign = name(there.keys().find(|key| !wanted.contains_key(*key)));
+        if lacks.is_none() && foreign.is_none() { Ok(()) } else { Err(format!("it lacks {lacks:?}, and has {foreign:?} of the other server")) }
+    }
+
+    /// From then on a restore has to bring what that server has, and nothing of what the old one wrote behind the copy, though the logs of both have the same positions.
+    #[test]
+    fn a_copy_that_went_on_by_itself() {
+        let mut wrong = Vec::new();
+        // `touches`: the old server's store has written an empty batch first, as the copy's store does at the beginning of its new file. So both logs have the same bytes there, in different files.
+        for (old, own, touches) in [(3, 0, false), (3, 1, false), (1, 3, false), (12, 2, false), (3, 0, true)] {
+            let (place, target, first, server) = place_with_server(&format!("own-{old}-{own}-{touches}"), 3);
+            let (copy, rows, _) = a_copy_of_its_own(&place, &first, &target, server, old, own, touches);
+            let mut server = Server::start(&copy, &target).unwrap();
+            server.rows = rows;
+            fill(&mut server, 1..11, 40);
+            server.settle();
+            let rows = server.stop();
+            if let Err(what) = wrong_in_a_restore(&target, &place.join("again"), &rows) {
+                wrong.push(format!("{old} {own} {touches}: {what}"));
+            }
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A server that was restored has only just begun, and hasn't written anything yet. What it began with is the newest state, and anything from before that is an older one: then all sessions end, and somebody has to hear it.
+    #[test]
+    fn a_life_that_has_only_begun() {
+        let (place, target, _, mut server) = place_with_server("only-begun", 2);
+        std::thread::sleep(Duration::from_millis(300));
+        let before = backup::when::now_ms();
+        std::thread::sleep(Duration::from_millis(300));
+        fill(&mut server, 1..11, 2);
+        server.settle();
+        server.stop();
+        let second = place.join("second");
+        drop(bring_back(&target, &second, None).unwrap());
+        let server = Server::start(&second, &target).unwrap();
+        assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(2));
+        // As if it had ended with its claim.
+        server.stop();
+        for (piece, path) in log_of(&target) {
+            if piece.life == 2 {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        for sign in objects(&target.join("alive")).into_iter().filter(|path| path.to_str().unwrap().contains("00000002")) {
+            std::fs::remove_file(sign).unwrap();
+        }
+        let newest = bring_back(&target, &place.join("newest"), None).unwrap();
+        assert!(newest.is_newest && newest.short.is_none() && newest.point.life == 1, "{:?}", newest.short);
+        let older = bring_back(&target, &place.join("older"), Some(before)).unwrap();
+        assert!(older.point.at < newest.point.at && !older.is_newest);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// If a life goes on from none, the whole log of its server is there from the beginning on, and yet nobody could make a store of that alone, as no replay goes over a jump. So nothing is safe before a checkpoint is there.
+    #[test]
+    fn a_life_that_goes_on_from_none_needs_a_checkpoint() {
+        let (place, target, first, server) = place_with_server("needs", 3);
+        let (copy, rows, jump) = a_copy_of_its_own(&place, &first, &target, server, 12, 1, false);
+        let index = target.join("index/00000002");
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::set_permissions(&index, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        let mut server = Server::start(&copy, &target).unwrap();
+        server.rows = rows;
+        let begun = Instant::now();
+        let mut is_shut = true;
+        while server.backup.status().remove(0).safe_for.is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(90), "nothing is ever safe");
+            if is_shut && begun.elapsed() > Duration::from_secs(3) {
+                // Whoever restores it now gets what the old server had, and hears that.
+                let restored = bring_back(&target, &place.join("before"), None).unwrap();
+                assert!(restored.point.life == 1 && !restored.is_newest && restored.short.as_ref().is_some_and(|short| short.contains("FROM THE SERVER BEFORE")), "{:?}", restored.short);
+                std::fs::set_permissions(&index, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+                is_shut = false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!is_shut, "it calls something safe that nobody can restore");
+        assert_eq!(wrong_in_a_restore(&target, &place.join("again"), &server.rows), Ok(()));
+        server.stop();
+        // If it ended before its log was there up to the jump, that has come less far than the old server's, by the positions.
+        for path in log_of(&target).into_iter().filter(|(piece, _)| piece.life == 2 && piece.end > jump.from).map(|(_, path)| path).chain(objects(&index)).chain(objects(&target.join("alive")).into_iter().filter(|path| path.to_str().unwrap().contains("00000002"))) {
+            std::fs::remove_file(path).unwrap();
+        }
+        let restored = bring_back(&target, &place.join("early"), None).unwrap();
+        assert!(restored.point.life == 1 && restored.point.at > jump.from && !restored.is_newest && restored.short.as_ref().is_some_and(|short| short.contains("FROM THE SERVER BEFORE")), "{:?}", restored.short);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// The same with a program from before that was mended, which took the old server's log for the front of this one's by the positions alone. The next start notices it, and the backup begins anew.
+    #[test]
+    fn a_life_on_what_another_server_wrote() {
+        // `again`: nobody has started that server with this program. Instead an older copy of it was put back, and somebody has said `renumber` once more. So the life in front of the new one is as it should be, and the one before that isn't.
+        for again in [false, true] {
+            let (place, target, first, server) = place_with_server(&format!("mixed-{again}"), 3);
+            let keys = Keys::new(&KEY);
+            let (mut copy, rows, jump) = a_copy_of_its_own(&place, &first, &target, server, 12, 2, false);
+            let mut server = Server::start(&copy, &target).unwrap();
+            server.rows = rows;
+            fill(&mut server, 1..11, 40);
+            server.settle();
+            let mut rows = server.stop();
+            let older = place.join("older");
+            if again {
+                copy_all(&copy, &older);
+                let mut server = Server::start(&copy, &target).unwrap();
+                server.rows = rows.clone();
+                fill(&mut server, 1..11, 41);
+                server.settle();
+                let newer = server.stop();
+                assert!(newer != rows);
+            }
+            // The claim of that program said that it goes on from life 1, and what our own log has from before that wasn't sent.
+            let path = objects(&target.join("claims")).into_iter().find(|path| path.to_str().unwrap().contains("00000002")).unwrap();
+            let name = name_of(&target, &path);
+            let claim = Claim::read(&keys.open(&name, std::fs::read(&path).unwrap()).unwrap()).unwrap();
+            assert_eq!(claim.base, Some(Base { life: 0, at: jump.from }));
+            std::fs::write(&path, keys.seal(&name, &Claim { base: Some(Base { life: 1, at: jump.from }), jumps: vec![], ..claim }.write()).unwrap()).unwrap();
+            for (piece, path) in log_of(&target) {
+                if piece.life == 2 && piece.end <= jump.from {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            if again {
+                assert!(Server::start(&older, &target).is_err_and(|why| why.contains("OLDER THAN ITS BACKUP")));
+                renumber(&target, &older, true).unwrap();
+                copy = older;
+            } else {
+                assert!(wrong_in_a_restore(&target, &place.join("mixed"), &rows).is_err(), "nothing is wrong with it");
+            }
+            // It begins anew once.
+            for round in [42, 43] {
+                let mut server = Server::start(&copy, &target).unwrap();
+                assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(3));
+                server.rows = rows;
+                fill(&mut server, 1..11, round);
+                server.settle();
+                rows = server.stop();
+            }
+            assert_eq!(wrong_in_a_restore(&target, &place.join("again"), &rows), Ok(()));
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+    }
+
+    /// An older copy that ran for so long without its backup that its log doesn't have the place any more at which the two servers parted. Then nobody can tell that it is one, and it is taken for a server whose bucket was away.
+    /// What the backup has from then on is right all the same: it begins with a gap, and with a checkpoint of this server.
+    #[test]
+    fn a_copy_that_ran_by_itself_for_days() {
+        let (place, target, first, server) = place_with_server("days", 3);
+        let rows = server.stop();
+        let copy = place.join("copy");
+        copy_all(&first, &copy);
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows.clone();
+        fill(&mut server, 1..11, 3);
+        server.settle();
+        server.stop();
+        let end = log_of(&target).last().unwrap().0.end;
+        let options = Options { tail_bytes: 4 << 10, keep_events_ms: 1000, ..small() };
+        let mut alone = Server { folder: copy.clone(), target: place.join("nowhere"), store: Store::open(&copy.join("store"), &options).unwrap(), backup: Backup::new(None), rows };
+        let mut round = 0;
+        while alone.store.shipping().segments()[0] < end {
+            assert!(round < 5000, "the log never lets go of anything");
+            for number in 1..11 {
+                alone.write(Batch { meta: vec![(number, format!("own/{}", round % 50).into_bytes(), Some(vec![round as u8; 2000]))], ..empty() });
+            }
+            round += 1;
+        }
+        alone.store.close().unwrap();
+        let rows = std::mem::take(&mut alone.rows);
+        drop(alone);
+        let mut server = Server::start(&copy, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..11, 40);
+        server.settle();
+        assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(1));
+        let rows = server.stop();
+        assert_eq!(wrong_in_a_restore(&target, &place.join("again"), &rows), Ok(()));
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Two servers that have parted may each have written a file of an account at the same place of its log. Then both have one name, and what the bucket has may be the other one's, as long as ours is.
+    #[test]
+    fn a_file_of_the_other_server_with_the_same_name() {
+        let (place, target, first, server) = place_with_server("same-name", 3);
+        let rows = server.stop();
+        // Until our own log doesn't name the accounts' files any more, so that only the comparison finds them.
+        let due = || Options { tail_bytes: 4 << 10, keep_events_ms: 1000, ..small() };
+        let mut server = Server::start_with(&first, &target, due(), 0).unwrap();
+        server.rows = rows;
+        let begins = |server: &Server| server.store.shipping().segments()[0];
+        let mut round = 3;
+        fill(&mut server, 1..11, round);
+        while begins(&server) == server.store.shipping().origin() {
+            assert!(round < 400, "the log never lets go of anything");
+            round += 1;
+            fill(&mut server, 1..2, round);
+        }
+        server.settle();
+        let (copy, rows, _) = a_copy_of_its_own(&place, &first, &target, server, 1, 1, false);
+        let keys = Keys::new(&KEY);
+        let store = Store::open(&copy.join("store"), &Options { by_hand: true, ..small() }).unwrap();
+        let named: Vec<String> = (2..11).flat_map(|number| store.view(number, Reads::Wait).unwrap().file_names()).collect();
+        store.close().unwrap();
+        drop(store);
+        let theirs = |path: &str| there(&target, &names::thing(&keys.of_file(path), Part { number: 0, count: 1 }));
+        let mut changed = Vec::new();
+        for path in named.iter().filter(|path| theirs(path).exists()) {
+            let name = names::thing(&keys.of_file(path), Part { number: 0, count: 1 });
+            let mut text = keys.open(&name, std::fs::read(theirs(path)).unwrap()).unwrap();
+            let middle = text.len() / 2;
+            text[middle] ^= 1;
+            std::fs::write(theirs(path), keys.seal(&name, &text).unwrap()).unwrap();
+            changed.push(path.clone());
+        }
+        assert!(!changed.is_empty(), "no account has a file there");
+        let mut server = Server::start(&copy, &target).unwrap();
+        server.rows = rows;
+        server.settle();
+        let rows = server.stop();
+        for path in &changed {
+            let name = names::thing(&keys.of_file(path), Part { number: 0, count: 1 });
+            assert!(keys.open(&name, std::fs::read(theirs(path)).unwrap()).unwrap() == std::fs::read(copy.join("store").join(path)).unwrap(), "{path} is the other server's");
+        }
+        assert_eq!(wrong_in_a_restore(&target, &place.join("again"), &rows), Ok(()));
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Somebody puts an older copy back and starts the server. It refuses that, and until then its store must not have done anything by itself: a new file of the log, or another batch, would stand where the old server's log has
+    /// something else. Then `renumber` would take these numbers for ones that both have, and whoever has an event from there wouldn't hear that it is lost.
+    #[test]
+    fn an_older_copy_that_is_refused_stays_as_it_was() {
+        let (place, target, first, server) = place_with_server("older", 3);
+        let rows = server.stop();
+        let older = place.join("older");
+        copy_all(&first, &older);
+        // Where its log ends, and its files, but for an empty one that a start removes. Whoever looks takes a copy, as another server may have it open.
+        let as_it_is = |folder: &Path| {
+            let look = place.join("look");
+            let _ = std::fs::remove_dir_all(&look);
+            copy_all(folder, &look);
+            let names: Vec<PathBuf> = objects(&look.join("store")).iter().map(|path| path.strip_prefix(&look).unwrap().to_path_buf()).filter(|name| !name.ends_with("log/next")).collect();
+            let store = Store::open(&look.join("store"), &Options { by_hand: true, ..small() }).unwrap();
+            let end = store.shipping().durable();
+            store.close().unwrap();
+            (end, names)
+        };
+        let before = as_it_is(&older);
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..11, 3);
+        server.settle();
+        server.stop();
+        // A new file of the log is due, and so are files of all accounts. With a bucket it takes a while until the server knows whose data these are.
+        let backup = Backup::new(Some(settings(&target)));
+        let store = backup.open_store(&older.join("store"), Options { segment_age_ms: 0, tail_bytes: 4 << 10, ..small() }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let why = backup.start(&store, &older.join("store"), "pds.test", &[("session", b"secret")], &rows_of(&older)).unwrap_err();
+        assert!(why.contains("OLDER THAN ITS BACKUP"), "{why}");
+        assert_eq!(as_it_is(&older), before);
+        store.close().unwrap();
+        // So the numbers that are lost begin where the copy ends.
+        let again = place.join("again");
+        copy_all(&older, &again);
+        assert_eq!(renumber(&target, &again, true).unwrap().from, before.0);
         std::fs::remove_dir_all(&place).unwrap();
     }
 

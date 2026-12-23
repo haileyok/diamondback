@@ -5,7 +5,7 @@
 
 use crate::after::Theirs;
 use crate::answer;
-use crate::arrival::{self, Arrivals, Arrived, Arriving, Filed, LOOK, Unarrived, Upload};
+use crate::arrival::{self, Arrivals, Arrived, Arriving, Filed, LOOK, Unarrived, Upload, WAITS, Wanted};
 use crate::auth;
 use crate::blob;
 use crate::clock::{self, MINUTE};
@@ -33,7 +33,7 @@ use crate::turn::{Append, Brought, Done, Facts, Failure, Fetched, Hashed, Hashin
 use crate::weight::Weight;
 use cbor::Cid;
 use encoding::base32_encode;
-use http::{Body, Head, Headers, Incoming, Reading, Response};
+use http::{Body, Head, Headers, Incoming, Line, Reading, Response};
 use json::Json;
 use say::say;
 use std::io::{self, ErrorKind};
@@ -108,6 +108,10 @@ fn goes_on(server: &Server, place: &Arriving, holds: &[Hold], grant: Option<&[u8
     if has_place { Ok(()) } else { Err(Unarrived::Slow) }
 }
 
+fn cut_off() -> Fault {
+    Fault::invalid("the body ended too early, or came too slowly")
+}
+
 /// A request for an XRPC method, or for one of OAuth's endpoints.
 pub struct Asked {
     pub route: &'static Route,
@@ -157,6 +161,8 @@ pub enum Step {
     Append,
     /// Then `file`, on a thread that may wait for the client, and run it again.
     File,
+    /// There is no place for its blob yet. Then `has_got`, and `File`, or run it again, or `refuse`.
+    Queue(Wanted),
     /// Then `brought`, and run it again. Without the flag all of the answer is to be there before that.
     Bring(Question, bool),
     /// It has done some of what it does. Run it again with `Reads::Wait`, after others that wait for the same thread.
@@ -212,6 +218,8 @@ pub struct Job {
     arriving: Option<Arriving>,
     /// The large blob that it brings
     filing: Option<Filing>,
+    /// Where it stands among those who wait for a place, and until when.
+    waits: Option<(u64, Instant)>,
     /// The piece of a file that it brings, and the file, if that is a new one that no row names yet.
     appending: Option<Box<Append>>,
     new_upload: Option<(u32, String, Pin)>,
@@ -322,6 +330,7 @@ impl Job {
             keeping: None,
             arriving: None,
             filing: None,
+            waits: None,
             appending: None,
             new_upload: None,
             uploads: Vec::new(),
@@ -448,7 +457,7 @@ impl Job {
             Ok(arrived) => arrived,
             Err(Unarrived::Cut) if is_wrong.load(Ordering::Relaxed) => return Err(pull::no_repository()),
             Err(Unarrived::Cut) if is_fetched => return Err(pull::cut()),
-            Err(Unarrived::Cut) => return Err(Fault::invalid("the body ended too early, or came too slowly")),
+            Err(Unarrived::Cut) => return Err(cut_off()),
             Err(Unarrived::TooLong) => return Err(import::longer_than(longest, what)),
             Err(Unarrived::Full(missing)) => return Err(import::no_room(server, missing)),
             // As for whoever begins with such a token
@@ -487,7 +496,7 @@ impl Job {
                 return Ok(());
             }
             Err(Unarrived::Cut) if is_fetched => pull::cut(),
-            Err(Unarrived::Cut) => Fault::invalid("the body ended too early, or came too slowly"),
+            Err(Unarrived::Cut) => cut_off(),
             Err(Unarrived::TooLong) if most < limit => staged::full(server),
             Err(Unarrived::TooLong) => blob::too_large(),
             // As for one that is in memory
@@ -636,6 +645,29 @@ impl Job {
         matches!(self.asked.body, Sent::Filed(_))
     }
 
+    /// Where it stands among those who wait for a place, and until when, which stays the same if it has to wait again.
+    pub fn queues(&mut self, uploads: &Arrivals) -> (u64, Instant) {
+        *self.waits.get_or_insert_with(|| (uploads.ticket(), Instant::now() + WAITS))
+    }
+
+    /// Where its body comes from, as long as nobody reads it.
+    pub fn line(&self) -> Option<Line> {
+        match &self.asked.body {
+            Sent::Coming(body) => Some(body.line()),
+            _ => None,
+        }
+    }
+
+    /// The place that it has waited for
+    pub fn has_got(&mut self, place: Arriving) {
+        self.arriving = Some(place);
+    }
+
+    /// The end of a job whose body has broken off before anybody read it.
+    pub fn is_cut(&mut self, server: &Server) -> Step {
+        self.give_up(server, cut_off())
+    }
+
     /// The end of a job that can't go on for this reason.
     pub fn give_up(&mut self, server: &Server, fault: Fault) -> Step {
         self.fail(server, fault)
@@ -665,6 +697,7 @@ impl Job {
     /// deleted, or what a password that it ended has put up. An upload that failed removes its own. May wait for the disk.
     pub fn clean(&mut self, server: &Server) {
         if let Some(account) = self.gone.take() {
+            server.uploads.look_again(account);
             server.files.forget(account);
         }
         for (account, cid) in std::mem::take(&mut self.unneeded) {
@@ -680,6 +713,7 @@ impl Job {
             server.pulls.look();
         }
         if let Some(account) = self.ended.take() {
+            server.uploads.look_again(account);
             staged::clear(server, account, &|ticket: Ticket| server.wait_for_disk(ticket));
         }
     }
@@ -833,12 +867,19 @@ impl Job {
                             if self.arriving.is_none() {
                                 self.arriving = self.places(server).take(self.asked.client, filing.account, filing.epoch, clock::steady_ms());
                             }
-                            if self.arriving.is_none() {
+                            let wanted = Wanted { client: self.asked.client, account: filing.account, epoch: filing.epoch };
+                            self.filing = Some(filing);
+                            if self.arriving.is_some() {
+                                return Step::File;
+                            }
+                            // Of one that doesn't say how long it is 8 MiB are in memory already, and many can't wait with so much.
+                            if self.asked.head.content_length().is_none() || self.waits.is_some_and(|waits: (u64, Instant)| Instant::now() >= waits.1) {
                                 server.refusals.add(Why::Uploads);
                                 return self.fail(server, Fault::busy());
                             }
-                            self.filing = Some(filing);
-                            Step::File
+                            // That is no other need.
+                            self.needs -= 1;
+                            Step::Queue(wanted)
                         }
                         Need::Receive(..) if self.arriving.is_some() => Step::Receive,
                         Need::Receive(account, epoch) => match server.arrivals.take(self.asked.client, account, epoch, clock::steady_ms()) {

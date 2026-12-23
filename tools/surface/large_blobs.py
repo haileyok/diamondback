@@ -6,15 +6,18 @@
 
 Alice's video is killed again and again on its way: at any moment, and right after its last byte, when it gets its name and its row. After each kill all of it is here or nothing, and what was answered
 stays. Bob's is as large as a post may have one, and the server takes some MB of memory for it, coming and going. Slow ones keep neither imports nor pictures out, and give their places to who waits.
-A server that is told to end doesn't wait for one. The exit status is 1 if something was wrong, or if there were more or fewer checks than CHECKS.
+Erin sends more at once than an account has places for: the others wait, in their order, for 25 s, and as many as may wait cost little. A server that is told to end doesn't wait for one. The exit status is 1 if something was wrong, or if there were more or fewer checks than CHECKS.
 """
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import pathlib
 import random
 import signal
+import socket
+import struct
 import sys
 import time
 
@@ -22,7 +25,7 @@ import move
 from move import CAR, NOTE, RIG, SCRATCH, Move, Place, R, S, Y, cid_of, cid_text, encode, file_of, note
 from server import Server, free_port
 
-CHECKS = 63
+CHECKS = 78
 FILM = 300_000_000
 KILLS, LATE_KILLS = 16, 16
 MB = 1_000_000
@@ -53,23 +56,35 @@ async def send(port, token, data, client="10.1.0.2", pace=2000 * MB, method=R + 
         head = [f"POST /xrpc/{method} HTTP/1.1", "Host: new.test", f"X-Forwarded-For: {client}", "Connection: close", f"Authorization: Bearer {token}", f"Content-Type: {kind}", length]
         writer.write("\r\n".join(head).encode() + b"\r\n\r\n")
         size, began, view = max(min(1_000_000, pace // 20), 1), time.monotonic(), memoryview(data)
-        for at in range(0, len(data), size):
-            if reader.at_eof() or reader._buffer:
-                # It has said something already.
-                break
-            piece = view[at : at + size]
-            writer.write(b"%x\r\n" % len(piece) + bytes(piece) + b"\r\n" if is_chunked else piece)
-            await writer.drain()
-            if (early := began + (at + size) / pace - time.monotonic()) > 0:
-                await asyncio.sleep(early)
-        if is_chunked:
-            writer.write(b"0\r\n\r\n")
-        if sent:
-            sent.set()
-        head = await reader.readuntil(b"\r\n\r\n")
+
+        async def write():
+            for at in range(0, len(data), size):
+                piece = view[at : at + size]
+                writer.write(b"%x\r\n" % len(piece) + bytes(piece) + b"\r\n" if is_chunked else piece)
+                await writer.drain()
+                if (early := began + (at + size) / pace - time.monotonic()) > 0:
+                    await asyncio.sleep(early)
+            if is_chunked:
+                writer.write(b"0\r\n\r\n")
+            if sent:
+                sent.set()
+
+        writing = asyncio.create_task(write())
+        try:
+            # The answer may come before all is sent, and while nobody takes any of it.
+            head = await reader.readuntil(b"\r\n\r\n")
+        finally:
+            writing.cancel()
+            await asyncio.gather(writing, return_exceptions=True)
         answer = Answer(head, b"")
         answer.body = await reader.readexactly(int(answer.headers.get("content-length", 0)))
+        answer.took = time.monotonic() - began
         return answer
+    except asyncio.CancelledError:
+        # Whoever sends it goes, and says so: without this Linux keeps what it has, and the server hears nothing.
+        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+        raise
     except (OSError, EOFError):
         return None
     finally:
@@ -265,14 +280,115 @@ async def with_backup(run):
     run.new = first
 
 
+async def with_many_at_once(run):
+    """More at once than there are places: the others wait, and nobody reads what they send."""
+    did, token = await run.sign_up("erin")
+    films, times = [film(20 * MB, f"erin{number}") for number in range(36)], []
+
+    async def worker(own):
+        for data in own:
+            answer = await send(run.port, token, data, client="10.3.0.1")
+            times.append((answer and answer.status, answer and answer.took))
+
+    began = time.monotonic()
+    await asyncio.gather(*(worker(films[number::6]) for number in range(6)))
+    statuses = [status for status, _ in times]
+    run.check("36 of 20 MB, six at once from one account", (statuses.count(200), len(statuses)), (36, 36))
+    print(f"erin: 36 of 20 MB, six at once, in {time.monotonic() - began:.1f} s, and the longest took {max((took or 0) for _, took in times):.1f} s")
+
+    # One place is taken for long, and the others go through the second one, in the order in which they came.
+    held = asyncio.create_task(send(run.port, token, film(20 * MB, 100), client="10.3.0.1", pace=2 * MB))
+    await asyncio.sleep(0.3)
+    order, tasks = [], []
+
+    async def noted(number):
+        answer = await send(run.port, token, film(30 * MB, 101 + number), client="10.3.0.1", pace=150 * MB)
+        order.append((number, answer and answer.status))
+
+    for number in range(8):
+        tasks.append(asyncio.create_task(noted(number)))
+        await asyncio.sleep(0.03)
+    await asyncio.gather(*tasks)
+    run.check("they go in their order", order, [(number, 200) for number in range(8)])
+    held.cancel()
+    await asyncio.gather(held, return_exceptions=True)
+
+    # Whoever just closes while they wait isn't noticed: Linux keeps what they had sent, and the end behind that. When it is their turn they keep the next one from its place for a moment.
+    slow = [asyncio.create_task(send(run.port, token, film(20 * MB, 120 + number), client="10.3.0.1", pace=5 * MB)) for number in range(2)]
+    await asyncio.sleep(0.3)
+    for number in range(3):
+        quiet = socket.create_connection(("127.0.0.1", run.port))
+        quiet.sendall(f"POST /xrpc/{R}uploadBlob HTTP/1.1\r\nHost: new.test\r\nX-Forwarded-For: 10.3.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: video/mp4\r\nContent-Length: {20 * MB}\r\n\r\n".encode())
+        quiet.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            quiet.send(film(20 * MB, 130 + number))
+        await asyncio.sleep(0.1)
+        quiet.close()
+    behind = await send(run.port, token, film(20 * MB, 140), client="10.3.0.1")
+    run.check("those who have gone without a word", (behind and behind.status, behind and behind.took < 8), (200, True))
+    print(f"erin: behind three that had gone it took {behind.took:.1f} s")
+    run.check("and the two before", [answer.status for answer in await asyncio.gather(*slow)], [200] * 2)
+
+    # Now nobody gets on for as long as anybody waits.
+    slow = [asyncio.create_task(send(run.port, token, film(20 * MB, 200 + number), client="10.3.0.1", pace=400_000)) for number in range(2)]
+    await asyncio.sleep(0.3)
+    waits = [asyncio.create_task(send(run.port, token, film(20 * MB, 210 + number), client="10.3.0.1")) for number in range(8)]
+    await asyncio.sleep(0.5)
+    answer = await send(run.port, token, film(20 * MB, 220), client="10.3.0.1")
+    run.check("one more than may wait hears so at once", (answer and answer.status, answer and answer.took < 2), (503, True))
+    waits.pop(0).cancel()
+    await asyncio.sleep(0.5)
+    waits.append(asyncio.create_task(send(run.port, token, film(20 * MB, 221), client="10.3.0.1")))
+    await asyncio.sleep(0.5)
+    run.check("whoever goes makes room at once", waits[-1].done(), False)
+    other = await run.sign_up("frank")
+    answer = await send(run.port, other[1], film(20 * MB, 222), client="10.3.0.2")
+    run.check("somebody else has a place", answer and answer.status, 200)
+    answers = await asyncio.gather(*waits)
+    run.check("their time is over", ([answer and answer.status for answer in answers], all(answer and 24 < answer.took < 28 for answer in answers)), ([503] * 8, True))
+    waits = [asyncio.create_task(send(run.port, token, film(20 * MB, 230 + number), client="10.3.0.1")) for number in range(4)]
+    await asyncio.sleep(0.5)
+    run.new.client.close()
+    began = time.monotonic()
+    await run.new.client.post("com.atproto.admin.updateAccountPassword", {"did": did, "password": "another password"}, run.new.server.admin)
+    answers = await asyncio.wait_for(asyncio.gather(*waits), 20)
+    run.check("a new password ends the wait", ([answer and answer.status for answer in answers], time.monotonic() - began < 3), ([400] * 4, True))
+    await asyncio.wait_for(asyncio.gather(*slow), 20)
+
+    # As many as may wait, and what that costs.
+    people = [await run.sign_up(f"gina{number}") for number in range(12)]
+    slow = [asyncio.create_task(send(run.port, person[1], film(20 * MB, 300 + number), client=f"10.3.1.{number}", pace=400_000)) for number, person in enumerate(people[:8])]
+    await asyncio.sleep(0.5)
+    before = run.memory(is_new=True)
+    same = film(20 * MB, 400)
+    waits = [asyncio.create_task(send(run.port, people[number % 8][1], same, client=f"10.3.2.{number // 16}")) for number in range(64)]
+    await asyncio.sleep(3)
+    answer = await send(run.port, people[8][1], film(20 * MB, 500), client="10.3.3.1")
+    run.check("64 wait, and no more", (answer and answer.status, [task.done() for task in waits].count(True)), (503, 0))
+    took = run.memory() - before
+    run.check("what they take of memory", took < MOST, True)
+    answer = await send(run.port, people[9][1], film(1 * MB, 501), client="10.3.3.1")
+    run.check("a picture has its way", answer and answer.status, 200)
+    began = time.monotonic()
+    run.new.server.signal(signal.SIGTERM)
+    answers = await asyncio.wait_for(asyncio.gather(*waits), 5)
+    run.check("they hear at once that the server ends", ([answer and answer.status for answer in answers], time.monotonic() - began < 2), ([503] * 64, True))
+    run.check("which it does", (await run.new.server.end(), time.monotonic() - began < 12), (0, True))
+    print(f"erin: 64 that wait take {took:.0f} MB")
+    run.new.client.close()
+    await asyncio.gather(*slow, return_exceptions=True)
+    await run.new.start()
+    run.check("nothing passing is left of them", run.left()[0], [])
+
+
 async def with_slow_ones(run):
     people = [await run.sign_up(f"carol{number}") for number in range(11)]
     slow = [asyncio.create_task(send(run.port, token, film(13 * MB, number), client=f"10.2.0.{number}", pace=(100 if number == 3 else 270) * 1000)) for number, (_, token) in enumerate(people[:8])]
-    await asyncio.sleep(3)
     began = time.monotonic()
+    await asyncio.sleep(3)
     data = film(9 * MB, 8)
-    answer = await send(run.port, people[8][1], data, client="10.2.0.8")
-    run.check("all places are taken", (answer and answer.status, time.monotonic() - began < 2), (503, True))
+    answer = await send(run.port, people[8][1], data, client="10.2.0.8", is_chunked=True)
+    run.check("one that doesn't say how long it is can't wait for a place", (answer and answer.status, answer and answer.took < 2), (503, True))
     answer = await send(run.port, people[8][1], film(1 * MB, 9), client="10.2.0.8")
     run.check("a picture has its way", answer and answer.status, 200)
     did, token = people[9]
@@ -280,10 +396,10 @@ async def with_slow_ones(run):
     file, _ = file_of(did, {f"{NOTE}/{i:05}": encode(note(i)) for i in range(200)} | {f"{NOTE}/large{i:03}": encode({"$type": NOTE, "text": random.Random(i).randbytes(450_000).hex()}) for i in range(40)})
     answer = await send(run.port, token, file, client="10.2.0.9", method=R + "importRepo", kind=CAR)
     run.check("and a repository that goes into a file too", (len(file) > 32 * MB, answer and answer.status), (True, 200))
-    # Then the slowest has had half a minute.
-    await asyncio.sleep(31 - (time.monotonic() - began))
+    # After half a minute the slowest has had its time.
+    await asyncio.sleep(max(15 - (time.monotonic() - began), 0))
     answer = await send(run.port, people[8][1], data, client="10.2.0.8")
-    run.check("who waits gets the place of the slowest", answer and answer.status, 200)
+    run.check("who waits gets the place of the slowest", (answer and answer.status, 28 < time.monotonic() - began < 34), (200, True))
     answer = await asyncio.wait_for(slow[3], 10)
     run.check("which hears why", (answer and answer.status, answer and b"The file came more slowly than 256 KiB in a second" in answer.body), (503, True))
     run.check("the others go on", [task.done() for task in slow], [number == 3 for number in range(8)])
@@ -306,7 +422,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=pathlib.Path, default=RIG / "target/debug/diamondback")
     parser.add_argument("--folder", type=pathlib.Path, default=SCRATCH.with_name("large_blobs"), help="for the server's state and its log")
-    scenes = {"kills": with_kills, "memory": with_memory, "backup": with_backup, "slow": with_slow_ones}
+    scenes = {"kills": with_kills, "memory": with_memory, "backup": with_backup, "many": with_many_at_once, "slow": with_slow_ones}
     parser.add_argument("--only", choices=scenes)
     options = parser.parse_args()
     run = Films(options.binary.resolve(), options.folder.resolve())

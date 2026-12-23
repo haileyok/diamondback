@@ -569,6 +569,30 @@ fn an_answer_that_breaks_off() {
     assert_eq!(moving.how(&world).at("state"), "done");
 }
 
+/// A server that has its files elsewhere sends us there. We don't go, as it could be anybody's address, and say so at once.
+#[test]
+fn whoever_sends_us_elsewhere() {
+    let world = World::new();
+    let (records, blobs) = pictures(20);
+    let moving = Moving::new(&world, "alice", &records, &slices(&blobs));
+    {
+        let mut net = world.net.lock().unwrap();
+        for bytes in &blobs {
+            let url = blob_url(&moving.alice.did, &blob_cid(bytes));
+            net.files.remove(&url);
+            net.pages.insert(url, Ok((302, String::new())));
+        }
+    }
+    moving.post(&world, START).ok();
+    Clock::new(&world).go_on();
+    let end = moving.how(&world);
+    assert_eq!((end.at("state"), end.at("repository/isHere"), end.at("blobs/fetched")), ("failed".into(), "true".into(), "0".into()), "{}", end.text());
+    assert!(end.at("problem").contains("to another address"), "{}", end.text());
+    // Those that were on their way, and no more
+    assert!(asked(&world).iter().filter(|url| url.contains("getBlob")).count() <= 8);
+    moving.is_over(&world);
+}
+
 /// Many that aren't there are no reason to stop as long as some are.
 #[test]
 fn blobs_that_are_there_now_and_then() {
@@ -708,6 +732,47 @@ fn large_blobs_go_through_a_file() {
     let passing = std::fs::read_dir(world.server.config.blobs.join("passing")).unwrap().count();
     assert_eq!((passing, world.server.fetches.count(), world.server.uploads.count()), (0, 0, 0));
     moving.is_over(world);
+}
+
+/// A server may send a file without saying first how long it is. Then one that is too long for memory is asked for once more, into a file, and one that is too long for this server is missing, and no reason to end.
+#[test]
+fn blobs_that_do_not_say_how_long_they_are() {
+    let mut world = World::new();
+    let limit = 12 << 20;
+    let of = |start: &[u8], length: usize| [start, &vec![b'x'; length - start.len()]].concat();
+    let blobs = [of(b"\0\0\0\x18ftypmp42", 9_000_000), of(b"too much", limit + 1), of(b"a small one", 100)];
+    let mut records = notes(0..20);
+    records.extend(blobs.iter().enumerate().map(|(i, bytes)| (format!("{NOTE}/p{i:05}"), picture(&[blob_cid(bytes)], None))));
+    let moving = Moving::new(&world, "alice", &records, &[]);
+    restart(&mut world, |config| config.blob_limit = limit);
+    moving.post(&world, START).ok();
+    let mut clock = Clock::new(&world);
+    clock.finish(clock.look().0.pop().unwrap());
+    let (tasks, _) = clock.look();
+    assert_eq!(tasks.len(), 3);
+    for task in tasks {
+        let mut job = task.job();
+        for is_second in [false, true] {
+            let Step::Bring(question, is_large) = world.run(&mut job, Reads::Cached) else { panic!("it asks for nothing") };
+            let bytes = blobs.iter().find(|bytes| question.url.ends_with(&blob_cid(bytes).to_text())).unwrap();
+            assert_eq!((is_large, question.most), (is_second, if is_second { limit } else { server::LARGE_BLOB }));
+            if !is_large && bytes.len() > question.most {
+                // As the client has it, which stops where there is more than it may take.
+                job.brought(server::Brought { status: 0, failure: Some("too-large".into()), error: None }, Body::Empty, &http::Headers::new());
+                continue;
+            }
+            let body = if is_large { Body::Stream(Box::new(http::Incoming::standin(bytes, true))) } else { Body::Bytes(bytes.clone()) };
+            job.brought(server::Brought { status: 200, failure: None, error: None }, body, &http::Headers::new());
+            break;
+        }
+        let reply = world.finish(&mut job, Reads::Cached);
+        drop(job);
+        clock.back(task, reply);
+    }
+    clock.go_on();
+    let end = moving.how(&world);
+    assert_eq!(["state", "blobs/fetched", "blobs/missing"].map(|name| end.at(name)), ["done", "2", "1"], "{}", end.text());
+    moving.is_over(&world);
 }
 
 /// What comes may be anything, and never end. If it doesn't begin as a repository does, or says that it is too long, nobody waits for the rest. That ends it, as the server won't have another one in ten seconds.

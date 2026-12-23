@@ -2186,6 +2186,79 @@ fn bodies_that_turn_out_to_be_long() {
     assert!(eventually(5, || server.demo.failed_reads.load(Ordering::SeqCst) == before + 1));
 }
 
+/// Whoever has a body that nobody reads yet hears once if it is cut short: by a reset, wherever that is, and by an end that isn't behind more than the server takes unasked. Somebody who has closed after much more
+/// is only found out by reading. No time limit ends it meanwhile.
+#[test]
+fn a_body_that_nobody_reads_yet() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| (options.pause_ms, options.bytes_per_second) = (500, 100_000_000));
+    let begin = |name: &str, sent: usize| {
+        let mut stream = connect(&server);
+        let count = server.demo.unread.lock().unwrap().len();
+        write!(stream, "POST /not-yet?name={name} HTTP/1.1\r\nHost: a\r\nContent-Length: 9000000\r\n\r\n").unwrap();
+        // What doesn't fit anywhere isn't sent.
+        stream.set_nonblocking(true).unwrap();
+        let mut left = sent;
+        let start = Instant::now();
+        while left > 0 && start.elapsed() < Duration::from_millis(300) {
+            left -= stream.write(&vec![b'x'; left.min(100_000)]).unwrap_or(0);
+        }
+        stream.set_nonblocking(false).unwrap();
+        assert!(eventually(5, || server.demo.unread.lock().unwrap().len() == count + 1));
+        (stream, sent - left)
+    };
+    let broken = |name: &str| server.demo.broken.lock().unwrap().iter().filter(|one| *one == name).count();
+    let (short, _) = begin("short", 100_000);
+    let (long, sent) = begin("long", 8_000_000);
+    let (gone, _) = begin("gone", 8_000_000);
+    let (full, _) = begin("full", 8_000_000);
+    assert!(sent > 300_000 && sent < 8_000_000, "{sent}");
+    // Much longer than a body may pause whose server reads it. The short one has paused itself.
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!((broken("short"), broken("long"), broken("gone"), broken("full")), (1, 0, 0, 0));
+    drop(short);
+    let (ended, _) = begin("ended", 1000);
+    drop(ended);
+    assert!(eventually(5, || broken("ended") == 1));
+    reset(gone);
+    assert!(eventually(5, || broken("gone") == 1), "a reset is noticed");
+    drop(full);
+    // Linux still has what it had sent before that, and tells nobody that nothing comes after it.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(broken("full"), 0);
+    // Whoever reads finds out at once, and what the others send goes on.
+    let mut bodies: Vec<_> = server.demo.unread.lock().unwrap().drain(..).collect();
+    let read = |body: &mut Incoming| {
+        let mut count = 0;
+        loop {
+            match body.read_within(Duration::from_secs(5)) {
+                Ok(Some(piece)) => count += piece.len(),
+                Ok(None) => return (count, true),
+                Err(_) => return (count, false),
+            }
+        }
+    };
+    let (_reply, mut body) = bodies.remove(3);
+    let (count, is_whole) = read(&mut body);
+    assert!(count > 1_000_000 && !is_whole && eventually(5, || broken("full") == 1), "{count}");
+    let rest = thread::spawn({
+        let mut long = long.try_clone().unwrap();
+        move || long.write_all(&vec![b'x'; 9_000_000 - sent]).is_ok()
+    });
+    let (reply, mut body) = bodies.remove(1);
+    assert_eq!(read(&mut body), (9_000_000, true));
+    assert!(rest.join().unwrap());
+    reply.answer(Response::text(200, "all of it"));
+    let mut long = long;
+    assert!(read_response(&mut long).0.starts_with("HTTP/1.1 200 "));
+    // One that is broken already says so at once, and one that nobody wants any more doesn't.
+    let (_, body) = &bodies[0];
+    let line = body.line();
+    bodies.clear();
+    let said = Arc::new(AtomicUsize::new(0));
+    line.when_broken(Box::new({ let said = said.clone(); move || drop(said.fetch_add(1, Ordering::SeqCst)) }));
+    assert_eq!((said.load(Ordering::SeqCst), broken("long"), broken("short"), broken("gone")), (1, 0, 1, 1));
+}
+
 /// The same for what the client reads.
 #[test]
 fn responses_that_end_as_the_queue_fills() {

@@ -122,7 +122,7 @@ The numbers of the firehose must never be given out twice, and two servers must 
 | At a start, or when the bucket can be reached | |
 |---|---|
 | nobody has written here | this is life 1 |
-| the last piece in the bucket is in our log, byte for byte, and our log goes on behind it | the same life goes on |
+| the last piece in the bucket is in our log, byte for byte, or our log doesn't reach back to it, and our log goes on behind it | the same life goes on |
 | **the bucket has more than our log, or something else** | this folder is an older copy, or the disk has lost something. **The server refuses to start**: to go on would give out numbers twice |
 | our log jumps ahead where the bucket ends, or before | this folder was restored, and has been through its first start (below). It begins the next life, once the old server has given no new sign for 3 minutes |
 | the bucket belongs to another server's data | the backup is refused, and the server serves |
@@ -130,7 +130,16 @@ The numbers of the firehose must never be given out twice, and two servers must 
 A life begins with a claim, an object with a name of its own. Whoever has written one looks at all of them: if there is another for the same life, both take theirs back. A bucket may do what it was asked for long after we have stopped waiting for it, so there may be two for good. **The sign of life names the claim of whoever has gone on, and then only that one counts.** If there is no sign yet and nothing of the log, nobody has gone on, and each server that waits takes its own back. That needs only that a bucket's list has what was written before, which S3 and those that we tried promise. Where the bucket has conditional writes, claims and
 pieces also use `If-None-Match`, which says so at once. A server that finds a later life than its own stops its backups for good, and says so again and again. It goes on serving, as nothing in a bucket should be able to end a server. If the bucket can't be reached at a start, the server starts, and looks later.
 
+**Two logs may have the same positions.** An older copy that was served while its backup was away has gone on by itself, and so its log has something else than the old server's behind the place at which they parted. `renumber` can't know where that was. So before a new life goes on from an older one, the last piece in front of the jump is
+compared with our own log, byte for byte and file for file (`standing::is_ours`). If it isn't the same, or nobody can tell, the new life goes on from none: all that our log has goes out, and all files of accounts, as both servers may have called one by the same position (`Lister::stands_alone_since`). For points of the old server from after they parted such an account
+may then have what the other server wrote, and nothing says so. A program from before this went by the positions alone, and then a restore put the old server's log under the new life. The next start notices that as long as our log reaches back that far, which is a day, and begins another life. It looks at all the lives that this one goes on from, one from the other. After that the first checkpoint needs nothing from before the jump.
+
+An older copy that has run by itself for longer than the log is kept, a day, can't be told from a server whose backup was away. Its backup goes on in the same life, with a gap and a checkpoint of its own, so what it has from then on is right. But the numbers of the firehose are given out twice, as without a backup.
+
 ### When a server doesn't start
+
+**A start that is refused leaves the data as they were.** The store is open by then, but its housekeeper neither writes nor removes anything before it is known that these data may go on (`Gate::is_open`), or ten seconds have passed. Otherwise the log of an older copy would go on behind its end, where the old server's log has something else. Then `renumber` takes these numbers for
+ones that both have, and whoever has an event from there doesn't hear that it is lost.
 
 **Whoever may write to the bucket can keep the backup from going on, and never the server from starting.** The only starts that a backup refuses are those that would give out the firehose's numbers twice. For each of them there has to be something that only a server with these data can have made, and that says something new. An old sign that somebody has kept and puts there again says nothing new.
 
@@ -181,6 +190,7 @@ server's clock says now, which is the time in its last sign and what the bucket'
 | **the bucket doesn't answer**, or this disk is full, or takes nothing | that says nothing about the point, so it ends after a minute and a half, and a second run goes on where it was. An older point would be wrong here: somebody could lose a day because of a line that was down for two minutes |
 
 **What there should be and isn't.** The names, and the last sign of the server, say how far its log had come. If the point is in front of that, or a life is there without its claim and its sign, `restore` says so in its last line and ends with 4, `check-backup` ends with 1, and all sessions end, as with any older point.
+So it is if the last life goes on from none before it and has nothing yet that can be restored: what comes back then is what another server had. If the last life has only begun, the newest state is the one that it went on from.
 
 `tools/backup/rot.py` damages and removes one object after the other, and looks what comes back.
 

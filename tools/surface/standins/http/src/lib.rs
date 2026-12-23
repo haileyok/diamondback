@@ -8,7 +8,7 @@ mod serve;
 
 pub use client::{Client, ClientError, ClientLimits, ClientOptions, ClientRequest};
 pub use headers::Headers;
-pub use incoming::{Incoming, Reading};
+pub use incoming::{Incoming, Line, Reading};
 pub use serve::serve;
 
 use std::os::fd::OwnedFd;

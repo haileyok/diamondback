@@ -70,6 +70,8 @@ type place struct {
 	patience time.Duration
 	far      time.Duration
 	rate     int64
+	unsaid   bool
+	aside    bool
 }
 
 func find(host string) (place, bool) {
@@ -94,6 +96,10 @@ func find(host string) (place, bool) {
 				found.far = time.Duration(number) * time.Millisecond
 			case "rate":
 				found.rate = number
+			case "unsaid":
+				found.unsaid = number > 0
+			case "aside":
+				found.aside = number > 0
 			}
 		}
 	}
@@ -246,6 +252,11 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", kind)
 		}
 		w.Write(text)
+	case to.aside && strings.HasSuffix(r.URL.Path, "/com.atproto.sync.getBlob"):
+		// As a server does whose files are in a bucket with a name of its own
+		_, domain, _ := strings.Cut(r.Host, ".")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		http.Redirect(w, r, "https://aside."+domain+r.URL.RequestURI(), http.StatusFound)
 	case to.cap > 0 && r.ContentLength > to.cap:
 		// As Cloudflare says it.
 		http.Error(w, "<html><head><title>413 Request Entity Too Large</title></head></html>", http.StatusRequestEntityTooLarge)
@@ -269,6 +280,14 @@ func forward(to place) http.Handler {
 		},
 		Transport:     &http.Transport{DisableCompression: true, DisableKeepAlives: true, ResponseHeaderTimeout: to.patience},
 		FlushInterval: -1,
+		ModifyResponse: func(r *http.Response) error {
+			if to.unsaid {
+				// Then it goes out in chunks, and nobody hears before how long it is.
+				r.ContentLength = -1
+				r.Header.Del("Content-Length")
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			var slow net.Error
 			if errors.As(err, &slow) && slow.Timeout() {
@@ -420,7 +439,10 @@ func post() error {
 				switch verb := strings.ToUpper(strings.Fields(line + " x")[0]); verb {
 				case "EHLO":
 					say("250-mail")
+					say("250-AUTH PLAIN")
 					say("250 8BITMIME")
+				case "AUTH":
+					say("235 whoever that is")
 				case "DATA":
 					say("354 go on")
 					var mail bytes.Buffer

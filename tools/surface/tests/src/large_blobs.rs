@@ -208,31 +208,38 @@ fn it_leaves_room_on_the_disk() {
     }
 }
 
-/// The places are for uploads alone, so many of them for an account and for a client, and whoever has one that is slow gives it to who waits.
+/// One that is all here, but for who reads it.
+fn coming(world: &World, owner: &Owner, client: &str, seed: u8) -> (Job, Step) {
+    let mut ask = ask(owner, "video/mp4");
+    ask.ip = client.into();
+    let mut job = ask.coming(Some(9_000_000), Incoming::standin(&film(9_000_000, seed), true));
+    let step = job.run(&world.server, Reads::Cached);
+    (job, step)
+}
+
+/// The places are for uploads alone, so many of them for an account and for a client.
 #[test]
 fn how_many_there_are_at_once() {
     let world = world();
     let owners: Vec<Owner> = (0..9).map(|i| Owner::new(&world, &format!("owner{i}"))).collect();
-    let coming = |owner: usize, client: &str| {
-        let mut ask = ask(&owners[owner], "video/mp4");
-        ask.ip = client.into();
-        let mut job = ask.coming(Some(9_000_000), Incoming::standin(&film(9_000_000, owner as u8), true));
-        match job.run(&world.server, Reads::Cached) {
-            Step::File => Ok(job),
-            Step::Answer(response) => Err(reply(response)),
-            _ => panic!("something else"),
-        }
+    let has_place = |owner: usize, client: &str| match coming(&world, &owners[owner], client, owner as u8) {
+        (job, Step::File) => job,
+        _ => panic!("it has none"),
     };
-    let busy = |job: Result<Job, Reply>| job.err().unwrap().is(503, "NotEnoughResources", NO_ROOM);
+    let has_none = |owner: usize, client: &str| assert!(matches!(coming(&world, &owners[owner], client, owner as u8).1, Step::Queue(_)));
     // An account has two.
-    let mut jobs = vec![coming(0, "192.0.2.1").ok().unwrap(), coming(0, "192.0.2.2").ok().unwrap()];
-    busy(coming(0, "192.0.2.3"));
+    let mut jobs = vec![has_place(0, "192.0.2.1"), has_place(0, "192.0.2.2")];
+    has_none(0, "192.0.2.3");
     // A client has four.
-    jobs.extend([1, 2, 3].map(|owner| coming(owner, "192.0.2.1").ok().unwrap()));
-    busy(coming(4, "192.0.2.1"));
-    jobs.extend([4, 5, 6].map(|owner| coming(owner, "192.0.2.4").ok().unwrap()));
-    busy(coming(7, "192.0.2.5"));
+    jobs.extend([1, 2, 3].map(|owner| has_place(owner, "192.0.2.1")));
+    has_none(4, "192.0.2.1");
+    jobs.extend([4, 5, 6].map(|owner| has_place(owner, "192.0.2.4")));
+    has_none(7, "192.0.2.5");
     assert_eq!((world.server.uploads.count(), world.server.arrivals.count()), (8, 0));
+    // One that doesn't say how long it is has some MB in memory by now, and hears at once that it can't stay.
+    let start = std::time::Instant::now();
+    send(&world, &owners[7], "video/mp4", &film(9_000_000, 7), true).is(503, "NotEnoughResources", NO_ROOM);
+    assert!(start.elapsed().as_secs() < 10, "it waited");
     // An import and a small blob go on all the same.
     owners[8].upload(&world, "text/plain", b"hello").ok();
     let mut import = Ask::upload(crate::moving::IMPORT, CAR, b"").bearer(&owners[8].token).coming(Some(40_000_000), Incoming::standin_stalls(b""));
@@ -244,6 +251,158 @@ fn how_many_there_are_at_once() {
         drop(job);
         assert_eq!(world.server.uploads.count(), 7 - at);
     }
+    nothing_is_left(&world);
+}
+
+/// So many wait.
+#[track_caller]
+fn until_waiting(world: &World, count: usize) {
+    let start = std::time::Instant::now();
+    while world.server.uploads.waiting() != count {
+        assert!(start.elapsed().as_secs() < 10, "{} wait", world.server.uploads.waiting());
+        std::thread::yield_now();
+    }
+}
+
+/// An account that sends more at once than it has places for gets all of them in, one behind the other.
+#[test]
+fn who_finds_no_place_waits() {
+    let world = world();
+    let alice = Owner::new(&world, "alice");
+    let (mut first, step) = coming(&world, &alice, "192.0.2.1", 0);
+    let (mut second, other) = coming(&world, &alice, "192.0.2.1", 1);
+    assert!(matches!((step, other), (Step::File, Step::File)));
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (2..8).map(|seed| {
+            let mut job = coming(&world, &alice, "192.0.2.1", seed).0;
+            let waits = scope.spawn({
+                let world = &world;
+                move || world.finish(&mut job, Reads::Cached)
+            });
+            until_waiting(&world, seed as usize - 1);
+            waits
+        }).collect();
+        // Nothing of them is here.
+        assert_eq!(world.server.uploads.count(), 2);
+        nothing_passes(&world);
+        for job in [&mut first, &mut second] {
+            assert!(job.file(&world.server).is_ok());
+            world.finish(job, Reads::Cached).ok();
+        }
+        // These aren't dropped yet, but an answer gives the place back.
+        others.into_iter().for_each(|one| drop(one.join().unwrap().ok()));
+    });
+    assert_eq!((files(&world, &alice).len(), world.server.uploads.waiting()), (8, 0));
+    drop((first, second));
+    nothing_is_left(&world);
+}
+
+/// Nothing has been written of any that is on its way.
+fn nothing_passes(world: &World) {
+    assert_eq!(std::fs::read_dir(world.server.config.blobs.join("passing")).map_or(0, |files| files.count()), 0);
+}
+
+/// What happens to an account meanwhile holds for those that wait too, and they hear of it at once.
+#[test]
+fn what_happens_while_one_waits() {
+    const REVOKED: (u16, &str, &str) = (400, "ExpiredToken", "Token has been revoked");
+    let world = world();
+    let alice = Owner::new(&world, "alice");
+    let account = world.server.store.account(&alice.did).unwrap();
+    let mobile = world.ask(&Ask::post("com.atproto.server.createAppPassword", r#"{"name":"mobile"}"#).bearer(&alice.token)).ok().at("password");
+    let signed = world.ask(&Ask::post("com.atproto.server.createSession", &format!(r#"{{"identifier":"{}","password":"{mobile}"}}"#, alice.did))).ok().at("accessJwt");
+    let places = [coming(&world, &alice, "192.0.2.1", 0), coming(&world, &alice, "192.0.2.1", 1)].map(|one| one.0);
+    let with = |token: &str, seed: u8| Ask::upload(UPLOAD, "video/mp4", b"").bearer(token).coming(Some(9_000_000), Incoming::standin(&film(9_000_000, seed), true));
+    std::thread::scope(|scope| {
+        let mut count = 0;
+        let mut waits = |mut job: Job| {
+            let one = scope.spawn({
+                let world = &world;
+                move || world.finish(&mut job, Reads::Cached)
+            });
+            count += 1;
+            until_waiting(&world, count);
+            one
+        };
+        let (of_app, own, gone, late) = (with(&signed, 2), with(&alice.token, 3), with(&alice.token, 4), with(&alice.token, 5));
+        let (line, ticket) = (gone.line().unwrap(), std::cell::Cell::new(0));
+        let mut late = late;
+        ticket.set(late.queues(&world.server.uploads).0);
+        let (of_app, own, gone, late) = (waits(of_app), waits(own), waits(gone), waits(late));
+        // Whoever sends one goes.
+        line.standin_break();
+        gone.join().unwrap().is(400, "InvalidRequest", "the body ended too early, or came too slowly");
+        until_waiting(&world, 3);
+        // The time of one is over.
+        world.server.uploads.give_up(ticket.get());
+        late.join().unwrap().is(503, "NotEnoughResources", NO_ROOM);
+        // An app password ends, and nobody else notices.
+        world.ask(&Ask::post("com.atproto.server.revokeAppPassword", r#"{"name":"mobile"}"#).bearer(&alice.token)).ok();
+        let (status, name, message) = REVOKED;
+        of_app.join().unwrap().is(status, name, message);
+        until_waiting(&world, 1);
+        // However often it has to look, it goes back to where it stood.
+        for _ in 0..50 {
+            world.server.uploads.look_again(account);
+            until_waiting(&world, 1);
+        }
+        assert!(!own.is_finished());
+        // Then the account's own.
+        world.ask(&Ask::post("com.atproto.admin.updateAccountPassword", &format!(r#"{{"did":"{}","password":"another one"}}"#, alice.did)).admin()).ok();
+        own.join().unwrap().is(status, name, message);
+    });
+    assert_eq!((world.server.uploads.waiting(), world.server.uploads.count()), (0, 2));
+    drop(places);
+    nothing_is_left(&world);
+    assert!(files(&world, &alice).is_empty());
+}
+
+/// Who hears that there is no place has none of the day's uploads less, however often that is, and who has waited has one less, however often it had to look.
+#[test]
+fn a_refusal_costs_nothing() {
+    let world = World::with(|config| (config.blob_limit, config.has_rate_limits) = (20 << 20, true));
+    let alice = Owner::new(&world, "alice");
+    let places = [coming(&world, &alice, "192.0.2.1", 0), coming(&world, &alice, "192.0.2.1", 1)].map(|one| one.0);
+    for number in 0..1100 {
+        let mut ask = ask(&alice, "video/mp4");
+        ask.ip = format!("192.0.{}.{}", 3 + number / 200, 1 + number % 200);
+        let mut job = ask.coming(Some(9_000_000), Incoming::standin_stalls(b""));
+        assert!(matches!(job.run(&world.server, Reads::Cached), Step::Queue(_)));
+        world.refused(&mut job).is(503, "NotEnoughResources", NO_ROOM);
+    }
+    let account = world.server.store.account(&alice.did).unwrap();
+    let (mut job, step) = coming(&world, &alice, "192.0.2.1", 2);
+    assert!(matches!(step, Step::Queue(_)));
+    let reply = std::thread::scope(|scope| {
+        let waits = scope.spawn(|| world.finish(&mut job, Reads::Cached));
+        for _ in 0..50 {
+            until_waiting(&world, 1);
+            world.server.uploads.look_again(account);
+        }
+        drop(places);
+        waits.join().unwrap()
+    });
+    // Three have come, of a thousand.
+    assert_eq!(reply.headers.get("ratelimit-remaining"), Some("997"));
+    reply.ok();
+}
+
+/// A token is good for as long as it takes that began with it, and that is so while it waits too.
+#[test]
+fn a_token_that_ends_while_it_waits() {
+    let world = world();
+    let alice = Owner::new(&world, "alice");
+    let places = [coming(&world, &alice, "192.0.2.1", 0), coming(&world, &alice, "192.0.2.1", 1)].map(|one| one.0);
+    let token = crate::moving::large::session(&world, &alice.did, 2);
+    let mut job = Ask::upload(UPLOAD, "video/mp4", b"").bearer(&token).coming(Some(9_000_000), Incoming::standin(&film(9_000_000, 2), true));
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| world.finish(&mut job, Reads::Cached));
+        until_waiting(&world, 1);
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        world.ask(&Ask::upload(UPLOAD, "text/plain", b"late").bearer(&token)).is(400, "ExpiredToken", "Token has expired");
+        drop(places);
+        waits.join().unwrap().ok();
+    });
     nothing_is_left(&world);
 }
 

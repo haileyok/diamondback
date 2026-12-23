@@ -136,7 +136,7 @@ fn stop_of(step: &Step) -> Stop {
         Step::Answer(_) | Step::Commit(..) => panic!("the job is done"),
         Step::Pass(_) => panic!("a job is passed on"),
         Step::Join(name) => panic!("somebody else is at {name}"),
-        Step::Keep | Step::Receive | Step::Append | Step::File | Step::Bring(..) | Step::Again | Step::Exit => panic!("a job wants to keep a blob or a large body, has more than one batch, or the store is closed"),
+        Step::Keep | Step::Receive | Step::Append | Step::File | Step::Queue(_) | Step::Bring(..) | Step::Again | Step::Exit => panic!("a job wants to keep a blob or a large body, has more than one batch, or the store is closed"),
     }
 }
 

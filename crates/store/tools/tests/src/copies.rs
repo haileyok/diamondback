@@ -81,6 +81,10 @@ struct Seen {
 struct Elsewhere(Mutex<Copy>);
 
 impl Copier for Elsewhere {
+    fn may_begin(&self) -> bool {
+        true
+    }
+
     fn begin(&self, paths: &[String]) {
         let mut copy = self.0.lock().unwrap();
         for path in paths {

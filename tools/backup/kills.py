@@ -314,6 +314,8 @@ class Run:
         # From when until when servers ran, and since when the last one has.
         self.ups, self.taken_over = [], 0
         self.relay = Relay(self)
+        # The copy that goes on has written things of its own, and from when to when each old server went on beside such a copy.
+        self.is_apart, self.parted = False, []
         self.settled = []
         # Of the folder and of the bucket, what `watch` has heard.
         self.safe = [0, 0]
@@ -380,7 +382,7 @@ class Run:
                     far = end
                     pieces[life].append((start, end))
         first = {life: its[0][0] for life, its in pieces.items()}
-        went_on = dict((to, from_) for from_, to in self.ranges)
+        went_on, jumps = dict((to, from_) for from_, to in self.ranges), dict(self.ranges)
 
         def line(life):
             """This life and those before it, each with the position up to which it counts."""
@@ -404,6 +406,9 @@ class Run:
                 for start, end in [*pieces[number], (float("inf"), 0)]:
                     while start > at and best > at and at < until:
                         at = min(best, until)
+                    # A life that goes on from none before it has its server's whole log, and that jumps where the others end.
+                    if start == jumps.get(at):
+                        at = start
                     if start > at or at >= until:
                         break
                     best = max(best, end)
@@ -416,7 +421,8 @@ class Run:
         for life in sorted(pieces, reverse=True):
             begins = [(oldest, end) for (its, end, oldest, _, count), there in parts.items() if its == life and there == count]
             has_checkpoint = bool(begins)
-            if first[life] not in went_on:
+            # Another one than the first needs a checkpoint, as no replay goes over a jump.
+            if life == 1:
                 begins.append((first[life], first[life]))
             ends = [found for oldest, least in begins if (found := walk(life, oldest)) and found[1] >= least and found[1] > oldest]
             if ends:
@@ -450,7 +456,7 @@ class Run:
                 self.bad(f"{did} isn't whole, and it was at {self.off.get(did)}. Up to {self.safe[self.is_bucket]} all was said to be safe")
         self.counts["accounts that were off"] += len(self.off)
         # One that is killed before its first checkpoint is there leaves a log that nobody can begin. Until then it doesn't say that anything is safe.
-        self.counts["servers that ended before their first checkpoint was there"] += (is_early := "Either it ended within seconds" in said)
+        self.counts["servers that ended before their first checkpoint was there"] += (is_early := "Either it ended within seconds" in said or "began the backup anew" in said)
         lived = sum(max(0, end - max(begin, self.taken_over)) for begin, end in self.ups)
         # With a slow bucket the log isn't there yet up to where the checkpoint counts.
         if is_early and lived > max(20, self.args.lost):
@@ -473,7 +479,11 @@ class Run:
 
     def is_lost(self, said):
         """Whether what a restore made is from the end of a server that another one has taken the place of, without that end."""
-        return any(lost_from < int(at) < lost_to for at, _ in re.findall(r"the state at (\d+) of life (\d+)", said)[-1:] for lost_from, lost_to in self.ranges)
+        # The positions of a server that has parted from the one before it say nothing of that one's. What that one wrote behind the copy is known by its time.
+        times = [datetime.datetime.fromisoformat(time_ + "+00:00").timestamp() for time_ in re.findall(r"it has all that was done before (\S+?)Z,", said)]
+        if any(begin < time_ < end for time_ in times for begin, end in self.parted):
+            return True
+        return "WHAT COMES BACK IS FROM THE SERVER BEFORE" in said or any(lost_from < int(at) < lost_to for at, _ in re.findall(r"the state at (\d+) of life (\d+)", said)[-1:] for lost_from, lost_to in self.ranges)
 
     async def go_back(self, data, newest):
         """Asks for some earlier moment, as after a mistake that somebody has made."""
@@ -557,7 +567,8 @@ class Run:
                         self.bad(f"the blob {write.blob} of {account.name} is {answer.status} {answer.error}, and the restore didn't say so. It came {age:.2f} s before the point")
                     elif since < safe and self.unnamed(account, number) > safe:
                         self.bad(f"the blob {write.blob} of {account.name} is missing, and the server said {safe - since:.2f} s after it came that all was safe")
-                    elif age > self.args.blobs and not (after := self.unnamed(account, number)) < moment + self.args.blobs:
+                    # What came to a copy without a backup all has to be sent at once when it has one again.
+                    elif age > self.args.blobs + 5 * bool(self.parted) and not (after := self.unnamed(account, number)) < moment + self.args.blobs:
                         self.bad(f"the blob {write.blob} of {account.name} is missing, and it was there {age:.2f} s before the point, and for {after - moment:.2f} s after it")
                     else:
                         self.counts["blobs of the last moment that are missing"] += 1
@@ -740,7 +751,13 @@ class Run:
                 self.bad(f"what was restored can't be looked at: {said[-300:]}")
         return self.server(data, with_backup=False)
 
+    def files_of(self, data):
+        """The names of the store's files, but for those that a start only gets ready, or removes: they are empty, or nothing needs them."""
+        store = self.folder / data / "data/store"
+        return {str(path.relative_to(store)) for path in store.rglob("*") if path.is_file() and path.name not in ("next", "spare", "again") and path.suffix != ".new"}
+
     async def refuses(self, data, why, word="NOTHING IS BACKED UP"):
+        before = self.files_of(data)
         server = self.server(data)
         has_started = await server.start() is not None
         said = server.said()
@@ -760,6 +777,9 @@ class Run:
         elif not any(re.search(word, line) for line in said):
             self.bad(f"{why} ends, but not for that: {said[-3:]}")
         await server.end()
+        # Whoever means these data says `renumber`, and that begins where they end.
+        if not has_started and (changed := before ^ self.files_of(data)):
+            self.bad(f"{why} was refused, and isn't as it was: {sorted(changed)[:3]}")
         self.counts[f"{why} was refused"] += 1
 
     async def waits(self, data):
@@ -783,11 +803,30 @@ class Run:
         if process.returncode:
             self.bad(f"{data} can't be renumbered: {said[-300:]}")
 
-    async def go_on_with_the_copy(self, old, data):
-        """Whoever means it says `renumber`. Then it is as after a restore to the moment of the copy."""
+    async def is_as_in_the_copy(self):
+        """The accounts forget what it doesn't have. A copy of it says that, as a server that looks changes it."""
         shutil.rmtree(self.folder / "look", ignore_errors=True)
         shutil.copytree(self.folder / "copy", self.folder / "look")
         await self.forget("look", 0)
+
+    async def goes_on_alone(self):
+        """The copy is served without its backup for a while, as when the bucket is away, and people write to it. So its log has something else than the old server's at the same positions."""
+        await self.is_as_in_the_copy()
+        server, client = self.server("copy", with_backup=False), Client(self.port, "10.4.0.1")
+        await server.start()
+        for _ in range(self.dice.randrange(1, 80)):
+            account = self.dice.choice(self.accounts)
+            if await account.write(client) in (400, 401):
+                answer = await client.post("com.atproto.server.createSession", {"identifier": account.did, "password": "a password"})
+                account.token = answer.json().get("accessJwt", account.token)
+        client.close()
+        server.signal(self.dice.choice([signal.SIGTERM, signal.SIGKILL]))
+        await server.end()
+        self.counts["copies that went on alone"] += 1
+
+    async def go_on_with_the_copy(self, old, data):
+        """Whoever means it says `renumber`. Then it is as after a restore to the moment of the copy."""
+        await self.is_as_in_the_copy()
         await self.renumber("copy")
         shutil.move(self.folder / "copy", self.folder / data)
         server = self.server(data)
@@ -852,7 +891,8 @@ class Run:
                 trial = self.newest_piece()
             if point is None:
                 # A server that has just begun has no whole backup yet.
-                if number > 0 and "nothing can be restored" not in said and self.safe[its]:
+                # Or it had just begun anew, and all that is there is the state that it began with.
+                if number > 0 and "nothing can be restored" not in said and "nobody knows up to when it has all" not in said and self.safe[its]:
                     self.bad(f"nothing comes back: {said[-600:]}")
                 print(f"round {number}: {how}, and nothing to restore yet")
                 shutil.rmtree(self.folder / to, ignore_errors=True)
@@ -913,7 +953,7 @@ class Run:
                 await server.end()
                 await self.refuses(old, "the old server")
                 shutil.rmtree(self.folder / old)
-            elif self.dice.random() < 0.2:
+            elif self.dice.random() < args.copies:
                 # An older copy, by somebody who doesn't know of `restore`.
                 copy = self.folder / "copy"
                 shutil.rmtree(copy, ignore_errors=True)
@@ -931,7 +971,15 @@ class Run:
                     await self.refuses("copy", "an older copy")
                     line += "; an older copy was put back"
                     if self.dice.random() < 0.6:
+                        # Then nobody can say which numbers only the old one has given out.
+                        self.is_apart = self.dice.random() < 0.5 and bool(self.accounts)
+                        if self.is_apart:
+                            await self.goes_on_alone()
+                            await self.refuses("copy", "a copy that went on alone")
+                            self.parted.append((copied, time.time()))
+                            line += ", goes on alone"
                         data = await self.go_on_with_the_copy(data, f"life-{number + 2}")
+                        self.is_apart = False
                         line += ", and goes on with other numbers"
                         if data is None:
                             break
@@ -968,7 +1016,7 @@ class Run:
         missed = [account.name for account in self.accounts if relay.repositories.get(account.did, (None, None, None))[2] != account.now()]
         age = began - relay.seen[-1][1] if relay.seen else 0
         # Another one saw nothing that is lost, and has no need to hear anything. It has to come within the time for which events are kept.
-        safe = [seq for seq, moment in relay.seen if seq <= lost_from and moment > time.time() - 40]
+        safe = [seq for seq, moment in relay.seen if seq <= lost_from and moment > time.time() - 40 and not self.is_apart]
         other = []
         reading = [asyncio.create_task(consume(self.port, relay.last, relay.saw))]
         if safe:
@@ -990,7 +1038,8 @@ class Run:
             self.bad(f"the consumer came back with {had}, the point was at {lost_from}, and it hears {said}. Its last event is {age:.0f} s old, and it lacks something of {missed}")
         self.counts["consumers with lost events that heard of it" if had > lost_from else "consumers without lost events"] += 1
         if [frame.error for frame in other if frame.error is not None]:
-            self.bad("a consumer that has seen nothing of what is lost is told that something is missing")
+            said = [(frame.error.get("name") or frame.error.get("error"), frame.error.get("message")) for frame in other if frame.error is not None]
+            self.bad(f"a consumer with the cursor {safe[-1]} has seen nothing of what is lost from {lost_from} on, and hears {said[:3]} after {sum(frame.error is None for frame in other)} events. The ranges that are lost: {self.ranges}")
         await relay.settle(client)
         for account in self.accounts:
             answer = await client.get("com.atproto.sync.getRepo", did=account.did)
@@ -1092,6 +1141,7 @@ def main():
     parser.add_argument("--import", dest="tool", help="tools/import as a program (go build), to have whole repositories come as well")
     parser.add_argument("--records", type=int, default=1_000_000, help="how many records each of those has")
     parser.add_argument("--every", type=int, default=0, help="go back to so many of the last life's points in the end. With a folder only")
+    parser.add_argument("--copies", type=float, default=0.2, help="how often an older copy is put back, of the rounds in which nothing was restored to go on")
     parser.add_argument("--both", action="store_true", help="to the bucket and to a folder at once")
     parser.add_argument("--keeps", action="store_true", help="with DIAMONDBACK_BACKUP_DELETES=false")
     parser.add_argument("--longest", type=int, default=400, help="how many bytes the text of a record has at most. With 120000 and the `short-log` of plants.py each file of the log becomes several larger pieces")

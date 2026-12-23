@@ -4,14 +4,14 @@
 //! There are few places for such files (`Arrivals`), and whoever sends one can take hours over it. So a place can be lost: to the same account with a newer password,
 //! and if all are taken, to anybody, if the file comes more slowly than others can be asked to wait for.
 
-use crate::clock::{MINUTE, SECOND};
+use crate::clock::{self, MINUTE, SECOND};
 use crate::fault::Fault;
 use crate::files::{Files, Passing, Promise};
 use crate::large;
 use crate::sniff::{DEEPEST, sniff, sniff_start};
 use cbor::{Cid, Codec};
 use hash::Sha256;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
@@ -251,6 +251,11 @@ pub const PULLED: Room = Room { all: 2, client: 1, account: 1 };
 /// For blobs that people send, and for those that this server fetches.
 pub const UPLOADS: Room = Room { all: 8, client: 4, account: 2 };
 pub const FETCHES: Room = Room { all: 2, client: 1, account: 1 };
+/// Of those who find no place for a blob so many wait for one. Until then nobody reads what they send, so each costs its connection, the 256 KiB that http has read ahead, and as much in Linux at the most.
+pub const WAITING: Room = Room { all: 64, client: 16, account: 8 };
+/// How long somebody waits. Cloudflare ends a request if its upload isn't read for 30 s, and the first byte has to be taken before that.
+pub const WAITS: Duration = Duration::from_secs(25);
+
 /// What comes more slowly than this loses its place if all are taken and somebody else wants one: 256 KiB in a second. On a line that sends 2 Mbit/s the longest file that Cloudflare's
 /// tunnel takes, 100 MB or some 300,000 records, comes in six and a half minutes, and one of a million records in 21.
 const FLOOR: u64 = 256 * 1024;
@@ -272,8 +277,47 @@ pub struct Arrivals(Arc<Mutex<Places>>, Room);
 struct Places {
     all: Vec<Taken>,
     next: u64,
+    /// Who waits, in the order in which they came. None of them may have a place at the moment: whatever changes that calls them at once.
+    waiting: BTreeMap<u64, Waiting>,
+    is_closing: bool,
     /// Whose files didn't come to their end in the last hour, and when that was, the oldest first
     left: VecDeque<Left>,
+}
+
+/// Who wants a place, and with which epoch of the account.
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    pub client: IpAddr,
+    pub account: u32,
+    pub epoch: u64,
+}
+
+/// Why somebody who waits is called.
+pub enum Called {
+    /// It is their turn.
+    Place(Arriving),
+    /// A password of the account has ended, or the account. So they find out whether they still may, and wait on where they stood.
+    Look,
+    /// It has taken too long, or the server ends.
+    Over,
+    /// Whoever sent it has gone.
+    Gone,
+}
+
+/// It is called with no lock held, by whoever made room, and only hands something on.
+pub type Call = Box<dyn FnOnce(Called) + Send>;
+
+struct Waiting {
+    wanted: Wanted,
+    call: Call,
+}
+
+/// What there is for somebody who wants a place.
+pub enum Joined {
+    Place(Arriving),
+    Waits,
+    /// Too many wait.
+    Full,
 }
 
 struct Left {
@@ -302,6 +346,50 @@ impl Places {
         while self.left.len() > MOST_KNOWN || self.left.front().is_some_and(|left| left.at + LATELY <= now) {
             self.left.pop_front();
         }
+    }
+
+    /// Gives them a place, unless there is none for this client or for this account. Those that the account got with an older password are lost.
+    fn begin(&mut self, room: Room, wanted: Wanted, now: u64) -> Option<u64> {
+        let Wanted { client, account, epoch } = wanted;
+        self.remove(|taken| taken.account == account && taken.epoch < epoch, now);
+        let own = self.all.iter().filter(|taken| taken.account == account).count();
+        if own >= room.account || self.all.iter().filter(|taken| taken.client == client).count() >= room.client {
+            return None;
+        }
+        if self.all.len() >= room.all {
+            let slowest = self.slowest(now)?;
+            self.remove(|taken| taken.number == slowest, now);
+        }
+        let number = self.next;
+        self.next += 1;
+        let has_left = self.left.iter().any(|left| left.client == client || left.account == account && left.epoch == epoch);
+        let judged = now + if has_left { BEGINS_AGAIN } else { BEGINS };
+        let pace = Pace { begun: now, judged, seen: now, length: 0, marks: VecDeque::from([(now, 0)]) };
+        self.all.push(Taken { number, client, account, epoch, pace: Some(pace) });
+        Some(number)
+    }
+
+    /// Gives a place to each of those who wait that may have one now, whoever came first before the others. What it gives has to be called once nobody holds the lock.
+    fn call(&mut self, room: Room, now: u64) -> Vec<(Waiting, u64)> {
+        let mut called = Vec::new();
+        let tickets: Vec<(u64, Wanted)> = self.waiting.iter().map(|one| (*one.0, one.1.wanted)).collect();
+        for (ticket, wanted) in tickets {
+            if self.all.len() >= room.all && self.slowest(now).is_none() {
+                break;
+            }
+            if let Some(number) = self.begin(room, wanted, now)
+                && let Some(waiting) = self.waiting.remove(&ticket)
+            {
+                called.push((waiting, number));
+            }
+        }
+        called
+    }
+
+    /// Whether one more may wait.
+    fn may_wait(&self, wanted: &Wanted) -> bool {
+        let count = |is_like: &dyn Fn(&Wanted) -> bool| self.waiting.values().filter(|one| is_like(&one.wanted)).count();
+        !self.is_closing && self.waiting.len() < WAITING.all && count(&|one| one.client == wanted.client) < WAITING.client && count(&|one| one.account == wanted.account) < WAITING.account
     }
 }
 
@@ -358,7 +446,7 @@ pub struct Arriving {
 
 impl Arrivals {
     pub fn new(room: Room) -> Arrivals {
-        Arrivals(Arc::new(Mutex::new(Places { all: Vec::new(), next: 0, left: VecDeque::new() })), room)
+        Arrivals(Arc::new(Mutex::new(Places { all: Vec::new(), next: 0, waiting: BTreeMap::new(), is_closing: false, left: VecDeque::new() })), room)
     }
 
     /// Whether all are taken, and the next one gets the place of one that is too slow.
@@ -369,23 +457,88 @@ impl Arrivals {
 
     /// For an account that has this `epoch`. Those that it got with an older password are lost. `None`: there is none for this client, or for this account.
     pub fn take(&self, client: IpAddr, account: u32, epoch: u64, now: u64) -> Option<Arriving> {
+        match self.join(Wanted { client, account, epoch }, None, now, || Box::new(|_| {})) {
+            Joined::Place(place) => Some(place),
+            Joined::Waits | Joined::Full => None,
+        }
+    }
+
+    /// The same for somebody who waits if there is none, behind those who have waited for longer. `ticket` says where, and none that they don't wait. `wait` is only asked for one that does: what it gives is
+    /// called once.
+    pub fn join<F: FnOnce() -> Call>(&self, wanted: Wanted, ticket: Option<u64>, now: u64, wait: F) -> Joined {
         let mut places = self.0.lock().unwrap();
-        places.remove(|taken| taken.account == account && taken.epoch < epoch, now);
-        let own = places.all.iter().filter(|taken| taken.account == account).count();
-        if own >= self.1.account || places.all.iter().filter(|taken| taken.client == client).count() >= self.1.client {
-            return None;
+        // The last look at how fast the others are may have been a moment ago, and what has come of that is for whoever was here before.
+        let mut called = places.call(self.1, now);
+        let joined = match (places.begin(self.1, wanted, now), ticket) {
+            (Some(number), _) => Joined::Place(self.arriving(number, &wanted)),
+            (None, Some(ticket)) if places.may_wait(&wanted) => {
+                places.waiting.insert(ticket, Waiting { wanted, call: wait() });
+                Joined::Waits
+            }
+            (None, _) => Joined::Full,
+        };
+        // It may have ended two that came with an older password, and needs one place at the most.
+        called.extend(places.call(self.1, now));
+        drop(places);
+        self.tell(called);
+        joined
+    }
+
+    fn arriving(&self, number: u64, wanted: &Wanted) -> Arriving {
+        Arriving { places: self.clone(), number, account: wanted.account, epoch: wanted.epoch }
+    }
+
+    /// It's their turn. Not while the lock is held.
+    fn tell(&self, called: Vec<(Waiting, u64)>) {
+        for (waiting, number) in called {
+            let place = self.arriving(number, &waiting.wanted);
+            (waiting.call)(Called::Place(place));
         }
-        if places.all.len() >= self.1.all {
-            let slowest = places.slowest(now)?;
-            places.remove(|taken| taken.number == slowest, now);
-        }
-        let number = places.next;
+    }
+
+    /// Where somebody stands who begins to wait now.
+    pub fn ticket(&self) -> u64 {
+        let mut places = self.0.lock().unwrap();
         places.next += 1;
-        let has_left = places.left.iter().any(|left| left.client == client || left.account == account && left.epoch == epoch);
-        let judged = now + if has_left { BEGINS_AGAIN } else { BEGINS };
-        let pace = Pace { begun: now, judged, seen: now, length: 0, marks: VecDeque::from([(now, 0)]) };
-        places.all.push(Taken { number, client, account, epoch, pace: Some(pace) });
-        Some(Arriving { places: self.clone(), number, account, epoch })
+        places.next - 1
+    }
+
+    /// Calls these if they still wait. They have no place then.
+    fn end<F: Fn(u64, &Wanted) -> bool>(&self, which: F, why: fn() -> Called) {
+        let gone: Vec<Waiting> = {
+            let mut places = self.0.lock().unwrap();
+            let tickets: Vec<u64> = places.waiting.iter().filter(|one| which(*one.0, &one.1.wanted)).map(|one| *one.0).collect();
+            tickets.iter().filter_map(|ticket| places.waiting.remove(ticket)).collect()
+        };
+        for waiting in gone {
+            (waiting.call)(why());
+        }
+    }
+
+    /// The time of this one is over.
+    pub fn give_up(&self, ticket: u64) {
+        self.end(|one, _| one == ticket, || Called::Over);
+    }
+
+    /// Nobody sends this one any more.
+    pub fn leave(&self, ticket: u64) {
+        self.end(|one, _| one == ticket, || Called::Gone);
+    }
+
+    /// Somebody has lost their session at this account, or all have.
+    pub fn look_again(&self, account: u32) {
+        self.end(|_, wanted| wanted.account == account, || Called::Look);
+    }
+
+    /// Nobody waits from here on.
+    pub fn close(&self) {
+        self.0.lock().unwrap().is_closing = true;
+        self.end(|_, _| true, || Called::Over);
+    }
+
+    /// How many wait.
+    pub fn waiting(&self) -> usize {
+        self.0.lock().unwrap().waiting.len()
     }
 
     /// How many are taken.
@@ -402,7 +555,15 @@ impl Arriving {
         if let Some(pace) = &mut taken.pace {
             pace.note(length, now);
         }
-        true
+        if places.waiting.is_empty() || places.all.len() < self.places.1.all {
+            return true;
+        }
+        // One of these may be too slow by now, and nobody else would tell those who wait. It may be this one.
+        let called = places.call(self.places.1, now);
+        let is_there = places.all.iter().any(|taken| taken.number == self.number);
+        drop(places);
+        self.places.tell(called);
+        is_there
     }
 
     /// All of it has come, so it can't be too slow any more.
@@ -426,6 +587,11 @@ impl Drop for Arriving {
         let mut places = self.places.0.lock().unwrap();
         let seen = places.all.iter().find(|taken| taken.number == self.number).and_then(|taken| Some(taken.pace.as_ref()?.seen)).unwrap_or(0);
         places.remove(|taken| taken.number == self.number, seen);
+        if !places.waiting.is_empty() {
+            let called = places.call(self.places.1, clock::steady_ms());
+            drop(places);
+            self.places.tell(called);
+        }
     }
 }
 
@@ -613,5 +779,313 @@ mod tests {
         let last = arrivals.take(client(9), 9, 0, end).unwrap();
         let next = arrivals.take(client(10), 10, 0, end + BEGINS);
         assert!(next.is_some() && !last.goes_on(1, end + BEGINS));
+    }
+
+    /// Who was called, in this order, and with what. The places that they got are theirs.
+    #[derive(Clone)]
+    struct Calls(Arc<Mutex<Vec<(u64, Called)>>>);
+
+    impl Calls {
+        fn new() -> Calls {
+            Calls(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn wait(&self, arrivals: &Arrivals, client: IpAddr, account: u32, ticket: u64, now: u64) -> Joined {
+            let calls = self.clone();
+            arrivals.join(Wanted { client, account, epoch: 0 }, Some(ticket), now, || Box::new(move |called| calls.0.lock().unwrap().push((ticket, called))))
+        }
+
+        fn take(&self) -> Vec<(u64, Called)> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        /// Who has got a place since the last look, and nobody was called for anything else.
+        fn places(&self) -> Vec<(u64, Arriving)> {
+            self.take().into_iter().map(|(ticket, called)| match called {
+                Called::Place(place) => (ticket, place),
+                _ => panic!("{} was called for something else", ticket),
+            }).collect()
+        }
+    }
+
+    /// A client and an account of its own for each number, at places that people's uploads have.
+    fn uploads(count: usize, now: u64) -> (Arrivals, Vec<Arriving>, Calls) {
+        let arrivals = Arrivals::new(UPLOADS);
+        let all = (0..count).map(|i| arrivals.take(client(100 + i), 100 + i as u32, 0, now).unwrap()).collect();
+        (arrivals, all, Calls::new())
+    }
+
+    #[test]
+    fn who_waits_gets_a_place_in_turn() {
+        let now = clock::steady_ms();
+        let (arrivals, mut all, calls) = uploads(6, now);
+        // An account has two, and its others stand behind each other, though there are places for others.
+        let mut own: Vec<Arriving> = (0..2).map(|_| arrivals.take(client(1), 1, 0, now).unwrap()).collect();
+        for ticket in [10, 11, 12] {
+            assert!(matches!(calls.wait(&arrivals, client(1), 1, ticket, now), Joined::Waits));
+        }
+        // All are taken now, and the next one stands behind those three. But the first place is of no use to them.
+        assert!(matches!(calls.wait(&arrivals, client(2), 2, 13, now), Joined::Waits) && calls.take().is_empty());
+        drop(all.pop());
+        let mut got = calls.places();
+        assert_eq!(got.iter().map(|one| (one.0, one.1.account)).collect::<Vec<_>>(), [(13, 2)]);
+        all.push(got.pop().unwrap().1);
+        // Each place of theirs is for the first of them, also if somebody else has come meanwhile.
+        assert!(matches!(calls.wait(&arrivals, client(3), 3, 14, now), Joined::Waits));
+        for ticket in [10, 11, 12] {
+            drop(own.remove(0));
+            let mut got = calls.places();
+            assert_eq!(got.iter().map(|one| (one.0, one.1.account)).collect::<Vec<_>>(), [(ticket, 1)]);
+            assert!(got[0].1.goes_on(1, now));
+            own.push(got.pop().unwrap().1);
+        }
+        drop(own);
+        assert_eq!(calls.places().iter().map(|one| one.0).collect::<Vec<_>>(), [14]);
+        assert_eq!((arrivals.waiting(), arrivals.count()), (0, 6));
+    }
+
+    #[test]
+    fn how_many_may_wait() {
+        let now = clock::steady_ms();
+        let (arrivals, all, calls) = uploads(UPLOADS.all, now);
+        let waits = |client: IpAddr, account: u32, ticket: u64| matches!(calls.wait(&arrivals, client, account, ticket, now), Joined::Waits);
+        assert_eq!((0..20).take_while(|i| waits(client(1), 1, *i)).count(), WAITING.account);
+        assert!(waits(client(1), 2, 100));
+        assert_eq!((101..140).take_while(|i| waits(client(1), 200 + *i as u32, *i)).count(), WAITING.client - WAITING.account - 1);
+        assert_eq!((200..300).take_while(|i| waits(client(*i as usize - 150), *i as u32, *i)).count(), WAITING.all - WAITING.client);
+        assert!(matches!(calls.wait(&arrivals, client(250), 999, 999, now), Joined::Full));
+        // Whoever goes makes room for another.
+        arrivals.leave(100);
+        arrivals.give_up(0);
+        arrivals.give_up(0);
+        assert!(matches!(calls.take()[..], [(100, Called::Gone), (0, Called::Over)]));
+        assert!(waits(client(1), 1, 1000) && !waits(client(2), 1, 1001) && waits(client(3), 3, 1002) && !waits(client(4), 4, 1003));
+        // And at the end nobody waits any more, or begins to.
+        arrivals.close();
+        let called = calls.take();
+        assert!(called.len() == WAITING.all && called.iter().all(|one| matches!(one.1, Called::Over)) && arrivals.waiting() == 0);
+        assert!(!waits(client(1), 1, 2000));
+        drop(all);
+        assert!(calls.take().is_empty());
+    }
+
+    /// Only those who are too slow themselves come by here, so it is they who call the next one.
+    #[test]
+    fn who_waits_gets_the_place_of_one_that_gets_slow() {
+        let now = clock::steady_ms();
+        let (arrivals, all, calls) = uploads(UPLOADS.all, now);
+        for (ticket, account) in [(10, 1), (11, 2)] {
+            assert!(matches!(calls.wait(&arrivals, client(account as usize), account, ticket, now), Joined::Waits));
+        }
+        for second in 0..30 {
+            assert!(all.iter().enumerate().all(|(at, one)| one.goes_on(if at < 2 { 1 } else { 2 * FLOOR * second }, now + second * SECOND)));
+        }
+        assert!(calls.take().is_empty(), "nobody is judged so early");
+        // The fast ones notice it too, and one that is slow may lose its place in its own hands.
+        let later = now + 30 * SECOND;
+        assert!(all[7].goes_on(60 * FLOOR, later));
+        let got = calls.places();
+        assert_eq!(got.iter().map(|one| one.0).collect::<Vec<_>>(), [10, 11]);
+        assert!(!all[0].goes_on(1, later) && !all[1].goes_on(1, later) && all[2].goes_on(60 * FLOOR, later));
+        assert_eq!(arrivals.count(), UPLOADS.all);
+        assert!(matches!(calls.wait(&arrivals, client(3), 3, 12, later), Joined::Waits));
+        // One stops, and finds out itself that it has to go.
+        let mut second = 30;
+        while all[2].goes_on(60 * FLOOR, now + second * SECOND) {
+            second += 2;
+            assert!(second < 100);
+            all[3..].iter().for_each(|one| assert!(one.goes_on(2 * FLOOR * second, now + second * SECOND)));
+            got.iter().for_each(|one| assert!(one.1.goes_on(2 * FLOOR * second, now + second * SECOND)));
+        }
+        assert_eq!(calls.places().iter().map(|one| one.0).collect::<Vec<_>>(), [12]);
+        assert!(second > 40, "it was fast for a while");
+    }
+
+    /// Whoever comes when one is too slow, and nobody has said so yet, doesn't pass by those who wait.
+    #[test]
+    fn who_waits_goes_before_who_comes() {
+        let now = clock::steady_ms();
+        let (arrivals, all, calls) = uploads(UPLOADS.all, now);
+        assert!(matches!(calls.wait(&arrivals, client(1), 1, 10, now), Joined::Waits));
+        let later = now + 40 * SECOND;
+        for (at, one) in all.iter().enumerate() {
+            // As if nobody had looked since.
+            arrivals.0.lock().unwrap().all[at].pace.as_mut().unwrap().note(if at == 0 { 1 } else { 80 * FLOOR }, later);
+            assert_eq!(one.account, 100 + at as u32);
+        }
+        assert!(matches!(calls.wait(&arrivals, client(2), 2, 11, later), Joined::Waits));
+        assert_eq!(calls.places().iter().map(|one| one.0).collect::<Vec<_>>(), [10]);
+    }
+
+    /// Somebody who is called to look at the account comes back to where they stood.
+    #[test]
+    fn who_looks_keeps_the_place_in_the_line() {
+        let now = clock::steady_ms();
+        let (arrivals, mut all, calls) = uploads(UPLOADS.all, now);
+        for (ticket, account) in [(10, 1), (11, 2), (12, 1), (13, 3)] {
+            assert!(matches!(calls.wait(&arrivals, client(account as usize), account, ticket, now), Joined::Waits));
+        }
+        arrivals.look_again(1);
+        assert!(matches!(calls.take()[..], [(10, Called::Look), (12, Called::Look)]));
+        assert_eq!(arrivals.waiting(), 2);
+        assert!(matches!(calls.wait(&arrivals, client(1), 1, 12, now), Joined::Waits) && matches!(calls.wait(&arrivals, client(1), 1, 10, now), Joined::Waits));
+        for ticket in 10..14 {
+            drop(all.pop());
+            let got = calls.places();
+            assert_eq!(got.iter().map(|one| one.0).collect::<Vec<_>>(), [ticket]);
+            // Not given back.
+            got.into_iter().for_each(|one| std::mem::forget(one.1));
+        }
+    }
+
+    /// Whatever happens in whatever order: there are never more than there may be, whoever is called is the first of those who may have the place, and nobody waits who may have one.
+    #[test]
+    fn nobody_waits_for_nothing() {
+        let mut state = 7u64;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let (mut waited, mut evicted) = (0, 0);
+        for _ in 0..40 {
+            let (arrivals, calls) = (Arrivals::new(UPLOADS), Calls::new());
+            let mut now = clock::steady_ms();
+            let mut held: Vec<(Arriving, u64)> = Vec::new();
+            let mut line: BTreeMap<u64, Wanted> = BTreeMap::new();
+            for ticket in 0..400 {
+                now += random(400) as u64;
+                let expect_before: Vec<u64> = line.keys().copied().collect();
+                match random(10) {
+                    0..=4 => {
+                        let account = random(12) as u32;
+                        let from = client(account as usize / 3 + random(2));
+                        match calls.wait(&arrivals, from, account, ticket, now) {
+                            Joined::Place(place) => held.push((place, 0)),
+                            Joined::Waits => {
+                                line.insert(ticket, Wanted { client: from, account, epoch: 0 });
+                                waited += 1;
+                            }
+                            Joined::Full => assert!(line.values().filter(|one| one.account == account).count() == WAITING.account || line.values().filter(|one| one.client == from).count() == WAITING.client || line.len() == WAITING.all),
+                        }
+                    }
+                    5 | 6 if !held.is_empty() => {
+                        let at = random(held.len());
+                        drop(held.remove(at));
+                    }
+                    7 if !expect_before.is_empty() => {
+                        let gone = expect_before[random(expect_before.len())];
+                        arrivals.leave(gone);
+                        line.remove(&gone);
+                        assert!(calls.0.lock().unwrap().pop().is_some_and(|one| one.0 == gone && matches!(one.1, Called::Gone)));
+                    }
+                    _ => {
+                        // The second in ten seconds is a slow one.
+                        now += 10 * SECOND;
+                        for (place, length) in &mut held {
+                            *length += if place.account % 3 == 0 { SECOND } else { FLOOR * 1000 };
+                            place.goes_on(*length, now);
+                        }
+                    }
+                }
+                let before = held.len();
+                held.retain(|(place, _)| arrivals.0.lock().unwrap().all.iter().any(|one| one.number == place.number));
+                let has_evicted = held.len() < before;
+                evicted += before - held.len();
+                for (called, place) in calls.places() {
+                    // Whoever stands before them couldn't have had it.
+                    let wanted = line.remove(&called).unwrap();
+                    let own = |is_like: &dyn Fn(&Taken) -> bool| arrivals.0.lock().unwrap().all.iter().filter(|one| is_like(one)).count();
+                    for (_, one) in line.range(..called) {
+                        // One whose account has just lost a slow place may have one more again, but there was none left.
+                        assert!(has_evicted || own(&|taken| taken.account == one.account) >= UPLOADS.account || own(&|taken| taken.client == one.client) >= UPLOADS.client, "{} came before its turn", called);
+                    }
+                    assert_eq!(place.account, wanted.account);
+                    held.push((place, 0));
+                }
+                let places = arrivals.0.lock().unwrap();
+                let count = |is_like: &dyn Fn(&Taken) -> bool| places.all.iter().filter(|one| is_like(one)).count();
+                assert!(places.all.len() <= UPLOADS.all && places.all.iter().all(|one| count(&|other| other.account == one.account) <= UPLOADS.account && count(&|other| other.client == one.client) <= UPLOADS.client));
+                assert_eq!(places.waiting.keys().collect::<Vec<_>>(), line.keys().collect::<Vec<_>>());
+                for one in line.values() {
+                    let is_full = places.all.len() == UPLOADS.all || count(&|taken| taken.account == one.account) >= UPLOADS.account || count(&|taken| taken.client == one.client) >= UPLOADS.client;
+                    assert!(is_full, "somebody waits who may have a place");
+                }
+            }
+        }
+        assert!(waited > 1000 && evicted > 100, "{} {}", waited, evicted);
+    }
+
+    /// Whoever comes with a new password ends both uploads that came with the old one, and takes one place. The other one is for who waits, at once, and not only when the upload that has lost it finds out.
+    #[test]
+    fn a_new_password_makes_room_for_who_waits() {
+        let now = clock::steady_ms();
+        let (arrivals, all, calls) = uploads(6, now);
+        let old: Vec<Arriving> = (0..2).map(|_| arrivals.take(client(1), 1, 0, now).unwrap()).collect();
+        assert!(matches!(calls.wait(&arrivals, client(2), 2, 10, now), Joined::Waits));
+        let new = arrivals.take(client(3), 1, 1, now);
+        assert_eq!((new.is_some(), calls.places().iter().map(|one| one.0).collect::<Vec<_>>()), (true, vec![10]));
+        assert!(old.iter().all(|one| !one.goes_on(1, now)) && all.iter().all(|one| one.goes_on(1, now)));
+    }
+
+    /// Many threads at once: some want places and use them for a moment, some go while they wait, some have others look again, and one has time run out. Nobody is called twice or forgotten, and once all is
+    /// over no place is taken and nobody waits.
+    #[test]
+    fn the_line_with_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        let arrivals = Arrivals::new(UPLOADS);
+        let (placed, looked, went) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        thread::scope(|scope| {
+            for thread in 0..24u64 {
+                let (arrivals, placed, looked, went) = (arrivals.clone(), &placed, &looked, &went);
+                scope.spawn(move || {
+                    let mut state = thread * 7919 + 1;
+                    let mut random = |below: u64| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (state >> 33) % below
+                    };
+                    for _ in 0..3000 {
+                        let account = random(10) as u32;
+                        let wanted = Wanted { client: client(account as usize), account, epoch: 0 };
+                        if random(30) == 0 {
+                            arrivals.look_again(account);
+                        }
+                        let ticket = arrivals.ticket();
+                        let place = loop {
+                            let (sender, calls) = std::sync::mpsc::channel();
+                            match arrivals.join(wanted, Some(ticket), clock::steady_ms(), || Box::new(move |called| sender.send(called).unwrap())) {
+                                Joined::Place(place) => break Some(place),
+                                Joined::Full => break None,
+                                Joined::Waits => {}
+                            }
+                            if random(20) == 0 {
+                                arrivals.leave(ticket);
+                                arrivals.give_up(ticket);
+                            }
+                            let called = calls.recv_timeout(Duration::from_secs(20)).expect("somebody waits for ever");
+                            assert!(calls.recv().is_err(), "called twice");
+                            match called {
+                                Called::Place(place) => break Some(place),
+                                Called::Look => looked.fetch_add(1, Ordering::Relaxed),
+                                Called::Over => panic!("nobody's time is over"),
+                                Called::Gone => {
+                                    went.fetch_add(1, Ordering::Relaxed);
+                                    break None;
+                                }
+                            };
+                        };
+                        if let Some(place) = place {
+                            placed.fetch_add(1, Ordering::Relaxed);
+                            assert!(arrivals.count() <= UPLOADS.all && place.goes_on(1 << 20, clock::steady_ms()));
+                            for _ in 0..random(2000) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!((arrivals.count(), arrivals.waiting()), (0, 0));
+        assert!(placed.into_inner() > 10_000 && looked.into_inner() > 100 && went.into_inner() > 100);
     }
 }

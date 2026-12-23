@@ -2,7 +2,7 @@
 //
 //   node moover.mjs build REFERENCE MOOVER FILE        makes the page's script. MOOVER is a checkout of PDS MOOver with its dependencies (pnpm install)
 //   node moover.mjs metadata REFERENCE MOOVER ORIGIN   prints what the page says of itself as an app
-//   node moover.mjs move REFERENCE <<< JSON            with page, did, password, old (ours or theirs), code (a program that prints the code from the mail), and what moover-page.ts is given
+//   node moover.mjs move REFERENCE <<< JSON            with page, did, password, old (ours, theirs or cocoon), code (a program that prints the code from the mail), and what moover-page.ts is given
 //
 // What it prints is JSON: what the page found, or `error`, and what the browser complained of.
 import { execFileSync } from 'node:child_process'
@@ -73,6 +73,16 @@ try {
     await page.waitForFunction(() => /Authorize/.test(document.title))
     // What can lose the account has a box to tick before the button works.
     for (const box of await page.$$('form [role=checkbox], form input[type=checkbox]:not([role=switch])')) await box.evaluate((one) => one.click())
+  }
+  if (given.old === 'cocoon') {
+    await button('Sign in')
+    if (given.signInCode) {
+      // Here the code's field says of itself that it is one.
+      await signInCode()
+      await button('Verify')
+    }
+    await page.waitForSelector('.perms .perm-title')
+    found.words = await page.$$eval('.perms .perm-title', (all) => all.map((one) => one.textContent))
   }
   const back = page.waitForFunction((origin) => location.origin === origin && typeof window.move === 'function', {}, new URL(given.page).origin)
   back.catch(() => {})

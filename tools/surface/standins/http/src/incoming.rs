@@ -21,6 +21,8 @@ struct Queue {
     socket: Option<TcpStream>,
     /// When it is cut short, however far it is.
     time: Option<Instant>,
+    /// Called if it is cut short.
+    call: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Clone)]
@@ -37,19 +39,22 @@ impl Queue {
 
 impl Pipe {
     pub fn new(socket: Option<TcpStream>, time: Option<Instant>) -> (Pipe, Incoming) {
-        let queue = Queue { pieces: VecDeque::new(), size: 0, end: None, is_dropped: false, waker: None, socket, time };
+        let queue = Queue { pieces: VecDeque::new(), size: 0, end: None, is_dropped: false, waker: None, socket, time, call: None };
         let pipe = Pipe(Arc::new((Mutex::new(queue), Condvar::new())));
         (pipe.clone(), Incoming(pipe))
     }
 
     fn change(&self, how: impl FnOnce(&mut Queue)) {
-        let waker = {
+        let (waker, call) = {
             let mut queue = self.0.0.lock().unwrap();
             how(&mut queue);
-            queue.waker.clone()
+            (queue.waker.clone(), if queue.end == Some(false) { queue.call.take() } else { None })
         };
         if let Some(waker) = waker {
             waker.wake();
+        }
+        if let Some(call) = call {
+            call();
         }
     }
 
@@ -126,7 +131,25 @@ impl Pipe {
     }
 }
 
+/// Where a body comes from.
+pub struct Line(Pipe);
+
+impl Line {
+    pub fn when_broken(self, call: Box<dyn FnOnce() + Send>) {
+        self.0.change(|queue| queue.call = Some(call));
+    }
+
+    /// Whoever sends it goes.
+    pub fn standin_break(self) {
+        self.0.change(|queue| queue.end = Some(false));
+    }
+}
+
 impl Incoming {
+    pub fn line(&self) -> Line {
+        Line(self.0.clone())
+    }
+
     /// One that has all of this already. Unless `is_whole` says so, it was cut short after that.
     pub fn standin(bytes: &[u8], is_whole: bool) -> Incoming {
         let (pipe, incoming) = Pipe::new(None, None);

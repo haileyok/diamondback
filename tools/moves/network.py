@@ -17,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import time
+import types
 import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -29,6 +30,8 @@ DOMAIN = "network.dev"
 # They lead to stand-ins on this machine like all other names, and Network looks first whether there is a way out.
 SOCIAL, HOSTS = "bsky.social", "us-east.host.bsky.network"
 INDIGO = pathlib.Path(os.environ.get("INDIGO") or paths.ROOT.parent / "indigo").resolve()
+# Another PDS that accounts come from and go to, if there is a checkout of it (github.com/haileyok/cocoon)
+COCOON = paths.COCOON.resolve() if (paths.COCOON / "cmd/cocoon").is_dir() else None
 # Set for whoever is in the box
 IN_BOX = "MOVES_BOX"
 DIRECTORY, FOLLOWER, RELAY = 2582, 2584, 2470
@@ -44,6 +47,9 @@ def build(work):
     env = os.environ | {"CGO_ENABLED": "0"}
     for name, folder, package, more in (("internet", HERE / "internet", ".", env), ("egress", paths.ROOT / "conformance", "./egress", env), ("relay", INDIGO, "./cmd/relay", os.environ | {"GOFLAGS": "-mod=readonly"})):
         subprocess.run([*paths.GENTLY, "go", "build", "-p", "4", "-trimpath", "-o", work / name, package], cwd=folder, env=more, check=True)
+    if COCOON:
+        # Without a version it takes itself for one that somebody works on.
+        subprocess.run([*paths.GENTLY, "go", "build", "-p", "4", "-mod=readonly", "-ldflags", "-X main.Version=moves", "-o", work / "cocoon", "./cmd/cocoon"], cwd=COCOON, env=os.environ | {"CGO_ENABLED": "1"}, check=True)
     if IMPORT_TOOL.exists():
         subprocess.run([*paths.GENTLY, "go", "build", "-o", work / "import", "."], cwd=IMPORT_TOOL, env=env, check=True)
 
@@ -201,7 +207,10 @@ class Network:
         return Site(self, f"{name}.{DOMAIN}")
 
     def set_way(self, host, **how):
-        """What it is like to ask this name: far, in milliseconds, rate, in bytes a second, cap and patience (internet/main.go)."""
+        """What it is like to ask this name: far, in milliseconds, rate, in bytes a second, cap and patience, unsaid=1 if no answer says how long it is, and aside=1 if it
+        sends whoever wants a blob to another name (internet/main.go)."""
+        if how.get("aside"):
+            self.set_places({f"aside.{DOMAIN}": str(self.places[f"{host}.{DOMAIN}"]).split()[0]})
         self.set_places({name: " ".join([str(to).split()[0], *(f"{what}={value}" for what, value in how.items())]) for name, to in self.places.items() if name.lstrip(".") == f"{host}.{DOMAIN}"})
 
     def others(self):
@@ -211,12 +220,15 @@ class Network:
         (self.folder / "relay").mkdir()
         self.run("relay", [self.work / "relay", "serve"], self.trusts | {
             "RELAY_PLC_HOST": f"https://plc.{DOMAIN}", "DATABASE_URL": f"sqlite://{self.folder}/relay/relay.sqlite", "RELAY_PERSIST_DIR": f"{self.folder}/relay/events", "RELAY_API_BIND": f"127.0.0.1:{RELAY}",
-            "RELAY_METRICS_LISTEN": "127.0.0.1:2471", "RELAY_ADMIN_PASSWORD": "admin", "RELAY_DEFAULT_ACCOUNT_LIMIT": "10000"}, cwd=self.folder)  # fmt: skip
+            "RELAY_METRICS_LISTEN": "127.0.0.1:2471", "RELAY_ADMIN_PASSWORD": "admin", "RELAY_DEFAULT_ACCOUNT_LIMIT": "10000", "RELAY_NEW_HOSTS_PER_DAY_LIMIT": "10000"}, cwd=self.folder)  # fmt: skip
         self.wait(lambda: self.site("plc").ask("GET", "/_health").status == 200, "the directory")
         self.wait(lambda: self.site("relay").ask("GET", "/xrpc/com.atproto.sync.listHosts").status == 200, "the relay")
 
     def crawl(self, server):
-        self.site("relay").xrpc("com.atproto.sync.requestCrawl", {"hostname": server.host})
+        answer = self.site("relay").xrpc("com.atproto.sync.requestCrawl", {"hostname": server.host}, fine=False)
+        # Some ask for themselves as they start.
+        if answer.status != 200 and b"already subscribed" not in answer.body and "already subscribed: " + server.host not in self.log("relay"):
+            raise Refused(f"requestCrawl for {server.host}: {answer}")
 
     def seen(self, did):
         """What the one who follows the relay thinks of this account."""
@@ -245,7 +257,7 @@ class Network:
 
         def find():
             for mail in reversed(self.mails(address)):
-                code = re.search(r"\b[A-Z2-7]{5}-[A-Z2-7]{5}\b", mail["subject"] + mail["text"])
+                code = re.search(r"\b([A-Z2-7]{5}-[A-Z2-7]{5}|[A-Z2-7]{6}-[A-Z2-7]{6})\b", mail["subject"] + mail["text"])
                 if mail["number"] > before and code and words.lower() in mail["subject"].lower():
                     return code[0]
 
@@ -256,7 +268,10 @@ class Network:
 
 
 class Server(Site):
-    """A PDS. `kind` is ours or theirs. `told` is the address that people have for it, and `names` what handles end with that it gives out."""
+    """A PDS. `kind` is ours, theirs or cocoon. `told` is the address that people have for it, and `names` what handles end with that it gives out."""
+
+    # Whom a document names that names none of them
+    nowhere = types.SimpleNamespace(url=f"https://nowhere.{DOMAIN}")
 
     def __init__(self, network, name, kind, binary=None, proxy="", more=None, host=None):
         super().__init__(network, host or f"{name}.{DOMAIN}")
@@ -266,6 +281,8 @@ class Server(Site):
         self.password, self.rotation = secrets.token_hex(16), f"{secrets.randbits(250) + 1:064x}"
         self.admin = "Basic " + base64.b64encode(f"admin:{self.password}".encode()).decode()
         self.binary, self.more = binary, more or {}
+        # What the subjects of its mails have in them
+        self.words = {"sign-in": "2FA code", "confirm": "Email verification"} if kind == "cocoon" else {"sign-in": "sign-in", "confirm": "confirm"}
         # Where the TLS ends there is a proxy, perhaps with a limit of its own. All handles below the server's name lead there too.
         network.set_places({self.host: f"{self.port} {proxy}", f".{self.host}": f"{self.port} {proxy}"})
         self.start()
@@ -285,6 +302,20 @@ class Server(Site):
             }  # fmt: skip
             env = {f"DIAMONDBACK_{name}": str(value) for name, value in (settings | self.more).items()}
             network.run(self.name, [self.binary], env)
+        elif self.kind == "cocoon":
+            program = network.work / "cocoon"
+            for what, file in (("create-rotation-key", "rotation.key"), ("create-private-jwk", "jwk.key")):
+                if not (self.data / file).exists():
+                    subprocess.run([program, what, "--out", self.data / file], check=True, stdout=subprocess.DEVNULL)
+            settings = {
+                "ADDR": f"127.0.0.1:{self.port}", "HOSTNAME": self.host, "DID": f"did:web:{self.host}", "ADMIN_PASSWORD": self.password, "SESSION_SECRET": self.rotation[::-1], "DB_NAME": self.data / "cocoon.db",
+                "ROTATION_KEY_PATH": self.data / "rotation.key", "JWK_PATH": self.data / "jwk.key", "PLC_URL": f"https://plc.{DOMAIN}", "RELAYS": f"https://relay.{DOMAIN}", "REQUIRE_INVITE": "false",
+                "FALLBACK_PROXY": f"did:web:view.{DOMAIN}#bsky_appview", "CONTACT_EMAIL": f"pds@{self.host}", "SMTP_HOST": "127.0.0.1", "SMTP_PORT": "25", "SMTP_USER": "pds", "SMTP_PASS": "pds", "SMTP_EMAIL": f"pds@{self.host}",
+                "SMTP_NAME": "cocoon", "LOG_LEVEL": "info",
+            }  # fmt: skip
+            env = network.trusts | {f"COCOON_{name}": str(value) for name, value in (settings | self.more).items()}
+            # It writes a file into the folder where it is started.
+            network.run(self.name, [program, "run"], env, cwd=self.data)
         else:
             settings = {
                 "PORT": self.port, "HOSTNAME": self.host, "ADMIN_PASSWORD": self.password, "JWT_SECRET": self.rotation[::-1], "DPOP_SECRET": self.rotation[::-1], "PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX": self.rotation,

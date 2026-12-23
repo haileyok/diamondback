@@ -54,7 +54,7 @@ PLANTED = {
     # Blobs aren't sent when the log names them,
     "no-blobs": (LANE, {"                            self.senders.send_first(Order::new(Source::Blob": "                            group.done(String::new(), Came::There(0));\n                            let _ = (Order::new(Source::Blob"}),
     # or those that were on their way when the server died are forgotten.
-    "forgets-blobs": ("backup/src/common.rs", {"            is_compared: false,\n": "            is_compared: true,\n"}),
+    "forgets-blobs": ("backup/src/common.rs", {"            is_rooted: false,\n            is_compared: false,\n": "            is_rooted: true,\n            is_compared: true,\n"}),
     # A file that can't be read here isn't in any list of what is lacking. For unread.py.
     "says-well": ("backup/src/common.rs", {"        if is_new {\n            self.lacks_changed.fetch_add(1, Ordering::AcqRel);\n        }\n    }\n\n    /// It can be read again": "        lacks.clear();\n        if is_new {\n            self.lacks_changed.fetch_add(1, Ordering::AcqRel);\n        }\n    }\n\n    /// It can be read again"}),
     # No fault: what can't be read is given up after a third of a minute, and not after a day. For kept.py, and so are these.
@@ -104,7 +104,7 @@ PLANTED = {
     # The numbers jump over what is in the backup, and not over what the old server may have given out since.
     "short-jump": (FIRST, {"const FAR: u64 = 1 << 40;": "const FAR: u64 = 1 << 12;", "const FASTEST: u64 = 32_768;": "const FASTEST: u64 = 0;",
                              "ahead.max(first_position(now).unwrap_or(0))": "ahead.max(first_position(0).unwrap_or(0))"}),
-    # An object that is shorter than any of ours ends the server. For stranger.py.
+    # An object that is shorter than any of ours ends the server. stranger.py hardly ever has one in the right place, and the crate's tests do.
     "trusts-lengths": (SENDER, {"one.length == its.saturating_add(MORE as u64)": "one.length - MORE as u64 == its"}),
     # The revs go by our own clock, though the old server's was ahead. For clocks.py.
     "own-clock": ("server/src/turn.rs", {"            tids.begin_at(restore.at_ms.saturating_mul(1000).saturating_add(given));\n": "            let _ = restore;\n"}),
@@ -121,6 +121,8 @@ PLANTED = {
     "no-sync": ("server/src/restored.rs", {"    batch.events.push(repo::sync_event(&name, &commit, &time, now));\n": ""}),
     # They do, but with the old rev.
     "same-rev": ("server/src/restored.rs", {"let rev = server.next_rev(head.rev).ok()?;": "let rev = syntax::Tid::from_u64(head.rev.as_u64() + 1);"}),
+    # A new life goes on from an older one by the positions alone, though the copy had gone on by itself. For rare.py. kills.py --copies 0.9 comes to it in some of its runs.
+    "one-log": (STANDING, {"is_line_ours(common, hand, &claims, base)? == Some(true)": "is_line_ours(common, hand, &claims, base)?.is_some()"}),
     # A 404 from something in front of the bucket is taken for a word of the bucket, and a thread ends at it. For rare.py.
     "gives-up": ("backup/src/bucket.rs", {"404 if code != \"NoSuchBucket\" => Fault::Away(why),": "404 if code != \"NoSuchBucket\" => Fault::Missing,"}),
     # What a restore finds wrong isn't said: a blob that is missing.

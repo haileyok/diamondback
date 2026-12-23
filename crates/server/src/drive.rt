@@ -8,6 +8,7 @@
 use crate::after::{self, Theirs};
 use crate::again;
 use crate::answer::{self, Asker};
+use crate::arrival::{Arriving, Called, Joined as Queued, Wanted};
 use crate::auth;
 use crate::clock;
 use crate::crawlers::{self, Crawlers};
@@ -114,6 +115,11 @@ impl Pds {
             start_pulls(&shared);
         }
         Pds(shared)
+    }
+
+    /// The server is to end. Whoever waits for a place hears that now, and not only after those who are sending.
+    pub fn hurry(&self) {
+        self.0.server.uploads.close();
     }
 
     /// For after `http::serve` has returned. Waits up to `most` for the requests that go on without their clients, and closes
@@ -550,6 +556,20 @@ impl Run {
                 Step::Receive => Work::Receive,
                 Step::Append => Work::Append,
                 Step::File => Work::File,
+                Step::Queue(wanted) => match run.queue(wanted) {
+                    Some((back, Some(place))) => {
+                        run = back;
+                        run.job.has_got(place);
+                        Work::File
+                    }
+                    Some((refused, None)) => {
+                        run = refused;
+                        run.shared.server.refusals.add(Why::Uploads);
+                        step = run.job.refuse(&run.shared.server);
+                        continue;
+                    }
+                    None => return,
+                },
                 Step::Bring(question, is_long) => return run.bring(question, is_long),
                 Step::Hash(question) => Work::Hash(question),
             };
@@ -648,6 +668,59 @@ impl Run {
         later.go(Box::new(there), Instant::now() + pause);
     }
 
+    /// Waits for a place for a large blob, behind those who came before. Meanwhile it takes no thread, and nobody reads its body. Gives the run back if there is a place now, or if too many wait.
+    fn queue(self, wanted: Wanted) -> Option<(Run, Option<Arriving>)> {
+        let mut run = self;
+        let (server, later) = (run.shared.server.clone(), run.shared.later.clone());
+        let ((ticket, due), line) = (run.job.queues(&server.uploads), run.job.line());
+        let mut run = Some(run);
+        let joined = server.uploads.join(wanted, Some(ticket), clock::steady_ms(), || {
+            let run = run.take();
+            Box::new(move |called: Called| {
+                if let Some(run) = run {
+                    run.called(called);
+                }
+            })
+        });
+        let place = match joined {
+            Queued::Place(place) => Some(place),
+            Queued::Full => None,
+            Queued::Waits => {
+                // By now it may have been called already. Then these find nobody.
+                let (uploads, also) = (server.uploads.clone(), server.uploads.clone());
+                later.go(Box::new(move || uploads.give_up(ticket)), due);
+                if let Some(line) = line {
+                    line.when_broken(Box::new(move || also.leave(ticket)));
+                }
+                return None;
+            }
+        };
+        run.map(|run| (run, place))
+    }
+
+    /// It has waited, and goes on. Whoever calls it may be an event loop, or have a lock of the client's connection to wait for.
+    fn called(self, called: Called) {
+        let mut run = self;
+        let server = run.shared.server.clone();
+        let (client, account) = (run.client, run.account());
+        server.disk.clone().go_on(client, account.as_deref(), Box::new(move || {
+            let step = match called {
+                // From its beginning, as in that time the account or its password may have gone.
+                Called::Place(place) => {
+                    run.job.has_got(place);
+                    return run.go(Place::Disk);
+                }
+                Called::Look => return run.go(Place::Disk),
+                Called::Over => {
+                    server.refusals.add(Why::Uploads);
+                    run.job.refuse(&server)
+                }
+                Called::Gone => run.job.is_cut(&server),
+            };
+            run.go_on(Place::Disk, step);
+        }));
+    }
+
     /// Does what the job waits for, and runs it again. Only for a lane's thread.
     fn work(&mut self, work: Work) -> Step {
         let server = &self.shared.server;
@@ -708,7 +781,10 @@ impl Run {
     /// Asks another server for the body of this request, which only our own ask for (pull.rt): `Pulls` says how many there are at once.
     fn bring(self, question: Question, is_long: bool) {
         let mut run = self;
-        let (request, limits) = request_of(&question);
+        let (mut request, limits) = request_of(&question);
+        // The proxy cuts an answer that gets longer than it may be without having said how long it is, and here that is like any other that breaks off. So it lets a little more through than
+        // we take. Then we find out ourselves, and know why.
+        request.headers.set("Egress-Max-Body", &question.most.saturating_add(MORE).to_string());
         // All of a short one is in memory, and there are few places for that. So it may take a minute, and one more second for each 32 KiB that it may have.
         let whole_ms = 60_000 + (question.most as u64 >> 15) * 1000;
         let limits = if is_long { ClientLimits { gather: None, pause_ms: PAUSE_MS, ..limits } } else { ClientLimits { whole_ms: Some(whole_ms), ..limits } };
@@ -911,6 +987,9 @@ pub fn end(why: &str) -> ! {
 }
 
 // ---- Other servers
+
+/// How many bytes more the proxy lets through than we take.
+const MORE: usize = 1 << 16;
 
 /// To the egress proxy, which keeps the limits and refuses what isn't on the public internet.
 fn request_of(question: &Question) -> (ClientRequest, ClientLimits) {

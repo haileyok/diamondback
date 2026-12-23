@@ -4,7 +4,7 @@ use curve::{Curve, SecretKey};
 use http::{Body, ClientLimits, ClientRequest, Head, Headers, Method, Next, Response, Waker};
 use json::Json;
 use lexicon::Lexicons;
-use server::{Asked, Config, Failure, Fetched, Hashed, Hashing, Job, Passage, Question, Route, Sent, Server, Service, Step, Verb, route_for};
+use server::{Asked, Called, Config, Failure, Fetched, Hashed, Hashing, Job, Passage, Question, Queued, Route, Sent, Server, Service, Step, Verb, route_for};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -395,6 +395,34 @@ impl World {
                         let Step::Answer(response) = job.give_up(&self.server, fault) else { panic!("it wants something else") };
                         return Ok(reply(response));
                     }
+                }
+                Step::Queue(wanted) => {
+                    // As the driver has it, but this thread waits.
+                    let ((ticket, due), line) = (job.queues(&self.server.uploads), job.line());
+                    let (sender, called) = std::sync::mpsc::channel();
+                    let place = match self.server.uploads.join(wanted, Some(ticket), server::steady_ms(), || Box::new(move |called| drop(sender.send(called)))) {
+                        Queued::Place(place) => Called::Place(place),
+                        Queued::Full => Called::Over,
+                        Queued::Waits => {
+                            let uploads = self.server.uploads.clone();
+                            line.into_iter().for_each(|line| line.when_broken(Box::new({ let uploads = uploads.clone(); move || uploads.leave(ticket) })));
+                            called.recv_timeout(due.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|_| {
+                                uploads.give_up(ticket);
+                                called.recv().unwrap()
+                            })
+                        }
+                    };
+                    match place {
+                        Called::Place(place) => job.has_got(place),
+                        Called::Look => {}
+                        Called::Over => return Ok(self.refused(job)),
+                        Called::Gone => {
+                            let Step::Answer(response) = job.is_cut(&self.server) else { panic!("it wants something else") };
+                            return Ok(reply(response));
+                        }
+                    }
+                    reads = Reads::Wait;
+                    continue;
                 }
                 Step::File => {
                     if let Err(fault) = job.file(&self.server) {

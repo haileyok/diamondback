@@ -153,6 +153,8 @@ impl Lister {
         let common = &self.common;
         let begun = common.steady();
         let (mut is_told, mut tried) = (false, begun);
+        // No replay goes over a jump, so the log from its beginning on is enough only for a server that has never had one.
+        let has_begun_empty = common.claim.lock().unwrap().as_ref().is_some_and(|(_, claim)| claim.base.is_none());
         // It may take hours until the log is there up to where the first checkpoint counts, and each look costs two requests.
         let mut pause = common.every_ms.min(SECOND);
         while !common.status().is_rooted {
@@ -163,7 +165,7 @@ impl Lister {
             let checkpoints = common.insist(hand, "can't list", |hand| history::checkpoints(hand, life))?.ok()?;
             let has_checkpoint = checkpoints.iter().any(|(checkpoint, _)| checkpoint.oldest >= floor && checkpoint.end <= shipped);
             let first = common.insist(hand, "can't list", |hand| hand.list(&names::pieces(life), ""))?.ok()?.0.first().and_then(|found| names::Piece::read(&found.name));
-            if has_checkpoint || floor == 0 && first.is_some_and(|first| first.start == common.shipping.origin()) {
+            if has_checkpoint || floor == 0 && has_begun_empty && first.is_some_and(|first| first.start == common.shipping.origin()) {
                 // Unless the log has lost something meanwhile.
                 common.set(|status| status.is_rooted = common.floor.load(Ordering::Acquire) == floor);
                 continue;
@@ -194,11 +196,12 @@ impl Lister {
         let common = &self.common;
         let (time_ms, steady) = (now_ms(), common.steady());
         let start = common.shipping.durable();
-        let there = self.there(hand)?;
+        let since = self.stands_alone_since(hand, life)?;
+        let (there, doubted) = self.there(hand, since)?;
         // Before that was asked it wasn't later there.
         let theirs_ms = hand.now_ms().saturating_sub(common.steady().saturating_sub(steady));
         let is_first = common.status().listed.is_none();
-        let mut pass = Pass::new(there, steady, is_due);
+        let mut pass = Pass { doubted, ..Pass::new(there, steady, is_due) };
         let mut account = Some(0);
         let mut page = Vec::new().into_iter();
         while let Some(number) = account {
@@ -314,6 +317,7 @@ impl Lister {
         let common = &self.common;
         if let Some(length) = length
             && (is_there(&pass.there, &name, length) || common.has_sent(&name, pass.steady))
+            && !(matches!(source, Source::File(_)) && pass.doubted.binary_search(&name).is_ok() && !common.has_sent(&name, pass.steady))
             // One that couldn't be read before is looked at as a whole.
             && (common.lacks_count() == 0 || !common.is_lacking(&unread(&source)))
         {
@@ -371,9 +375,20 @@ impl Lister {
         }
     }
 
-    /// The things that are there with all their parts, and how long they are.
-    fn there(&self, hand: &mut Hand) -> Option<Vec<Needed>> {
+    /// When this life began, by the clock of whoever keeps it, if it goes on from none of those that are there and has no list yet. Otherwise 0. Such a server may have parted from the one that wrote those, and a file of an account is
+    /// called by the place in the log at which it was written. So both may have one with the same name, and what is from before this counts for nothing. A blob is called by what is in it.
+    fn stands_alone_since(&self, hand: &mut Hand, life: u32) -> Option<u64> {
+        let common = &self.common;
+        let id = common.claim.lock().unwrap().as_ref().filter(|(_, claim)| life > 1 && claim.base.is_some_and(|base| base.life == 0)).map(|(id, _)| *id);
+        let Some(id) = id.filter(|_| common.status().listed.is_none()) else { return Some(0) };
+        let found = common.insist(hand, "can't list", |hand| hand.list_all(&names::claim(life, id)))?.ok()?;
+        Some(found.first().map_or(u64::MAX, |claim| claim.time_ms))
+    }
+
+    /// The things that are there with all their parts, and how long they are. And those of which something is from before `since`.
+    fn there(&self, hand: &mut Hand, since: u64) -> Option<(Vec<Needed>, Vec<Name>)> {
         let mut there: Vec<Needed> = Vec::new();
+        let mut before: Vec<Name> = Vec::new();
         let mut after = String::new();
         // The thing whose parts are being counted.
         let mut now: Option<(Name, Part, u64)> = None;
@@ -384,6 +399,9 @@ impl Lister {
             for one in &found {
                 let Some((name, part)) = names::read_thing(&one.name) else { continue };
                 let length = one.length.saturating_sub(MORE as u64);
+                if one.time_ms < since && before.last() != Some(&name) {
+                    before.push(name);
+                }
                 now = match now {
                     Some((before, its, sum)) if before == name && its.count == part.count && its.number.checked_add(1) == Some(part.number) => Some((name, part, sum.saturating_add(length))),
                     _ if part.number == 0 => Some((name, part, length)),
@@ -399,7 +417,7 @@ impl Lister {
                 break;
             }
         }
-        Some(there)
+        Some((there, before))
     }
 
     fn clean(&self, hand: &mut Hand) {
@@ -424,6 +442,8 @@ struct Pass {
     /// What was there when it began, at this time by `Common::steady`.
     there: Vec<Needed>,
     steady: u64,
+    /// Files of these names may be another server's (`stands_alone_since`).
+    doubted: Vec<Name>,
     /// Whether it also looks for the files of blobs that are there.
     looks: bool,
     needs: Vec<Needed>,
@@ -454,7 +474,7 @@ struct Asked {
 
 impl Pass {
     fn new(there: Vec<Needed>, steady: u64, looks: bool) -> Pass {
-        Pass { there, steady, looks, needs: Vec::new(), orders: Vec::new(), sent: 0, noted: BTreeSet::new(), broken: BTreeMap::new(), without_file: 0 }
+        Pass { there, steady, doubted: Vec::new(), looks, needs: Vec::new(), orders: Vec::new(), sent: 0, noted: BTreeSet::new(), broken: BTreeMap::new(), without_file: 0 }
     }
 }
 

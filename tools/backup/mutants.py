@@ -80,6 +80,19 @@ MUTANTS = [
     # What is safe goes on while the log is behind, and while some of it goes out again nothing behind that is safe.
     ("lane", "self.note(None);", "", "what_is_safe_while_it_is_behind"),
     ("lane", "status.safe = status.safe.min(safe);", "let _ = safe;", "what_is_safe_while"),
+    # A server that is refused leaves its data as they were.
+    ("running", "is_open: AtomicBool::new(false)", "is_open: AtomicBool::new(true)", "an_older_copy_that_is_refused"),
+    ("running", "self.gate.is_open.store(true, Ordering::Release);", "", "a_checkpoint_from_before_a_gap"),
+    # Two logs that have the same positions aren't one.
+    ("standing", "is_line_ours(common, hand, &claims, base)? == Some(true)", "is_line_ours(common, hand, &claims, base)?.is_some()", "a_copy_that_went_on"),
+    ("standing", "ours.first != theirs.first || ", "", "a_copy_that_went_on"),
+    ("standing", "&& is_line_ours(common, hand, &claims, &base)? == Some(false)", "&& is_line_ours(common, hand, &claims, &base)?.is_none()", "a_life_on_what_another"),
+    ("standing", "if is_ours(common, hand, &before)? == Some(false) {", "if is_ours(common, hand, &before)?.is_none() {", "a_life_on_what_another"),
+    ("history", " || its.stands_alone() {", " {", "a_life_that_goes_on_from_none"),
+    ("history", "its.claim.base.filter(|base| base.life > 0).map(|base| (base.life, base.at))", "None", "a_life_that_has_only_begun"),
+    ("restore", "if point.at >= at && !(point.life < life && history", "if point.at >= at && !(point.life > life && history", "a_life_that_goes_on_from_none"),
+    ("lister", "claim.base.is_none());", "claim.life > 0);", "a_life_that_goes_on_from_none"),
+    ("lister", "pass.doubted.binary_search(&name).is_ok()", "pass.doubted.len() > 1_000_000", "a_file_of_the_other_server"),
     # A thread that ends says so.
     ("common", "common.has_ended(&thread);", "let _ = &thread;", "a_thread_that_ends"),
     # A 404 that isn't the bucket's says nothing.

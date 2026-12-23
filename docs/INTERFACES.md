@@ -357,8 +357,8 @@ impl Load {                                                     // in this order
 }
 pub struct Old<'a> { pub key: &'a [u8], pub value: Vec<u8>, pub is_used: bool }               // is_used: with uses = (f, x), a row f… has one x…\0 that goes on as it does
 // For backups (crates/store/src/ship.rt, jump.rt). `Store::shipping()` gives a Shipping, which reads the log group by group and has the names of files that never change
-pub trait Copier { fn begin(&self, paths: &[String]); fn is_there(&self, paths: &[String]) -> bool; fn deleted(&self, end: Position); }   // Options::copier. The store
-    // tells it of an account's new files before the log names them. Its housekeeper waits for a while until they are there, and a Load doesn't. No two files ever have one path
+pub trait Copier { fn may_begin(&self) -> bool; fn begin(&self, paths: &[String]); fn is_there(&self, paths: &[String]) -> bool; fn deleted(&self, end: Position); }   // Options::copier. The store
+    // tells it of an account's new files before the log names them. Its housekeeper waits for a while until they are there, and a Load doesn't. He does nothing at all before `may_begin`. No two files ever have one path
 pub fn jump(folder: &Path, options: &Options, to: u64) -> io::Result<(u64, u64)>;              // for a store that nobody has open: its log ends at the first, and goes on at the second
 pub fn landing(to: u64) -> Option<u64>; pub fn settle(folder: &Path, to: u64) -> io::Result<bool>;   // where a jump to there goes on; and after one that may have been cut off: whether it is whole. If not, nothing of it is left
 impl View {                                                     // one owner, in one state, whatever is committed, compacted or deleted meanwhile
