@@ -200,16 +200,19 @@ AT_NEW="Authorization: Bearer $(session "$NEW" "$DID" "$NEW_PASSWORD" | jq -r .a
 ask -o repo.car "$OLD/xrpc/com.atproto.sync.getRepo?did=$DID"
 ask -H "$AT_NEW" -H 'Content-Type: application/vnd.ipld.car' -X POST -T repo.car "$NEW/xrpc/com.atproto.repo.importRepo"
 
-# 3. The files that aren't there yet. Do this again until it prints nothing.
+# 3. The files that aren't there yet. Do this again until it says that all are there.
 cursor=
 while page=$(ask -H "$AT_NEW" "$NEW/xrpc/com.atproto.repo.listMissingBlobs?limit=500${cursor:+&cursor=$cursor}"); do
   for cid in $(jq -r '.blobs[].cid' <<< "$page"); do
-    type=$(ask -o file -w '%{content_type}' "$OLD/xrpc/com.atproto.sync.getBlob?did=$DID&cid=$cid") &&
-      ask -o /dev/null -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/com.atproto.repo.uploadBlob" || echo "$cid is still missing"
+    # -L, as some servers have their files at another address
+    type=$(ask -L -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/com.atproto.sync.getBlob?did=$DID&cid=$cid") &&
+      [ "$(ask -H "$AT_NEW" -H "Content-Type: ${type:-application/octet-stream}" -X POST -T file "$NEW/xrpc/com.atproto.repo.uploadBlob" | jq -r '.blob.ref["$link"]')" = "$cid" ] || echo "$cid is still missing"
   done
   cursor=$(jq -r '.cursor // empty' <<< "$page")
   [ -n "$cursor" ] || break
 done
+left=$(ask -H "$AT_NEW" "$NEW/xrpc/com.atproto.repo.listMissingBlobs?limit=500" | jq '.blobs | length')
+[ "$left" = 0 ] && echo 'All files are there' || { echo "$left files or more are still missing. Do step 3 again before you go on"; false; }
 
 # 4. The preferences
 ask -H "$AT_OLD" "$OLD/xrpc/app.bsky.actor.getPreferences" | ask -H "$AT_NEW" -H "$JSON" -d @- "$NEW/xrpc/app.bsky.actor.putPreferences"
@@ -322,6 +325,8 @@ jq . pull.json
 At the end `state` has to be `done`, and `missing` in `blobs` 0. If something is in the way, `problem` says what, and `nextTryAt` when it tries again. You can turn your computer off meanwhile and ask later. `stopPull` ends it, and what has come stays. An answer
 with `MethodNotImplemented` means that this server doesn't do it.
 
+**If `fetched` stays as it is while `nextTryAt` gets later and later**, end it with `stopPull` and go on with step 3, which brings the files that aren't here yet. Some servers have their files at another address and send whoever asks there, or send large ones without saying how long they are, and from those this server may not get them.
+
 With goat it is the same: create the account (step 1), start the pull with curl, and go on with step 5.
 
 ### A repository that is larger than a proxy lets through
@@ -380,7 +385,7 @@ for space in $(all "$OLD/xrpc/$spaces.listSpaces?limit=100" '.spaces[] | select(
   type=$(ask -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.getRepo?space=$space&repo=$DID")
   ask -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/$spaces.importRepo"
   for cid in $(all "$OLD/xrpc/$spaces.listBlobs?space=$space&repo=$DID" '.cids[]'); do
-    type=$(ask -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.getBlob?space=$space&repo=$DID&cid=$cid")
+    type=$(ask -L -o file -w '%{content_type}' -H "$AT_OLD" "$OLD/xrpc/$spaces.getBlob?space=$space&repo=$DID&cid=$cid")
     ask -o /dev/null -H "$AT_NEW" -H "Content-Type: $type" -X POST -T file "$NEW/xrpc/com.atproto.repo.uploadBlob"
   done
 done
@@ -419,12 +424,14 @@ INVITE=                               # a code, if the new server wants one
 read -rsp 'A new password: ' NEW_PASSWORD
 read -rsp 'Your own secret key: ' OWN_SECRET
 
-change() { goat plc update "$@" "$DID" > operation.json && goat plc sign --plc-signing-key "$OWN_SECRET" operation.json > signed.json && goat plc submit --did "$DID" signed.json; }
+public() { goat key inspect "$1" | grep -o 'did:key:.*'; }
+send() { goat plc sign --plc-signing-key "$OWN_SECRET" operation.json > signed.json && goat plc submit --did "$DID" signed.json; }
 
 # 1. A new signing key for the account, which speaks for it for as long as this takes
 goat key generate --terse > signing.key
 SIGNING=$(cat signing.key)
-change --atproto-key "$(goat key inspect "$SIGNING" | grep -o 'did:key:.*')"
+goat plc update --atproto-key "$(public "$SIGNING")" "$DID" > operation.json
+send
 
 # 2. An account at the new server, for the same DID
 NEW_DID=$(goat pds describe "$NEW" | jq -r .did)
@@ -436,11 +443,15 @@ goat account login --pds-host "$NEW" -u "$DID" -p "$NEW_PASSWORD"
 goat repo import repo.car
 goat account missing-blobs | cut -f1 | while read -r cid; do goat blob upload "blobs/$cid" > /dev/null; done
 
-# 4. The new server's key and address into the DID, and on
+# 4. The new server's keys and address into the DID, behind your own key, and on
 goat account plc recommended > recommended.json
-change --atproto-key "$(jq -r .verificationMethods.atproto recommended.json)" --pds "$NEW" --handle "$NEW_HANDLE" --add-rotation-key "$(jq -r '.rotationKeys[0]' recommended.json)"
+goat plc update --pds "$NEW" --handle "$NEW_HANDLE" "$DID" |
+  jq --arg own "$(public "$OWN_SECRET")" --slurpfile new recommended.json '.rotationKeys = [$own] + $new[0].rotationKeys | .verificationMethods = $new[0].verificationMethods' > operation.json
+send
 goat account activate
 ```
+
+**The old server's key is out of your DID after the last step.** As long as it is in there, whoever has it can change where your account lives, and `goat plc update` alone only adds keys. If you have more keys of your own in the DID, look at `goat plc data "$DID"` before that step, and write them all: `[$own, "did:key:zQ3sh..."]` in the place of `[$own]`.
 
 Without a key of your own nobody but the old server's operator can change the DID, and without that it can't move.
 
@@ -466,8 +477,22 @@ reach you, as the DID names a server where the account is still off.
 | `The repository isn't whole: ...` | the import was cut off. Send the same file again, then activate |
 | `DID document atproto_pds service endpoint does not match PDS public url`, `Server rotation key not included in PLC DID data` | step 6 hasn't happened yet, or named something else. Look at `goat account plc current` |
 | `RateLimitExceeded` | wait until the time in the header `RateLimit-Reset`, and go on where you were |
-| Pictures are missing after the move | `goat account missing-blobs` at the new server names them. As long as the old one still has the account, step 4 for goat, or step 3 for curl, brings them |
+| `failed uploading blob`, or `API request failed (HTTP 400): InvalidRequest` for each file, with goat | goat doesn't say of what type a file is, and some servers take none without a type. curl says it, so [bring them with that](#files-that-stayed-behind) |
+| Pictures are missing after the move | `goat account missing-blobs` at the new server names them. As long as the old one still has the account, [these lines](#files-that-stayed-behind) bring them |
 | Others see the account as deactivated, or your posts don't show | wait for some minutes. The old server's "off" may have reached others after the new one's "on", and a diamondback says its own once more after a minute. If it stays so, turn the account off and on again at the new server (`goat account deactivate`, `goat account activate`) |
+
+### Files that stayed behind
+
+The old server still has them, also if the account is off there by now. Go through the lines of ["With curl"](#with-curl) that stand above its first step, with the values that you moved with, then through these, and then through its third step:
+
+```bash
+old=$(session "$OLD" "$WHO" "$OLD_PASSWORD" "$SIGN_IN_CODE")
+DID=$(jq -r .did <<< "$old")
+AT_OLD="Authorization: Bearer $(jq -r .accessJwt <<< "$old")"
+AT_NEW="Authorization: Bearer $(session "$NEW" "$DID" "$NEW_PASSWORD" | jq -r .accessJwt)"
+# Where the DID lived before. For a did:web write the old server's address yourself.
+OLD=$(ask "https://plc.directory/$DID/log/audit" | jq -r --arg new "$NEW" '[.[].operation | .services.atproto_pds.endpoint // .service | select(. != null and . != $new)] | last')
+```
 
 **Leave the old account where it is, turned off, for some weeks.** It costs nothing, it still has every file, and you can go back to it. Then delete it there, at the old server. That deletes nothing at the new one.
 
