@@ -1,5 +1,8 @@
 # Backups
 
+> [!WARNING]
+> **After `diamondback renumber` on an older copy of the data, give the backup another `BACKUP_PREFIX` before you start the server.** Otherwise the new backup may be joined to the old one where the two don't fit, and then a restore brings back accounts whose records can't be read, though `/operator/backup` says `well`. That goes for an update of `deploy/quick` that was taken back, too, if the server has a backup. Found on 2026-12-23, and being mended. Whoever has done this already should do it now: with another prefix the server copies everything anew.
+
 > [!IMPORTANT]
 > **With a program from before 2026-12-23, 03:00 UTC, a backup to a bucket could stop without a word.** That happened if something in front of the bucket answered a single 404, if the very first request to it took more than three seconds, or, for the checkpoints, if somebody wrote at every moment and the bucket was slow. All three are mended. Whoever has a backup with an older program should update, and then look at `/operator/backup` once.
 
@@ -432,7 +435,7 @@ diamondback renumber "$DIAMONDBACK_DATA"
 Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
 An update of `deploy/quick` that is taken back does this by itself.
 
-Whoever follows the firehose and has something from after the copy was made hears that something is missing (`OutdatedCursor`) and goes on. With a copy that you made yourself there is one exception, a fault that is still open: a consumer that stopped at exactly the first event after the copy may hear `FutureCursor` and be cut off. No record is lost by that.
+Whoever follows the firehose and has something from after the copy was made hears that something is missing (`OutdatedCursor`) and goes on. With a copy that you made yourself, a consumer that stopped at exactly the first event after it may hear `FutureCursor` and be cut off. **And start the server with another `BACKUP_PREFIX`,** see the top of this page.
 
 The same command is for **restored data that you mean as they are**, although the backup has more by now, and for those that are to go on with another backup than the one that they are from: say it with the settings of the old one, and start the server with the new ones. If there is no way to the old one any more, `--without-looking`.
 Then nobody has seen whether you leave anything behind.

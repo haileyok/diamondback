@@ -276,8 +276,9 @@ These are about what is here, not about what is missing. [PUBLIC.md](PUBLIC.md) 
   that until the next start.
 - **An older copy of the data goes back in the firehose's numbers.** A consumer that comes back with a number that falls inside the new ones can't be noticed, and misses events. `diamondback restore` jumps ahead of all of these, and a server with a backup refuses to start on data that are older than that. A copy
   that somebody has made by hand, for a server without a backup, still does it.
-- **`renumber` on an older copy may note the end of that copy some 4 KB too far.** It opens the store to read where the copy ends, and by then the store may have written an empty batch behind it, as it does before it writes accounts' files. A consumer whose last event
-  is the first one that the old server gave out after the copy was made then hears `FutureCursor` and is cut off, and not `OutdatedCursor`. No record is lost by it. `diamondback restore` notes the end that it was asked for, before it opens the store.
+- **After `renumber` on an older copy the backup may be useless, though the server says `well`.** The new life in the bucket is joined to the old one by position alone, and nobody compares whether both logs are the same in front of that. They differ if the copy has gone on by itself: a server that is refused still begins a new
+  file of its log, or it is served because the bucket didn't answer for ten seconds. Then a restore mixes the two. Until this is mended the server has to be started with another `BACKUP_PREFIX` after `renumber`, and then all is copied anew. For the same reason a consumer whose last event is the first one that the old server gave
+  out after the copy was made may hear `FutureCursor` and be cut off.
 
 **On the wire**
 
