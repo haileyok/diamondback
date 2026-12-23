@@ -189,6 +189,12 @@ fn run_with_others<H: Handler>(
 ) -> io::Result<()> {
     let result = run(all[index].clone(), Some(listener), (places.clone(), index), handler, options);
     if result.is_err() {
+        // Others may have handed clients to it already.
+        let mut messages = Vec::new();
+        all[index].close(&mut messages);
+        messages.iter().filter(|it| matches!(it, Message::Client(_, _))).for_each(|_| places.close(index));
+        refuse_all(messages);
+        places.stop();
         for one in all {
             one.post(Message::Stop);
         }
@@ -265,7 +271,8 @@ impl<H: Handler> Loop<H> {
                 }
             }
 
-            if self.ends_at != 0 && (self.served == 0 || self.now >= self.ends_at) {
+            // A request of another loop's may still wait for what this one fetches, or be about to ask it for something.
+            if self.ends_at != 0 && (self.served == 0 && self.places.is_over() || self.now >= self.ends_at) {
                 return;
             }
             let timeout = if !self.again.is_empty() || !is_idle || self.asked.is_some() {
@@ -634,7 +641,7 @@ impl<H: Handler> Loop<H> {
             }
             self.assign(&mut connection, None);
             self.served -= 1;
-            self.places.close(self.index);
+            self.free_place();
             // If it doesn't listen, that was for want of what this one had.
             let _ = self.listen();
             return;
@@ -643,6 +650,14 @@ impl<H: Handler> Loop<H> {
             self.idle.retain(|(_, other)| *other != id);
         }
         self.fail_job(&mut connection, ClientError::Broken);
+    }
+
+    /// A connection that `Places::share` has counted as this loop's is gone, or was never kept. If it was the last one of a server that stops, the other loops may be waiting for that.
+    fn free_place(&self) {
+        self.places.close(self.index);
+        if self.places.is_over() {
+            self.places.end_all();
+        }
     }
 
     /// Until when a request's body or its answer has to move on.
@@ -1111,7 +1126,7 @@ impl<H: Handler> Loop<H> {
     /// Takes a new connection that `Places::share` has counted as this loop's. If it isn't kept, it closes as it goes out of scope.
     fn welcome(&mut self, socket: OwnedFd, peer: SocketAddr) {
         if self.ends_at != 0 {
-            return self.places.close(self.index);
+            return self.free_place();
         }
         sys::set_buffers(sys::number(&socket), self.options.send_buffer, self.options.receive_buffer);
         let mut connection = Box::new(Connection::new(TcpStream::from(socket), peer, true, self.now));
@@ -1119,7 +1134,7 @@ impl<H: Handler> Loop<H> {
         connection.kernel = (2 * self.options.send_buffer as usize, 2 * self.options.receive_buffer as usize);
         if self.options.client_header.is_none() && !self.assign(&mut connection, Some(one_of(peer.ip()))) {
             self.assign(&mut connection, None);
-            return self.places.close(self.index);
+            return self.free_place();
         }
         self.served += 1;
         let id = self.place();
@@ -1144,6 +1159,7 @@ impl<H: Handler> Loop<H> {
         }
         self.stop_listening();
         self.listener = None;
+        self.places.stop();
         self.ends_at = self.now + self.options.grace_ms.max(1);
         for id in self.ids() {
             let Some(mut connection) = self.take(id) else {
@@ -1161,12 +1177,17 @@ impl<H: Handler> Loop<H> {
             };
             self.settle(id, connection, is_kept);
         }
+        if self.places.is_over() {
+            self.places.end_all();
+        }
     }
 
     /// Closes everything, and tells whoever still waits for something.
     fn end(&mut self) {
         let mut messages = Vec::new();
         self.mailbox.close(&mut messages);
+        // If its time was up, somebody may still have handed it clients. They go with the messages.
+        messages.iter().filter(|it| matches!(it, Message::Client(_, _))).for_each(|_| self.free_place());
         for id in self.ids() {
             if let Some(mut connection) = self.take(id) {
                 self.fail_job(&mut connection, ClientError::Stopped);

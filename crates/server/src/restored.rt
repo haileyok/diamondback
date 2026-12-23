@@ -57,19 +57,21 @@ pub fn all(store: &Store) -> Vec<Restore> {
 }
 
 /// From when on a restored server's revs are. If the one before was restored itself, and the clock that was ahead then is still in front of the others, it had to begin its revs there too, and each was a microsecond behind
-/// the one before (`Tids::begin_at`). So this one's begin behind all of those. How many it gave nobody knows, but each took more than eight bytes of its log.
-fn begins_at(before: &[Restore], restore: &Restore, spoken: u64) -> u64 {
+/// the one before (`Tids::begin_at`). So this one's begin behind all of those. How many it gave nobody knows. As far as somebody has heard of its log (`spoken`) each took more than 64 bytes of that, and in the time since then
+/// (`silent_ms`) it hasn't given a hundred thousand in a second.
+fn begins_at(before: &[Restore], restore: &Restore, spoken: u64, silent_ms: u64) -> u64 {
     let last = before.iter().filter(|its| its.to < restore.to).max_by_key(|its| its.to);
-    last.map_or(restore.at_ms, |last| restore.at_ms.max(last.at_ms.saturating_add(spoken.saturating_sub(last.to) / 8000 + 1)))
+    let given_ms = |last: &Restore| spoken.saturating_sub(last.to) / 64_000 + silent_ms / 10 + 1000;
+    last.map_or(restore.at_ms, |last| restore.at_ms.max(last.at_ms.saturating_add(given_ms(last))))
 }
 
 /// For whoever makes the folder, before any server has it: writes what was done, and which accounts there are. With `ends_sessions` all sessions and app passwords end. `settle` brings what was
 /// submitted to the disk, and makes room in the log.
 ///
-/// `spoken`: how far the log of the server went that these data are from. `broken`: accounts of which something is missing, and when each was whole last, or 0. Others hear nothing of them, and they are off: taken down and deactivated, with what the newest state has of their rows.
-pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, spoken: u64, broken: &[(u32, u64)], ends_sessions: bool, settle: F) -> Result<u64, String> {
+/// `spoken`: how far the log of the server went that these data are from, by the last that came from it, and `silent_ms`: how long ago that was. `broken`: accounts of which something is missing, and when each was whole last, or 0. Others hear nothing of them, and they are off: taken down and deactivated, with what the newest state has of their rows.
+pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, (spoken, silent_ms): (u64, u64), broken: &[(u32, u64)], ends_sessions: bool, settle: F) -> Result<u64, String> {
     let before = store.view(0, Reads::Wait).map_or(Ok(Vec::new()), |root| read(&root)).map_err(|_| "the restored store's own rows can't be read".to_string())?;
-    let restore = &Restore { at_ms: begins_at(&before, restore, spoken), ..*restore };
+    let restore = &Restore { at_ms: begins_at(&before, restore, spoken, silent_ms), ..*restore };
     let mut settle = settle;
     let mut submit = |all: Batch| -> Result<(), String> {
         for _ in 0..1000 {
@@ -598,13 +600,15 @@ mod tests {
         let restore = |to: u64, at_ms: u64| Restore { life: 1, from: to - 1000, to, of_ms: 0, at_ms, accounts: None };
         let before = [restore(5_000, 77), restore(1_000_000, 900_000)];
         // The first one has long been overtaken by the clocks.
-        assert_eq!(begins_at(&[], &restore(1 << 40, 5), 2_000_000), 5);
-        assert_eq!(begins_at(&before, &restore(1 << 40, 1_000_000), 9_000_000), 1_000_000);
-        // It is still ahead of them. It wrote 8 MB, and so may have given a million revs, a second.
-        assert_eq!(begins_at(&before, &restore(1 << 40, 800_000), 9_000_000), 901_001);
-        assert_eq!(begins_at(&before, &restore(1 << 40, 800_000), 0), 900_001);
+        assert_eq!(begins_at(&[], &restore(1 << 40, 5), 2_000_000, 0), 5);
+        assert_eq!(begins_at(&before, &restore(1 << 40, 1_000_000), 9_000_000, 0), 1_000_000);
+        // It is still ahead of them. It wrote 64 MB, and so may have given a million revs, a second. And one more second for what it had only begun.
+        assert_eq!(begins_at(&before, &restore(1 << 40, 800_000), 65_000_000, 0), 902_000);
+        assert_eq!(begins_at(&before, &restore(1 << 40, 800_000), 0, 0), 901_000);
+        // Nobody has heard of it for a minute, and it may have gone on all that time.
+        assert_eq!(begins_at(&before, &restore(1 << 40, 800_000), 65_000_000, 60_000), 908_000);
         // The first start was cut off, and is done again.
-        assert_eq!(begins_at(&[before[0], before[1], restore(1 << 40, 901_001)], &restore(1 << 40, 800_000), 9_000_000), 901_001);
+        assert_eq!(begins_at(&[before[0], before[1], restore(1 << 40, 902_000)], &restore(1 << 40, 800_000), 65_000_000, 0), 902_000);
     }
 
     /// As many accounts as docs/BACKUPS.md says, with two events for each.

@@ -147,6 +147,8 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
     if let Some((id, claim)) = us.read_claim(common).filter(|(_, claim)| claim.first == first && claim.store == store)
         && !claims.by_life.contains_key(&claim.life)
         && claims.last().is_none_or(|(last, _)| last < claim.life)
+        // The first sign comes right after the claim, and then the log. Without any of it the claim was only tried, and that is done again below.
+        && (claims.lost.contains(&claim.life) || alive(&common.keys, hand, claim.life)?.is_some())
     {
         let name = names::claim(claim.life, id);
         let object = common.keys.seal(&name, &claim.write()).map_err(|error| Fault::Away(error.to_string()))?;
@@ -162,7 +164,20 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
         // If these data were restored, what the lives before had isn't here, so the log goes out from its oldest file on.
         return claim(common, hand, us, 1, first, jump.map(|jump| Base { life: 0, at: jump.from }), &jumps, &store);
     };
-    let [(id, claimed)] = its else { return Ok(Look::Wait("two servers want to begin to write there at once".to_string())) };
+    let [(id, claimed)] = its else {
+        // Nobody has given a sign yet, or it would be only one. If the answer to our attempt was lost we haven't taken it back, and the other one may wait for the same. Then both do it, and begin once more, not at the same moment.
+        // One that we have taken back may have come after that, and then no file here has its number. But it is of our data.
+        if hand.first_behind(&names::pieces(last), "")?.is_none() {
+            let kept = us.read_claim(common).filter(|(id, kept)| kept.life == last && its.iter().any(|its| its.0 == *id)).map(|(id, _)| id);
+            for (id, _) in its.iter().filter(|(id, claim)| kept.map_or(claim.store == store, |kept| kept == *id)) {
+                hand.delete(&names::claim(last, *id))?;
+            }
+            if kept.is_some() {
+                let _ = fs::remove_file(us.claim_file(common));
+            }
+        }
+        return Ok(Look::Wait("two servers want to begin to write there at once. If that stays so, and only this one is to use this backup, begin another one (DIAMONDBACK_BACKUP_PREFIX)".to_string()));
+    };
     if claimed.store != store {
         return Ok(Look::Refused(format!("the backup there is of other data, of the server {}. Give this one a place of its own (DIAMONDBACK_BACKUP_PREFIX)", claimed.host)));
     }
@@ -198,14 +213,22 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
     let oldest = segments.first().copied().unwrap_or(first);
     // The life before has all that came in front of this one's log.
     let oldest = if claimed.base.is_some_and(|base| base.life > 0) { oldest.max(first) } else { oldest };
-    // A server that may not remove anything has millions of small ones there, and what ours can be compared with begins with the oldest file of our log. Only one that was without its bucket for days has none from there on.
-    let mut pieces = history::pieces(hand, last, segments.first().copied().unwrap_or(0))?;
+    // A busy server has a small piece there for each second of the last two days, or of all its days if it may not remove anything, and nothing goes out before this is through with them. So first only those that may reach the
+    // end of our log, as none is longer than `PIECE`. What we can compare begins with the oldest file of our log, and only a server that was without its bucket for days has none from there on.
+    let durable = common.shipping.durable();
+    let ours = segments.first().copied().unwrap_or(0);
+    let near = durable.saturating_sub(PIECE as u64).max(ours);
+    let mut pieces = history::pieces(hand, last, near)?;
+    // If there are some, all in front of them was there when they were sent. Whether it still is `gap` says once a day.
+    let known = pieces.first().map(|piece| piece.start.max(oldest));
+    if pieces.is_empty() {
+        pieces = history::pieces(hand, last, ours)?;
+    }
     if pieces.is_empty() {
         pieces = history::pieces(hand, last, 0)?;
     }
     us.keep_claim(common, *id, claimed);
     // That we have named them says how far a server with these data has come. What is in them says whether it was this one.
-    let durable = common.shipping.durable();
     let older = "THIS SERVER'S DATA ARE OLDER THAN ITS BACKUP. Either an older copy was put back, or the disk has lost something. To go on with them would give out the firehose's numbers a second time. Restore the backup into a new folder (diamondback restore), or, if these data are really meant, diamondback renumber, or begin another backup (DIAMONDBACK_BACKUP_PREFIX)";
     if pieces.iter().any(|piece| piece.end > durable) {
         return Ok(Look::Older(older.to_string()));
@@ -227,7 +250,7 @@ pub fn look(common: &Common, hand: &mut Hand, us: &Us) -> Result<Look, Fault> {
         whole = theirs.whole;
         break;
     }
-    let at = reached(&pieces, &jumps, oldest);
+    let at = reached(&pieces, &jumps, known.unwrap_or(oldest));
     let (whole, unread) = sign.map_or((whole, Vec::new()), |(sign, _)| (sign.whole.max(whole), sign.unread.into_iter().map(|one| (one, Held::Nothing)).chain(sign.held).collect()));
     Ok(Look::Ours { life: last, at, whole: whole.min(at), unread })
 }
@@ -247,7 +270,7 @@ fn reached(pieces: &[names::Piece], jumps: &[Jump], from: u64) -> u64 {
 }
 
 /// From where on the log isn't there any more, or not as it was, that this process or one before it has sent and that our own log still has. What isn't as it was goes, if it may.
-pub fn gap(common: &Common, hand: &mut Hand, life: u32) -> Result<Option<u64>, Fault> {
+pub fn gap(common: &Common, hand: &mut Hand, life: u32, reads: bool) -> Result<Option<u64>, Fault> {
     let shipped = common.status().shipped;
     let Ok(jumps) = jumps_of(common) else { return Ok(None) };
     let first = common.claim.lock().unwrap().as_ref().map_or(0, |(_, claim)| claim.first);
@@ -260,7 +283,7 @@ pub fn gap(common: &Common, hand: &mut Hand, life: u32) -> Result<Option<u64>, F
     for piece in &pieces {
         let name = piece.name();
         let is_young = came.get(&name).is_some_and(|time_ms| *time_ms > piece.time_ms.saturating_add_signed(ahead).saturating_add(HOUR));
-        if !common.target.is_folder() && !is_young {
+        if !reads || !common.target.is_folder() && !is_young {
             continue;
         }
         let is_good = match hand.get(&name, PIECE) {
@@ -283,6 +306,26 @@ pub fn gap(common: &Common, hand: &mut Hand, life: u32) -> Result<Option<u64>, F
     pieces.retain(|piece| !spoilt.contains(piece));
     let at = reached(&pieces, &jumps, from);
     Ok(Some(at).filter(|at| *at < shipped))
+}
+
+/// Where our own log begins, if the log that the last checkpoint needs has a gap in front of that. Only our own log could fill one, so no point behind it can be made before there is a checkpoint that needs less.
+pub fn cut_off(common: &Common, hand: &mut Hand, life: u32) -> Result<Option<u64>, Fault> {
+    let Ok(jumps) = jumps_of(common) else { return Ok(None) };
+    let ours = common.shipping.segments().first().copied().unwrap_or(0);
+    let last = history::checkpoints(hand, life)?.into_iter().map(|(checkpoint, _)| checkpoint).max_by_key(|checkpoint| checkpoint.from);
+    // The life before has what comes in front of this one's log.
+    let first = common.claim.lock().unwrap().as_ref().filter(|(_, claim)| claim.base.is_some_and(|base| base.life > 0)).map_or(0, |(_, claim)| claim.first);
+    let from = last.map_or(common.shipping.origin(), |checkpoint| checkpoint.oldest).max(first);
+    if from >= ours {
+        return Ok(None);
+    }
+    let pieces = history::pieces(hand, life, from)?;
+    // The first backup of a server whose log is older, or one that began with that. It hasn't lost anything.
+    if last.is_none() && pieces.first().is_none_or(|piece| piece.start > from) {
+        return Ok(None);
+    }
+    let there = reached(&pieces, &jumps, from);
+    Ok(Some(ours).filter(|ours| there < *ours))
 }
 
 /// The life here whose log has this position, if a store could be made that ends there. No position is ever given to two logs.
@@ -318,18 +361,26 @@ fn is_same(common: &Common, theirs: &Piece) -> Result<bool, String> {
 /// Begins a life. Whoever has written a claim looks at all of them, so of two that do it at once at least one sees the other.
 fn claim(common: &Common, hand: &mut Hand, us: &Us, life: u32, first: u64, base: Option<Base>, jumps: &[Jump], store: &[u8]) -> Result<Look, Fault> {
     let broken = |error: io::Error| Fault::Away(error.to_string());
-    let id = u64::from_le_bytes(random::<8>().map_err(broken)?);
+    // The answer to an attempt before this one may have been lost, or have taken too long, and the object is there all the same, or comes yet. So each attempt of ours has the same name. Two of our own would look like two servers.
+    let id = match us.read_claim(common).filter(|(_, tried)| tried.life == life && tried.first == first && tried.store == store) {
+        Some((id, _)) => id,
+        None => u64::from_le_bytes(random::<8>().map_err(broken)?),
+    };
     let name = names::claim(life, id);
     let claim = Claim { life, host: common.host.clone(), store: store.to_vec(), first, base, jumps: jumps.iter().map(|jump: &Jump| (jump.from, jump.to)).collect(), time_ms: now_ms(), secrets: common.secrets.clone() };
     let object = common.keys.seal(&name, &claim.write()).map_err(broken)?;
-    hand.put(&name, &object, true)?;
+    us.keep_claim(common, id, &claim);
+    match hand.put(&name, &object, true) {
+        Ok(()) | Err(Fault::Exists) => {}
+        Err(fault) => return Err(fault),
+    }
     let there = claims(hand, &common.keys)?;
     let is_alone = there.last().is_some_and(|(last, its)| last == life && its.len() == 1 && its.first().is_some_and(|its| its.0 == id));
     if !is_alone {
+        let _ = fs::remove_file(us.claim_file(common));
         hand.delete(&name)?;
         return Ok(Look::Wait("another server began to write there at the same moment".to_string()));
     }
-    us.keep_claim(common, id, &claim);
     *common.claim.lock().unwrap() = Some((id, claim));
     let oldest = common.shipping.segments().first().copied().unwrap_or(first);
     let at = if base.is_some_and(|base| base.life > 0) { oldest.max(first) } else { oldest };

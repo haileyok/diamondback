@@ -168,7 +168,7 @@ Each step was compared with the build before it, both on one core and asked by t
 
 ## Looked at, and left
 
-- **What a profiler says of calls of the system.** One that traces each call makes them look dearer than they are: of a createRecord 61% seemed to be the kernel's, and it is 40% without the tracing. Step 13 came from such a number, and brought much less than that had promised.
+- **What a profiler says of calls of the system.** One that traces each call makes them look dearer than they are. With it 54% of a createRecord seemed to be the kernel's, and 35% without, the same load by turns; of a refreshSession 72% and 47%. Step 13 came from such a number, and brought much less than that had promised.
 
 - **SHA-256** is computed with ordinary instructions here, and 64 KB take 168 us; by turns on the same core OpenSSL takes 134 in the same way, and 27.5 with the processor's own instructions for it.
 - **The kernel can compute SHA-256 for a program** (`AF_ALG`), with those instructions and even from a file that it has in its cache. We haven't measured it. But it's a way into the kernel that a sandbox should rather close.

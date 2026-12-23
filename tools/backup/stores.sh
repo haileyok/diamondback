@@ -50,6 +50,24 @@ for left in range(60, -1, -1):
 P
 }
 
+# missing KEYS: what it says of an object that isn't there. crates/backup/src/bucket.rt knows one code for that, and with any other it has to ask for a list as well.
+missing() {
+	python3 - "$root/tools/backup" "http://127.0.0.1:$outside/backups" "$1" <<'P'
+import sys
+sys.path.insert(0, sys.argv[1])
+import botocore.exceptions, bucket
+s3, name = bucket.client(sys.argv[2], sys.argv[3])
+try:
+    s3.get_object(Bucket=name, Key="claims/nothing-has-this-name")
+    sys.exit("it has an object that nobody has written")
+except botocore.exceptions.ClientError as error:
+    said = (error.response["ResponseMetadata"]["HTTPStatusCode"], error.response["Error"]["Code"])
+    print("an object that isn't there:", *said)
+    sys.exit(said != (404, "NoSuchKey"))
+P
+}
+
+failed=0
 for store in "${@:-minio garage seaweedfs}"; do
 	for one in $store; do
 		case $one in
@@ -98,8 +116,10 @@ for store in "${@:-minio garage seaweedfs}"; do
 		esac
 		[[ $one == garage ]] || make "$keys"
 		echo "== $one"
+		missing "$keys" || failed=1
 		test=(kills.py --rounds "$rounds" --seed "${SEED:-$RANDOM}" --blobs 4)
 		[[ -z ${LARGE:-} ]] || test=(large.py)
-		python3 "$root/tools/backup/${test[0]}" --binary "$server" "${test[@]:1}" --store "http://127.0.0.1:$outside/backups" --keys "$keys" --egress "$work/egress"
+		python3 "$root/tools/backup/${test[0]}" --binary "$server" "${test[@]:1}" --store "http://127.0.0.1:$outside/backups" --keys "$keys" --egress "$work/egress" || failed=1
 	done
 done
+exit $failed

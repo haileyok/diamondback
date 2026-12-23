@@ -45,7 +45,7 @@ use mst::{BlockError, MstError};
 use oauth::Set;
 use repo::RepoError;
 use say::say;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
@@ -115,8 +115,8 @@ pub struct Server {
     pub process: String,
     /// Each time that these data were restored from a backup, oldest first.
     pub(crate) restores: Vec<Restore>,
-    /// Revs that were given out after a restore and that are ahead of every clock.
-    ahead: Mutex<BTreeSet<u64>>,
+    /// What this process has given out lately, if these data were restored.
+    given: Mutex<Given>,
     /// What the backups say of themselves. None are set up if it is `None`.
     pub backups: Mutex<Option<Backups>>,
 }
@@ -154,12 +154,14 @@ impl Server {
         let mut tids = Tids::new(clock_id);
         if let Some(restore) = restores.last() {
             // The server that these data are from may have had a clock that is ahead of ours, and revs from after them. Each of ours has to be above those, or others take what is new here for old.
-            tids.begin_at(restore.at_ms.saturating_mul(1000));
+            // As long as no clock has come there they go up by a microsecond each, and this server may have been started before. Each took more than 64 bytes of the log.
+            let given = store.last_event().map_or(0, |last| last.0.saturating_sub(restore.to)) / 64 + 1000;
+            tids.begin_at(restore.at_ms.saturating_mul(1000).saturating_add(given));
         }
         Server {
             files,
             restores,
-            ahead: Mutex::new(BTreeSet::new()),
+            given: Mutex::new(Given(BTreeMap::new())),
             backups: Mutex::new(None),
             crowds: Crowds::new(disk.clone()),
             disk,
@@ -237,12 +239,25 @@ impl Server {
         if self.restores.is_empty() || after.as_u64() < next.as_u64() {
             return rev_after(after, next).ok_or_else(none);
         }
-        // The server that these data are from went on from there microsecond by microsecond too, and others may have some of its revs that are lost here. So this leaves out a second, once.
-        let mut given = self.ahead.lock().unwrap();
-        let from = if given.remove(&after.as_u64()) { after } else { Tid::from_parts(after.micros().saturating_add(1_000_000), 0).unwrap_or(after) };
-        let rev = rev_after(from, next).ok_or_else(none)?;
-        given.insert(rev.as_u64());
-        Ok(rev)
+        self.given.lock().unwrap().rev_after(after, next, self.restores.len() as u64).ok_or_else(none)
+    }
+}
+
+/// The revs that a restored server has given to repositories which are ahead of every clock, each with the one before it. The server that its data are from went on there microsecond by microsecond, and others may have some of
+/// its revs that are lost here. This one would go the same way. So for its first commit it leaves out a second. That server may have been restored itself, and have left out a second then, so it is one more with each restore.
+struct Given(BTreeMap<u64, u64>);
+
+impl Given {
+    fn rev_after(&mut self, after: Tid, next: Tid, restores: u64) -> Option<Tid> {
+        let far = || Tid::from_parts(after.micros().saturating_add(restores.saturating_mul(1_000_000)), 0).unwrap_or(after);
+        let before = self.0.get(&after.as_u64()).copied();
+        let rev = rev_after(if before.is_some() { after } else { far() }, next)?;
+        // Nobody asks for what comes after that one any more. But for this one somebody may ask again, if the batch with its commit wasn't taken.
+        if let Some(before) = before {
+            self.0.remove(&before);
+        }
+        self.0.insert(rev.as_u64(), after.as_u64());
+        Some(rev)
     }
 }
 
@@ -877,6 +892,28 @@ mod tests {
     use super::*;
 
     const HOUR: u64 = 3600 * 1_000_000;
+
+    /// A repository is ahead of every clock. The server is restored again and again, and each goes on for a while with what the next one doesn't have.
+    #[test]
+    fn a_rev_that_is_ahead_isnt_one_of_a_server_before() {
+        let tid = |micros: u64| Tid::from_parts(micros, 5).unwrap();
+        let point = tid(1_900_000_000 * 1_000_000);
+        let next = tid(1_800_000_000 * 1_000_000);
+        let mut highest = point;
+        for restores in 1..6 {
+            let mut given = Given(BTreeMap::new());
+            let mut last = point;
+            for step in 0..100 {
+                let rev = given.rev_after(last, next, restores).unwrap();
+                // The batch wasn't taken, and it asks again.
+                assert!(given.rev_after(last, next, restores) == Some(rev), "{restores} {step}");
+                assert!(rev > last && (step > 0 || rev > highest) && given.0.len() <= 2);
+                last = rev;
+            }
+            assert!(last.micros() < point.micros() + (restores + 1) * 1_000_000);
+            highest = last;
+        }
+    }
 
     #[test]
     fn tids_begin_anew_but_never_in_front_of_a_restore() {

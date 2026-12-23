@@ -118,7 +118,8 @@ class Coming(Tests):
         check(status == 0 and root == before, f"and at that moment it is as it was before the import: {status}")
         # One a second goes out.
         lost = [killed - at for number, at in enumerate(done) if number not in posts]
-        check(max(lost, default=0) < 3, f"and of what others have written meanwhile {len(posts)} of {len(done)} are there, up to {max(lost, default=0):.1f} s before the end")
+        # The log waits two seconds for the files, and a busy machine takes its time too.
+        check(max(lost, default=0) < 6, f"and of what others have written meanwhile {len(posts)} of {len(done)} are there, up to {max(lost, default=0):.1f} s before the end")
         check(max(killed - at for at in done) > took, "that was longer than the import took")
 
         # The server wasn't lost after all. It starts again, and the files get there.

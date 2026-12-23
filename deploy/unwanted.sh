@@ -6,6 +6,8 @@
 # shellcheck shell=bash
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../tools/paths.sh"
+# The methods of our own are called at.hailey.diamondback.*, which docs/SURFACE.md names. Whoever looks takes these out first.
+without_our_methods() { sed -E 's/\bat\.hailey\.diamondback\b/our.own/g'; }
 one_of() { grep . | sort -u | sed 's/[][\.*^$+?(){}|]/\\&/g' | paste -sd'|'; }
 names=$(
 	checkout=$(dirname "${BASH_SOURCE[0]}")

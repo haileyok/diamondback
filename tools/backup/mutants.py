@@ -33,7 +33,7 @@ MUTANTS = [
     ("cleaning", "if piece.end > from && piece.start < until {", "if piece.start > from && piece.start < until {"),
     ("cleaning", "if piece.end > from && piece.start < until {", "if piece.end > from && piece.end <= until {"),
     ("cleaning", "history.lives.range(oldest..)", "history.lives.range(oldest.max(2)..)"),
-    ("cleaning", "is_some_and(|(list, _)| list.time_ms <= since)", "is_some_and(|(list, _)| list.time_ms <= now_ms)"),
+    ("cleaning", "**life <= whole.life && is_good(**life)", "history.newest(**life).is_some()"),
     ("cleaning", "let before = begun_ms.saturating_sub(DAY);", "let before = begun_ms + DAY;"),
     ("cleaning", "Ok(false) if one.time_ms < before => drop(hand, one)?,\n                Ok(_) => {}", "Ok(false) => drop(hand, one)?,\n                Ok(true) => {}"),
     ("cleaning", "while next.is_some_and(|(its, _)| its < *name)", "if next.is_some_and(|(its, _)| its < *name)"),
@@ -69,6 +69,22 @@ MUTANTS = [
     ("restore", "io::ErrorKind::InvalidData => Lack::Before(before, error.to_string()),\n", "_ if point.at > 0 => Lack::Before(before, error.to_string()),\n", "a_disk_that_takes_nothing"),
     # Each of these ends a thread, and in the program everything, when a bucket has lengths and numbers that nobody would write.
     ("sender", "one.length == its.saturating_add(MORE as u64)", "one.length - MORE as u64 == its", "a_bucket_of_a_stranger"),
+    # Of two that wanted to begin at once one goes on, and nothing else counts.
+    ("history", "filter(|(_, its)| its.len() > 1)", "filter(|(_, its)| its.len() > 1000)", "two_claims_of_one_life"),
+    ("standing", "if hand.first_behind(&names::pieces(last), \"\")?.is_none() {", "if last == 0 {", "two_claims_of_one_life"),
+    ("standing", "kept.map_or(claim.store == store, |kept| kept == *id)", "claim.life > 0 && kept == Some(*id)", "two_claims_of_one_life"),
+    # A checkpoint that needs log which is gone is of no use.
+    ("lister", "common.floor.fetch_max(floor, Ordering::AcqRel);", "let _ = floor;", "a_checkpoint_from_before_a_gap"),
+    ("lister", "checkpoint.oldest >= floor && checkpoint.end", "checkpoint.end", "a_checkpoint_from_before_a_gap"),
+    ("lane", "self.checkpoints.retain(|(_, oldest)| *oldest >= floor);", "self.checkpoints.retain(|(_, oldest)| *oldest > 0);", "a_checkpoint_from_before_a_gap"),
+    # What is safe goes on while the log is behind, and while some of it goes out again nothing behind that is safe.
+    ("lane", "self.note(None);", "", "what_is_safe_while_it_is_behind"),
+    ("lane", "status.safe = status.safe.min(safe);", "let _ = safe;", "what_is_safe_while"),
+    # A thread that ends says so.
+    ("common", "common.has_ended(&thread);", "let _ = &thread;", "a_thread_that_ends"),
+    # A 404 that isn't the bucket's says nothing.
+    ("bucket", 'Fault::Away(why),\n        408', 'Fault::Missing,\n        408'),
+    ("bucket", '"Code") == Some("NoSuchKey")', '"Code") != Some("NoSuchBucket")'),
     # Where the log goes on behind a larger piece, and which moment inside of one is the last that somebody may have.
     ("history", "best.filter(|piece| piece.end > log.end)", "best.filter(|piece| piece.end > log.end && piece.start == log.end)"),
     ("history", "piece.end >= best.end", "piece.end <= best.end"),

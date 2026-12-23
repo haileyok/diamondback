@@ -45,6 +45,8 @@ pub struct Lane {
     blobs: BTreeMap<u64, Vec<Arc<Group>>>,
     /// The same by their names, for whoever names one again.
     on_way: BTreeMap<names::Name, Arc<Group>>,
+    /// Pieces that name a blob which has gone before it was sent, and up to where the log has to be there before nothing needs it any more.
+    unnamed: Vec<(u64, u64)>,
     /// Accounts' files that are on their way, and where the log names them first.
     files: BTreeMap<u32, (u64, Vec<Arc<Group>>)>,
     /// Accounts whose files were gone before they could be sent, and where the log names them. A point behind that is whole only when new files are named.
@@ -56,8 +58,8 @@ pub struct Lane {
     /// The pieces of the file of the log that is being sent, and where that begins.
     pieces: Vec<names::Piece>,
     segment: u64,
-    /// The checkpoints that were sent, the one that is on its way, and those that can't be read here.
-    checkpoints: Vec<u64>,
+    /// The checkpoints that were sent, each with where the log begins that it needs, the one that is on its way, and those that can't be read here.
+    checkpoints: Vec<(u64, u64)>,
     order: Option<(u64, Arc<Group>)>,
     unread: Vec<u64>,
     /// When it looked for checkpoints, by `Common::steady`.
@@ -85,6 +87,7 @@ impl Lane {
             last_ms: 0,
             event_ms: 0,
             blobs: BTreeMap::new(),
+            unnamed: Vec::new(),
             on_way: BTreeMap::new(),
             files: BTreeMap::new(),
             lacking: BTreeMap::new(),
@@ -94,7 +97,7 @@ impl Lane {
             marks: VecDeque::new(),
             pieces: Vec::new(),
             segment: 0,
-            checkpoints: checkpoints.iter().map(|(checkpoint, _)| checkpoint.from).collect(),
+            checkpoints: checkpoints.iter().map(|(checkpoint, _)| (checkpoint.from, checkpoint.oldest)).collect(),
             looked: 0,
             gap: Arc::new((Mutex::new(false), Condvar::new())),
         };
@@ -104,12 +107,19 @@ impl Lane {
 
     /// The pieces of the file of the log that it goes on with. What the log named before that is for the lister to compare.
     fn go_back(&mut self) -> Option<()> {
-        let life = self.life;
-        let from = self.common.shipping.segments().iter().rev().find(|first| **first <= self.at).copied().unwrap_or(0);
-        self.pieces = self.common.insist(&mut self.hand, "can't list", |hand| history::pieces(hand, life, from))?.ok()?;
+        let (life, at) = (self.life, self.at);
+        let segments = self.common.shipping.segments();
+        let from = segments.iter().rev().find(|first| **first <= at).copied().unwrap_or(0);
+        // The piece in front of `at` may be the last one of the file before.
+        let before = segments.iter().rev().find(|first| **first < at).copied().unwrap_or(from);
+        let mut pieces = self.common.insist(&mut self.hand, "can't list", |hand| history::pieces(hand, life, before))?.ok()?;
+        // If there is a gap, those behind it are of a later time.
+        pieces.retain(|piece| piece.end <= at);
+        self.sure_ms = pieces.last().map_or(0, |piece| piece.sure_ms);
+        self.last_ms = pieces.last().map_or(0, |piece| piece.time_ms);
+        pieces.retain(|piece| piece.start >= from);
+        self.pieces = pieces;
         self.segment = from;
-        self.sure_ms = self.pieces.last().map_or(0, |piece| piece.sure_ms);
-        self.last_ms = self.pieces.last().map_or(0, |piece| piece.time_ms);
         Some(())
     }
 
@@ -124,9 +134,23 @@ impl Lane {
                 if self.go_back().is_none() {
                     return;
                 }
+                // Until that is there again a restore ends in front of it. If that was before this process began, nobody can say when by `steady`.
+                let safe = begun.checked_sub(now_ms().saturating_sub(self.sure_ms));
+                self.common.set(|status| {
+                    status.shipped = again;
+                    status.whole = status.whole.min(again);
+                    status.safe = status.safe.min(safe);
+                    status.is_mending = true;
+                });
             }
             if self.ship().is_none() || self.common.is_refused() {
                 return;
+            }
+            // Only now that all else is there, as on a bad line the log may have lost more by then.
+            let floor = self.common.floor.load(Ordering::Acquire);
+            if self.checkpoints.iter().any(|(_, oldest)| *oldest < floor) {
+                self.checkpoints.retain(|(_, oldest)| *oldest >= floor);
+                self.looked = 0;
             }
             self.check();
             if is_closing {
@@ -141,15 +165,30 @@ impl Lane {
         }
     }
 
-    /// Sends all that is durable. `None`: nothing goes on any more.
+    /// Sends all that is durable now. `None`: nothing goes on any more.
     fn ship(&mut self) -> Option<()> {
         loop {
             let (now, steady) = (now_ms(), self.common.steady());
             match self.common.shipping.read_log(self.at, MOST) {
-                Ok(Shipped::Piece(piece)) => self.send(piece, now, steady)?,
+                Ok(Shipped::Piece(piece)) => {
+                    let is_all = piece.end >= piece.durable;
+                    // Also if it is behind: then this is safe once the log is there up to here.
+                    self.marks.push_back((piece.durable, steady));
+                    self.send(piece, now, steady)?;
+                    if !is_all {
+                        self.note(None);
+                    }
+                    if is_all {
+                        // What has come meanwhile is for the next time. Otherwise a server on which somebody writes at every moment would send one small piece after the other without a pause, and never come to anything else.
+                        self.note(Some(steady));
+                        return Some(());
+                    }
+                    // It is behind, and may have hours of the log before it.
+                    self.check();
+                }
                 Ok(Shipped::Nothing) => {
                     self.sure_ms = now;
-                    self.note(steady);
+                    self.note(Some(steady));
                     return Some(());
                 }
                 Ok(Shipped::Jump(to)) => self.at = to,
@@ -160,11 +199,14 @@ impl Lane {
                     ));
                     self.at = to;
                     self.blobs.clear();
+                    self.unnamed.clear();
                     self.files.clear();
                     self.lacking.clear();
                     self.marks.clear();
+                    self.common.floor.fetch_max(to, Ordering::AcqRel);
                     self.common.set(|status| {
                         status.listed = None;
+                        status.is_rooted = false;
                         status.shipped = to;
                         status.whole = to;
                     });
@@ -285,10 +327,20 @@ impl Lane {
 
     /// Up to where all that the log names is there.
     fn whole(&mut self) -> u64 {
-        self.blobs.retain(|_, groups| {
-            groups.retain(|group| !group.is_done());
+        let mut unnamed = std::mem::take(&mut self.unnamed);
+        self.blobs.retain(|start, groups| {
+            groups.retain(|group| !group.is_done() || {
+                // It went before it was sent, as nothing names it any more. What says so is behind this piece, and until that is there too a point here lacks it.
+                if group.has(Came::Gone) {
+                    unnamed.push((*start, self.common.shipping.submitted()));
+                }
+                false
+            });
             !groups.is_empty()
         });
+        unnamed.retain(|(_, until)| *until > self.at);
+        self.unnamed = unnamed;
+        let unnamed = self.unnamed.iter().map(|(start, _)| *start).min().unwrap_or(u64::MAX);
         self.on_way.retain(|_, group| !group.is_done());
         self.look_at_files();
         let first = self.files.iter().map(|(account, (start, _))| (*start, *account)).min();
@@ -296,7 +348,7 @@ impl Lane {
         let blobs = self.blobs.first_key_value().map(|(at, _)| *at);
         let files = self.lacking.values().min().copied();
         let known = if self.common.status.lock().unwrap().is_compared { u64::MAX } else { self.known_whole };
-        blobs.unwrap_or(u64::MAX).min(first.map_or(u64::MAX, |(start, _)| start)).min(files.unwrap_or(u64::MAX)).min(known).min(self.at)
+        blobs.unwrap_or(u64::MAX).min(unnamed).min(first.map_or(u64::MAX, |(start, _)| start)).min(files.unwrap_or(u64::MAX)).min(known).min(self.at)
     }
 
     fn send(&mut self, piece: ship::Piece, now: u64, steady: u64) -> Option<()> {
@@ -340,27 +392,27 @@ impl Lane {
             status.whole = whole;
             status.logged = status.logged.saturating_add(logged);
         });
-        if is_all {
-            self.marks.push_back((at, steady));
-        }
         Some(())
     }
 
-    /// Everything that was durable at this moment was sent.
-    fn note(&mut self, now: u64) {
+    /// `now`: everything that was durable at this moment was sent.
+    fn note(&mut self, now: Option<u64>) {
         let whole = self.whole();
+        // Some of what is in front of it has gone, and this comes to that in a moment.
+        let is_sure = self.common.again.load(Ordering::Acquire) == 0;
         let mut safe = None;
-        if whole == self.at {
+        if now.is_some() && whole == self.at {
             self.marks.clear();
-            safe = Some(now);
+            safe = now;
         }
         while self.marks.front().is_some_and(|(at, _)| *at <= whole) {
             safe = self.marks.pop_front().map(|(_, time)| time).max(safe);
         }
         self.common.set(|status| {
             status.whole = whole;
+            status.is_mending &= now.is_none();
             // Before there is a list nobody knows whether all is there, and what a process before this one knew is only what it thought.
-            if status.listed.is_some() && status.is_compared && status.is_rooted {
+            if is_sure && status.listed.is_some() && status.is_compared && status.is_rooted {
                 status.safe = status.safe.max(safe);
             }
         });
@@ -418,12 +470,12 @@ impl Lane {
             && group.wait(&self.common).is_some_and(|came| came.iter().any(|(_, came)| !matches!(came, Came::There(_))))
         {
             // The one before it does as well, with more of the log.
-            self.checkpoints.retain(|sent| *sent != from);
+            self.checkpoints.retain(|(sent, _)| *sent != from);
             self.unread.push(from);
         }
         self.unread.retain(|from| self.common.is_lacking(&Unread { account: 0, kind: Kind::Checkpoint, what: paths::checkpoint(*from) }));
         let Some(newest) = there.iter().find(|from| !self.unread.contains(*from)).copied() else { return };
-        if self.checkpoints.contains(&newest) {
+        if self.checkpoints.iter().any(|(sent, _)| *sent == newest) {
             return;
         }
         // Every point from here on needs nothing of the log in front of the oldest file that there is now (crates/store/src/engine.rt, `drop_segment`).
@@ -433,7 +485,7 @@ impl Lane {
         let group = Group::new(1);
         self.senders.send_first(Order::new(Source::Checkpoint(checkpoint), group.clone(), None));
         self.order = Some((newest, group));
-        self.checkpoints.push(newest);
+        self.checkpoints.push((newest, oldest));
         // One of the store's that is gone needs nobody.
         self.common.keep_lacks(|lack| lack.it.kind != Kind::Checkpoint || there.iter().any(|from| paths::checkpoint(*from) == lack.it.what));
     }

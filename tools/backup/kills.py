@@ -311,6 +311,8 @@ class Run:
         self.is_bucket, self.takes = False, None
         # Blobs that a server which goes on has lacked from its first moment, and has said so.
         self.gone = set()
+        # From when until when servers ran, and since when the last one has.
+        self.ups, self.taken_over = [], 0
         self.relay = Relay(self)
         self.settled = []
         # Of the folder and of the bucket, what `watch` has heard.
@@ -340,6 +342,8 @@ class Run:
         folder = self.folder / data
         folder.mkdir(parents=True, exist_ok=True)
         server = Server(self.args.binary, folder, self.port, self.egress, more=self.settings() if with_backup else {})
+        # A copy has the log of the other one too.
+        server.read = server.log.stat().st_size if server.log.exists() else 0
         server.environment |= {name: value for name, value in self.first.environment.items() if "BACKUP" not in name and not name.endswith("_DATA")} if self.first else {}
         self.first = self.first or server
         return server
@@ -360,15 +364,21 @@ class Run:
         return [(int(one[1], 16), [int(number, 16) for number in one[2].split("-")]) for one in found if one]
 
     def reach(self, in_bucket):
-        """How far a restore can come with what is there, as (life, position), and in how many places the log goes on inside of a piece. Reckoned from the names alone, and in another way than the program does it:
-        as a walk over the bytes that some piece has. None if there is no checkpoint and no beginning whose log is there."""
+        """How far a restore can come with what is there, as (life, position), and in how many places no piece begins where the one before ends, but one goes on that begins in front of that. Reckoned from the names alone,
+        and in another way than the program does it: as a walk over the bytes that some piece has. None if there is no checkpoint and no beginning whose log is there."""
         pieces, parts = collections.defaultdict(list), collections.Counter()
         for life, (start, end, *_) in self.objects("log", in_bucket):
             pieces[life].append((start, end))
         for life, (from_, end, oldest, _, count) in self.objects("index", in_bucket):
             parts[life, end, oldest, from_, count] += 1
-        for its in pieces.values():
-            its.sort()
+        for life, its in pieces.items():
+            its.sort(key=lambda piece: (piece[0], -piece[1]))
+            # Those that a larger one has as a whole are of no use.
+            far, pieces[life] = 0, []
+            for start, end in its:
+                if end > far:
+                    far = end
+                    pieces[life].append((start, end))
         first = {life: its[0][0] for life, its in pieces.items()}
         went_on = dict((to, from_) for from_, to in self.ranges)
 
@@ -390,25 +400,27 @@ class Run:
                     at = first[number]
                 elif at < first[number]:
                     return None
-                began, best = True, 0
+                began, best, since = True, 0, at
                 for start, end in [*pieces[number], (float("inf"), 0)]:
                     while start > at and best > at and at < until:
                         at = min(best, until)
                     if start > at or at >= until:
                         break
-                    inside += start < at < end
                     best = max(best, end)
+                begins = {start for start, _ in pieces[number]}
+                inside += sum(1 for one, next_ in zip(pieces[number], pieces[number][1:]) if next_[0] < one[1] and since < one[1] <= at and one[1] not in begins)
                 if at < until:
                     return (number, at, inside) if number == life else None
             return None
 
         for life in sorted(pieces, reverse=True):
             begins = [(oldest, end) for (its, end, oldest, _, count), there in parts.items() if its == life and there == count]
+            has_checkpoint = bool(begins)
             if first[life] not in went_on:
                 begins.append((first[life], first[life]))
             ends = [found for oldest, least in begins if (found := walk(life, oldest)) and found[1] >= least and found[1] > oldest]
             if ends:
-                return max(ends)
+                return *max(ends), has_checkpoint
         return None
 
     async def restored(self, to, *more):
@@ -421,10 +433,13 @@ class Run:
         if not more and (reach := reaches[self.is_bucket]):
             # What comes back has to be the last that can. That it says so itself isn't enough.
             ends = re.findall(r"IS THERE, as", said) and re.findall(r"the state at (\d+) of life (\d+)", said)
-            if not ends or (int(ends[-1][1]), int(ends[-1][0])) < reach[:2]:
+            if not ends and not reach[3]:
+                # Whether the first piece begins where the server did stands in the claim, which nobody can read here. If the backup began later it is of no use without a checkpoint.
+                self.counts["logs that may not begin at the beginning"] += 1
+            elif not ends or (int(ends[-1][1]), int(ends[-1][0])) < reach[:2]:
                 self.bad(f"what is there goes on to {reach[1]} in life {reach[0]}, and the restore ended at {ends[-1:]}: {said[-300:]}")
             self.counts["restores of all that the names say"] += 1
-            self.counts["restores whose log goes on inside of a piece"] += reach[2] > 0
+            self.counts["restores whose log goes on inside of a piece only"] += reach[2] > 0
         # 4: it is there, and the last line says that something isn't as the old server had it.
         if process.returncode not in (0, 4) or not points:
             return None, said
@@ -434,7 +449,19 @@ class Run:
             if did not in self.off or not more and self.off[did] < self.safe[self.is_bucket] - 1:
                 self.bad(f"{did} isn't whole, and it was at {self.off.get(did)}. Up to {self.safe[self.is_bucket]} all was said to be safe")
         self.counts["accounts that were off"] += len(self.off)
-        for what in re.findall(r"BUT NOT THE NEWEST.*|CAN'T BE USED.*|HAS LOST SOMETHING.*", said):
+        # One that is killed before its first checkpoint is there leaves a log that nobody can begin. Until then it doesn't say that anything is safe.
+        self.counts["servers that ended before their first checkpoint was there"] += (is_early := "Either it ended within seconds" in said)
+        lived = sum(max(0, end - max(begin, self.taken_over)) for begin, end in self.ups)
+        # With a slow bucket the log isn't there yet up to where the checkpoint counts.
+        if is_early and lived > max(20, self.args.lost):
+            self.bad(f"a server that took over ran for {lived:.0f} s, and no checkpoint of it is there")
+        # And one that couldn't send its log in time has said so. Behind that the next point comes with the next list.
+        has_gap = any("THE LOG HAS LOST" in path.read_text(errors="replace") for path in self.folder.glob("*/server.log"))
+        self.counts["restores to a point in front of what the bucket never got"] += has_gap and "BUT NOT THE NEWEST" in said
+        # In the first seconds of a life there is no checkpoint yet, and a moment from there comes back as the one before. How near a restore can come to a moment is for the tests of crates/backup/src/history.rt.
+        is_between = bool(more) and "was wanted, and that can't be made" in said
+        self.counts["moments that came back as an earlier one"] += is_between
+        for what in re.findall(r"CAN'T BE USED.*|HAS LOST SOMETHING.*" if is_early or has_gap or is_between else r"BUT NOT THE NEWEST.*|CAN'T BE USED.*|HAS LOST SOMETHING.*", said):
             self.bad(what)
         moment = datetime.datetime.fromisoformat(points[-1] + "+00:00").timestamp()
         # With a slow bucket an account may have newer files before the older ones were sent. Then points from in between can't be restored, and `safeAt` doesn't say that they could.
@@ -443,6 +470,10 @@ class Run:
             if self.args.rounds:
                 self.bad(what)
         return (moment, set(re.findall(r"LACKS THE BLOB (\w+)", said))), said
+
+    def is_lost(self, said):
+        """Whether what a restore made is from the end of a server that another one has taken the place of, without that end."""
+        return any(lost_from < int(at) < lost_to for at, _ in re.findall(r"the state at (\d+) of life (\d+)", said)[-1:] for lost_from, lost_to in self.ranges)
 
     async def go_back(self, data, newest):
         """Asks for some earlier moment, as after a mistake that somebody has made."""
@@ -463,7 +494,7 @@ class Run:
             self.bad("an older point keeps its sessions")
         if point[0] > wanted:
             self.bad(f"asked for {wanted}, and got {point[0]}")
-        if any(lost_from < int(at) < lost_to for at, _ in re.findall(r"the state at (\d+) of life (\d+)", said)[-1:] for lost_from, lost_to in self.ranges):
+        if self.is_lost(said):
             # As it was then: a server that was killed had written this, and the one that went on had it not. The accounts here have forgotten it too.
             self.counts["earlier moments of a server whose end is lost"] += 1
             return
@@ -518,7 +549,8 @@ class Run:
                     self.counts["blobs"] += 1
                     if answer.status == 200 and answer.body == bytes_:
                         continue
-                    age = moment - since
+                    # As long as no server runs nothing gets there. The next one looks what the one before hadn't sent yet, and that takes a moment too.
+                    age = sum(max(0, min(end, moment) - max(begin, since)) for begin, end in self.ups)
                     if write.blob in self.gone:
                         continue
                     if write.blob not in lacking:
@@ -587,7 +619,7 @@ class Run:
 
     async def load(self, server, seconds):
         """Has all accounts write until the server is ended. Gives when that was."""
-        is_over = False
+        is_over, began = False, time.time()
 
         async def one(account):
             client = Client(self.port, "10.4.0.1")
@@ -658,6 +690,7 @@ class Run:
             self.bad(f"the server ended by itself with {server.process.returncode}: {server.said()[-3:]}")
         except TimeoutError:
             pass
+        self.ups.append((began, time.time()))
         how = self.dice.choices(["kill", "term", "term and kill"], [6, 1, 1])[0]
         server.signal(signal.SIGKILL if how == "kill" else signal.SIGTERM)
         if how == "term and kill":
@@ -824,6 +857,12 @@ class Run:
                 print(f"round {number}: {how}, and nothing to restore yet")
                 shutil.rmtree(self.folder / to, ignore_errors=True)
                 continue
+            if self.is_lost(said):
+                # The one that went on from an older copy ended before its first checkpoint was there. So the last state that there is comes from the one before, whose end the accounts here have forgotten.
+                self.counts["restores to the end of a server that an older copy took the place of"] += 1
+                print(f"round {number}: {how}, and what comes back is from the server before")
+                shutil.rmtree(self.folder / to, ignore_errors=True)
+                continue
             moment, lacking = point
             behind = await self.check(to, moment, lacking)
             # What a lost disk costs: the time since the first write that somebody was told is done, and that isn't in the backup.
@@ -921,6 +960,7 @@ class Run:
         relay, before = self.relay, len(self.relay.said)
         lost_from, lost_to = restored["lostFrom"], restored["lostTo"]
         self.ranges.append((lost_from, lost_to))
+        self.taken_over = began
         if relay.last and relay.last >= lost_to:
             self.bad(f"the old server has given out {relay.last}, and the restored one goes on at {lost_to}")
         had = relay.last or 0
@@ -979,6 +1019,7 @@ class Run:
         found = (await report())["found"]
         if found:
             self.bad(f"the restored server has found {found}")
+        self.ups.append((began, time.time()))
         client.close()
 
     async def settle(self):
@@ -1042,7 +1083,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=4, help="how long the server lives at most")
     parser.add_argument("--accounts", type=int, default=16)
     parser.add_argument("--pause", type=float, default=0.02, help="seconds that a client waits between two writes at most")
-    parser.add_argument("--blobs", type=float, default=2, help="how many seconds before the point a blob may be missing")
+    parser.add_argument("--blobs", type=float, default=2, help="how many seconds before the point a blob may be missing, of those in which a server ran")
     parser.add_argument("--lost", type=float, default=5, help="how many seconds of writes may be lost at the most")
     parser.add_argument("--store", help="a bucket's URL")
     parser.add_argument("--keys", default="key:secret:us-east-1", help="ACCESS_KEY:SECRET_KEY:REGION for it")

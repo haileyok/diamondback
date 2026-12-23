@@ -1,11 +1,7 @@
 # Backups
 
-> [!WARNING]
-> **Known since 2026-12-22, and being mended:** on a server where somebody writes at every moment, without a pause of a second, and with a bucket that takes a while for each request, no new checkpoint gets into the backup as long as that goes on. Then a restore goes back to the last one from before, and a server that was itself restored has none until its first pause. A server with a few accounts has such pauses all the time. `check-backup` says which moment could be restored.
->
-> **And if the very first request to a bucket takes more than three seconds,** as with one that has just been made, the backup may stay at `starting` for good, and nothing is backed up. `/operator/backup` says so. Begin again with another `BACKUP_PREFIX` then.
->
-> **And if something in front of the bucket answers 404 once,** such as a proxy while the bucket's program behind it starts again, the backup of what is written ends there until the server is started again, and nothing says so at first. If your bucket is behind a proxy of your own, start the server again after each restart of the bucket.
+> [!IMPORTANT]
+> **With a program from before 2026-12-23, 03:00 UTC, a backup to a bucket could stop without a word.** That happened if something in front of the bucket answered a single 404, if the very first request to it took more than three seconds, or, for the checkpoints, if somebody wrote at every moment and the bucket was slow. All three are mended. Whoever has a backup with an older program should update, and then look at `/operator/backup` once.
 
 The server can copy all that it keeps to a folder or to an S3-compatible bucket while it runs, a second behind, and `diamondback restore` makes a data folder from that again. [crates/backup/DESIGN.md](../crates/backup/DESIGN.md) says how it works and why it is right.
 
@@ -55,7 +51,7 @@ It takes about ten seconds for a gigabyte. **The last line says whether all is t
 | `.. IS THERE, as pds.example.com was at ..` | **the data are back**, and it says as of when |
 | `the old server gave a sign 40 seconds ago ..` | it waits, for three minutes at the most, to be sure that the old one has ended. Let it |
 | `THE OLD SERVER STILL RUNS` | it does. Find it and stop it. Then remove the new folder, and begin again with step 2. If it has ended for sure, somebody else writes to your bucket: `diamondback restore --no-wait` |
-| **`THESE DATA ARE THERE, BUT NOT THE NEWEST ..`**, in the last line | a part of the backup is gone or damaged, and the line says up to when the old server had sent it. If the bucket keeps versions, look there first: [below](#if-somebody-breaks-into-the-server) |
+| **`THESE DATA ARE THERE, BUT NOT THE NEWEST ..`**, in the last line | a part of the backup is gone or damaged, and the line says up to when the old server had sent it. Or the bucket was away for so long that the server had to go on without it, and then this comes from before that. If the bucket keeps versions, look there first: [below](#if-somebody-breaks-into-the-server) |
 | **`ALL IS THERE BUT FOR 2 ACCOUNTS ..`**, in the last line | these accounts are off, and the lines before name them. Everybody else goes on: [An account that isn't whole](#an-account-that-isnt-whole) can wait until the morning. If they are many, look at the lines above that one before you start the server: they say when everybody was whole, and how much everybody would lose by going back to that moment |
 | `THE BACKUP LACKS THE BLOB ..` | a picture or a video from the last seconds is gone. The rest is there |
 | `THE ROTATION KEY ISN'T THE ONE THAT ..` | your sheet is an old one. Look for the right one before you go on: without that key no account can ever move away |
@@ -209,7 +205,7 @@ Make a new sheet whenever one of the settings changes.
 | `BACKUP_LET_GO` | | numbers of accounts that can't be read as a whole and may stay so, with commas between them ([when](#when-the-server-cant-read-its-own-files)) |
 | `BACKUP_ANNOUNCE` | 15000 | events a day that tell the network of accounts after a restore, two for each ([how long that takes](#after-a-restore)) |
 
-**Which buckets.** It was tried with MinIO, Garage, SeaweedFS, versitygw and RustFS. Amazon's own S3 is what all of these copy, but nobody has tried it. A bucket needs signatures of version 4, lists of version 2, and lists that have what was written a moment ago.
+**Which buckets.** It was tried with MinIO, Garage, SeaweedFS, versitygw and RustFS. Amazon's own S3 is what all of these copy, but nobody has tried it. A bucket needs signatures of version 4, lists of version 2, and lists that have what was written a moment ago. Of an object that isn't there it says 404 with the code `NoSuchKey`, as all of these do. With another code the server asks for a list too, and a 404 that isn't from the bucket at all, as from a proxy while the bucket starts, only means that it is tried again.
 
 **A bucket at home.** All requests go through the egress proxy, and that refuses private addresses and plain HTTP. To let the backups through, and nothing else, tell it the bucket whenever it starts: `EGRESS_STORAGE_URL=$DIAMONDBACK_BACKUP_BUCKET` in its environment.
 
@@ -258,14 +254,14 @@ With a `CLIENT_HEADER` in the settings it wants that too: `-H "X-Forwarded-For: 
 | `state` | |
 |---|---|
 | `well` | what was on this disk five minutes ago, or later, is in the backup |
-| `first backup` | it is being made. Nothing can be restored yet |
+| `first backup` | it is being made. Nothing can be restored yet. After a gap in the log (`behind`) it is made anew, and what was there before that can still be restored |
 | `starting` | the server has just started, and doesn't know yet whether this backup is its own. `why` says what it waits for. It serves meanwhile |
-| `comparing` | the server has just started, and looks through the bucket. What was there before still is, but nobody has looked yet whether all of it is |
+| `comparing` | the server has just started, and looks through the bucket. What was there before still is, but nobody has looked yet whether all of it is. Or a part of the log had gone from there and is sent again |
 | `damaged` | **this server can't read some of its own files any more, and the backup has them.** `damages` names them. Bring them back today: [below](#when-the-server-cant-read-its-own-files) |
 | `lacking` | **this server can't read some of its own files, and the backup never had them.** `lacks` names them. All else is as with `well` |
 | `strangers` | all is well, but **somebody else has put objects there**, and `strangers` names some. Nothing goes by them. Unless you know whose they are, the key of the bucket is no secret any more: [below](#if-somebody-breaks-into-the-server) |
 | `failing` | the last request failed, and `trouble` says how. It is tried again and again, and `secondsAtRisk` goes on counting |
-| `behind` | it works, but it doesn't keep up |
+| `behind` | it works, but it doesn't keep up. `safeAt` says up to when all is there. **After 25 hours the server lets go of what it hasn't sent**, as its disk would fill up, and the log says `THE LOG HAS LOST WHAT WASN'T SENT IN TIME`. All moments from before that can still be restored, and there is no new one before the server has caught up |
 | `refused` | **nothing is backed up any more**, and `why` says what to do. It never goes on by itself |
 
 `waitsForAccount` names an account that brings a large repository whose files are still on their way. What others write doesn't wait for them, but `safeAt` stays in front of that import until they are there. **An import that was answered is as safe as a post**: it is on this disk then, and in the backup once `safeAt` says so. For a large one that takes minutes and not a second. If the machine is lost before, that account is [off after the restore](#an-account-that-isnt-whole) and has to be imported again, and nobody else has lost
@@ -436,6 +432,8 @@ diamondback renumber "$DIAMONDBACK_DATA"
 Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
 An update of `deploy/quick` that is taken back does this by itself.
 
+Whoever follows the firehose and has something from after the copy was made hears that something is missing (`OutdatedCursor`) and goes on. With a copy that you made yourself there is one exception, a fault that is still open: a consumer that stopped at exactly the first event after the copy may hear `FutureCursor` and be cut off. No record is lost by that.
+
 The same command is for **restored data that you mean as they are**, although the backup has more by now, and for those that are to go on with another backup than the one that they are from: say it with the settings of the old one, and start the server with the new ones. If there is no way to the old one any more, `--without-looking`.
 Then nobody has seen whether you leave anything behind.
 
@@ -492,5 +490,7 @@ Clients didn't notice the first backup: half of the writes took 1.3 ms and 99 of
 The log of the last two days is there twice, in small pieces as it was sent, and in larger ones that are quicker to restore. So a disk that spoils one of these costs nothing.
 
 **Requests** can cost more than room does. While somebody writes, a piece of the log goes out each second, so up to 86,400 a day. Where a thousand of these cost half a cent, that is some 13 dollars in a month. With `BACKUP_EVERY=10` it is a tenth of that, and ten seconds are at risk. A server on which nobody writes sends one small object a minute.
+
+**After a start** the first piece goes out once the server knows where its log goes on in the bucket. That takes 30 lists at the most, so some five seconds where each takes 0.15 s. Reckoned, and not tried. Until then `GET /operator/backup` says `starting`.
 
 Deleted data stay in the backup for `BACKUP_KEEP` days, and for up to a day more: posts, accounts, and the hashes of old passwords.

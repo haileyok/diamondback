@@ -392,6 +392,7 @@ tools/rig/build.py --real store build && tools/rig/crash/plants.py small
 tools/rig/build.py --real store test -p rig_tests -p backup -p cipher        # formats, names, which objects go, and a small store that comes back
 tools/backup/kills.py --binary $RIG/../plants/small                          # kills under load, a restore after each, and a consumer that follows the firehose over it
 tools/backup/plants.py short-log && tools/backup/kills.py --binary $RIG/../plants/short-log --rounds 5 --seconds 60 --longest 20000 --accounts 8 --keeps   # the same with the real limits, where a file of the log becomes several larger pieces
+tools/backup/plants.py tiny && tools/backup/kills.py --binary $RIG/../plants/tiny    # the same with every limit that is built into the backup made small
 tools/backup/after.py                                                        # accounts that have moved away since, sessions, and what others hear
 tools/backup/rot.py                                                          # damages and removes one object after the other
 tools/backup/stranger.py                                                     # a bucket whose answers are a stranger's, and whether the server is still there
@@ -399,9 +400,11 @@ tools/backup/unread.py --binary $RIG/../plants/small                         # a
 tools/backup/plants.py hasty && tools/backup/kept.py                         # accounts that can't be read while days pass and old things go, and how they come back: 8 minutes, only with rustc's program
 tools/backup/coming.py --import TOOL                                         # an account that brings 84 MB while the backup is slow, and a machine that is lost meanwhile. TOOL: go build -C tools/import -o TOOL .
 tools/backup/plants.py aged && tools/backup/many.py --binary $RIG/../plants/aged   # a bucket with two million objects: time and memory
+tools/backup/rare.py                                                         # two servers that begin at once, and a gap in the log that a server was mending when it was killed
 tools/backup/clocks.py                                                       # sets the server's clock back and forth, also while the backup is away: 8 minutes, only with rustc's program
 tools/backup/stores.sh $RIG/../plants/small minio garage seaweedfs           # the same with buckets that others have written, in containers
 tools/backup/bucket.py --fail 0.05 --stall 0.01 --late 0.1 --lose 0.05       # a bucket that does what buckets do, for kills.py --store http://127.0.0.1:9000/bucket
+tools/backup/bucket.py --late 0.4 --late-seconds 8                           # one whose answers often come later than our server waits, and what was sent is there all the same
 tools/backup/plants.py && tools/backup/mutants.py                            # servers with faults that kills.py has to find, and faults that the crate's tests have to
 tools/backup/large.py --binary PROGRAM                                       # 1,000,000 records and 5,000 blobs: time, memory, and what others notice
 ```

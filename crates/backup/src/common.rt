@@ -11,6 +11,7 @@ use cbor::Cid;
 use say::say;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -120,6 +121,8 @@ pub struct Status {
     pub is_rooted: bool,
     /// This process has compared all that the state needs with the bucket's own list. What the one before thought doesn't count.
     pub is_compared: bool,
+    /// Some of the log wasn't there any more, and goes out again.
+    pub is_mending: bool,
     /// An account whose files are still on their way, though the log names them. All others are there up to `shipped`.
     pub waits_for: Option<u32>,
     /// Of the list that is being made: how many things were looked at, and how many of them had to be sent.
@@ -170,6 +173,8 @@ pub struct Common {
     pub is_older: AtomicBool,
     /// The log has to go out once more from here on, or 0.
     pub again: AtomicU64,
+    /// The log has a gap in front of this position that nobody can fill any more, so a checkpoint that needs more than what is behind it is of no use for any point behind it. Or 0.
+    pub floor: AtomicU64,
     /// Objects there that aren't ours, by their names, up to a thousand.
     pub strangers: Mutex<BTreeSet<String>>,
     /// What has come in the last day, and whose it was.
@@ -206,6 +211,17 @@ pub const BEHIND: u64 = 5 * MINUTE;
 
 const LONGEST: u64 = 30 * SECOND;
 
+/// Every thread of the backup begins here, as none of them may end without a word.
+pub fn begin<F: FnOnce() + Send + 'static>(common: &Arc<Common>, name: &str, work: F) -> io::Result<()> {
+    let (common, thread) = (common.clone(), name.to_string());
+    let work = move || {
+        work();
+        common.has_ended(&thread);
+    };
+    thread::Builder::new().name(name.to_string()).spawn(work)?;
+    Ok(())
+}
+
 impl Common {
     pub fn new(target: Target, keys: Keys, host: String, secrets: Vec<(String, Vec<u8>)>, rows: Rows, shipping: Shipping, every_ms: u64, keep_ms: u64, deletes: bool, rate: u64, let_go: BTreeSet<u32>) -> Common {
         let status = Status {
@@ -218,6 +234,7 @@ impl Common {
             listed: None,
             is_rooted: false,
             is_compared: false,
+            is_mending: false,
             waits_for: None,
             listing: None,
             objects: 0,
@@ -250,6 +267,7 @@ impl Common {
             claim: Mutex::new(None),
             is_older: AtomicBool::new(false),
             again: AtomicU64::new(0),
+            floor: AtomicU64::new(0),
             strangers: Mutex::new(BTreeSet::new()),
             growth: Mutex::new(Growth::default()),
             signs: Mutex::new(false),
@@ -347,6 +365,13 @@ impl Common {
         }
         self.set(|status| status.standing = Standing::Refused(why.to_string()));
         self.ring();
+    }
+
+    /// A thread of the backup has come to the end of its work. That is so when the server stops, or when nothing may be written any more. If it ends for any other reason nobody does its work from now on, and nothing else would say so.
+    fn has_ended(&self, thread: &str) {
+        if !self.is_over() && !self.is_closing() {
+            self.refuse(&format!("one of its threads ({}) has ended, and that never happens as long as all is right. So there is a mistake in the program. Start the server anew, and the backup goes on where it was", thread));
+        }
     }
 
     /// Whether the other side has failed us, and hasn't done anything right since.
@@ -634,7 +659,7 @@ impl Common {
         let status = self.status();
         // Before there is anything safe, since this process began.
         let behind = now.saturating_sub(status.safe.unwrap_or(0));
-        let is_first = status.listed.is_none() || !status.is_rooted;
+        let is_first = status.listed.as_ref().is_none_or(|listed| listed.steady > 0 && !status.is_rooted);
         if behind > BEHIND && status.told.is_none_or(|told| now.saturating_sub(told) >= HOUR) {
             self.set(|status| status.told = Some(now));
             let waits_for = status.waits_for.map(|account| format!("The files of account {} are still on their way, as when somebody brings a large repository. If the disk is lost before they are there, that account comes back off, and all others as they were at the end", account));
@@ -716,6 +741,11 @@ impl Group {
 
     pub fn is_done(&self) -> bool {
         self.state.lock().unwrap().0 == 0
+    }
+
+    /// Whether this came of one of them. Not once somebody has waited for it.
+    pub fn has(&self, what: Came) -> bool {
+        self.state.lock().unwrap().1.iter().any(|(_, came)| *came == what)
     }
 
     /// Waits for all, and gives what came of each. `None`: nothing goes on any more.

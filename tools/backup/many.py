@@ -61,7 +61,7 @@ async def run(args):
     shutil.rmtree(FOLDER, ignore_errors=True)
     FOLDER.mkdir(parents=True)
     port, key = free_port(), secrets.token_hex(32)
-    there = bucket.serve(argparse.Namespace(unix=None, port=port, folder=None, plain=False, refuse_conditions=False, no_deletes=True, skew=0, slow="", stall_seconds=400, **dict.fromkeys(bucket.FAULTS, 0)))
+    there = bucket.serve(bucket.arguments().parse_args(["--port", str(port), "--no-deletes"]))
     there.RequestHandlerClass, there.many, there.pages, there.began = Handler, [], 0, time.time() - 3 * 86400
     threading.Thread(target=there.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{port}"

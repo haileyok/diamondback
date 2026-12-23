@@ -136,7 +136,7 @@ fn go_on(world: &World, name: &str, ends: &str, wait: impl Fn()) -> (Option<Repl
             "timed out" if is_genesis => return Act::Answer(Err(Failure::Other)),
             "no room" if is_genesis => return Act::Refuse,
             "a conflict" if number == 2 => store.standin_conflicts(1),
-            "too many conflicts" if number == 2 => store.standin_conflicts(9),
+            "too many conflicts" if number == 2 => store.standin_conflicts(41),
             "full" if number == 2 => store.standin_full(true),
             _ => {}
         }
@@ -198,6 +198,26 @@ fn as_many_go_to_the_directory_as_a_code_has_uses() {
             assert_eq!(made, uses_left);
         }
     }
+}
+
+/// Whoever has a DID in the directory by now doesn't lose it because others came first many times.
+#[test]
+fn a_did_is_worth_many_tries() {
+    let world = World::with(|config| config.invite_required = true);
+    invite(&world, "code", 2, false, "admin");
+    let store = &world.server.store;
+    let mut end = |name: &str, conflicts: u32| {
+        walk(&world, &with_code(name), |number, _| {
+            if number == 2 {
+                store.standin_conflicts(conflicts);
+            }
+            Act::Go
+        }).reply.status
+    };
+    assert_eq!((end("user1", 40), end("user2", 41)), (200, 503));
+    store.standin_conflicts(0);
+    let ended = operations(&world).iter().filter(|entry| entry.1 != "plc_operation").count();
+    assert_eq!((ended, left(&world, "code")), (1, 1));
 }
 
 #[test]

@@ -2841,6 +2841,110 @@ fn stops() {
     server.thread.take().unwrap().join().unwrap().unwrap();
 }
 
+/// Clients come and go while the server stops. One loop hears of the stop while another still accepts, and may hand it somebody. It ends all the same as soon as nobody is left, and not at the next
+/// look at the clock, or once the time for the last requests is up. Which loop hears first is chance, so this takes many stops. Now and then the machine is late.
+#[test]
+fn a_stop_takes_no_longer_than_it_has_to() {
+    let took: Vec<Duration> = (0..600).map(|_| {
+        let mut server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+            options.loops = 4;
+            options.grace_ms = 3000;
+        });
+        let goes_on = AtomicBool::new(true);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| while goes_on.load(Ordering::SeqCst) {
+                    let Ok(mut stream) = TcpStream::connect(server.address) else { break };
+                    let _ = stream.write_all(format!("GET /hello HTTP/1.1\r\n{CLOSE}").as_bytes());
+                    let _ = stream.read(&mut [0; 1000]);
+                });
+            }
+            thread::sleep(Duration::from_millis(3));
+            let start = Instant::now();
+            server.stop.stop();
+            server.thread.take().unwrap().join().unwrap().unwrap();
+            goes_on.store(false, Ordering::SeqCst);
+            start.elapsed()
+        })
+    }).collect();
+    let late: Vec<&Duration> = took.iter().filter(|it| **it > Duration::from_millis(150)).collect();
+    assert!(late.len() <= 1, "{} of 600 stops took so long: {late:?}", late.len());
+}
+
+/// A handler's thread asks another server, and that takes a while. A stop in between lets the request have its answer, whichever loop has the client and whichever one the question.
+#[test]
+fn a_stop_waits_for_what_a_request_asks_of_others() {
+    // What a thread asks goes over the first loop of the process. That has to be this server's, and not one of another test's.
+    let alone = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "a_stop_in_a_process_of_its_own"]).output().unwrap();
+    assert!(alone.status.success(), "{}{}", String::from_utf8_lossy(&alone.stdout), String::from_utf8_lossy(&alone.stderr));
+    assert!(String::from_utf8_lossy(&alone.stdout).contains("1 passed"));
+}
+
+#[test]
+#[ignore = "the test before this one runs it"]
+fn a_stop_in_a_process_of_its_own() {
+    struct Asks(Client);
+    impl Handler for Asks {
+        fn admit(&self, _head: &Head) -> Admit {
+            Admit::Body { max: 0 }
+        }
+        fn handle(&self, _request: Request, reply: Reply) {
+            let client = self.0.clone();
+            thread::spawn(move || {
+                let ask = |body: &str| {
+                    let request = ClientRequest { method: Method::Post, url: "https://a/".into(), headers: Headers::new(), body: Body::Bytes(body.into()) };
+                    client.send_and_wait(request, ClientLimits::new()).map(|answer| answer.status).map_err(|error| format!("{error:?}"))
+                };
+                // The second one begins after the stop.
+                let all = format!("{:?} {:?}", ask("one"), ask("two"));
+                reply.answer(Response::new(200, Body::Bytes(all.into_bytes())));
+            });
+        }
+    }
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = upstream.local_addr().unwrap();
+    let (heard, hears) = std::sync::mpsc::channel();
+    thread::spawn(move || for stream in upstream.incoming() {
+        let heard = heard.clone();
+        thread::spawn(move || {
+            let mut stream = stream.unwrap();
+            let mut bytes = [0; 1000];
+            // One read has the whole of such a small request, or its body comes with the next.
+            let mut all = Vec::new();
+            while let Ok(size @ 1..) = stream.read(&mut bytes) {
+                all.extend_from_slice(&bytes[..size]);
+                if all.ends_with(b"one") || all.ends_with(b"two") {
+                    let _ = heard.send(());
+                    thread::sleep(Duration::from_millis(200));
+                    all.clear();
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+    });
+    // Which loop takes the client is chance.
+    for _ in 0..12 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Stop::new();
+        let mut options = ServerOptions::new();
+        (options.stop, options.loops) = (Some(stop.clone()), 4);
+        let handler = Arc::new(Asks(Client::new(proxy, &ClientOptions::new())));
+        let running = thread::spawn(move || serve(listener, handler, &options));
+        let mut client = TcpStream::connect(address).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        hears.recv_timeout(Duration::from_secs(10)).unwrap();
+        let start = Instant::now();
+        stop.stop();
+        assert_eq!(read_response(&mut client).1, b"Ok(200) Ok(200)");
+        drop(client);
+        running.join().unwrap().unwrap();
+        // It ends with the last connection, and not at the next look at the clock.
+        assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
+        while hears.try_recv().is_ok() {}
+    }
+}
+
 /// Answers that come together once the loop has ended are thrown away. One of them has a body that wakes the same loop as it is dropped.
 #[test]
 fn answers_together_after_the_end() {

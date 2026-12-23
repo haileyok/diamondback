@@ -4,7 +4,7 @@ Rattle's compiler gives a program a verdict if its proof checker has accepted a 
 time. **For a server that runs any other file, nothing here applies.** That goes for rustc's build and for `compile.py --checked` too: they check bounds and overflow at run time, and no proof speaks of them.
 
 These programs got the verdict, `proved` and without any axiom, each made from nothing. "In one run" is what `tools/rattle/try-proved` said of the file, which has some 40 tests of the whole server.
-Commits named here are from before this repository's history begins, but for the last three rows. The last one is of the sources in `crates/*/src` as they are here. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
+Commits named here are from before this repository's history begins, but for the last four rows. The last one is of the sources in `crates/*/src` as they are here. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
 
 | Commit | SHA-256 | Verdict | In one run |
 |---|---|---|---|
@@ -19,7 +19,8 @@ Commits named here are from before this repository's history begins, but for the
 | 6866e18d | a9bf0e97bead4de32d4cf3312fc247b9a5098911eead0855ae6bf6e6b189e3d1 | twice, with the same file to the last byte | all passed, `twins` in a second run: in the first, one of 12,202 conversations showed a race that rustc's build has too ([STATUS.md](STATUS.md), "Known faults and limits") |
 | the sources of 2026-12-22, 17:55 UTC, "Repositories of any size, .." | 86c995663fa4e431e185d10dca830dfa2235aa6cc4ff5e53b70770328ce560d4 | twice, with the same file to the last byte | `life.py`, `move.py`, `dids.py`, `large_blobs.py`, `pieces.py` and `pull.py` passed. **Not to be served with `DIAMONDBACK_BLOB_LIMIT` far above 8 MB:** small packed uploads could fill the memory. That is mended in the next one |
 | the sources of 2026-12-22, 18:43 UTC, "uploadBlob: what comes packed is unpacked no further than 8 MiB" | e64aa2c1e229e2171f945e63ea9bc5cec4b82448edb16ec6b7002b2ef7aaa8d4 | once | all passed: the three with an app's own library in a second run, since that was missing in the first, and the fuzzer's one complaint was a mistake of its own, which is mended. `deploy/`'s checks haven't been run with it |
-| this one | d2b57b1047b24237b5eb0d79e897207a06d41eaf0fd8b9f1a391c08a3c40c7c8 | once | not run yet as a whole. `life.py`, `move.py`, `dids.py`, `large_blobs.py`, `pieces.py` and `pull.py` passed on this very file, and `deploy/`'s checks haven't been run with it |
+| the sources of 2026-12-23, 01:10 UTC, "Many clients use all cores, .." | d2b57b1047b24237b5eb0d79e897207a06d41eaf0fd8b9f1a391c08a3c40c7c8 | once | `life.py`, `move.py`, `dids.py`, `large_blobs.py`, `pieces.py` and `pull.py` passed |
+| this one | 2cbca3d472eb2fb70713ba8bb9d520831d1a8d616d3db5916f8cd4ea4c721016 | once | not run yet as a whole. The same six passed on this very file, and `deploy/`'s checks haven't been run with it |
 
 The sentence below may be used of a server only when the file that it runs is one of those, and when it runs in the container of `deploy/`, or in another place that keeps to the table under "What it assumes of the machine and of the start".
 
@@ -156,7 +157,7 @@ memory, Linux kills the process, and that's allowed at any time.
 **The filters.** The assumption is about arguments, and not only about calls: for each call that some run of the program can reach, everything that `is_usual_use` lets it pass has to go through, not even
 refused as an ordinary error. Two filters lie over the server, Docker's and ours (`deploy/confine/filter.go`).
 
-- `tools/rattle/check-calls.py PROGRAM` takes the calls from the program itself, since a verdict links a wrapper only for those that `main` can reach. There are 66 in the last three programs, and 64 in the three before them. It compares them with our filter, and for the five where that looks at arguments (`mmap`, `clone`, `ioctl`, `socket`, `prlimit64`) the arguments too.
+- `tools/rattle/check-calls.py PROGRAM` takes the calls from the program itself, since a verdict links a wrapper only for those that `main` can reach. There are 66 in the last four programs, and 64 in the three before them. It compares them with our filter, and for the five where that looks at arguments (`mmap`, `clone`, `ioctl`, `socket`, `prlimit64`) the arguments too.
   The theorem asks for `prlimit64` only where it sets nothing (`reads_own_limit`), and our filter lets just that through. It says `allowed calls=66 refused=0`.
   **With a filter that refuses one of these calls the sentence isn't true of the server.** An early one of ours refused `dup2`, `getcwd`, `readlink` and `sysinfo`.
 - `tools/rattle/try-calls.c` makes the same calls behind both filters. With Docker's own and ours all go through.

@@ -129,9 +129,10 @@ class Tests:
         did = {name: account["did"] for name, account in accounts.items()}
         assert (await self.client.post("com.atproto.server.deactivateAccount", {}, accounts["off"]["accessJwt"])).status == 200
         made = (await self.client.post("com.atproto.server.createAppPassword", {"name": "an app"}, accounts["stays"]["accessJwt"])).json()["password"]
-        early = int(time.time()) + 1
 
         state = await self.until("the backup is whole", lambda it: it["backups"][0]["state"] == "well" and it["backups"][0]["bytesAtRisk"] == 0)
+        # Nothing from before that can be restored. What comes next is two seconds away.
+        early = int(time.time()) + 1
         backup = state["backups"][0]
         check(state["restored"] is None and backup["to"] == str(FOLDER / "target") and backup["life"] == 1 and backup["secondsAtRisk"] <= 1, "GET /operator/backup says that all is well")
         check((await self.client.ask("GET", "/operator/backup")).status == 401, "and says it to nobody without the password")
@@ -255,7 +256,7 @@ class Tests:
         # Back to an earlier time, as after a break-in.
         when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(early))
         said, status = await self.run_command("restore", "--before", when, str(FOLDER / "third/data"))
-        check(status == 0 and "ALL SESSIONS AND APP PASSWORDS END WITH THAT" in said, "a restore to an earlier time ends sessions")
+        check(status == 0 and "ALL SESSIONS AND APP PASSWORDS END WITH THAT" in said, f"a restore to an earlier time ends sessions: {said.strip()}")
         third = self.server("third", backup=False)
         check(await third.start() is None and any("the settings name no backup" in line for line in third.said()), "without the settings of its backup a restored server doesn't begin, as nobody could see whether there is more")
         third = await self.to_look_at("third")

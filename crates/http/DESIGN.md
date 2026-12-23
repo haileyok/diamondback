@@ -76,11 +76,11 @@ A request goes Head, Body, Handling, Answering, and back to Head if the connecti
   - *Not covered:* a body that streams to its handler while the answer already goes out. If the handler is behind with it we don't read either, and the same could happen. Nobody has seen that.
 - **A client that closes only its sending side still gets its answer.** We can't tell it from one that has left, so a handler whose client is gone works to its end.
 
-`Stop` refuses new connections, lets requests that have begun end, closes idle ones and tells WebSockets 1001. What is left after `grace_ms` is cut.
+`Stop` refuses new connections, lets requests that have begun end, closes idle ones and tells WebSockets 1001. What is left after `grace_ms` is cut. **No loop ends before all of them have heard of the stop and none has a connection left**: until then one may still accept a client and hand it to another. And what a handler's thread fetches goes over the first loop, whoever has asked for it, and that one used to end at once if it had no client itself. Then a sign-up that waited for the PLC directory got a 500 at a stop.
 
 ## Whose memory
 
-What a connection holds counts in two accounts: its loop's (`memory`, 512 MiB for each loop) and its client's (`client_memory`, 64 MiB for each client in each loop). `Connection::memory` is the sum of
+What a connection holds counts in two accounts: its loop's and its client's. `memory` is for all loops together, 512 MiB unless it is set, and the server sets 1 GiB if it has more than one. Each loop has an even part of it for sure, and may have what the others leave (`Places::room`). `client_memory` is what a client may have in each loop, 64 MiB while the others hold little. It shrinks with the room, so once all is taken a client has that much on all loops together. `Connection::memory` is the sum of
 
 - what came and couldn't be used yet, and a body that is gathered: by the capacity of the buffer and not by what is in it,
 - a body that streams in and that nobody has taken yet. At 256 KiB we stop reading, and go on at 64 KiB,

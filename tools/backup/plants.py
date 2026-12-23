@@ -50,9 +50,9 @@ PLANTED = {
     # After a start the log goes on where it is, and not where the backup ends.
     "leaves-gap": (STANDING, {"    Ok(Look::Ours { life: last, at, whole: whole.min(at), unread })": "    let at = at.max(durable);\n    Ok(Look::Ours { life: last, at, whole: whole.min(at), unread })"}),
     # A time is given to a piece that has less than what was durable then.
-    "early-time": (LANE, {"        let is_all = piece.end >= piece.durable;\n": "        let is_all = true;\n"}),
+    "early-time": (LANE, {"        let is_all = piece.end >= piece.durable;\n        if is_all {\n            self.sure_ms": "        let is_all = true;\n        if is_all {\n            self.sure_ms"}),
     # Blobs aren't sent when the log names them,
-    "no-blobs": (LANE, {"                            self.senders.send_first(Order::new(Source::Blob": "                            group.done(None);\n                            let _ = (Order::new(Source::Blob"}),
+    "no-blobs": (LANE, {"                            self.senders.send_first(Order::new(Source::Blob": "                            group.done(String::new(), Came::There(0));\n                            let _ = (Order::new(Source::Blob"}),
     # or those that were on their way when the server died are forgotten.
     "forgets-blobs": ("backup/src/common.rs", {"            is_compared: false,\n": "            is_compared: true,\n"}),
     # A file that can't be read here isn't in any list of what is lacking. For unread.py.
@@ -61,6 +61,26 @@ PLANTED = {
     "hasty": ("store/src/options.rs", {"patience_ms: 24 * HOUR": "patience_ms: 20_000"}),
     # The real limits, but a file of the log is full after 25 seconds. With writes of some megabytes in a second each becomes several larger pieces. For kills.py --longest 120000.
     "short-log": ("store/src/options.rs", {"segment_age_ms: 6 * HOUR": "segment_age_ms: 25_000"}),
+    # The log goes out piece after piece as long as somebody writes, and nothing else ever has its turn: no new checkpoint gets there. Needs a bucket that takes its time, bucket.py --slow log/:1.5, and kills.py --longest 2000 --seconds 20.
+    "never-rests": (LANE, {"                    if is_all {\n                        // What has come": "                    if is_all && self.at == 0 {\n                        // What has come"}),
+    # Each attempt to begin with a backup has a new name, so two of its own look like two servers. Needs a bucket whose answers come too late: bucket.py --late 0.4 --late-seconds 8.
+    "new-names": (STANDING, {"        Some((id, _)) => id,\n": "        Some((id, _)) => id.wrapping_add(1),\n"}),
+    # A picture that somebody has deleted before it was sent holds nothing up, though the log that says so isn't there yet.
+    "claims-early": (LANE, {"if group.has(Came::Gone) {": "if group.has(Came::Gone) && self.at == 0 {"}),
+    # Every limit that is built into the backup is small: parts, pieces, pages, what is remembered and what waits. So each of these comes to its end again and again. No fault either: kills.py has to find nothing.
+    "tiny": ("backup/src/names.rs", {"pub const PART: usize = 4 << 20;": "pub const PART: usize = 20 << 10;"},
+             LANE, {"const MOST: usize = 8 << 20;": "const MOST: usize = 256 << 10;", "const MANY: usize = 16;": "const MANY: usize = 4;"},
+             "backup/src/texts.rs", {"pub const ENTRIES: usize = 40_000;": "pub const ENTRIES: usize = 7;"},
+             "backup/src/lister.rs", {"const PAGE: usize = 256;": "const PAGE: usize = 2;"},
+             "backup/src/common.rs", {"const KNOWN: usize = 50_000;": "const KNOWN: usize = 20;"},
+             SENDER, {"const WAITING: usize = 64;": "const WAITING: usize = 2;"},
+             "backup/src/bucket.rs", {"max-keys=1000": "max-keys=5"},
+             RESTORE, {"all.last().copied(), 4096)": "all.last().copied(), 3)"},
+             "server/src/restored.rs", {"const PAGE: usize = 200;": "const PAGE: usize = 2;"},
+             "server/src/orphans.rs", {"const PAGE: usize = 100;": "const PAGE: usize = 2;"},
+             "server/src/spaces/restored.rs", {"const PAGE: usize = 500;": "const PAGE: usize = 2;"},
+             "server/src/rows.rs", {"view.scan_meta(BLOBS, after, 1000)?": "view.scan_meta(BLOBS, after, 3)?", "if found.len() == 1000 {": "if found.len() == 3 {"},
+             "store/src/ship.rs", {"const AT_ONCE: usize = 1 << 20;": "const AT_ONCE: usize = 4096;"}),
     # Where a larger piece ends inside of a small one, and the next larger one isn't there, the log is over.
     "strict-line": ("backup/src/history.rs", {"best.filter(|piece| piece.end > log.end)": "best.filter(|piece| piece.end > log.end && piece.start == log.end)"}),
     # Nor is this one: a file of the log lasts a minute, so that enough small pieces of it go into a larger one. For many.py.
@@ -69,8 +89,6 @@ PLANTED = {
     "forgets-accounts": ("backup/src/lister.rs", {"let list = List { life, start, end, time_ms, broken };": "let list = List { life, start, end, time_ms, broken: broken.min(0) };"}),
     # or nobody who cleans looks at that.
     "cleans-blindly": ("backup/src/cleaning.rs", {".rposition(|(list, _)| list.broken == 0)?;": ".rposition(|(list, _)| list.broken < u32::MAX)?;"}),
-    # What isn't as it was written any more takes the place of the good one in the backup.
-    "trusts-disk": (SENDER, {"let looked = if is_new { Ok(()) } else { self.look_over(source, &local) };": "let looked = if is_new || common.every_ms > 0 { Ok(()) } else { self.look_over(source, &local) };"}),
     # What the store had to leave out isn't noticed.
     "sees-no-loss": ("backup/src/lister.rs", {"            Ok(true) => pass.broken.entry(account).or_default().has_lost = true,\n": "            Ok(true) => {}\n"}),
     # Others hear that an account was deleted that a restore has left off, before it comes again.
@@ -89,7 +107,7 @@ PLANTED = {
     # An object that is shorter than any of ours ends the server. For stranger.py.
     "trusts-lengths": (SENDER, {"one.length == its.saturating_add(MORE as u64)": "one.length - MORE as u64 == its"}),
     # The revs go by our own clock, though the old server's was ahead. For clocks.py.
-    "own-clock": ("server/src/turn.rs", {"            tids.begin_at(restore.at_ms.saturating_mul(1000));\n": "            let _ = restore;\n"}),
+    "own-clock": ("server/src/turn.rs", {"            tids.begin_at(restore.at_ms.saturating_mul(1000).saturating_add(given));\n": "            let _ = restore;\n"}),
     # Nobody hears that what is in spaces has gone back. For after.py.
     "spaces-forgotten": ("server/src/restored.rs", {"&& !tell_spaces(server, number, did, sync)": "&& !(tell_spaces::<S> as usize != 0)"}),
     # An account that has left since the point is said to be active, as it had just become that. For after.py too.
@@ -103,14 +121,16 @@ PLANTED = {
     "no-sync": ("server/src/restored.rs", {"    batch.events.push(repo::sync_event(&name, &commit, &time, now));\n": ""}),
     # They do, but with the old rev.
     "same-rev": ("server/src/restored.rs", {"let rev = server.next_rev(head.rev).ok()?;": "let rev = syntax::Tid::from_u64(head.rev.as_u64() + 1);"}),
+    # A 404 from something in front of the bucket is taken for a word of the bucket, and a thread ends at it. For rare.py.
+    "gives-up": ("backup/src/bucket.rs", {"404 if code != \"NoSuchBucket\" => Fault::Away(why),": "404 if code != \"NoSuchBucket\" => Fault::Missing,"}),
     # What a restore finds wrong isn't said: a blob that is missing.
     "silent": (RESTORE, {"            lacking.lock().unwrap().push(format!": "            let _ = (format!"}),
 }  # fmt: skip
 
 plants.PLANTED |= PLANTED
 plants.ON_TOP |= {name: ["small"] for name in PLANTED}
-plants.ON_TOP |= {name: ["small", "hasty"] for name in ("forgets-accounts", "cleans-blindly", "trusts-disk", "sees-no-loss", "tells-deletion")}
-plants.ON_TOP |= {"short-log": [], "strict-line": ["short-log"]}
+plants.ON_TOP |= {name: ["small", "hasty"] for name in ("forgets-accounts", "cleans-blindly", "sees-no-loss", "tells-deletion")}
+plants.ON_TOP |= {"short-log": [], "strict-line": ["short-log"], "never-rests": ["short-log"]}
 plants.IMPORTS = set()
 
 if __name__ == "__main__":

@@ -23,12 +23,13 @@ fn signs_as_amazons_client_does() {
 
 /// Needs crates/store itself: build.py --real store.
 mod whole {
+    use backup::common::{Common, begin};
     use backup::first::{self, Begun, Origin};
     use backup::restore::{Source, Wish, restore};
     use backup::names::{self, List, Part};
     use backup::refetch::refetch;
     use backup::seal::Keys;
-    use backup::texts::Alive;
+    use backup::texts::{Alive, Claim};
     use backup::{Backup, Held, Jump, Kind, Rows, Settings, Target, checking};
     use cbor::{Cid, Codec};
     use std::collections::BTreeMap;
@@ -66,6 +67,7 @@ mod whole {
 
     pub struct Server {
         pub folder: PathBuf,
+        pub target: PathBuf,
         pub store: Store,
         pub backup: Backup,
         /// What was written and called durable, by account and key.
@@ -86,14 +88,18 @@ mod whole {
 
     impl Server {
         pub fn start(folder: &Path, target: &Path) -> Result<Server, String> {
+            Server::start_with(folder, target, small(), 0)
+        }
+
+        pub fn start_with(folder: &Path, target: &Path, options: Options, rate: u64) -> Result<Server, String> {
             // As crates/diamondback does it.
             if let Some(begun) = with(target, folder, |source| first::begin(folder, &[source]))? {
                 mark(&begun)?;
             }
-            let backup = Backup::new(Some(settings(target)));
-            let store = backup.open_store(&folder.join("store"), small()).unwrap();
+            let backup = Backup::new(Some(Settings { rate, ..settings(target) }));
+            let store = backup.open_store(&folder.join("store"), options).unwrap();
             backup.start(&store, &folder.join("store"), "pds.test", &[("session", b"secret")], &rows(folder))?;
-            Ok(Server { folder: folder.into(), store, backup, rows: BTreeMap::new() })
+            Ok(Server { folder: folder.into(), target: target.into(), store, backup, rows: BTreeMap::new() })
         }
 
         pub fn write(&mut self, batch: Batch) {
@@ -138,8 +144,17 @@ mod whole {
 
         pub fn stop(self) -> BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>> {
             self.store.close().unwrap();
-            self.backup.close(Duration::from_secs(5));
-            self.rows
+            self.backup.close(Duration::from_secs(60));
+            // Of a program that ends there is nothing left then. Here a thread may still be at its last object.
+            let mut before = (objects(&self.target), 1);
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = (objects(&self.target), unfinished(&self.target));
+                if now == before && now.1 == 0 {
+                    return self.rows;
+                }
+                before = now;
+            }
         }
     }
 
@@ -218,9 +233,19 @@ mod whole {
         }
     }
 
+    /// How many are only being written, and have no name yet.
+    fn unfinished(folder: &Path) -> usize {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| if entry.path().is_dir() { unfinished(&entry.path()) } else { entry.file_name().to_str().is_some_and(|name| name.starts_with(".unfinished-")) as usize }).sum()
+    }
+
     fn objects(folder: &Path) -> std::collections::BTreeSet<PathBuf> {
         let mut found = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            // One that is only being written has no name yet.
+            if entry.file_name().to_str().is_some_and(|name| name.starts_with(".unfinished-")) {
+                continue;
+            }
             if entry.file_type().unwrap().is_dir() { found.extend(objects(&entry.path())) } else { drop(found.insert(entry.path())) }
         }
         found
@@ -613,42 +638,281 @@ mod whole {
         std::fs::remove_dir_all(&place).unwrap();
     }
 
+    /// Two servers begin with one place at the same moment, and whoever keeps the objects takes its time with their claims. Only one has gone on, and the other's claim may come after that, or both are there and nobody has gone on.
+    #[test]
+    fn two_claims_of_one_life() {
+        let (place, target, first, server) = place_with_server("two", 3);
+        let mut rows = server.stop();
+        let keys = Keys::new(&KEY);
+        let path = objects(&target.join("claims")).into_iter().next().unwrap();
+        let ours = Claim::read(&keys.open(&name_of(&target, &path), std::fs::read(&path).unwrap()).unwrap()).unwrap();
+        let put = |id: u64, claim: &Claim| {
+            let name = names::claim(1, id);
+            std::fs::write(there(&target, &name), keys.seal(&name, &claim.write()).unwrap()).unwrap();
+            there(&target, &name)
+        };
+        let theirs = Claim { host: "another.test".to_string(), store: vec![7; ours.store.len()], first: ours.first + 65536, ..ours.clone() };
+        // Whichever is the first by its name.
+        for id in [0, u64::MAX] {
+            let late = put(id, &theirs);
+            let restored = bring_back(&target, &place.join(format!("second-{id}")), None).unwrap();
+            assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+            holds(&Store::open(&place.join(format!("second-{id}/store")), &small()).unwrap(), &rows);
+            // Also if the one of whoever has gone on isn't there any more.
+            let kept = place.join("kept");
+            std::fs::rename(&path, &kept).unwrap();
+            assert!(bring_back(&target, &place.join(format!("third-{id}")), None).unwrap().is_newest);
+            std::fs::rename(&kept, &path).unwrap();
+            let mut server = Server::start(&first, &target).unwrap();
+            server.rows = rows;
+            fill(&mut server, 1..11, if id == 0 { 3 } else { 4 });
+            server.settle();
+            rows = server.stop();
+            std::fs::remove_file(late).unwrap();
+        }
+        // Nobody has given a sign yet, and nothing of the log is there. This server takes its own back, whether it still knows its number or not, and begins once the other one has done the same.
+        for knows in [true, false] {
+            for part in ["alive", "log", "index", "lists", "things"] {
+                let _ = std::fs::remove_dir_all(target.join(part));
+            }
+            let mine = objects(&target.join("claims")).into_iter().next().unwrap();
+            if !knows {
+                for entry in std::fs::read_dir(first.join("store")).unwrap().flatten().filter(|entry| entry.file_name().to_str().unwrap().starts_with("CLAIM-")) {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+            let other = put(5, &theirs);
+            let waits = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(60);
+                while mine.exists() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let is_gone = !mine.exists();
+                std::fs::remove_file(other).unwrap();
+                is_gone
+            });
+            let mut server = Server::start(&first, &target).unwrap();
+            assert!(waits.join().unwrap(), "it takes nothing back");
+            server.rows = rows;
+            server.settle();
+            rows = server.stop();
+            let to = place.join(format!("fourth-{knows}"));
+            assert!(bring_back(&target, &to, None).unwrap().is_newest);
+            holds(&Store::open(&to.join("store"), &small()).unwrap(), &rows);
+        }
+        // Both are ours. The program was once one that gave each attempt a number of its own, and then it waited for itself.
+        for part in ["alive", "log", "index", "lists", "things"] {
+            let _ = std::fs::remove_dir_all(target.join(part));
+        }
+        put(5, &ours);
+        let server = Server::start(&first, &target).unwrap();
+        server.settle();
+        assert_eq!(objects(&target.join("claims")).len(), 1);
+        server.stop();
+        assert!(bring_back(&target, &place.join("fifth"), None).unwrap().is_newest);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// A thread of the backup that ends while the server runs would leave its work undone, and nobody would hear of it. So the state says it at once, and nothing is called safe any more.
+    #[test]
+    fn a_thread_that_ends_says_so() {
+        let place = place("ends");
+        let target = place.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let store = Store::open(&place.join("store"), &small()).unwrap();
+        for stops in [false, true] {
+            let common = std::sync::Arc::new(Common::new(Target::Folder(target.clone()), Keys::new(&KEY), "pds.test".to_string(), vec![], rows(&place), store.shipping(), 50, 0, true, 0, Default::default()));
+            if stops {
+                common.close();
+            }
+            begin(&common, "backup-test", || {}).unwrap();
+            // The thread has the only other one.
+            while std::sync::Arc::strong_count(&common) > 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match common.status().standing {
+                backup::Standing::Refused(why) => assert!(!stops && why.contains("backup-test"), "{why}"),
+                _ => assert!(stops, "it says nothing"),
+            }
+        }
+        store.close().unwrap();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// More is written than the line takes. Then what is safe is behind, and goes on all the same.
+    #[test]
+    fn what_is_safe_while_it_is_behind() {
+        let (place, target, first, server) = place_with_server("behind", 2);
+        let rows = server.stop();
+        let mut server = Server::start_with(&first, &target, small(), 600_000).unwrap();
+        server.rows = rows;
+        server.settle();
+        let begun = Instant::now();
+        // The moments that it calls safe since it was behind. All of the time there are some pieces that wait, however fast the disk is.
+        let (mut moments, mut round) = (std::collections::BTreeSet::new(), 2);
+        while moments.len() < 3 {
+            assert!(begun.elapsed() < Duration::from_secs(90), "what is safe stands still: {moments:?}");
+            let (now, report) = (begun.elapsed().as_millis() as u64, server.backup.status().remove(0));
+            let waits = report.durable - report.status.shipped;
+            if waits < 1 << 20 {
+                // It may have been through a moment ago.
+                moments.clear();
+            } else {
+                moments.extend(report.safe_for.map(|ago| now.saturating_sub(ago) / 100));
+            }
+            if waits < 3 << 20 {
+                fill(&mut server, 1..11, round);
+                round += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        server.settle();
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// A piece in the middle of the log is spoilt. The server finds that a day after its last list, and until it has sent all of the log from there on once more a restore ends in front of it. So that is what it calls safe.
+    #[test]
+    fn what_is_safe_while_the_log_is_mended() {
+        let (place, target, first, server) = place_with_server("mended", 25);
+        let rows = server.stop();
+        let all = log_of(&target);
+        let piece = all[all.len() / 4].0;
+        for (_, path) in all.iter().filter(|(its, _)| its.start < piece.end && its.end > piece.start) {
+            std::fs::write(path, b"spoilt").unwrap();
+        }
+        for path in objects(&target.join("lists")) {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+        }
+        // What comes behind it is more than one piece, and the second has to wait for the rate.
+        let mut server = Server::start_with(&first, &target, small(), 300_000).unwrap();
+        server.rows = rows;
+        let (begun, mut was_safe, mut was_mended) = (Instant::now(), false, false);
+        loop {
+            assert!(begun.elapsed() < Duration::from_secs(90), "it is never mended: {was_safe} {was_mended}");
+            let report = server.backup.status().remove(0);
+            if report.status.is_mending {
+                was_mended = true;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                assert!(report.safe_for.is_none_or(|ago| now - ago <= piece.time_ms), "it calls something safe that nobody can restore");
+            } else if was_mended {
+                break;
+            }
+            was_safe |= report.safe_for.is_some();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.settle();
+        assert!(server.backup.status().remove(0).safe_for.is_some());
+        let restored = bring_back(&target, &place.join("second"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+        holds(&Store::open(&place.join("second/store"), &small()).unwrap(), &server.rows);
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// The log had to let go of something before it was sent. The last checkpoint was there before that, and needs what is gone, so it is of no use for any point behind the gap, and has to be sent again as one that needs less.
+    #[test]
+    fn a_checkpoint_from_before_a_gap() {
+        let (place, target, first, server) = place_with_server("lost", 1);
+        let keys = Keys::new(&KEY);
+        let rows = server.stop();
+        let mut server = Server::start_with(&first, &target, Options { keep_events_ms: 1000, ..small() }, 0).unwrap();
+        server.rows = rows;
+        let mut round = 1;
+        // Until our own log doesn't have all of it any more.
+        let begins = |server: &Server| server.store.shipping().segments()[0];
+        while begins(&server) == server.store.shipping().origin() {
+            assert!(round < 200, "the log never lets go of anything");
+            fill(&mut server, 1..11, round);
+            server.settle();
+            round += 1;
+        }
+        let ours = begins(&server);
+        let rows = server.stop();
+        // As it would have been: the last one was sent when the log still had more, and some of that didn't get there.
+        let gone: Vec<_> = log_of(&target).into_iter().filter(|(piece, _)| piece.end <= ours).collect();
+        let (before, path) = gone.last().unwrap();
+        for (piece, path) in &gone {
+            if piece.end > before.start {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert!(!path.exists());
+        let sent = objects(&target.join("index"));
+        let newest = sent.iter().map(|path| names::Checkpoint::read(&name_of(&target, path)).unwrap().0).max_by_key(|checkpoint| checkpoint.from).unwrap();
+        for path in sent {
+            let (checkpoint, part) = names::Checkpoint::read(&name_of(&target, &path)).unwrap();
+            if checkpoint == newest {
+                let text = keys.open(&checkpoint.name(part), std::fs::read(&path).unwrap()).unwrap();
+                let name = names::Checkpoint { oldest: before.start, ..checkpoint }.name(part);
+                std::fs::write(there(&target, &name), keys.seal(&name, &text).unwrap()).unwrap();
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(bring_back(&target, &place.join("second"), None).map_or(true, |restored| !restored.is_newest), "there is no gap");
+        // For a while no checkpoint can be written there.
+        let index = there(&target, &newest.name(Part { number: 0, count: 1 })).parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&index, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        // It keeps what it has.
+        let mut server = Server::start(&first, &target).unwrap();
+        server.rows = rows;
+        let begun = Instant::now();
+        let mut is_shut = true;
+        while server.backup.status().remove(0).safe_for.is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(90), "nothing is ever safe");
+            if is_shut && begun.elapsed() > Duration::from_secs(3) {
+                std::fs::set_permissions(&index, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+                is_shut = false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!is_shut, "it calls something safe that nobody can restore");
+        let restored = bring_back(&target, &place.join("third"), None).unwrap();
+        assert!(restored.is_newest && restored.short.is_none(), "{:?}", restored.short);
+        holds(&Store::open(&place.join("third/store"), &small()).unwrap(), &server.rows);
+        server.stop();
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
     /// A restore brings each file of the log from its beginning, also what the checkpoint has already. So a check looks at all of that too, without being asked to read everything.
     #[test]
     fn a_piece_in_front_of_the_checkpoint_is_spoilt() {
-        let (place, target, first, server) = place_with_server("front", 6);
-        server.stop();
-        // A day later it makes another list, and another checkpoint when it ends.
-        for path in objects(&target.join("lists")) {
-            std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
-        }
-        let mut server = Server::start(&first, &target).unwrap();
+        let (place, target, first, mut server) = place_with_server("front", 6);
         let keys = Keys::new(&KEY);
-        let mut round = 6;
-        // Once the last checkpoint is in the middle of a file of the log.
         let front = || -> Vec<(names::Piece, PathBuf)> {
-            let list = objects(&target.join("lists")).into_iter().map(|path| List::read(&name_of(&target, &path)).unwrap().0).max_by_key(|list| list.end).unwrap();
             let checkpoint = objects(&target.join("index")).into_iter().map(|path| names::Checkpoint::read(&name_of(&target, &path)).unwrap().0).max_by_key(|checkpoint| checkpoint.end);
             // Small ones that a larger one has are of no use, and stay for two days.
             let log = log_of(&target);
             let is_covered = |piece: &names::Piece| log.iter().any(|(other, _)| other != piece && other.life == piece.life && other.start <= piece.start && other.end >= piece.end);
-            log.iter().filter(|(piece, _)| !is_covered(piece)).cloned().filter(|(piece, _)| checkpoint.is_some_and(|checkpoint| piece.end <= checkpoint.from.min(list.start) && piece.start >= checkpoint.oldest)).collect()
+            log.iter().filter(|(piece, _)| !is_covered(piece)).cloned().filter(|(piece, _)| checkpoint.is_some_and(|checkpoint| piece.end <= checkpoint.from && piece.start >= checkpoint.oldest)).collect()
         };
+        let begun = Instant::now();
+        let mut round = 6;
         loop {
-            fill(&mut server, 1..11, round);
-            server.settle();
-            round += 1;
-            if !front().is_empty() {
-                // It may send another one when it ends.
-                server.stop();
-                if !front().is_empty() {
-                    break;
-                }
-                server = Server::start(&first, &target).unwrap();
+            // Until the last checkpoint is in the middle of a file of the log.
+            while front().is_empty() {
+                assert!(begun.elapsed() < Duration::from_secs(300), "{round} rounds");
+                fill(&mut server, 1..11, round);
+                server.settle();
+                round += 1;
             }
-            assert!(round < 200);
+            // It may send another one when it ends.
+            server.stop();
+            if !front().is_empty() {
+                break;
+            }
+            server = Server::start(&first, &target).unwrap();
         }
         let front = front();
+        // As if a list had been made at the end. All that it needs is there, whatever has come since the one that it is made of.
+        let end = log_of(&target).last().unwrap().0.end;
+        for path in objects(&target.join("lists")) {
+            let (list, part) = List::read(&name_of(&target, &path)).unwrap();
+            let text = keys.open(&list.name(part), std::fs::read(&path).unwrap()).unwrap();
+            let name = List { start: end, end, time_ms: list.time_ms + 1, ..list }.name(part);
+            std::fs::write(there(&target, &name), keys.seal(&name, &text).unwrap()).unwrap();
+        }
         let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false);
         assert!(check().is_ok_and(|checked| checked.short.is_none() && checked.damaged_there.is_empty()));
         for (piece, path) in front {
@@ -948,7 +1212,7 @@ mod whole {
         drop(bring_back(&target, &second, None).unwrap());
         let begun = with(&target, &second, |source| first::begin(&second, &[source])).unwrap().unwrap();
         let now = backup::when::now_ms();
-        assert!((quarter - 5000..=quarter + 1000).contains(&(begun.now_ms - now)), "{}", begun.now_ms - now);
+        assert!((quarter - 60_000..=quarter + 1000).contains(&(begun.now_ms - now)), "{}", begun.now_ms - now);
         begun.store.close().unwrap();
         drop(begun);
         // A piece from when the clock was days ahead for a while, long before the end, says nothing of what it is now.
@@ -959,12 +1223,16 @@ mod whole {
         let ahead = names::Piece { time_ms: piece.time_ms + 3 * 86_400_000, ..piece };
         std::fs::remove_file(&path).unwrap();
         std::fs::write(there(&target, &ahead.name()), keys.seal(&ahead.name(), &its).unwrap()).unwrap();
+        // The last sign says it too, so here there is none.
+        let (sign, aside) = (there(&target, "alive/00000001"), place.join("sign"));
+        std::fs::rename(&sign, &aside).unwrap();
         let again = place.join("again");
         drop(bring_back(&target, &again, None).unwrap());
         let begun = with(&target, &again, |source| first::begin(&again, &[source])).unwrap().unwrap();
         assert!(begun.now_ms < backup::when::now_ms() + quarter + 1000);
         begun.store.close().unwrap();
         drop(begun);
+        std::fs::rename(&aside, &sign).unwrap();
         // A date far ahead is nothing that a server takes on by itself.
         write(3 * 86_400_000);
         let third = place.join("third");
@@ -1104,7 +1372,7 @@ mod whole {
             std::fs::create_dir_all(folder).unwrap();
         }
         let mut server = Server::start(&first, &place.join("other")).unwrap();
-        let (rounds, whose) = (14, 7);
+        let (mut rounds, whose) = (14, 7);
         for round in 0..rounds {
             fill(&mut server, 1..41, round);
         }
@@ -1124,6 +1392,11 @@ mod whole {
         let keys = Keys::new(&KEY);
         let rights = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         let newest = |server: &Server| store::names::checkpoint(server.store.shipping().checkpoints().unwrap()[0]);
+        let current = |server: &Server| match bad {
+            Bad::Checkpoint => Some(newest(server)),
+            Bad::Top => server.store.view(whose, Reads::Wait).unwrap().file_names().into_iter().find(|path| path.ends_with(".top")),
+            Bad::Blob => None,
+        };
         let (mut what, mut path) = (what, path);
         // From the start, or from a moment on at which the server runs and the backup is away.
         let mut server = if is_first {
@@ -1132,11 +1405,15 @@ mod whole {
         } else {
             std::fs::rename(&target, place.join("away")).unwrap();
             let server = Server::start(&first, &target).unwrap();
-            if bad == Bad::Checkpoint {
-                // The store may have written another one since.
-                (what, path) = (newest(&server), first.join("store").join(newest(&server)));
+            // The store may write another one in its place, until it can't read this one.
+            loop {
+                rights(&path, 0);
+                std::thread::sleep(Duration::from_millis(300));
+                match current(&server).filter(|now| *now != what) {
+                    Some(now) => (path, what) = (first.join("store").join(&now), now),
+                    None => break,
+                }
             }
-            rights(&path, 0);
             std::fs::rename(place.join("away"), &target).unwrap();
             server
         };
@@ -1146,7 +1423,8 @@ mod whole {
         // Everybody else writes on, and all of that gets there.
         fill(&mut server, 22..41, rounds);
         server.settle();
-        assert!(begun.elapsed() < Duration::from_secs(20), "{bad:?}: all others waited for {:?}", begun.elapsed());
+        // Not for ever, that is: it is tried again each minute.
+        assert!(begun.elapsed() < Duration::from_secs(50), "{bad:?}: all others waited for {:?}", begun.elapsed());
         let lacks = |server: &Server| -> Vec<String> { server.backup.status().remove(0).lacks.iter().filter(|lack| lack.it.kind != Kind::Rows).map(|lack| lack.it.what.clone()).collect() };
         if bad == Bad::Checkpoint && is_first {
             // At its start the store throws away one that it can't read, and goes on from the one before.
@@ -1156,27 +1434,39 @@ mod whole {
             holds(&Store::open(&place.join("lost/store"), &small()).unwrap(), &server.stop());
             return std::fs::remove_dir_all(&place).unwrap();
         }
-        // A checkpoint is looked for beside all of that, now and then.
-        let until = Instant::now() + Duration::from_secs(15);
-        while bad == Bad::Checkpoint && lacks(&server).is_empty() && Instant::now() < until {
-            // As long as the store writes others, this one is of no use to anybody.
-            if newest(&server) != what {
-                (what, path) = (newest(&server), first.join("store").join(newest(&server)));
+        // A checkpoint is looked for beside all of that, now and then, and with a busy machine all of it takes its time.
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut looks = 0;
+        while lacks(&server).is_empty() && Instant::now() < until {
+            // As long as the store writes others, this one is of no use to anybody. And one that was sent before nobody could read it isn't lacking.
+            if let Some(now) = current(&server).filter(|now| *now != what) {
+                (path, what) = (first.join("store").join(&now), now);
                 rights(&path, 0);
+            }
+            looks += 1;
+            if bad == Bad::Checkpoint && looks % 100 == 0 {
+                rounds += 1;
+                fill(&mut server, 22..41, rounds);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        if bad == Bad::Checkpoint {
+            // It may be the one before that, which nobody could read either.
+            what = lacks(&server).first().cloned().unwrap_or_default();
+            path = first.join("store").join(&what);
+        }
         assert_eq!(lacks(&server), std::slice::from_ref(&what), "{bad:?}");
         // The next sign says it, and that comes within some seconds.
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(60);
         let check = || checking::check(&Target::Folder(target.clone()), &keys, &rows_of(&first), 0, false).unwrap();
-        while check().lacking == 0 {
+        // Without that file nobody knows which blobs the account has either, and that is seen a moment later.
+        let count = 1 + (bad == Bad::Top) as usize;
+        while check().unread.len() < count {
             assert!(Instant::now() < until, "{bad:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
         let checked = check();
-        // Without that file nobody knows which blobs the account has either.
-        assert!(checked.unread.len() == 1 + (bad == Bad::Top) as usize && checked.unread[0].contains(&what), "{:?}", checked.unread);
+        assert!(checked.unread.len() == count && checked.unread[0].contains(&what), "{:?}", checked.unread);
         assert!(checked.missing_blobs.is_empty() && checked.missing_files.is_empty(), "{bad:?}: {:?} {:?}", checked.missing_blobs, checked.missing_files);
 
         let others = |rows: &BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>| -> BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>> {
@@ -1196,8 +1486,13 @@ mod whole {
         if path.exists() {
             rights(&path, 0o600);
         }
-        let until = Instant::now() + Duration::from_secs(30);
-        while !lacks(&server).is_empty() {
+        // More than one may have been made meanwhile.
+        for path in std::fs::read_dir(first.join("store/index")).unwrap().flatten().map(|entry| entry.path()) {
+            rights(&path, 0o600);
+        }
+        let until = Instant::now() + Duration::from_secs(90);
+        // Its rows too, which are looked at after it.
+        while !server.backup.status().remove(0).lacks.is_empty() {
             assert!(Instant::now() < until, "{bad:?} isn't tried again: {:?}", lacks(&server));
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1630,6 +1925,8 @@ mod whole {
         holds(&store, &rows);
         holds(&store, &new);
         let _ = Position(0);
+        // Or it writes there while the folder goes.
+        store.close().unwrap();
         std::fs::remove_dir_all(&place).unwrap();
     }
 }

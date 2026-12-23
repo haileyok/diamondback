@@ -173,7 +173,7 @@ class Kept(Clocks):
         for number in self.accounts:
             await self.write(number, "on the last good day", 3)
         # Not every top has a post, as a new base takes them all, and the store writes one after the other. So this stops at a moment at which one has.
-        for _ in range(20):
+        for _ in range(100):
             for number in POSTS:
                 await self.write(number, "one more")
             await asyncio.sleep(1)
@@ -186,6 +186,9 @@ class Kept(Clocks):
                 break
             server = self.server("first", BACKUP_KEEP=KEEP)
             assert await server.start(), server.said()
+
+        if self.post_of is None:
+            sys.exit("VOID: no account has a top with a post in it, so this run says nothing")
 
         # And then the disk.
         base, top, rows = self.files("first", BASE, "base")[-1], self.files("first", TOP, "top")[-1], self.files("first", ROWS, "top")[-1]

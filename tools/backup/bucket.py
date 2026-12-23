@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A bucket as S3 has them, on loopback, which can fail, stall, answer late and lose connections. It checks signatures with botocore, so not with our own code.
 
-    tools/backup/bucket.py --port 9000 [--folder FOLDER] [--fail P] [--stall P] [--late P] [--lose P] [--plain | --refuse-conditions] [--skew SECONDS] [--slow things/:2]
+    tools/backup/bucket.py --port 9000 [--folder FOLDER] [--fail P] [--stall P] [--late P] [--lose P] [--plain | --refuse-conditions] [--skew SECONDS] [--slow things/:2] [--held claims/:9]
+                           [--hushed claims/:8:2]
 
 It has one bucket, whatever its name is, and the key `key` with the secret `secret`. Without --folder it keeps all in memory. P is a part of the requests:
 
@@ -9,6 +10,8 @@ It has one bucket, whatever its name is, and the key `key` with the secret `secr
   --stall    nothing comes, for as long as the client waits
   --late     the answer comes after up to 3 s
   --slow     whatever is written below this name, behind the server's prefix, is there only after up to so many seconds
+  --held     the first object that is written below this name is there only after so many seconds, each time that it is sent. The client doesn't wait for so long, but it was there to its end
+  --hushed   what is written below this name is there at once, and for the first so many of them the answer takes so many seconds
   --lose     the connection ends: before the request is read, before the answer, or in the middle of it, when it has been done
   --wild     what was asked for is done, and the answer is one that no bucket gives: empty, cut, far too long, not HTTP at all, with dates, sizes, names and numbers that nobody would write. It never says that
              something is written or gone if that isn't so, and leaves no name out of a list, as nobody could find that out
@@ -172,14 +175,26 @@ class Handler(BaseHTTPRequestHandler):
             # A client that has gone meanwhile would have sent only a part, and of a part nothing is written.
             if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
                 raise Lost
+        name, _, seconds = server.args.held.partition(":")
+        if name and self.command == "PUT" and f"/{name}" in url.path:
+            with server.bucket.lock:
+                server.held = server.held or url.path
+            if server.held == url.path:
+                time.sleep(float(seconds))
         act = self.act(url, body)
+        name, _, rest = server.args.hushed.partition(":")
+        if name and self.command == "PUT" and f"/{name}" in url.path:
+            seconds, _, count = rest.partition(":")
+            server.counts["hushed"] += 1
+            if server.counts["hushed"] <= int(count):
+                time.sleep(float(seconds))
         if kind == "stall":
             server.counts["stalled"] += 1
             time.sleep(server.args.stall_seconds)
             raise Lost
         if kind == "late":
             server.counts["late"] += 1
-            time.sleep(dice.random() * 3)
+            time.sleep(dice.random() * server.args.late_seconds)
         if kind == "fail":
             server.counts["failed"] += 1
             return self.refuse(500, "InternalError")
@@ -203,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
         elif what == "long":
             body = dice.choice([body + b" " * dice.randrange(1, 9 << 20), dice.randbytes(dice.randrange(1, 60 << 20)), b"<Contents>" * 500_000])
         elif what == "status":
-            status = dice.choice([100, 101, 199, 301, 304, 400, 403, 409, 418, 500, 507, 599, 999, 0, 65536, "abc", -1])
+            status = dice.choice([100, 101, 199, 301, 304, 400, 403, 404, 409, 418, 500, 507, 599, 999, 0, 65536, "abc", -1])
         elif what == "date":
             date = dice.choice(DATES)
         elif what == "heads":
@@ -349,6 +364,7 @@ class OnASocket(Server):
 def serve(args):
     server = OnASocket(args.unix, Handler) if args.unix else Server(("127.0.0.1", args.port), Handler)
     server.args, server.bucket, server.counts, server.clock = args, Bucket(args.folder), collections.Counter(), threading.Lock()
+    server.held = None
     server.faults = {name: getattr(args, name) for name in FAULTS}
     return server
 
@@ -360,7 +376,10 @@ def arguments():
     parser.add_argument("--folder")
     for name in FAULTS:
         parser.add_argument(f"--{name}", type=float, default=0)
+    parser.add_argument("--late-seconds", type=float, default=3, help="how long an answer takes at the most that comes late. Our server waits for three at first, and by then what it has sent is there")
     parser.add_argument("--slow", default="", help="NAME:SECONDS")
+    parser.add_argument("--held", default="", help="NAME:SECONDS")
+    parser.add_argument("--hushed", default="", help="NAME:SECONDS:COUNT")
     parser.add_argument("--stall-seconds", type=float, default=400)
     parser.add_argument("--plain", action="store_true", help="passes over If-None-Match without a word")
     parser.add_argument("--refuse-conditions", action="store_true", help="answers 501 to it")

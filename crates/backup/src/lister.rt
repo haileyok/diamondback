@@ -49,7 +49,15 @@ impl Lister {
                 Some(Listed { steady, .. }) => common.steady().saturating_sub(steady) >= DAY,
             };
             // What the process before thought of what is there may be wrong, so this one looks for itself. That needs no new list.
-            if is_asked || is_due || !common.status().is_compared {
+            if is_asked || is_due || !common.status().is_compared || !common.status().is_rooted {
+                // The process before this one may have ended while it sent some of the log once more, or before there was a checkpoint for what is behind a gap. The names say it, and nothing is called safe before that.
+                if !common.status().is_compared {
+                    self.look_at_log(&mut hand, life, false);
+                    if let Some(Ok(Some(floor))) = common.insist(&mut hand, "can't list", |hand| standing::cut_off(common, hand, life)) {
+                        common.say(&format!("THE LOG HAS LOST WHAT WASN'T SENT IN TIME, in front of {}. Points from before that stay good, and the next one comes when the last checkpoint is there once more", floor));
+                        common.floor.fetch_max(floor, Ordering::AcqRel);
+                    }
+                }
                 let done = self.list(&mut hand, life, is_asked || is_due).and_then(|words| self.find_root(&mut hand, life, &words));
                 if done.is_none() {
                     if common.is_over() || common.is_closing() {
@@ -59,7 +67,7 @@ impl Lister {
                     continue;
                 }
                 if is_asked || is_due {
-                    self.look_at_log(&mut hand, life);
+                    self.look_at_log(&mut hand, life, true);
                     if common.deletes {
                         self.clean(&mut hand);
                     }
@@ -75,17 +83,28 @@ impl Lister {
         }
     }
 
-    /// Once a day, whether all of the log is still there that our own disk has too. If not it goes out once more.
-    fn look_at_log(&self, hand: &mut Hand, life: u32) {
+    /// Whether all of the log is still there that our own disk has too. If not it goes out once more. `reads`: also whether it is as it was, once a day.
+    fn look_at_log(&self, hand: &mut Hand, life: u32, reads: bool) {
         let common = &self.common;
-        let mut look = || common.insist(hand, "can't list", |hand| standing::gap(common, hand, life)).and_then(|gap| gap.ok().flatten());
-        // A list takes a while, and in the middle of it small pieces may have gone into a larger one. So it is one only if somebody sees it twice.
-        let Some(first) = look() else { return };
-        common.sleep(5 * SECOND);
-        if look() == Some(first) {
-            common.say(&format!("A PART OF THE LOG THAT WAS THERE IS GONE OR DAMAGED, from {} on. It is sent once more. This server hasn't done that, so somebody else has, or a disk", first));
-            common.again.store(first, Ordering::Release);
-            common.ring();
+        // A list takes a while, and much may have changed in the middle of it. And once a larger piece that is damaged has gone, small ones may lead further. So it is one only if somebody sees the same twice.
+        let mut last = None;
+        for _ in 0..8 {
+            match common.insist(hand, "can't list", |hand| standing::gap(common, hand, life, reads)) {
+                None | Some(Ok(None)) => return,
+                Some(Ok(Some(at))) if last == Some(at) => {
+                    common.say(&if reads {
+                        format!("A PART OF THE LOG THAT WAS THERE IS GONE OR DAMAGED, from {} on. It is sent once more. This server hasn't done that, so somebody else has, or a disk", at)
+                    } else {
+                        format!("A PART OF THE LOG ISN'T THERE, from {} on. It is sent once more. Either this server was stopped while it did that, or somebody has removed it since", at)
+                    });
+                    common.again.store(at, Ordering::Release);
+                    common.ring();
+                    return;
+                }
+                Some(Ok(at)) => last = at,
+                Some(Err(_)) => {}
+            }
+            common.sleep(5 * SECOND);
         }
     }
 
@@ -134,21 +153,27 @@ impl Lister {
         let common = &self.common;
         let begun = common.steady();
         let (mut is_told, mut tried) = (false, begun);
+        // It may take hours until the log is there up to where the first checkpoint counts, and each look costs two requests.
+        let mut pause = common.every_ms.min(SECOND);
         while !common.status().is_rooted {
             if common.is_over() || common.is_closing() {
                 return None;
             }
-            let has_checkpoint = !common.insist(hand, "can't list", |hand| history::checkpoints(hand, life))?.ok()?.is_empty();
+            let (floor, shipped) = (common.floor.load(Ordering::Acquire), common.status().shipped);
+            let checkpoints = common.insist(hand, "can't list", |hand| history::checkpoints(hand, life))?.ok()?;
+            let has_checkpoint = checkpoints.iter().any(|(checkpoint, _)| checkpoint.oldest >= floor && checkpoint.end <= shipped);
             let first = common.insist(hand, "can't list", |hand| hand.list(&names::pieces(life), ""))?.ok()?.0.first().and_then(|found| names::Piece::read(&found.name));
-            if has_checkpoint || first.is_some_and(|first| first.start == common.shipping.origin()) {
-                common.set(|status| status.is_rooted = true);
-                break;
+            if has_checkpoint || floor == 0 && first.is_some_and(|first| first.start == common.shipping.origin()) {
+                // Unless the log has lost something meanwhile.
+                common.set(|status| status.is_rooted = common.floor.load(Ordering::Acquire) == floor);
+                continue;
             }
-            if !is_told && common.steady().saturating_sub(begun) > MINUTE {
+            if !is_told && checkpoints.is_empty() && common.steady().saturating_sub(begun) > MINUTE {
                 is_told = true;
                 common.say("ALL FILES AND BLOBS ARE THERE, BUT NO CHECKPOINT OF THE STORE CAN BE READ HERE, so nothing could be restored yet. It goes on trying, and takes the next one that the store writes");
             }
-            common.sleep(common.every_ms.min(SECOND));
+            common.sleep(pause);
+            pause = (pause * 2).min(30 * SECOND);
             tried = self.again(tried);
         }
         let lacks: Vec<Lack> = common.lacks().into_iter().filter(|lack| lack.held == Held::Nothing).collect();

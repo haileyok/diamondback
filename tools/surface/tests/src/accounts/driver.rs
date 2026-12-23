@@ -602,7 +602,7 @@ fn a_sign_up_that_published_a_did_keeps_its_place() {
 
         let question = site.proxy.next();
         assert_eq!((question.kind(), did_of(&question)), ("document".to_string(), did.clone()));
-        store.standin_conflicts(if is_made { 0 } else { 9 });
+        store.standin_conflicts(if is_made { 0 } else { 99 });
         question.answer(200, &document(&did, &operation));
         if is_made {
             assert_eq!(answer_of(sign_up).ok().at("did"), did);

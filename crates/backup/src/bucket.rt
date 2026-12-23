@@ -134,7 +134,13 @@ impl Bucket {
     pub fn get(&mut self, name: &str, most: usize) -> Result<Vec<u8>, Fault> {
         let path = self.path(name);
         let answer = self.ask(&Request { method: "GET", path: &path, query: "", body: &[], is_new: false, most: most.max(SAYS) })?;
-        if answer.status == 200 { Ok(answer.body) } else { Err(fault(&answer)) }
+        match answer.status {
+            200 => Ok(answer.body),
+            _ if is_missing(&answer) => Err(Fault::Missing),
+            // Another code than the one that we know, or something that isn't the bucket at all. Then the list says whether it is there, and only a bucket gives one.
+            404 if !self.list(name, "")?.0.iter().any(|one| one.name == name) => Err(Fault::Missing),
+            _ => Err(fault(&answer)),
+        }
     }
 
     pub fn delete(&mut self, name: &str) -> Result<(), Fault> {
@@ -142,10 +148,8 @@ impl Bucket {
         let answer = self.ask(&Request { method: "DELETE", path: &path, query: "", body: &[], is_new: false, most: SAYS })?;
         match answer.status {
             200..300 => Ok(()),
-            _ => match fault(&answer) {
-                Fault::Missing => Ok(()),
-                other => Err(other),
-            },
+            _ if is_missing(&answer) => Ok(()),
+            _ => Err(fault(&answer)),
         }
     }
 
@@ -227,6 +231,12 @@ fn elements<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
     found
 }
 
+/// Whether it says that there is no object of this name. Only a bucket says it like that. Whatever stands in front of one may answer 404 to everything while that starts again, and then nobody knows what is there.
+fn is_missing(answer: &Answer) -> bool {
+    answer.status == 404 && element(&String::from_utf8_lossy(&answer.body), "Code") == Some("NoSuchKey")
+}
+
+/// Any other answer than the one that was wanted. It never says that something isn't there: whoever writes or asks for a list would take that for the end of it, and wait for nothing any more.
 fn fault(answer: &Answer) -> Fault {
     let text = String::from_utf8_lossy(&answer.body);
     let code = element(&text, "Code").unwrap_or("").to_string();
@@ -234,7 +244,7 @@ fn fault(answer: &Answer) -> Fault {
     let message: String = element(&text, "Message").unwrap_or("").chars().take(200).collect();
     let why = format!("the bucket answered {} {} {}", answer.status, code, message).trim_end().to_string();
     match answer.status {
-        404 if code != "NoSuchBucket" => Fault::Missing,
+        404 if code != "NoSuchBucket" => Fault::Away(why),
         408 | 409 | 425 | 429 | 500..600 => Fault::Away(why),
         _ => Fault::Refused(why),
     }
@@ -284,6 +294,17 @@ pub fn authorization(place: &Place, it: &ToSign) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bucket_says_that_something_isnt_there() {
+        let answer = |status: u16, body: &str| Answer { status, headers: Vec::new(), body: body.as_bytes().to_vec() };
+        let none = answer(404, "<?xml version=\"1.0\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>");
+        assert!(is_missing(&none));
+        let others = [answer(404, ""), answer(404, "404 page not found\n"), answer(404, "<html><code>NoSuchKey</code></html>"), answer(404, "<Error><Code>NoSuchBucket</Code></Error>"), answer(500, "<Error><Code>NoSuchKey</Code></Error>")];
+        assert!(others.iter().all(|answer| !is_missing(answer)));
+        // Nor is it ever an answer to anything else than to the wish for one object.
+        assert!(others.iter().chain([&none]).all(|answer| matches!(fault(answer), Fault::Away(_) | Fault::Refused(_))));
+    }
 
     #[test]
     fn a_list_is_read() {

@@ -822,12 +822,12 @@ documents and waits for the disk like `orphans`:
 
 | | What says that it is from before |
 |---|---|
-| a DID without an account, `g/` | `mark` writes it into the row (`orphans::mark_restored`). **Nobody may be told how to end one of these**, as the account may have been made right after the point. `DIAMONDBACK_END_DIDS` doesn't end them either: the setting may be left from the old server's days |
+| a DID without an account, `g/` | `mark` writes it into the row (`orphans::mark_restored`). **Nobody may be told how to end one of these**, as the account may have been made right after the point. `DIAMONDBACK_END_DIDS` doesn't end them either: the setting may be left from the old server's days. If its owner comes back with it the row goes, with the next sweep |
 | whether an account has written since, and so needs no word to others | the rev that it had then, in the key `s/a/` |
 | an account that lacks something | the row `s/u/`, which goes when it is deleted or on again |
 | what was to be said once more, `w/` | `mark` takes all of it |
 | sessions, app passwords and grants, if they are to end | the `epoch`, or their rows are gone |
-| a rev | nothing asks. Each new one is above the one before it, above the later of the two clocks by the old server's last word, and above what a server that was restored itself had to give (`begins_at`). One that is ahead of all of them leaves out a second |
+| a rev | nothing asks. Each new one is above the one before it, above the later of the two clocks by the old server's last word, and above what a server that was restored itself had to give (`begins_at`). As long as the clock hasn't come there a start goes on behind all that this server has given, by the length of its log. One that is ahead of all of them leaves out a second for each restore that there was |
 | a cursor of the firehose | the range in `s/j/`, which nobody else gives out |
 | an operation that was on its way for a DID, `k/i/`, and a round, `k/a` | the directory is asked what the DID has now, and the process in the row isn't this one |
 

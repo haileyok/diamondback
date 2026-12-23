@@ -35,7 +35,7 @@ pub fn moving(stranger: &Stranger, more: &str) -> Ask {
 // ---- Whatever goes wrong
 
 const TROUBLES: [&str; 14] = [
-    "none", "refused", "full", "1 conflict", "8 conflicts", "9 conflicts", "cold", "handle taken", "email taken", "unreachable", "500",
+    "none", "refused", "full", "1 conflict", "8 conflicts", "41 conflicts", "cold", "handle taken", "email taken", "unreachable", "500",
     "404", "410", "nonsense",
 ];
 
@@ -105,7 +105,7 @@ fn a_did_that_we_made_ends_exactly_if_the_account_does_not_come() {
             let (is_post, is_get) = (at == 1, at == 2);
             match trouble {
                 "none" | "1 conflict" | "8 conflicts" | "cold" => assert_eq!(reply.status, 200, "{what}: {}", reply.text()),
-                "refused" | "full" | "9 conflicts" => reply.is(503, "NotEnoughResources", "Not Enough Resources"),
+                "refused" | "full" | "41 conflicts" => reply.is(503, "NotEnoughResources", "Not Enough Resources"),
                 "handle taken" => reply.is(400, "InvalidRequest", "Handle already taken: alice.pds.test"),
                 "email taken" => reply.is(400, "InvalidRequest", "Email already taken: alice@example.com"),
                 // An answer of 200 is enough from the directory.
@@ -153,7 +153,7 @@ fn a_did_that_we_made_ends_exactly_if_the_account_does_not_come() {
             }
         }
     }
-    // A full store and a name that is taken, at the last two, 9 conflicts at any, and a refused GET. A store that is full before
+    // A full store and a name that is taken, at the last two, 41 conflicts at any, and a refused GET. A store that is full before
     // the DID's row lets nothing go out.
     assert_eq!(tombstones, 10);
 }
@@ -186,7 +186,7 @@ fn a_tombstone_that_fails_changes_no_answer() {
         let mut posts = 0;
         let walked = walk(&world, &alice(""), |_, stop| {
             posts += usize::from(stop.is_post());
-            world.server.store.standin_conflicts(if posts == 1 && !stop.is_post() { 9 } else { 0 });
+            world.server.store.standin_conflicts(if posts == 1 && !stop.is_post() { 99 } else { 0 });
             if stop.is_post() && posts == 2 { Act::Answer(answer.clone()) } else { Act::Go }
         });
         walked.reply.is(503, "NotEnoughResources", "Not Enough Resources");
@@ -200,7 +200,7 @@ fn a_tombstone_that_fails_changes_no_answer() {
     let mut posts = 0;
     let walked = walk(&world, &alice(""), |_, stop| {
         posts += usize::from(stop.is_post());
-        world.server.store.standin_conflicts(if posts == 1 && !stop.is_post() { 9 } else { 0 });
+        world.server.store.standin_conflicts(if posts == 1 && !stop.is_post() { 99 } else { 0 });
         if stop.is_post() && posts == 2 { Act::Refuse } else { Act::Go }
     });
     walked.reply.is(503, "NotEnoughResources", "Not Enough Resources");
@@ -246,7 +246,7 @@ fn nobody_ends_a_did_that_somebody_brought() {
                 assert!(operations(&world).is_empty(), "{what}");
                 assert_eq!(server.holds.count(), 0, "{what}");
                 assert_eq!(server.store.account(&stranger.did).is_some(), walked.reply.status == 200, "{what}");
-                if matches!(trouble, "refused" | "full" | "9 conflicts") {
+                if matches!(trouble, "refused" | "full" | "41 conflicts") {
                     walked.reply.is(503, "NotEnoughResources", "Not Enough Resources");
                 }
             }
