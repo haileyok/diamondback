@@ -96,6 +96,8 @@ With 64 clients at once, one write for nine reads, the server answers some 130,0
 
 ## Getting started
 
+**On a machine with Docker, behind a Cloudflare tunnel**, it is an image, a file of settings and `docker compose up -d`: [docs/DOCKER.md](docs/DOCKER.md) goes from nothing to the first account, with mail, backups and moving in. By hand, and to make the program itself, it goes as follows.
+
 You need Linux on x86-64, Python 3, Go 1.27 and a Rattle compiler. Rattle is built from its source by its own bootstrap, which took five hours here on a busy machine. We use its commit `3237c1496`.
 
 **1. Build the server.** This takes half a minute:
@@ -249,6 +251,8 @@ The log goes out once a second, an account's files before the log names them, an
 
 ## Putting it on the internet
 
+With `docker/` that is a compose project of one's own: [docs/DOCKER.md](docs/DOCKER.md). It is for a server that stays, on a domain of yours.
+
 `deploy/` has a sandbox for a public server: containers without privileges or a writable system, a filter for system calls, a firewall around the egress proxy, a Cloudflare tunnel in
 front, and updates that can be taken back. Read [docs/PUBLIC.md](docs/PUBLIC.md) before you use it, above all what it says can't be undone.
 
@@ -291,6 +295,7 @@ That is about 101,000 lines of Rattle, some of them tests, and 164,000 lines of 
 crates/        the server. Each crate has src/, and most have specs/ (what is promised) and proofs/
 conformance/   the comparison with the reference PDS, and the egress proxy
 deploy/        the sandbox for a public server
+docker/        the compose project, and what makes its image
 docs/          see below
 tools/         building, proving, and the tests that need a whole server
 vectors/       test files that other implementations made
@@ -309,6 +314,7 @@ vectors/       test files that other implementations made
 | `tools/oauth/library.py`, `browser.py` | sign-ins with the reference's own client library, and in a real browser |
 | `tools/rig/crash.py` | kills at random moments under load, and whether anything that was confirmed is lost |
 | `tools/backup/kills.py` | kills under load, a restore after each, and whether anything that was confirmed before the restored moment is missing or wrong |
+| `docker/rehearsal/rehearse.py` | the compose project from an empty folder on, with the real cloudflared: sign-ups, mail, moves in and out, restarts, updates, restores, somebody in the server's place, other keys, another address, and each mistake in its settings that is easy to make |
 | `tools/net/attack/` | hostile clients: slow ones, half-sent requests, floods, random bytes |
 | `tools/rattle/prove.py CRATE` | the proofs of a crate |
 
@@ -322,6 +328,7 @@ A test is only as good as what it notices. So we planted hundreds of faults in t
 - [docs/SURFACE.md](docs/SURFACE.md): each endpoint, and where we differ from others
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the measurements
 - [docs/MOVING.md](docs/MOVING.md): bringing an account here and taking one away, step by step
+- [docs/DOCKER.md](docs/DOCKER.md): running it at home with docker compose and a Cloudflare tunnel
 - [docs/PUBLIC.md](docs/PUBLIC.md): running it where strangers can reach it
 - [docs/BACKUPS.md](docs/BACKUPS.md): setting up a backup, watching it, restoring, and a drill
 - [docs/INTERFACES.md](docs/INTERFACES.md) and [docs/WORKING.md](docs/WORKING.md): for whoever works on it

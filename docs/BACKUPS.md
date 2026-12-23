@@ -10,7 +10,7 @@ The server can copy all that it keeps to a folder or to an S3-compatible bucket 
 **There is no backup unless you turn it on**, and the server says so at each start.
 
 - [At three in the morning](#at-three-in-the-morning)
-- [Setting it up](#setting-it-up): by hand, or [with `deploy/`](#with-deploy)
+- [Setting it up](#setting-it-up): by hand, [with `docker/`](DOCKER.md#backups), or [with `deploy/`](#with-deploy)
 - [What you lose, and what you don't](#what-you-lose-and-what-you-dont)
 - [Watching it](#watching-it), and what to do [when the server can't read its own files](#when-the-server-cant-read-its-own-files) or [an account isn't whole](#an-account-that-isnt-whole)
 - [A drill](#a-drill)
@@ -99,6 +99,16 @@ deploy/restore                               # the table above says what its lin
 deploy/start                                 # it runs, and only this machine can reach it
 deploy/backup state                          # has to say "well", after a minute or so
 deploy/tunnel-up                             # and now everybody can
+```
+
+### With `docker/`
+
+The image, `compose.yaml`, `.env` and the four keys, and a `DATA_FOLDER` that is empty. Then, in the folder with `compose.yaml` ([DOCKER.md](DOCKER.md#a-restore)):
+
+```bash
+docker compose run --rm do restore           # the table above says what its lines mean, the last one whether all is there, and so does the status
+docker compose up -d                         # everybody can reach it now
+docker exec diamondback pds state            # has to say "ok  backup" after a minute or so
 ```
 
 ### When the whole machine is gone
@@ -210,6 +220,10 @@ Make a new sheet whenever one of the settings changes.
 **A bucket at home.** All requests go through the egress proxy, and that refuses private addresses and plain HTTP. To let the backups through, and nothing else, tell it the bucket whenever it starts: `EGRESS_STORAGE_URL=$DIAMONDBACK_BACKUP_BUCKET` in its environment.
 
 **Never give the bucket a rule that removes what is old.** A picture is sent once and needed for as long as its post is there. The server removes what isn't needed any more, by itself.
+
+### With `docker/`
+
+`setup` has made the key already. The bucket or the folder goes into `.env`: [DOCKER.md](DOCKER.md#backups).
 
 ### With `deploy/`
 
@@ -430,11 +444,11 @@ diamondback renumber "$DIAMONDBACK_DATA"
 ```
 
 Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
-An update of `deploy/quick` that is taken back does this by itself.
+An update of `deploy/quick` that is taken back does this by itself, and so does `docker compose run --rm do back` with `docker/`.
 If the copy had gone on by itself, as while the bucket was away, the backup begins anew with it. Until the log says `THE BACKUP IS WHOLE` a restore brings what the old server had, and its last line says so.
 
 **If you have done this with a program from before 2026-12-23, 09:45 UTC**, a restore of that backup may bring accounts whose records can't be read, though the state is `well`: the backup went on from the old server's log also if the copy had gone on by itself. Start a newer program within a day after `renumber`. It looks at that, says
-`NOTHING THAT IS IN THE BACKUP SINCE .. CAN BE COUNTED ON`, and begins the backup anew. If more time has passed, give it another `BACKUP_PREFIX` once, and all is copied anew. Moments from in between can't be restored.
+`NOTHING THAT IS IN THE BACKUP SINCE .. CAN BE COUNTED ON`, and begins the backup anew. If more time has passed, give it another `BACKUP_PREFIX` once, or another `BACKUP_FOLDER` if the backup is in a folder, where the prefix counts for nothing. Then all is copied anew. Moments from in between can't be restored.
 
 The same command is for **restored data that you mean as they are**, although the backup has more by now, and for those that are to go on with another backup than the one that they are from: say it with the settings of the old one, and start the server with the new ones. If there is no way to the old one any more, `--without-looking`.
 Then nobody has seen whether you leave anything behind.
@@ -460,7 +474,9 @@ They have its key for the bucket. **Whatever they add there, nothing goes by it*
 
 **With versions, the backup as it was at a moment before the break-in** is a folder that some tool copies from the bucket: with rclone that is `rclone copy --s3-version-at 2026-12-21T12:00:00Z remote:my-bucket/PREFIX ~/copy`, and then `BACKUP_FOLDER=~/copy` in the place of the bucket's settings. We haven't tried this with a bucket that somebody had broken into.
 
-After a break-in, restore from before it with `--before`, and then `diamondback renumber`, both with the old settings. Then change `SESSION_SECRET`, `ADMIN_PASSWORD` and the bucket's keys, make another `BACKUP_KEY` with a new `BACKUP_PREFIX`, and start the server. The accounts' signing keys and the rotation key were on that server too. [PUBLIC.md](PUBLIC.md), section 11, says how all of them get new ones.
+After a break-in, restore from before it with `--before`, and then `diamondback renumber`, both with the old settings. Then change `SESSION_SECRET`, `ADMIN_PASSWORD` and the bucket's keys, make another `BACKUP_KEY` with a new `BACKUP_PREFIX`, or an empty `BACKUP_FOLDER`, and start the server. The accounts' signing keys and the rotation key were on that server too. [PUBLIC.md](PUBLIC.md), section 11, says how all of them get new ones.
+
+**In a folder a new `BACKUP_PREFIX` does nothing**: it is for buckets. There the new backup needs another, empty `BACKUP_FOLDER`. With `docker/` all of this is a list of commands: [DOCKER.md](DOCKER.md#after-a-break-in).
 
 ## What it costs
 

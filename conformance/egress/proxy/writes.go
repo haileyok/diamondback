@@ -2,29 +2,27 @@ package proxy
 
 import (
 	"net/http"
-	"slices"
-	"sync"
 	"time"
 )
 
-// writes count what goes out by a rule for one DID in a directory (didPath). Nothing of it can be taken back, so whoever has taken over our server, or found a
-// way to have it write again and again, should get only so far. It counts what was asked, also if nobody was there to hear it.
-type writes struct {
-	mu   sync.Mutex
-	when []time.Time // within the last hour, the oldest first. There are never more than may go out
-}
+// How much may go out of what nobody can take back. Whoever has taken over our server, or found a way to have it write again and again, should get only so far. So what was
+// asked counts, also if nobody was there to hear it, and it counts for whoever starts after us (ledger.go).
+const (
+	ofWrites = "write"
+	ofMails  = "mail"
+)
 
-// one takes one of an hour's writes, and says which it is.
-func (w *writes) one(now time.Time, most int) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.when = slices.DeleteFunc(w.when, func(at time.Time) bool { return now.Sub(at) >= time.Hour })
-	if len(w.when) >= most {
+// oneWrite takes one of an hour's writes to a directory, by a rule for one DID there (didPath), and says which it is.
+func (p *Proxy) oneWrite(now time.Time) (int, error) {
+	nth, wait, err := p.ledger.take(ofWrites, "", now, []bound{{p.cfg.Writes, time.Hour}})
+	if err != nil {
 		// Our server takes this one for a request that nobody got, and that is what it is. By ErrBusy it would try to end a DID that isn't there.
-		return 0, fail(ErrTarget, "NO MORE THAN %d WRITES TO A DIRECTORY GO OUT IN AN HOUR, and the next may in %s", most, w.when[0].Add(time.Hour).Sub(now).Round(time.Second))
+		return 0, fail(ErrTarget, "nothing is written to a directory: %w", err)
 	}
-	w.when = append(w.when, now)
-	return len(w.when), nil
+	if nth == 0 {
+		return 0, fail(ErrTarget, "NO MORE THAN %d WRITES TO A DIRECTORY GO OUT IN AN HOUR, and the next may in %s", p.cfg.Writes, wait)
+	}
+	return nth, nil
 }
 
 // wrote says in the log what became of a write that went out. A status of 0 is no answer at all.

@@ -667,7 +667,8 @@ mod whole {
             // Also if the one of whoever has gone on isn't there any more.
             let kept = place.join("kept");
             std::fs::rename(&path, &kept).unwrap();
-            assert!(bring_back(&target, &place.join(format!("third-{id}")), None).unwrap().is_newest);
+            let restored = bring_back(&target, &place.join(format!("third-{id}")), None).unwrap();
+            assert!(restored.is_newest && restored.first == ours.first, "{:?}", restored.short);
             std::fs::rename(&kept, &path).unwrap();
             let mut server = Server::start(&first, &target).unwrap();
             server.rows = rows;
@@ -996,13 +997,20 @@ mod whole {
     fn a_life_that_has_only_begun() {
         let (place, target, _, mut server) = place_with_server("only-begun", 2);
         std::thread::sleep(Duration::from_millis(300));
-        let before = backup::when::now_ms();
+        let early = backup::when::now_ms();
         std::thread::sleep(Duration::from_millis(300));
         fill(&mut server, 1..11, 2);
         server.settle();
+        std::thread::sleep(Duration::from_millis(300));
+        let before = backup::when::now_ms();
+        std::thread::sleep(Duration::from_millis(300));
+        fill(&mut server, 1..11, 3);
+        server.settle();
         server.stop();
+        // Somebody goes back on purpose. What was written after that must not come back by itself.
         let second = place.join("second");
-        drop(bring_back(&target, &second, None).unwrap());
+        let chosen = bring_back(&target, &second, Some(before)).unwrap().point;
+        assert!(chosen.at < log_of(&target).last().unwrap().0.end);
         let server = Server::start(&second, &target).unwrap();
         assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(2));
         // As if it had ended with its claim.
@@ -1016,9 +1024,61 @@ mod whole {
             std::fs::remove_file(sign).unwrap();
         }
         let newest = bring_back(&target, &place.join("newest"), None).unwrap();
-        assert!(newest.is_newest && newest.short.is_none() && newest.point.life == 1, "{:?}", newest.short);
-        let older = bring_back(&target, &place.join("older"), Some(before)).unwrap();
+        assert!(newest.is_newest && newest.short.is_none() && (newest.point.life, newest.point.at) == (1, chosen.at), "{:?}", newest.short);
+        let checked = checking::check(&Target::Folder(target.clone()), &Keys::new(&KEY), &rows_of(&second), 0, false).unwrap();
+        assert!((checked.point.life, checked.point.at) == (1, chosen.at) && checked.short.is_none(), "{:?}", checked.short);
+        let older = bring_back(&target, &place.join("older"), Some(early)).unwrap();
         assert!(older.point.at < newest.point.at && !older.is_newest);
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// Somebody goes back to a moment before an earlier restore, and that server ends when it has only begun. Then all that the one in between wrote was given up too, and doesn't come back by itself.
+    #[test]
+    fn a_life_that_was_given_up_as_a_whole() {
+        let (place, target, _, mut server) = place_with_server("given-up", 2);
+        std::thread::sleep(Duration::from_millis(300));
+        let before = backup::when::now_ms();
+        std::thread::sleep(Duration::from_millis(300));
+        fill(&mut server, 1..11, 2);
+        server.settle();
+        let rows = server.stop();
+        let second = place.join("second");
+        drop(bring_back(&target, &second, None).unwrap());
+        let mut server = Server::start(&second, &target).unwrap();
+        server.rows = rows;
+        fill(&mut server, 1..11, 3);
+        server.settle();
+        std::thread::sleep(Duration::from_millis(300));
+        let in_between = backup::when::now_ms();
+        server.stop();
+        let third = place.join("third");
+        let chosen = bring_back(&target, &third, Some(before)).unwrap().point;
+        assert_eq!(chosen.life, 1);
+        let server = Server::start(&third, &target).unwrap();
+        assert_eq!(server.backup.status().remove(0).status.standing, backup::Standing::Life(3));
+        server.stop();
+        for path in log_of(&target).into_iter().filter(|(piece, _)| piece.life == 3).map(|(_, path)| path).chain(objects(&target.join("alive")).into_iter().filter(|path| path.to_str().unwrap().contains("00000003"))) {
+            std::fs::remove_file(path).unwrap();
+        }
+        let newest = bring_back(&target, &place.join("newest"), None).unwrap();
+        assert!(newest.is_newest && newest.short.is_none() && (newest.point.life, newest.point.at) == (1, chosen.at), "{:?} {:?}", newest.point, newest.short);
+        let checked = checking::check(&Target::Folder(target.clone()), &Keys::new(&KEY), &rows_of(&third), 0, false).unwrap();
+        assert_eq!((checked.point.life, checked.point.at), (1, chosen.at));
+        assert!((1..=before).contains(&checked.oldest_ms), "{}", checked.oldest_ms);
+        // Whoever names a moment from there gets it, and it isn't the newest state.
+        let named = bring_back(&target, &place.join("named"), Some(in_between)).unwrap();
+        assert!(named.point.life == 2 && !named.is_newest && named.short.is_none(), "{:?} {:?}", named.point, named.short);
+        // If nothing else is there any more that comes back by itself too, and the last line says what it is.
+        for path in log_of(&target).into_iter().filter(|(piece, _)| piece.life == 1 && piece.end <= chosen.at).map(|(_, path)| path).take(1) {
+            std::fs::remove_file(path).unwrap();
+        }
+        for path in objects(&target.join("index")).into_iter().filter(|path| path.to_str().unwrap().contains("00000001")) {
+            std::fs::remove_file(path).unwrap();
+        }
+        match bring_back(&target, &place.join("left"), None) {
+            Ok(left) => assert!(left.point.life == 2 && !left.is_newest && left.short.is_some_and(|short| short.contains("given up"))),
+            Err(why) => assert!(why.contains("none of the points"), "{why}"),
+        }
         std::fs::remove_dir_all(&place).unwrap();
     }
 

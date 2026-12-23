@@ -13,6 +13,7 @@
 // way, 200 for a quick tunnel; the next gets a 429. As with the other stand-in (tools edge), Test-Visitor says which address
 // the visitor has, and what he writes into CF-Connecting-IP himself gets through, which Cloudflare wouldn't let happen.
 // While there is a file DIR/uplink with a number in it, the way from cloudflared has so many bytes a second.
+// If there is a file DIR/config.json, each connection gets it as the tunnel's configuration, as from Cloudflare's dashboard for a cloudflared that has only a token.
 package main
 
 import (
@@ -169,6 +170,7 @@ func egress(socket string, names []string) error {
 
 type edge struct {
 	tunnel  connection.Credentials
+	config  []byte // or none
 	most    int64
 	open    atomic.Int64
 	mu      sync.Mutex
@@ -177,6 +179,7 @@ type edge struct {
 
 func serve(folder, credentials, socket string, most int64, address string) error {
 	e := &edge{most: most}
+	e.config, _ = os.ReadFile(filepath.Join(folder, "config.json"))
 	text, err := os.ReadFile(credentials)
 	if err != nil {
 		return err
@@ -318,7 +321,25 @@ func (r *registration) RegisterConnection(_ context.Context, auth pogs.TunnelAut
 	r.edge.mu.Lock()
 	r.edge.tunnels = append(r.edge.tunnels, r.peer)
 	r.edge.mu.Unlock()
+	if r.edge.config != nil {
+		go r.configure()
+	}
 	return &pogs.ConnectionDetails{UUID: uuid.New(), Location: "test"}, nil
+}
+
+// configure says to cloudflared where the names lead.
+func (r *registration) configure() {
+	// cloudflared takes one only if its number is higher than that of the last.
+	q, _ := http.NewRequest("POST", "https://edge/", strings.NewReader(fmt.Sprintf(`{"version":%d,"config":%s}`, time.Now().Unix(), r.edge.config)))
+	q.Header.Set(connection.InternalUpgradeHeader, connection.ConfigurationUpdate)
+	answer, err := r.peer.RoundTrip(q)
+	if err != nil {
+		log.Print("no configuration: ", err)
+		return
+	}
+	defer answer.Body.Close()
+	said, _ := io.ReadAll(answer.Body)
+	log.Printf("the configuration: %d %s", answer.StatusCode, said)
 }
 
 func (r *registration) UnregisterConnection(context.Context) {

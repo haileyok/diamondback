@@ -129,10 +129,11 @@ class Site:
 
 
 class Network:
-    def __init__(self, folder, work):
+    def __init__(self, folder, work, cables=()):
+        """`cables` are the interfaces that somebody has put in here on purpose, to another box without a way out."""
         self.folder, self.work, self.programs, self.ports = folder, work, {}, iter(range(3000, 3900))
         links = subprocess.run(["ip", "-o", "link"], stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
-        if [one.split(": ")[1] for one in links] != ["lo"]:
+        if [one.split(": ")[1].partition("@")[0] for one in links] != ["lo", *cables]:
             sys.exit("this network leads somewhere")
         (folder / "files").mkdir()
         self.places, self.txt = {}, {}

@@ -22,6 +22,8 @@
 // request to the proxy itself, and as a client of a proxy always sends a whole
 // URL, it may also be written http://egress/dns/txt?name=N.
 //
+// GET /state, or http://egress/state, says how it is (State).
+//
 // A request with an Egress-Storage header may go to the one place that Config.Storage names (storage.go).
 //
 // POST /mail, or http://egress/mail, with {"from":..,"to":..,"subject":..,
@@ -46,6 +48,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -128,6 +131,10 @@ type Config struct {
 	Places Places
 	// Writes are how many requests go out in an hour by a rule for one DID in a directory, whatever became of them. Default 20.
 	Writes int
+	// Mails are how many go out in an hour and in a day. Default: there is no limit.
+	Mails Mails
+	// Ledger is a file in which this proxy keeps when each of these went out, so that whoever starts anew counts on. Default: none, and then a new start begins with nothing.
+	Ledger string
 	// Pace is how often a host is asked that has a rule for all of /xrpc/, an AppView, and how often a relay is asked to come. Default: Pace{}'s own.
 	Pace Pace
 	// Connect opens a connection to an address that has passed the check.
@@ -152,7 +159,8 @@ type Proxy struct {
 	forward   *httputil.ReverseProxy
 	storage   *httputil.ReverseProxy
 	rooms     rooms
-	writes    writes
+	held      weights
+	ledger    *ledger
 	paces     paces
 }
 
@@ -186,7 +194,11 @@ func New(cfg Config) *Proxy {
 		cfg.Log = log.New(oneLine{cfg.Log.Writer()}, cfg.Log.Prefix(), cfg.Log.Flags())
 		cut = cfg.Log
 	}
-	p := &Proxy{cfg: cfg, tls: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: cfg.Roots}, rooms: rooms{most: cfg.Places.orDefault()}}
+	p := &Proxy{cfg: cfg, tls: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: cfg.Roots}, rooms: rooms{most: cfg.Places.orDefault()}, held: weights{most: maxHeld}}
+	var err error
+	if p.ledger, err = openLedger(cfg.Ledger, time.Now()); err != nil {
+		p.say("%v", err)
+	}
 	p.transport = &http.Transport{
 		Proxy:          nil, // never HTTPS_PROXY: it would skip the checks
 		DialTLSContext: p.dialTLS,
@@ -310,7 +322,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer leave()
 	if did := p.written(r.Method, r.URL); did != "" {
-		nth, err := p.writes.one(time.Now(), p.cfg.Writes)
+		nth, err := p.oneWrite(time.Now())
 		if err != nil {
 			p.fail(w, r, err)
 			return
@@ -707,8 +719,13 @@ func (p *Proxy) local(w http.ResponseWriter, r *http.Request) {
 		p.mail(w, r)
 		return
 	}
+	if r.Method == http.MethodGet && r.URL.Path == "/state" {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(p.state(time.Now()))
+		return
+	}
 	if r.Method != http.MethodGet || r.URL.Path != "/dns/txt" {
-		http.Error(w, "the request line needs an absolute https:// URL, GET /dns/txt, or POST /mail", http.StatusBadRequest)
+		http.Error(w, "the request line needs an absolute https:// URL, GET /dns/txt, GET /state, or POST /mail", http.StatusBadRequest)
 		return
 	}
 	name := strings.TrimSuffix(r.URL.Query().Get("name"), ".")
@@ -758,6 +775,43 @@ func (p *Proxy) local(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string][]string{"records": records})
 }
 
+// State is what whoever runs this wants to know of it, without a word about whom anybody has asked.
+type State struct {
+	// Home is "known", "unknown", in which case nothing goes out by a rule for any host, or "not asked".
+	Home string `json:"home"`
+	// Mail is whether there is a mail server, and the next how many went out in the last hour and the last day, and how many may. 0: there is no limit.
+	Mail      bool `json:"mail"`
+	MailsHour int  `json:"mailsHour"`
+	MailsDay  int  `json:"mailsDay"`
+	MostHour  int  `json:"mostHour"`
+	MostDay   int  `json:"mostDay"`
+	// Writes are how many went to a directory in the last hour, and MostWrites how many may. 0 if none may.
+	Writes     int `json:"writes"`
+	MostWrites int `json:"mostWrites"`
+	// Ledger is "kept" if the file with what counts for these limits is well, "can't be written" if not, and then nothing goes that has a limit, or "none".
+	Ledger string `json:"ledger"`
+	// UnderWay are the requests that have no whole answer yet.
+	UnderWay int `json:"underWay"`
+}
+
+func (p *Proxy) state(now time.Time) State {
+	s := State{Home: "not asked", Mail: p.cfg.Mail != nil, MostHour: p.cfg.Mails.Hour, MostDay: p.cfg.Mails.Day,
+		MailsHour: p.ledger.count(ofMails, now, time.Hour), MailsDay: p.ledger.count(ofMails, now, longest), Ledger: p.ledger.says()}
+	if p.cfg.Home != nil {
+		s.Home = "unknown"
+		if p.cfg.Home().IsValid() {
+			s.Home = "known"
+		}
+	}
+	if slices.ContainsFunc(p.cfg.Only, Rule.IsForDIDs) {
+		s.Writes, s.MostWrites = p.ledger.count(ofWrites, now, time.Hour), p.cfg.Writes
+	}
+	p.rooms.mu.Lock()
+	defer p.rooms.mu.Unlock()
+	s.UnderWay = p.rooms.all
+	return s
+}
+
 // limited fails a body that is longer than the caller asked for. ReverseProxy
 // then cuts the connection, so the caller can't take it for the whole.
 type limited struct {
@@ -804,4 +858,46 @@ func Listen(address string) (net.Listener, error) {
 // Server is the proxy with the limits that a server on loopback needs.
 func Server(p *Proxy) *http.Server {
 	return &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+}
+
+// Few lets only so many connections in at once. The others wait in the kernel, which holds next to nothing for them. Each has buffers in the kernel and a head of up to 64 KB here, so
+// whoever opens all that they can would end this process.
+func Few(l net.Listener, most int) net.Listener {
+	return &few{l, make(chan struct{}, most)}
+}
+
+type few struct {
+	net.Listener
+	places chan struct{}
+}
+
+func (f *few) Accept() (net.Conn, error) {
+	f.places <- struct{}{}
+	c, err := f.Listener.Accept()
+	if err != nil {
+		<-f.places
+		return nil, err
+	}
+	if c, ok := c.(interface{ SetReadBuffer(int) error }); ok {
+		c.SetReadBuffer(socketBuffer)
+	}
+	return &placed{Conn: c, leave: sync.OnceFunc(func() { <-f.places })}, nil
+}
+
+type placed struct {
+	net.Conn
+	leave func()
+}
+
+func (c *placed) Close() error {
+	defer c.leave()
+	return c.Conn.Close()
+}
+
+// CloseWrite is what net/http asks for, so that whoever is refused before all of their request was read still hears why.
+func (c *placed) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
 }

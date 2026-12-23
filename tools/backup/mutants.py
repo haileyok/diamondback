@@ -70,7 +70,7 @@ MUTANTS = [
     # Each of these ends a thread, and in the program everything, when a bucket has lengths and numbers that nobody would write.
     ("sender", "one.length == its.saturating_add(MORE as u64)", "one.length - MORE as u64 == its", "a_bucket_of_a_stranger"),
     # Of two that wanted to begin at once one goes on, and nothing else counts.
-    ("history", "filter(|(_, its)| its.len() > 1)", "filter(|(_, its)| its.len() > 1000)", "two_claims_of_one_life"),
+    ("history", "its.len() > 1 || Some(**life) == last", "its.len() > 1000 && Some(**life) == last", "two_claims_of_one_life"),
     ("standing", "if hand.first_behind(&names::pieces(last), \"\")?.is_none() {", "if last == 0 {", "two_claims_of_one_life"),
     ("standing", "kept.map_or(claim.store == store, |kept| kept == *id)", "claim.life > 0 && kept == Some(*id)", "two_claims_of_one_life"),
     # A checkpoint that needs log which is gone is of no use.
@@ -88,6 +88,9 @@ MUTANTS = [
     ("standing", "ours.first != theirs.first || ", "", "a_copy_that_went_on"),
     ("standing", "&& is_line_ours(common, hand, &claims, &base)? == Some(false)", "&& is_line_ours(common, hand, &claims, &base)?.is_none()", "a_life_on_what_another"),
     ("standing", "if is_ours(common, hand, &before)? == Some(false) {", "if is_ours(common, hand, &before)?.is_none() {", "a_life_on_what_another"),
+    ("history", "(first..last).contains(*life)", "(last..last).contains(*life)", "a_life_that_was_given_up"),
+    ("restore", "is_some_and(|until| point.at > *until)", "is_some_and(|until| point.at < *until)", "a_life_that_was_given_up"),
+    ("restore", "if wish.time_ms.is_none() { history.kept() }", "if wish.time_ms == Some(1) { history.kept() }", "a_life_that_has_only_begun"),
     ("history", " || its.stands_alone() {", " {", "a_life_that_goes_on_from_none"),
     ("history", "its.claim.base.filter(|base| base.life > 0).map(|base| (base.life, base.at))", "None", "a_life_that_has_only_begun"),
     ("restore", "if point.at >= at && !(point.life < life && history", "if point.at >= at && !(point.life > life && history", "a_life_that_goes_on_from_none"),

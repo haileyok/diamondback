@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -143,9 +145,19 @@ func (p *Proxy) mail(w http.ResponseWriter, r *http.Request) {
 		p.fail(w, r, fail(ErrNoMail, "no mail server is configured"))
 		return
 	}
+	now, whom := time.Now(), whoGets(l.To)
+	if err := p.oneMail(now, whom); err != nil {
+		p.fail(w, r, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), o.timeout)
 	defer cancel()
 	if err := p.send(ctx, &l); err != nil {
+		// One that the mail server refuses counts too. Its keeper shuts out whoever signs in again and again with mails that it doesn't want, and by its answers one could find out which addresses there are.
+		// And so does one that was given up before anybody could answer: that way whoever has taken over our server could knock there without end.
+		if f := (*Failure)(nil); errors.As(err, &f) && f.Code == ErrConnect && ctx.Err() == nil {
+			p.ledger.giveBack(ofMails, whom, now)
+		}
 		if ctx.Err() != nil {
 			err = fail(ErrTimeout, "the mail server took longer than %v", o.timeout)
 		}
@@ -153,6 +165,42 @@ func (p *Proxy) mail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Mails are how many the mail server is asked to take in an hour and in a day, from all accounts together, and whether it takes them or not. They go in the name and from the postbox of whoever runs the
+// server, whom their mail server would shut out for a flood.
+// One address gets a fifth of both, as a stranger can cause mails to somebody whose address they know (for a new password), and mustn't use up what is there for all.
+type Mails struct{ Hour, Day int }
+
+func (m Mails) bounds() (all, each []bound) {
+	for _, one := range []bound{{m.Hour, time.Hour}, {m.Day, longest}} {
+		if one.most > 0 {
+			all, each = append(all, one), append(each, bound{max((one.most+4)/5, 3), one.within})
+		}
+	}
+	return all, each
+}
+
+// whoGets is one address in the ledger, which has no need to know it.
+func whoGets(address string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(address)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// oneMail counts it before it goes. If there are too many our server hears that this proxy is busy, and tells whoever has asked that no mail was sent.
+func (p *Proxy) oneMail(now time.Time, whom string) error {
+	all, each := p.cfg.Mails.bounds()
+	if len(all) == 0 {
+		return nil
+	}
+	nth, wait, err := p.ledger.takeFor(ofMails, whom, now, all, each)
+	if err != nil {
+		return fail(ErrBusy, "no mail goes out: %w", err)
+	}
+	if nth == 0 {
+		return fail(ErrBusy, "NO MORE THAN %d MAILS IN AN HOUR AND %d IN A DAY GO OUT, and a fifth of that to one address. The next may in %s", p.cfg.Mails.Hour, p.cfg.Mails.Day, wait)
+	}
+	return nil
 }
 
 // refused leaves out what the server said: that can hold the address. The code
@@ -182,6 +230,7 @@ func hasNoMailbox(err error) bool {
 	return false
 }
 
+// send gives the mail to the mail server. ErrConnect is the only error by which that has heard nothing of us.
 func (p *Proxy) send(ctx context.Context, l *letter) error {
 	m := p.cfg.Mail
 	conn, err := p.cfg.ConnectMail(ctx, "tcp", net.JoinHostPort(m.host, m.port))

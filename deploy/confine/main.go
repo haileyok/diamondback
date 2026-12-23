@@ -8,6 +8,8 @@
 //	-rw DIR, -ro DIR     folders that it may write, or only read (Landlock); no others
 //	-sockets DIR         a folder where it may make unix sockets
 //	-listen P -connect P TCP ports that it may bind, or connect to (Landlock)
+//	-landlock whole|any  whole, the default: nothing starts unless the kernel can hold all of that. any: it takes what the
+//	                     kernel has, and says what is missing
 //	-watch DIR -most N   stop it when DIR holds more than N bytes, files counted that
 //	                     have no name any more. Exit status 3
 //	-files N             or more than N files and folders: an empty one has no bytes
@@ -43,6 +45,7 @@ func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 
 type settings struct {
 	cpus, filter, watch string
+	walls               string
 	rw, ro, sockets     list
 	listen, connect     list
 	most, floor         int64
@@ -66,6 +69,7 @@ func main() {
 	flag.StringVar(&s.cpus, "cpus", "", "")
 	flag.StringVar(&s.filter, "filter", "", "")
 	flag.StringVar(&s.watch, "watch", "", "")
+	flag.StringVar(&s.walls, "landlock", "whole", "")
 	flag.Var(&s.rw, "rw", "")
 	flag.Var(&s.ro, "ro", "")
 	flag.Var(&s.sockets, "sockets", "")
@@ -79,6 +83,9 @@ func main() {
 	flag.Parse()
 	if s.program = flag.Args(); len(s.program) == 0 {
 		log.Fatal("no program")
+	}
+	if s.walls != "whole" && s.walls != "any" {
+		log.Fatal("-landlock is whole or any")
 	}
 
 	runtime.LockOSThread()
@@ -210,6 +217,9 @@ func (s *settings) over(pid int) (string, error) {
 	}
 	if disk.Files > 0 && int64(disk.Ffree) < s.floorFiles { // some file systems have no such number
 		return fmt.Sprintf("the disk has room for %d files, and at least %d have to be", disk.Ffree, s.floorFiles), nil
+	}
+	if s.files == 0 && s.most == 0 {
+		return "", nil // only the disk counts, and nobody has to look at each file for that
 	}
 	used, files, err := usage(s.watch, pid)
 	if err != nil {

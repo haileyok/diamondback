@@ -13,10 +13,11 @@ import (
 // any query, and another one for itself alone and without a query. The method TXT
 // is the question for the host's TXT records, and has no path.
 //
-// Two rules name nobody. "GET https://*/" is any public host, for what a stranger
+// Three rules name nobody. "GET https://*/" is any public host, for what a stranger
 // may have us ask: but no host that another rule or Config.ReadOnly has, as those
-// are asked for reasons of our own, and no address in place of a name. And
-// "TXT _lexicon.*" is that label below any name.
+// are asked for reasons of our own, and no address in place of a name.
+// "GET,POST https://*/xrpc/" is the same for what whoever is signed in may have passed on to a
+// service of their own choice, such as a chat. And "TXT _lexicon.*" is that label below any name.
 //
 // "POST https://plc.directory/did:plc:*" is one DID there, whole and with nothing
 // behind it: what is written into that directory can never be taken back. Only so
@@ -32,9 +33,14 @@ const (
 	anybody   = "*"
 	// In a rule for one DID in a directory, in the place of what makes it that one.
 	didPath = "/did:plc:*"
+	// Below it are the methods of all servers in this network.
+	methodsPath = "/xrpc/"
 )
 
-func (r Rule) isForAnybody() bool { return r.Host == anybody }
+// isForAnybody: whether it lets such a request out to a host that no rule names.
+func (r Rule) isForAnybody(method, path string) bool {
+	return r.Host == anybody && slices.Contains(r.Methods, method) && strings.HasPrefix(path, r.Path)
+}
 
 // IsForDIDs says whether it lets out what writes a DID into a directory.
 func (r Rule) IsForDIDs() bool { return r.Path == didPath }
@@ -76,8 +82,8 @@ func ParseRule(text string) (Rule, error) {
 			return r, fmt.Errorf("%q: that path can't be compared", text)
 		}
 		if host == anybody {
-			if methods != http.MethodGet || path != "" {
-				return r, fmt.Errorf("%q: any host gets only GET, and only as GET https://*/", text)
+			if (methods != http.MethodGet || r.Path != "/") && (methods != http.MethodGet+","+http.MethodPost || r.Path != methodsPath) {
+				return r, fmt.Errorf("%q: for any host there are only GET https://*/ and GET,POST https://*%s", text, methodsPath)
 			}
 			return r, nil
 		}
@@ -143,7 +149,8 @@ func (p *Proxy) checkRules(method string, u *url.URL) error {
 		// What stands behind a ? is somebody's own choice, and would make each a request of its own.
 		whole := u.RawQuery == "" && !u.ForceQuery
 		// Whoever gets it could read a path with dots as another one.
-		if !strings.Contains(u.Path, "..") {
+		hasDots := strings.Contains(u.Path, "..")
+		if !hasDots {
 			for _, r := range p.cfg.Only {
 				if r.IsForDIDs() {
 					if r.Host == host && slices.Contains(r.Methods, method) && whole && didIn(path) != "" {
@@ -156,7 +163,7 @@ func (p *Proxy) checkRules(method string, u *url.URL) error {
 				}
 			}
 		}
-		if method == http.MethodGet && !crawl && slices.ContainsFunc(p.cfg.Only, Rule.isForAnybody) {
+		if !crawl && slices.ContainsFunc(p.cfg.Only, func(r Rule) bool { return r.isForAnybody(method, path) && (r.Path == "/" || !hasDots) }) {
 			return p.checkAnybody(host)
 		}
 	}

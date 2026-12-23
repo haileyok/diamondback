@@ -94,6 +94,7 @@ var filters = map[string][]rule{
 	// The relay and the egress proxy.
 	"go": slices.Concat(common, plain(
 		47, 91, 268, 275, 293, // recvmsg fchmod fchmodat splice pipe2
+		74, 264, // fsync renameat: the proxy keeps on the disk what it has let out of what has a limit. Landlock says in which folder, and the relay has none
 	), []rule{
 		// socket: unix; TCP and UDP over IPv4 and IPv6. (6 and 17 are the protocols, 0 is the usual one.)
 		{41, []test{{0, false, ^uint32(0), 1}}},

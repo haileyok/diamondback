@@ -215,7 +215,7 @@ func TestAnybody(t *testing.T) {
 			t.Errorf("TXT of %s: %d %q", name, resp.StatusCode, body)
 		}
 	}
-	for _, text := range []string{"POST https://*/", "GET,HEAD https://*/", "GET https://*/a", "GET https://*", "GET https://*.zz/", "GET https://a.*/", "GET *", "TXT *", "TXT *.zz", "TXT _.*", "TXT lexicon.*", "TXT _a._b.*", "TXT _lexicon.*.zz"} {
+	for _, text := range []string{"POST https://*/", "GET,HEAD https://*/", "GET https://*/a", "GET https://*", "GET https://*.zz/", "GET,POST https://*/", "POST https://*/xrpc/", "GET https://*/xrpc/", "GET,POST https://*/xrpc", "GET,POST https://*/xrpc/a", "GET,HEAD,POST https://*/xrpc/", "GET https://a.*/", "GET *", "TXT *", "TXT *.zz", "TXT _.*", "TXT lexicon.*", "TXT _a._b.*", "TXT _lexicon.*.zz"} {
 		if r, err := ParseRule(text); err == nil {
 			t.Errorf("%q is taken as %v", text, r)
 		}
@@ -235,4 +235,69 @@ func TestAnybody(t *testing.T) {
 		t.Errorf("without rules: dialed %v", f.dialed()[before:])
 	}
 	says("GET", "https://example.com/", "")
+}
+
+// What somebody who is signed in may have passed on to a service of their own choice: the methods of any public host, and nothing else there.
+func TestAnyService(t *testing.T) {
+	where := ""
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/xrpc/start" {
+			http.Redirect(w, r, where, http.StatusTemporaryRedirect)
+			return
+		}
+		io.WriteString(w, "reached")
+	})
+	for name, addresses := range map[string][]string{"chat.example.com": f.names["example.com"], "ours.zz": {"198.17.0.7"}, "inside.zz": {"10.0.0.1"}, "plc.directory": f.names["example.com"]} {
+		f.names[name] = addresses
+	}
+	old := f.proxy.Config.Handler.(*Proxy).cfg
+	f.proxy = httptest.NewServer(New(Config{Resolver: f.internet, Roots: old.Roots, Connect: f.connect, NoCrawl: true, Home: func() netip.Addr { return netip.MustParseAddr("198.17.0.7") },
+		Only: rules(t, "GET,HEAD https://plc.directory/", "POST https://plc.directory/did:plc:*", "GET,POST https://two.zz/xrpc/", "GET,POST https://*/xrpc/")}))
+	defer f.proxy.Close()
+	says := func(method, url, want string) {
+		t.Helper()
+		resp, body, err := f.do(t, method, url, map[string]string{"Egress-Redirects": "3"}, "")
+		if err != nil || resp.Header.Get("Egress-Error") != want || want == "" && body != "reached" {
+			t.Errorf("%s %s: %d %q %v", method, url, resp.StatusCode, body, err)
+		}
+	}
+	for _, c := range [][2]string{{"POST", "https://chat.example.com/xrpc/chat.bsky.convo.updateRead"}, {"GET", "https://chat.example.com/xrpc/chat.bsky.convo.listConvos?limit=1"}} {
+		says(c[0], c[1], "")
+	}
+	before := len(f.dialed())
+	for _, c := range [][3]string{
+		{"GET", "https://chat.example.com/.well-known/did.json", ErrTarget}, {"GET", "https://chat.example.com/", ErrTarget}, {"POST", "https://chat.example.com/", ErrTarget}, {"POST", "https://chat.example.com/XRPC/a", ErrTarget}, {"POST", "https://chat.example.com/xrpc", ErrTarget},
+		{"POST", "https://chat.example.com/xrpc/../admin", ErrTarget}, {"POST", "https://chat.example.com/xrpc/%2e%2e/admin", ErrTarget}, {"PUT", "https://chat.example.com/xrpc/a", ErrTarget}, {"DELETE", "https://chat.example.com/xrpc/a", ErrTarget},
+		{"POST", "https://chat.example.com/xrpc/com.atproto.sync.requestCrawl", ErrTarget}, {"POST", "https://plc.directory/xrpc/a", ErrTarget}, {"POST", "https://chat.example.com:8443/xrpc/a", ErrTarget}, {"POST", "https://1.2.3.4/xrpc/a", ErrTarget},
+		{"POST", "https://chat.example.com/did:plc:ewvi7nxzyoun6zhxrhs64oiz", ErrTarget}, {"POST", "https://ours.zz/xrpc/a", ErrAddress}, {"POST", "https://inside.zz/xrpc/a", ErrAddress},
+	} {
+		says(c[0], c[1], c[2])
+	}
+	if n := len(f.dialed()); n != before {
+		t.Errorf("dialed %v", f.dialed()[before:])
+	}
+	for to, want := range map[string]string{"https://example.com/xrpc/end": "", "https://example.com/end": ErrRedirect, "https://two.zz/xrpc/end": ErrRedirect} {
+		where = to
+		says("GET", "https://chat.example.com/xrpc/start", want)
+	}
+}
+
+// What the proxy says of itself.
+func TestState(t *testing.T) {
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "{}") })
+	f.names["plc.directory"] = f.names["example.com"]
+	old, home := f.proxy.Config.Handler.(*Proxy).cfg, netip.Addr{}
+	says := func(want string) {
+		t.Helper()
+		if resp, body, err := f.do(t, "GET", "http://egress/state", nil, ""); err != nil || resp.StatusCode != 200 || strings.TrimSpace(body) != want {
+			t.Errorf("%d %s %v, and not %s", resp.StatusCode, body, err, want)
+		}
+	}
+	says(`{"home":"not asked","mail":false,"mailsHour":0,"mailsDay":0,"mostHour":0,"mostDay":0,"writes":0,"mostWrites":0,"ledger":"none","underWay":0}`)
+	f.proxy = httptest.NewServer(New(Config{Resolver: f.internet, Roots: old.Roots, Connect: f.connect, Home: func() netip.Addr { return home }, Mail: &MailServer{}, Mails: Mails{5, 9}, Writes: 7, Only: rules(t, "POST https://plc.directory/did:plc:*")}))
+	defer f.proxy.Close()
+	says(`{"home":"unknown","mail":true,"mailsHour":0,"mailsDay":0,"mostHour":5,"mostDay":9,"writes":0,"mostWrites":7,"ledger":"none","underWay":0}`)
+	home = netip.MustParseAddr("198.17.0.7")
+	f.do(t, "POST", "https://plc.directory/did:plc:ewvi7nxzyoun6zhxrhs64oiz", nil, "{}")
+	says(`{"home":"known","mail":true,"mailsHour":0,"mailsDay":0,"mostHour":5,"mostDay":9,"writes":1,"mostWrites":7,"ledger":"none","underWay":0}`)
 }

@@ -7,8 +7,9 @@
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../tools/paths.sh"
 # The methods of our own are called at.hailey.diamondback.*, which docs/SURFACE.md names. Whoever looks takes these out first. In a program
-# they stand right behind other words.
-without_our_methods() { sed -E 's/at\.hailey\.diamondback\b/our.own/g'; }
+# they stand right behind other words. And rustc compares a text of a known length 16 bytes at a time, so the first 16 of that name stand in its programs by themselves, with anything behind them.
+# But `at.hailey.diamondbacks`, or a d that begins another word, is none of it.
+without_our_methods() { sed -E -e 's/at\.hailey\.diamondback\b/our.own/g' -e 's/at\.hailey\.diamon([^d]|$)/our.own\1/g'; }
 one_of() { grep . | sort -u | sed 's/[][\.*^$+?(){}|]/\\&/g' | paste -sd'|'; }
 names=$(
 	checkout=$(dirname "${BASH_SOURCE[0]}")

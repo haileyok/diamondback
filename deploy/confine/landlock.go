@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"syscall"
 	"unsafe"
@@ -26,14 +27,47 @@ const (
 
 type attributes struct{ files, net, scoped uint64 }
 
-// landlock leaves the program its own file, the folders and the ports it was
-// given. The kernel has to know all of it, or nothing starts.
-func (s *settings) landlock(program string) error {
-	version, _, _ := syscall.RawSyscall(444, 0, 0, 1)
-	if int(version) < 6 {
-		return fmt.Errorf("the kernel has version %d, and this needs 6", int(version))
+// known is what a version of Landlock can hold, and what is missing in it for people to read.
+func known(version int) (attributes, string) {
+	const (
+		cut     = 1 << 14 // to make a file shorter. Since 3
+		control = 1 << 15 // ioctl of a device. Since 5
+	)
+	switch {
+	case version >= 6:
+		return attributes{allFiles, bindTCP | connectTCP, scopes}, ""
+	case version == 5:
+		return attributes{allFiles, bindTCP | connectTCP, 0}, "signals to other processes"
+	case version == 4:
+		return attributes{allFiles &^ control, bindTCP | connectTCP, 0}, "signals to other processes, devices"
+	case version == 3:
+		return attributes{allFiles &^ control, 0, 0}, "ports, signals to other processes, devices"
+	case version == 2:
+		return attributes{allFiles &^ (control | cut), 0, 0}, "ports, signals to other processes, devices, and whether a file is made shorter"
 	}
-	all := attributes{allFiles, bindTCP | connectTCP, scopes}
+	// The first one lets nobody move a file from one folder to another, and the server does that.
+	return attributes{}, "everything"
+}
+
+// landlock leaves the program its own file, the folders and the ports it was
+// given. The kernel has to know all of it, or nothing starts, unless -landlock any says
+// that less will do.
+func (s *settings) landlock(program string) error {
+	version := 0
+	if found, _, e := syscall.RawSyscall(444, 0, 0, 1); e == 0 {
+		version = int(found)
+	}
+	all, missing := known(version)
+	switch {
+	case missing == "":
+	case s.walls != "any":
+		return fmt.Errorf("the kernel has version %d, and this needs 6", version)
+	case all == attributes{}:
+		log.Printf("THIS KERNEL HAS NO LANDLOCK, so nothing but the user and the container says which files %s may open and which ports it may use", program)
+		return nil
+	default:
+		log.Printf("this kernel has version %d of Landlock, which doesn't know: %s", version, missing)
+	}
 	rules, _, e := syscall.RawSyscall(444, uintptr(unsafe.Pointer(&all)), unsafe.Sizeof(all), 0)
 	if e != 0 {
 		return e
@@ -41,6 +75,7 @@ func (s *settings) landlock(program string) error {
 	defer syscall.Close(int(rules))
 
 	file := func(path string, rights uint64) error {
+		rights &= all.files
 		fd, err := syscall.Open(path, 0x200000|syscall.O_CLOEXEC, 0) // O_PATH
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
@@ -57,6 +92,9 @@ func (s *settings) landlock(program string) error {
 		return nil
 	}
 	port := func(text string, rights uint64) error {
+		if all.net == 0 {
+			return nil
+		}
 		number, err := strconv.ParseUint(text, 10, 16)
 		if err != nil {
 			return err

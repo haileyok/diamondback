@@ -3,7 +3,7 @@
 `deploy/` runs the server in a sandbox, behind a Cloudflare tunnel, on a machine that does other things too. This says what to decide and to check before that, what the sandbox holds back and what it
 doesn't, how to run it, and what can never be undone. **Until every line of section 2 has passed on the very build that will be served, the answer is no.**
 
-There are two ways:
+**For a server at home that stays, on a domain of yours, there is a shorter way:** the compose project of [DOCKER.md](DOCKER.md). It has most of what follows, and says what it lacks. This page is about `deploy/`, with which there are two ways:
 
 - **A quick tunnel** (`deploy/quick`): Cloudflare gives away a name such as `four-random-words-here.trycloudflare.com`, without an account, for as long as the tunnel runs. **An instance is over when
   its tunnel is**: everything stops, and nobody gets that name again. `deploy/quick again` goes on with the same data under another one, and DIDs in the directory can follow it there (section 11). That
@@ -793,9 +793,11 @@ This goes for any server, whether it was a quick tunnel's or has a name of its o
 4. Others hear of each account at the new address, and a relay that is asked to come (`CRAWLERS`) reads there from then on. People sign in again in their apps if the old name doesn't lead here any more. Owners of a did:web change their document, and then
    `POST /operator/identity '{"did":"THE_DID","send":true}'` tells others.
 
+With `docker/` it is `docker exec diamondback pds ask` in the place of `deploy/ask --admin`, and [DOCKER.md](DOCKER.md#another-address) has the rest.
+
 ### Another rotation key
 
-If somebody may have seen it, or as a matter of course.
+If somebody may have seen it, or as a matter of course. (With `docker/`: [DOCKER.md](DOCKER.md#other-keys).)
 
 1. `deploy/new-rotation-key FILE` (for a quick tunnel's instance with `$(deploy/quick env)` before it). FILE gets a copy of the secrets with the new key, before anything else has it, and takes the place of the copy that you have. The server starts anew, and signs for DIDs that don't
    know the new key yet with the old one. Without `deploy/`: the new key is `DIAMONDBACK_ROTATION_KEY`, and the old one `DIAMONDBACK_ROTATION_KEYS_BEFORE` (or both with `_FILE`). A key can be 64 hex digits, for secp256k1, or what `goat key generate` prints, for either curve.

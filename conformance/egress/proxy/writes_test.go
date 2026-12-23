@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 const (
@@ -137,18 +136,6 @@ func TestWritesCeiling(t *testing.T) {
 	}
 	if arrived != 2 || strings.Count(said.String(), "NO MORE THAN 3 WRITES") != 2 {
 		t.Errorf("%d arrived. The log: %s", arrived, &said)
-	}
-
-	// An hour is an hour from each of them.
-	var w writes
-	start := time.Now()
-	for _, c := range []struct {
-		after time.Duration
-		nth   int
-	}{{0, 1}, {time.Minute, 2}, {2 * time.Minute, 0}, {time.Hour - 1, 0}, {time.Hour, 2}, {time.Hour + 1, 0}, {time.Hour + time.Minute, 2}, {3 * time.Hour, 1}} {
-		if nth, err := w.one(start.Add(c.after), 2); nth != c.nth || (err != nil) != (c.nth == 0) {
-			t.Errorf("after %v: %d, %v", c.after, nth, err)
-		}
 	}
 }
 

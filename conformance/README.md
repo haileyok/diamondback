@@ -76,6 +76,13 @@ An answer without `Egress-Error` came from the target, which can't forge that he
 where a name without records has an empty list and a lookup that failed is an error. Nobody is asked about a local name (.test, .local
 and so on): it has no records. A client writes such requests to the proxy itself as `http://egress/dns/txt?name=N`.
 
+`GET http://egress/state` says how the proxy is, without a word about whom anybody has asked: `{"home":"known","mail":true,"mailsHour":2,"mailsDay":9,"mostHour":50,"mostDay":200,"writes":1,"mostWrites":20,"ledger":"kept","underWay":0}`.
+
+**What has a limit** are writes to a PLC directory (in an hour, for all together) and mails (in an hour and in a day, and a fifth of that to one address). With a ledger, `deploy/egress -ledger FILE`, each is written down and on the disk before it goes out, so a proxy that is ended and starts anew counts on. If the file can't be written nothing of it goes, and if it can't be read, as if
+the limit had just been reached. Above it the answer is `Egress-Error: busy` with a 503, and a mail counts also if the mail server refuses it or the caller doesn't wait, but not if that server couldn't be reached. A mail's address is in the file only as the beginning of its SHA-256.
+
+**What goes to the backup's bucket** waits in memory until the bucket has it, so that it can be sent once more on another connection. All together take 256 MB at the most. The next waits for its turn, as long as its own time allows, and then hears `busy`, upon which the server sends it again.
+
 `POST http://egress/mail` with `{"from":..,"to":..,"subject":..,"text":..}` sends one mail and gives 204 once the mail server has it. The
 server's URL is in `EGRESS_SMTP_URL`, or in the file that `EGRESS_SMTP_URL_FILE` names: `smtp://user:password@host:587`, or `smtps://` for
 TLS from the start. So diamondback never has the password. Without STARTTLS nothing goes to another machine. Four more values of

@@ -190,7 +190,7 @@ server's clock says now, which is the time in its last sign and what the bucket'
 | **the bucket doesn't answer**, or this disk is full, or takes nothing | that says nothing about the point, so it ends after a minute and a half, and a second run goes on where it was. An older point would be wrong here: somebody could lose a day because of a line that was down for two minutes |
 
 **What there should be and isn't.** The names, and the last sign of the server, say how far its log had come. If the point is in front of that, or a life is there without its claim and its sign, `restore` says so in its last line and ends with 4, `check-backup` ends with 1, and all sessions end, as with any older point.
-So it is if the last life goes on from none before it and has nothing yet that can be restored: what comes back then is what another server had. If the last life has only begun, the newest state is the one that it went on from.
+So it is if the last life goes on from none before it and has nothing yet that can be restored: what comes back then is what another server had. If the last life has only begun, the newest state is the one that it went on from, and not what the server before wrote behind that (`History::kept`): somebody may have gone back on purpose.
 
 `tools/backup/rot.py` damages and removes one object after the other, and looks what comes back.
 

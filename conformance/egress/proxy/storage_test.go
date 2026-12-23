@@ -27,6 +27,12 @@ func (h *home) all() []string {
 	return slices.Clone(h.heard)
 }
 
+func (h *home) forget() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.heard = nil
+}
+
 func atHome(t *testing.T) *home {
 	h := &home{}
 	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +63,7 @@ func TestStorage(t *testing.T) {
 		f.proxy.Config.Handler = New(old)
 		says := map[string]string{StorageHeader: "true", "Authorization": "AWS4", "Egress-Timeout-Ms": "5000"}
 
-		h.heard = nil
+		h.forget()
 		for _, one := range []struct{ method, path, body string }{{"PUT", "/bucket/log/1", "piece"}, {"GET", "/bucket/log/1", ""}, {"GET", "/bucket?list-type=2&prefix=a%2Fb", ""}, {"DELETE", "/bucket/log/1", ""}, {"HEAD", "/bucket/log/1", ""}} {
 			resp, body, err := f.do(t, one.method, h.URL+one.path, says, one.body)
 			if err != nil && one.method != "HEAD" || resp.StatusCode != 200 || resp.Header.Get("Egress-Error") != "" || resp.Header.Get("Etag") != "x" || body != "kept" && one.method != "HEAD" {
@@ -69,7 +75,7 @@ func TestStorage(t *testing.T) {
 		}
 
 		// A stranger can choose a URL, and so can a redirect. Neither says that it is the backups'.
-		h.heard = nil
+		h.forget()
 		port := strings.TrimPrefix(h.URL, "http://127.0.0.1")
 		for _, target := range []string{h.URL + "/bucket/log/1", "https://127.0.0.1" + port + "/bucket/log/1", "https://loop.zz" + port + "/bucket/log/1", "http://loop.zz" + port + "/bucket/log/1"} {
 			for _, method := range []string{"GET", "PUT", "POST"} {

@@ -368,6 +368,7 @@ tools/surface/older.py OLD NEW           # what a program from before there were
 tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills
 tools/surface/goat.py --directory DID_METHOD_PLC   # what an owner does with goat, against the same. In a network of its own: it says how
 tools/moves/run.py PROGRAM               # accounts that move, with the tools that people use: tools/moves/README.md
+docker/rehearsal/rehearse.py             # the compose project of docs/DOCKER.md, from an empty folder on, in the same network: the top of the file says what it wants. Twenty minutes
 tools/reference-tests/run.py PROGRAM     # the reference's own tests, asked of this server: tools/reference-tests/README.md
 REFERENCE=CHECKOUT tools/moves/spaces.py PROGRAM   # a space between the reference PDS and us, read by the reference's own client library, with kills, and moved from one to the other. 3 minutes
 tools/oauth/library.py                   # apps that sign people in, by the reference's own client library. 10 s

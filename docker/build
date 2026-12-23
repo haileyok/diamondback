@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Makes the image for docker/compose.yaml from the server's program, which has to be there already, and from this checkout. It wants Docker, and nothing is pushed.
+#
+#   docker/build --proved FOLDER     the program that tools/rattle/build-proved has made in FOLDER. docs/MEMORY-SAFETY.md says what is proved of it, and of no other
+#   docker/build --program FILE      any other build of the server, such as that of the README's "Getting started". No proof speaks of it
+#
+# The last line is the image's name, diamondback:COMMIT-PROGRAM, for IMAGE in .env. It never means another image, so nothing that runs changes by a build. `docker image inspect` shows the program's SHA-256 as the label
+# `program`.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname "$here")
+export LC_ALL=C DOCKER_CLI_HINTS=false BUILDX_NO_DEFAULT_ATTESTATIONS=1
+die() { echo "docker/build: $*" >&2; exit 1; }
+[[ $# == 2 ]] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+verdict="no proof speaks of it" compiler=unknown from=unknown
+case $1 in
+--proved)
+	program=$2/diamondback made_from=$2/diamondback.made-from
+	[[ -f $program && -f $made_from ]] || die "$2 has no diamondback and diamondback.made-from, which tools/rattle/build-proved COMMIT FOLDER makes"
+	[[ $(head -1 "$made_from") =~ ^([0-9a-f]{64})\ \ diamondback$ ]] || die "$made_from names no hash"
+	hash=${BASH_REMATCH[1]}
+	[[ $(sha256sum <"$program") == "$hash "* ]] || die "$program isn't the one that $made_from is about"
+	grep -qE "^verdict: proved sha256=$hash crates=[0-9]+ axioms=0$" "$made_from" || die "$made_from has no verdict \"proved\" for it without axioms"
+	from=$(sed -nE 's/^commit ([0-9a-f]{40})$/\1/p' "$made_from")
+	# The theorem holds only if no filter refuses a call that the program can make.
+	said=$("$root/tools/rattle/check-calls.py" "$program" 2>&1) || die "confine's filter refuses some of its calls, or nobody can say, and then the proof doesn't hold. tools/rattle/check-calls.py $program:
+$said"
+	verdict="proved to touch no memory but its own" compiler=rattle
+	if ! git -C "$root" diff --quiet "$from" HEAD -- crates 2>/dev/null; then
+		echo "docker/build: the program is from commit ${from:0:10}, and the crates of this checkout are others. It may know other settings" >&2
+	fi
+	;;
+--program)
+	program=$2
+	[[ -f $program ]] || die "there is no file $program"
+	hash=$(sha256sum <"$program" | cut -d' ' -f1)
+	;;
+*) die "--proved FOLDER or --program FILE" ;;
+esac
+[[ $(od -An -tx1 -N20 "$program" | tr -d ' \n') == 7f454c460201*3e00 ]] || die "$program is no program for Linux on x86-64"
+command -v readelf >/dev/null || die "readelf isn't here. It is in binutils"
+! readelf -l "$program" | grep -q INTERP || die "$program isn't static, and the image has no libc"
+
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+cp "$program" "$context/diamondback"
+printf 'sha256 %s\ncommit %s\n%s\n' "$hash" "$from" "$verdict" >"$context/program"
+commit=$(git -C "$root" rev-parse --short=10 HEAD 2>/dev/null || echo none)
+[[ -z $(git -C "$root" status --porcelain -- conformance/egress deploy docker 2>/dev/null) ]] || commit+=-changed
+tag=diamondback:$commit-${hash:0:10}
+docker build -q --platform linux/amd64 -f "$here/Dockerfile" --build-context "program=$context" --build-arg "PROGRAM=$hash" \
+	--label "program=$hash" --label "compiler=$compiler" --label "verdict=$verdict" --label "commit=$from" --label org.opencontainers.image.source=https://github.com/haileyok/diamondback \
+	--label org.opencontainers.image.licenses=MIT -t "$tag" "$root" >/dev/null
+echo "docker/build: sha256 $hash, $verdict" >&2
+echo "$tag"

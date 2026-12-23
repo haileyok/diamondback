@@ -271,10 +271,11 @@ fn clean(all: impl Iterator<Item = (u64, std::ops::Range<u64>)>) -> (usize, usiz
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let place = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into())).join(format!("cleaning-{}-{run}", std::process::id()));
     let keys = Keys::new(&[3; 32]);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let (keep, days) = (4 * DAY, 15);
     let (mut gone, mut there) = (0, 0);
     for (seed, broken) in all {
+        // Anew each time. What is cleaned goes by the clock too, and on a busy machine half a minute may pass here.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let _ = std::fs::remove_dir_all(&place);
         std::fs::create_dir_all(&place).unwrap();
         let mut hand = Target::Folder(place.clone()).hand(&keys);

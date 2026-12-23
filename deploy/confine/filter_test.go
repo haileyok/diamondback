@@ -77,6 +77,8 @@ func TestFilter(t *testing.T) {
 		{"IPv6", "server", x86, 41, [6]uint64{10, 1, 0}, denied},
 		{"netlink", "server", x86, 41, [6]uint64{16, 3, 0}, denied},
 		{"netlink for the proxy", "go", x86, 41, [6]uint64{16, 3, 0}, denied},
+		{"fsync, for what the proxy writes down", "go", x86, 74, [6]uint64{3}, allow},
+		{"renameat, for that", "go", x86, 264, [6]uint64{}, allow},
 		{"UDP for the proxy", "go", x86, 41, [6]uint64{2, 2, 0}, allow},
 		{"MPTCP for the proxy", "go", x86, 41, [6]uint64{10, 1, 262}, denied},
 		{"PR_SET_DUMPABLE", "server", x86, 157, [6]uint64{4, 0}, denied},

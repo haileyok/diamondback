@@ -426,7 +426,9 @@ class Run:
                 begins.append((first[life], first[life]))
             ends = [found for oldest, least in begins if (found := walk(life, oldest)) and found[1] >= least and found[1] > oldest]
             if ends:
-                return *max(ends), has_checkpoint
+                number, at, inside = max(ends)
+                # What a server had written behind the point that another one went on from was given up then.
+                return number, min([at, *(from_ for from_, to in self.ranges if from_ < at < to)]), inside, has_checkpoint
         return None
 
     async def restored(self, to, *more):
