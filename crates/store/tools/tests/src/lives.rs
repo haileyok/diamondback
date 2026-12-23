@@ -24,6 +24,8 @@ pub struct Life {
 impl Life {
     pub fn on(disk: Sim, now_ms: u64, least: Option<u64>) -> Life {
         let mut options = Options::new();
+        // What stays in memory would hide it if a test damages the disk.
+        options.recent_bytes = 0;
         options.segment_bytes = 64 << 10;
         options.by_hand = true;
         options.first_position = least.unwrap_or(options.first_position);

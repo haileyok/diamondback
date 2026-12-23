@@ -54,6 +54,8 @@ pub struct View<D: Disk> {
     pub(crate) base: Option<Arc<Kept<D::File>>>,
     /// What the log has that isn't in the files.
     pub(crate) tail: TailAt,
+    /// The memory that it took then.
+    pub(crate) tail_bytes: usize,
     pub(crate) segments: Segments<D::File>,
 }
 
@@ -109,7 +111,7 @@ impl<D: Disk> View<D> {
     /// How many bytes the account has on the disk, about: those of its files, and what the log says that isn't in them, by what that takes in memory. There a long key counts, and a long
     /// record doesn't before the housekeeper has written it into the files. What was deleted counts until he has written these anew.
     pub fn size(&self) -> Result<u64, ReadError> {
-        let mut size = self.shared.tail_of(self.owner) as u64;
+        let mut size = self.tail_bytes as u64;
         for (kept, _) in self.files() {
             size += self.table(kept, self.reads)?.length();
         }
@@ -155,6 +157,33 @@ impl<D: Disk> View<D> {
             }
             None => Ok(None),
         }
+    }
+
+    /// The records that these keys have, as many from the first key on as take `bytes` bytes together, and that of one key at least. Those that were written one after the
+    /// other are read together.
+    pub fn records(&self, keys: &[&[u8]], bytes: usize) -> Result<Vec<Option<Record>>, ReadError> {
+        let (mut are_there, mut places, mut size) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()), 0);
+        for key in keys {
+            let placed = self.find(&in_records(key), self.reads)?;
+            size += placed.as_ref().map_or(0, |placed| placed.length as usize);
+            if size > bytes && !are_there.is_empty() {
+                break;
+            }
+            are_there.push(placed.is_some());
+            places.extend(placed);
+        }
+        let mut blocks = places.iter().zip(self.fetch_all(&places, self.reads)?);
+        let mut records = Vec::with_capacity(are_there.len());
+        for is_there in are_there {
+            records.push(match if is_there { blocks.next() } else { None } {
+                Some((placed, block)) => {
+                    let (cid, bytes) = block?;
+                    Some(Record { cid, rev: Tid::from_u64(placed.rev), bytes })
+                }
+                None => None,
+            });
+        }
+        Ok(records)
     }
 
     /// `after` is a whole key, and not in the answer. With `reverse` they come from there down, or from the prefix's end. The answer ends with the
@@ -299,6 +328,7 @@ impl<D: Disk> View<D> {
             top: self.top.clone(),
             base: self.base.clone(),
             tail: self.tail.again(),
+            tail_bytes: self.tail_bytes,
             segments: self.segments.clone(),
         }
     }

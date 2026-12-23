@@ -2,11 +2,11 @@
 
 use std::fs::File;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::*;
 
@@ -155,6 +155,8 @@ pub struct Demo {
     pub kept: AtomicUsize,
     /// And how many of these have their answer.
     pub given_back: Arc<AtomicUsize>,
+    /// `/keep` waits no longer.
+    pub lets_go: Arc<AtomicBool>,
     pub log: Arc<Log>,
     /// Takes answers and gives them together after a while, as the thread that syncs the disk will.
     sync: Mutex<Sender<(Reply, Response)>>,
@@ -183,6 +185,7 @@ impl Demo {
             blocked: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
             given_back: Arc::new(AtomicUsize::new(0)),
+            lets_go: Default::default(),
             log: Arc::new(Log { events: Mutex::new(Vec::new()), waiting: Mutex::new(Vec::new()) }),
             sync: Mutex::new(sender),
             file,
@@ -226,6 +229,8 @@ impl Handler for Demo {
         self.handled.fetch_add(1, Ordering::Relaxed);
         let Request { head, body } = request;
         match (head.path.as_str(), body) {
+            // Which loop has the connection
+            ("/where", _) => reply.answer(typed(200, Body::Bytes(format!("{:?}", thread::current().id()).into_bytes()))),
             ("/hello", _) => reply.answer(typed(200, Body::Bytes(b"{\"version\":\"0.4.0\"}".to_vec()))),
             ("/echo", RequestBody::Bytes(bytes)) => {
                 let mut response = Response::new(200, Body::Bytes(bytes));
@@ -261,13 +266,16 @@ impl Handler for Demo {
                 thread::sleep(Duration::from_millis(number(&head, "ms", 10) as u64));
                 reply.answer(Response::text(200, "blocked"));
             }
-            // Keeps the body until it answers.
+            // Keeps the body until it answers: after so long, or once the test says so.
             ("/keep", RequestBody::Bytes(bytes)) => {
                 self.kept.fetch_add(1, Ordering::SeqCst);
                 let given_back = self.given_back.clone();
-                let wait = number(&head, "ms", 10) as u64;
+                let (wait, lets_go) = (number(&head, "ms", 10) as u64, self.lets_go.clone());
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(wait));
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(wait) && !lets_go.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(wait.min(10)));
+                    }
                     reply.answer(Response::text(200, &bytes.len().to_string()));
                     given_back.fetch_add(1, Ordering::SeqCst);
                 });

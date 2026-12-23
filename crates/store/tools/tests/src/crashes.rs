@@ -163,6 +163,7 @@ fn small(house: House, random: &mut Random, clock: &Arc<AtomicU64>, steady: &Arc
         event_bytes: *random.pick(&[1, 3000, 1 << 20]),
         row_bytes: 3000,
         node_bytes: *random.pick(&[0, 5000, 1 << 20]),
+        recent_bytes: *random.pick(&[0, 40_000, 1 << 20]),
         forget_after_ms: busy(200_000),
         base_bytes: 6000,
         checkpoint_bytes: busy(100 << 10),

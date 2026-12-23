@@ -14,6 +14,7 @@ use crate::sum::Secret;
 use crate::types::{ReadError, Reads, SubmitError};
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 ghost { from Rattle.store.specs.Batch use AreInside };
@@ -48,6 +49,13 @@ struct Group<F> {
     batches: Vec<(u64, Arc<Vec<u8>>)>,
     /// What they take in the group, with their lengths.
     length: usize,
+}
+
+/// The batches that became durable last, each with the position of its first byte. They are the ones that the queue had, so to keep them costs no copy, and whoever reads them needs no call of
+/// the system. What was written a moment ago is what is mostly asked for: sessions that go on, records that somebody changes, and those that others have just heard of.
+struct Recent {
+    batches: VecDeque<(u64, Arc<Vec<u8>>)>,
+    bytes: usize,
 }
 
 pub(crate) struct Queue<F> {
@@ -86,6 +94,8 @@ pub struct Limits {
     pub group: usize,
     /// What the end of each file keeps for batches that make room.
     pub reserve: u64,
+    /// How much of what is durable stays in memory.
+    pub recent: usize,
 }
 
 pub struct Log<F> {
@@ -97,9 +107,14 @@ pub struct Log<F> {
     pub(crate) queue: Mutex<Queue<F>>,
     /// For the sync thread: there is something to write.
     work: Condvar,
+    /// Nobody has told the sync thread of that yet, and it sleeps.
+    has_work: AtomicBool,
     /// For who waits until something is durable.
     moved: Condvar,
     durable: Durable,
+    recent: Mutex<Recent>,
+    /// Where `recent` begins, so that nobody takes its lock for what is older.
+    recent_from: AtomicU64,
 }
 
 /// What the sync thread did.
@@ -160,8 +175,11 @@ impl<F: DiskFile> Log<F> {
             clock,
             queue: Mutex::new(queue),
             work: Condvar::new(),
+            has_work: AtomicBool::new(false),
             moved: Condvar::new(),
             durable: Durable::new(synced),
+            recent: Mutex::new(Recent { batches: VecDeque::new(), bytes: 0 }),
+            recent_from: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -192,7 +210,7 @@ impl<F: DiskFile> Log<F> {
         room.min(LARGEST).saturating_sub(HEAD + LENGTH)
     }
 
-    /// Gives a batch its place, and leaves it to the sync thread. Gives the position of its first byte and the one behind its last. Each event's position is
+    /// Gives a batch its place, and leaves it to the sync thread, which sleeps on until somebody calls `wake`. Gives the position of its first byte and the one behind its last. Each event's position is
     /// written into it. Whoever calls this makes sure that nobody else does at the same time and sees the state in between.
     pub fn add(&self, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64), SubmitError>
         requires { AreInside (map place_of events.now) bytes }
@@ -208,21 +226,18 @@ impl<F: DiskFile> Log<F> {
         if kind == Use::Normal && queue.waiting > self.limits.waiting {
             return Err(SubmitError::Full);
         }
-        let (start, end, wakes) = self.put(&mut queue, bytes, events, kind)?;
-        drop(queue);
-        self.wake(wakes);
-        Ok((start, end))
+        self.put(&mut queue, bytes, events, kind)
     }
 
-    /// The sync thread takes the queue's lock first of all, so nobody wakes it who still has that: it would only run into it.
-    fn wake(&self, wakes: bool) {
-        if wakes {
+    /// Wakes the sync thread if there is something new for it and it sleeps. Whoever has called `add` or `roll` does this once he has no lock any more that others wait for: it is a call of the
+    /// system, and the sync thread takes the queue's lock first of all.
+    pub fn wake(&self) {
+        if self.has_work.load(Ordering::Acquire) && self.has_work.swap(false, Ordering::AcqRel) {
             self.work.notify_one();
         }
     }
 
-    /// The last answer is whether the sync thread has to be woken.
-    fn put(&self, queue: &mut Queue<F>, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64, bool), SubmitError>
+    fn put(&self, queue: &mut Queue<F>, bytes: Vec<u8>, events: &[Seq], kind: Use) -> Result<(u64, u64), SubmitError>
         requires { AreInside (map place_of events.now) bytes }
     {
         let length = bytes.len();
@@ -236,10 +251,13 @@ impl<F: DiskFile> Log<F> {
         queue.end = group.start + room_of(group.length);
         queue.waiting += length;
         queue.is_used |= matches!(kind, Use::Normal | Use::Deletion);
-        Ok((start, end, std::mem::replace(&mut queue.is_idle, false)))
+        if std::mem::replace(&mut queue.is_idle, false) {
+            self.has_work.store(true, Ordering::Release);
+        }
+        Ok((start, end))
     }
 
-    /// Begins a new file, unless nothing was said since the last one was begun. Its first batch is this empty one.
+    /// Begins a new file, unless nothing was said since the last one was begun. Its first batch is this empty one, and `wake` has to follow as after `add`.
     pub fn roll(&self) -> Result<Option<u64>, SubmitError> {
         let mut queue = self.queue.lock().unwrap();
         if queue.is_closed || queue.has_failed {
@@ -249,9 +267,7 @@ impl<F: DiskFile> Log<F> {
             return Ok(None);
         }
         queue.begin(LENGTH, &self.limits, &self.clock)?;
-        let (start, _, wakes) = self.put(&mut queue, Vec::new(), &[], Use::Empty)?;
-        drop(queue);
-        self.wake(wakes);
+        let (start, _) = self.put(&mut queue, Vec::new(), &[], Use::Empty)?;
         Ok(Some(start))
     }
 
@@ -265,6 +281,9 @@ impl<F: DiskFile> Log<F> {
         }
         loop {
             if at < self.durable() {
+                if let Some(bytes) = self.recent(at, length) {
+                    return Ok(bytes);
+                }
                 let after = segments.partition_point(|segment| segment.first <= at);
                 let segment = after.checked_sub(1).and_then(|index| segments.get(index)).ok_or(ReadError::Failed)?;
                 if at + length as u64 > segment.end {
@@ -284,6 +303,18 @@ impl<F: DiskFile> Log<F> {
                 return Err(ReadError::Failed);
             }
         }
+    }
+
+    /// These bytes, if one of the batches that became durable last has them all.
+    fn recent(&self, at: u64, length: usize) -> Option<Vec<u8>>
+        ensures { elim result [ Some bytes ↦ list.length bytes ≡ length | None ↦ ⊤ ] }
+    {
+        if at < self.recent_from.load(Ordering::Acquire) {
+            return None;
+        }
+        let (start, batch) = self.recent.lock().unwrap().find(at)?;
+        let from = (at - start) as usize;
+        Some(batch.get(from..from + length)?.to_vec())
     }
 
     /// The same into the first `length` bytes of `out`, which grows if it has to. For one who reads much and wants a little of it: a new vector would be filled with zeros each time.
@@ -348,12 +379,19 @@ impl<F: DiskFile> Log<F> {
         let synced = pen.synced();
         self.durable.note(synced);
         queue.pen = Some(pen);
-        if let Some(group) = queue.groups.pop_front() {
+        let group = queue.groups.pop_front();
+        if let Some(group) = &group {
             queue.waiting -= group.batches.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
         }
         queue.wants_next |= begins;
         if queue.waiters > 0 {
             self.moved.notify_all();
+        }
+        drop(queue);
+        if let Some(group) = group {
+            let mut recent = self.recent.lock().unwrap();
+            recent.keep(group.batches, self.limits.recent);
+            self.recent_from.store(recent.batches.front().map_or(u64::MAX, |batch| batch.0), Ordering::Release);
         }
         Written::Until(synced, begins)
     }
@@ -421,6 +459,27 @@ impl<F: DiskFile> Log<F> {
         let first = oldest.first;
         queue.segments = Arc::new(queue.segments[1..].to_vec());
         Some(first)
+    }
+}
+
+impl Recent {
+    /// They came after all that are here, which go for them if there is more than `most`. A single one that would take an eighth of that isn't kept.
+    fn keep(&mut self, batches: Vec<(u64, Arc<Vec<u8>>)>, most: usize) {
+        for (start, batch) in batches {
+            if batch.capacity() <= most / 8 {
+                self.bytes += batch.capacity();
+                self.batches.push_back((start, batch));
+            }
+        }
+        while self.bytes > most && let Some((_, batch)) = self.batches.pop_front() {
+            self.bytes -= batch.capacity();
+        }
+    }
+
+    /// The last batch that begins at this position or before it, with where that is.
+    fn find(&self, at: u64) -> Option<(u64, Arc<Vec<u8>>)> {
+        let after = self.batches.partition_point(|(start, _)| *start <= at);
+        self.batches.get(after.checked_sub(1)?).cloned()
     }
 }
 

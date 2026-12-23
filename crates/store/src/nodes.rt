@@ -20,13 +20,17 @@ const MOST: usize = 64;
 /// What an entry takes besides the node, about.
 const ENTRY: usize = 112;
 
+/// So many parts have a lock each, since every write asks for some eight nodes, whoever makes it.
+const PARTS: usize = 16;
+
 /// Accounts choose what their nodes are, so these have a random seed.
 type Entries = HashMap<(u32, [u8; 32]), Arc<Vec<u8>>, RandomState>;
 
 pub(crate) struct Nodes {
-    /// So many bytes for each half. With 0 nothing is kept.
+    /// So many bytes for each half of a part. With 0 nothing is kept.
     limit: usize,
-    halves: Mutex<Halves>,
+    /// By the first bits of the digest
+    parts: Vec<Mutex<Halves>>,
 }
 
 /// When the young ones are too many, they become the old ones, and the old ones go. As in rows.rt.
@@ -39,17 +43,24 @@ struct Halves {
 
 impl Nodes {
     pub fn new(bytes: usize) -> Nodes {
-        Nodes { limit: bytes / 2, halves: Mutex::new(Halves { young: Entries::default(), old: Entries::default(), bytes: 0 }) }
+        let part = |_| Mutex::new(Halves { young: Entries::default(), old: Entries::default(), bytes: 0 });
+        Nodes { limit: bytes / 2 / PARTS, parts: (0..PARTS).map(part).collect() }
+    }
+
+    fn part(&self, cid: &Cid) -> &Mutex<Halves> {
+        &self.parts[cid.digest[0] as usize % PARTS]
     }
 
     pub fn get(&self, owner: u32, cid: &Cid) -> Option<Arc<Vec<u8>>> {
-        let mut halves = self.halves.lock().unwrap();
         let key = (owner, cid.digest);
+        let mut halves = self.part(cid).lock().unwrap();
         if let Some(node) = halves.young.get(&key) {
             return Some(node.clone());
         }
         let node = halves.old.remove(&key)?;
-        self.add(&mut halves, key, node.clone());
+        let gone = self.add(&mut halves, key, node.clone());
+        drop(halves);
+        drop(gone);
         Some(node)
     }
 
@@ -58,27 +69,36 @@ impl Nodes {
         if nodes.len() > MOST || self.limit == 0 {
             return;
         }
-        let mut halves = self.halves.lock().unwrap();
         for (cid, node) in nodes {
-            if node.len() <= LONGEST {
-                self.add(&mut halves, (owner, cid.digest), Arc::new(node));
-            }
+            self.keep(owner, &cid, node);
         }
     }
 
     /// One that was read.
     pub fn put(&self, owner: u32, cid: &Cid, node: &[u8]) {
         if node.len() <= LONGEST && self.limit > 0 {
-            self.add(&mut self.halves.lock().unwrap(), (owner, cid.digest), Arc::new(node.to_vec()));
+            self.keep(owner, cid, node.to_vec());
         }
     }
 
-    fn add(&self, halves: &mut Halves, key: (u32, [u8; 32]), node: Arc<Vec<u8>>) {
+    fn keep(&self, owner: u32, cid: &Cid, node: Vec<u8>) {
+        if node.len() > LONGEST {
+            return;
+        }
+        let node = Arc::new(node);
+        let gone = self.add(&mut self.part(cid).lock().unwrap(), (owner, cid.digest), node);
+        drop(gone);
+    }
+
+    /// Gives back what goes for this. The caller drops it when it has the lock no more, as it may be thousands of nodes.
+    fn add(&self, halves: &mut Halves, key: (u32, [u8; 32]), node: Arc<Vec<u8>>) -> Option<Entries> {
         halves.bytes += ENTRY + node.len();
         halves.young.insert(key, node);
-        if halves.bytes > self.limit {
-            halves.old = std::mem::take(&mut halves.young);
-            halves.bytes = 0;
+        if halves.bytes <= self.limit {
+            return None;
         }
+        halves.bytes = 0;
+        let young = std::mem::take(&mut halves.young);
+        Some(std::mem::replace(&mut halves.old, young))
     }
 }

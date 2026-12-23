@@ -1,12 +1,12 @@
 //! The places that clients' connections have, and who has to go when they run out.
 //!
-//! All loops share them, so nobody has to go while the server has places, however Linux spreads the clients. When they run short, the loop that notices begins a round: each loop says who of its
+//! All loops share them, so nobody has to go while the server has places, whichever loop has the clients. When they run short, the loop that notices begins a round: each loop says who of its
 //! own may go, and the last one to say so picks among all of them. So a loop that has nobody to end gets its place from another one, and the next client goes to whichever loop had the connection
-//! that closed. If a loop is busy with something else for longer than `LOOKS`, the others go on without it, and nobody of its own has to go.
+//! that closed. They share the memory for connections in the same way: each has an even part, and may have what the others leave of theirs. Linux wakes the same loop for each new client as long as that one sleeps, so the loop that accepts a connection gives it to the one that has the fewest. If a loop is busy with something else for longer than `LOOKS`, the others go on without it, and nobody of its own has to go.
 
 use std::mem;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::mailbox::{Id, Mailbox, Message};
@@ -16,6 +16,9 @@ const FREE: usize = 16;
 
 /// There is one round in this time at most, since each looks at every connection. With 50,000 of them, all of which stay, that is 2 % of a core.
 pub(crate) const LOOKS: u64 = 100;
+
+/// A loop that has been at one turn for longer than this many milliseconds gets no connection from another one: nobody knows how much longer that takes, and whoever accepted it has time now.
+const BUSY: u64 = 10;
 
 /// Why a connection may have to go. The first ones go first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,17 +67,32 @@ struct Said {
     leaving: usize,
 }
 
+/// What the others see of a loop.
+struct Shown {
+    /// How many of the connections it has, or gets with its next messages.
+    share: AtomicUsize,
+    /// When it began its turn, or `u64::MAX` while it waits or starts.
+    turn: AtomicU64,
+    /// How much memory its connections hold.
+    held: AtomicUsize,
+    /// A loop writes these at each turn, so what the next one writes stands in other lines of the processor's caches.
+    _apart: [u64; 13],
+}
+
 pub(crate) struct Places {
     most: usize,
     taken: AtomicUsize,
     round: Mutex<Round>,
     loops: Vec<Arc<Mailbox>>,
+    shown: Vec<Shown>,
 }
 
 impl Places {
     pub fn new(most: usize, loops: Vec<Arc<Mailbox>>) -> Places {
         let round = Mutex::new(Round { number: 0, began: 0, open: 0, said: Said::default() });
-        Places { most, taken: AtomicUsize::new(0), round, loops }
+        let shown = |_| Shown { share: AtomicUsize::new(0), turn: AtomicU64::new(u64::MAX), held: AtomicUsize::new(0), _apart: [0; 13] };
+        let shown = loops.iter().map(shown).collect();
+        Places { most, taken: AtomicUsize::new(0), round, loops, shown }
     }
 
     /// Takes a place. `false` if there is none.
@@ -88,6 +106,61 @@ impl Places {
 
     pub fn leave(&self) {
         self.taken.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The loop `at` begins a turn, or it waits, with `u64::MAX`.
+    pub fn turn(&self, at: usize, now: u64) {
+        // A loop that has only a client is in no list.
+        if let Some(shown) = self.shown.get(at) {
+            shown.turn.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// The connections of the loop `at` hold so much memory now.
+    pub fn hold(&self, at: usize, held: usize) {
+        if let Some(shown) = self.shown.get(at) {
+            shown.held.store(held, Ordering::Relaxed);
+        }
+    }
+
+    /// The part of `memory`, which is for all loops, that each has whatever the others hold.
+    pub fn part(&self, memory: usize) -> usize {
+        memory / self.shown.len().max(1)
+    }
+
+    /// How much of `memory` the loop `at` may hold: what the others leave, and its part at least. If they want theirs back, this gets less, and the loop ends connections until it has no more. Until
+    /// then, for a second at the most unless it is busy, all together may have more than `memory`, but never twice as much.
+    pub fn room(&self, at: usize, memory: usize) -> usize {
+        let others = self.shown.iter().enumerate().filter(|(index, _)| *index != at).map(|(_, shown)| shown.held.load(Ordering::Relaxed)).sum();
+        memory.saturating_sub(others).max(self.part(memory))
+    }
+
+    /// Which loop gets a connection that the loop `at` has accepted: of those that aren't busy the one with the fewest, and this one if no other has less. It counts as that one's from now on.
+    pub fn share(&self, at: usize, now: u64) -> usize {
+        let count = |index: usize| self.shown[index].share.load(Ordering::Relaxed);
+        let (mut to, mut least) = (at, count(at));
+        for index in 0..self.shown.len() {
+            let is_busy = self.shown[index].turn.load(Ordering::Relaxed).saturating_add(BUSY) < now;
+            if !is_busy && count(index) < least {
+                (to, least) = (index, count(index));
+            }
+        }
+        self.shown[to].share.fetch_add(1, Ordering::Relaxed);
+        to
+    }
+
+    /// Hands a connection to the loop that `share` has named. If that one has ended it comes back, and is the loop `at`'s.
+    pub fn hand_over(&self, to: usize, at: usize, client: Message) -> Option<Message> {
+        let client = self.loops[to].post(client)?;
+        self.shown[to].share.fetch_sub(1, Ordering::Relaxed);
+        self.shown[at].share.fetch_add(1, Ordering::Relaxed);
+        Some(client)
+    }
+
+    /// A connection of the loop `at` has closed.
+    pub fn close(&self, at: usize) {
+        self.shown[at].share.fetch_sub(1, Ordering::Relaxed);
+        self.leave();
     }
 
     fn taken(&self) -> usize {
@@ -244,6 +317,24 @@ mod tests {
         // Those that a client has beside go with it: an idle one that is gone doesn't count any more.
         let beside = || vec![one(Idle, 1, 2, 1, 0), one(Request, 1, 2, 9, 0), one(Request, 2, 1, 1, 0)];
         assert_eq!(in_order(beside, 1), [0, 2, 1]);
+    }
+
+    #[test]
+    fn room() {
+        let places = |loops: usize| Places::new(8, (0..loops).map(|_| Arc::new(Mailbox::new().unwrap())).collect());
+        let four = places(4);
+        assert_eq!((four.part(1000), four.room(0, 1000)), (250, 1000));
+        four.hold(0, 600);
+        four.hold(1, 100);
+        assert_eq!([0, 1, 2, 3].map(|at| four.room(at, 1000)), [900, 400, 300, 300]);
+        // Nobody's part gets smaller by what others hold beyond theirs.
+        four.hold(2, 700);
+        assert_eq!([0, 1, 2, 3].map(|at| four.room(at, 1000)), [250, 250, 300, 250]);
+        four.hold(0, 0);
+        assert_eq!(four.room(3, 1000), 250.max(1000 - 800));
+        // One loop alone, and one that has only a client and is in no list
+        assert_eq!((places(1).room(0, 1000), places(0).room(0, 1000), places(0).part(1000)), (1000, 1000, 1000));
+        places(0).hold(0, 5);
     }
 
     /// Nobody goes while one place in 16 is free, who leaves anyway counts, and a loop that says nothing holds up nobody.

@@ -259,6 +259,11 @@ impl Store {
         Some(View::new(owner, Version(state.end), reads, self.shared.dice.clone()))
     }
 
+    pub fn view_of(&self, did: &str, reads: Reads) -> Option<(u32, View)> {
+        let number = self.account(did)?;
+        Some((number, self.view(number, reads)?))
+    }
+
     /// Those behind `position`, as many as fit in `max_bytes`, but at least one if there is any. Nothing is ever forgotten here, so there is no gap.
     /// The real store hides a deleted account's events once the deletion is durable. Here they are gone as soon as it is submitted.
     pub fn events_after(

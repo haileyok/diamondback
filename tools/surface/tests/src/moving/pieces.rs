@@ -485,6 +485,25 @@ fn an_import_that_fails_at_its_end() {
         assert!(again.text() == reply.text() && reply.at("error") == "InvalidRequest" && files(&world, alice.number) == 0);
         assert_eq!(upload.look(&world), (file.len(), true));
     }
+    // Its file goes only after the answer, and that takes a while with a long one. Whoever hears the answer can begin again at once.
+    for (file, status) in [(b"no repository at all".to_vec(), 400), (Elsewhere::with(&alice.did, &large(21)).file(), 200)] {
+        let upload = Upload::begin(&world, &alice.token, None, &file[..10]);
+        let mut last = upload.piece_job(10, true, file.len() - 10, Incoming::standin(&file[10..], true));
+        let mut reads = Reads::Cached;
+        let response = loop {
+            match last.run(&world.server, reads) {
+                Step::Cold | Step::Again => reads = Reads::Wait,
+                Step::Append => assert!(last.append(&world.server).is_ok()),
+                Step::Commit(_, response) => break response,
+                _ => panic!("something else"),
+            }
+        };
+        assert_eq!((response.status, files(&world, alice.number), last.needs_cleaning()), (status, 1, true));
+        let next = Upload::begin(&world, &alice.token, None, b"abc");
+        last.clean(&world.server);
+        drop(last);
+        assert_eq!((next.look(&world), files(&world, alice.number)), ((3, false), 1));
+    }
     let records = large(20);
     let file = Elsewhere::with(&alice.did, &records).file();
     let upload = Upload::begin(&world, &alice.token, None, &file);

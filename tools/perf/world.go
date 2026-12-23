@@ -345,6 +345,16 @@ func (w *World) groups() [][]Kind {
 		{{name: "applyWrites of 200", requests: n(5), run: alone(n(5), func(s *Server, round, i int) (int64, error) {
 			return w.apply(s, writer(s), true, fresh(round, 200*i), 200)
 		}), after: clear(200 * n(5))}},
+		{{name: "applyWrites of 200 deletes", requests: n(5), before: func(s *Server, round int) error {
+			for i := range n(5) {
+				if _, err := w.apply(s, writer(s), true, fresh(round, 200*i), 200); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, run: alone(n(5), func(s *Server, round, i int) (int64, error) {
+			return w.apply(s, writer(s), false, fresh(round, 200*i), 200)
+		})}},
 		{{name: "createRecord, 16 clients", requests: crowded / crowd * crowd, run: crowdCreates(crowded), after: crowdClear(crowded)}},
 		{{name: "getRecord", requests: n(1000), run: alone(n(1000), func(s *Server, round, i int) (int64, error) {
 			return w.read(s, s.accounts["big"], pick(round, i)%w.big)

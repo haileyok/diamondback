@@ -717,6 +717,11 @@ impl Store {
         inner.owners.range(first..).take(limit).map(|(number, owner)| (*number, owner.did.clone())).collect()
     }
 
+    pub fn view_of(&self, did: &str, reads: Reads) -> Option<(u32, View)> {
+        let number = self.account(did)?;
+        Some((number, self.view(number, reads)?))
+    }
+
     pub fn view(&self, owner: u32, reads: Reads) -> Option<View> {
         let view = self.view_now(owner, reads);
         let mut after = self.after_view.lock().unwrap();
@@ -880,6 +885,19 @@ impl View {
 
     pub fn head(&self) -> Option<Head> {
         self.data.head
+    }
+
+    pub fn records(&self, keys: &[&[u8]], bytes: usize) -> Result<Vec<Option<Record>>, ReadError> {
+        let (mut records, mut size) = (Vec::new(), 0);
+        for key in keys {
+            let record = self.record(key)?;
+            size += record.as_ref().map_or(0, |record| record.bytes.len());
+            if size > bytes && !records.is_empty() {
+                break;
+            }
+            records.push(record);
+        }
+        Ok(records)
     }
 
     pub fn record(&self, key: &[u8]) -> Result<Option<Record>, ReadError> {

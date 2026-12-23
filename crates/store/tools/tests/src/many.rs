@@ -35,6 +35,8 @@ impl World {
     }
 
     fn with(seed: u64, mut options: Options) -> World {
+        // Here it is about what is read from the disk.
+        options.recent_bytes = 0;
         let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
         let reports: Arc<Mutex<Vec<String>>> = Arc::default();
         let (time, told) = (clock.clone(), reports.clone());
@@ -313,6 +315,7 @@ fn a_damaged_one_among_good_ones() {
 #[test]
 fn a_missing_node_in_files_that_close() {
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.open_files = 2;
     let mut world = World::with(6, options);
     let mut accounts = Vec::new();
@@ -521,6 +524,7 @@ fn what_open_files_have_in_memory() {
         assert!(engine.view(account.number, Reads::Wait).unwrap().meta(b"nothing").unwrap().is_none());
     }
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.by_hand = true;
     options.segment_bytes = 1 << 20;
     let sizes: Vec<usize> = accounts.iter().map(|account| one(&options, account)).collect();
@@ -559,6 +563,7 @@ fn what_open_files_have_in_memory() {
 #[test]
 fn an_export_of_single_commits() {
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.segment_bytes = 2 << 20;
     options.node_bytes = 0;
     let mut world = World::with(9, options);

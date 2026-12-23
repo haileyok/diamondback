@@ -637,9 +637,10 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
         };
         let first = expected.iter().find(|n| events.all[**n].time_ms >= time).map(|n| events.all[*n].position.unwrap());
         let theirs = store.first_event_since(time).map(|position| position.0);
-        // With threads more may have become durable since.
         // With threads more may have become durable since, and old ones may have been forgotten. Only an older event than this is wrong.
-            let may_be = theirs == first || is_moving && (theirs.is_none() || first.is_none() || theirs >= first);
+        // One of a deleted account may come first if there are too many of those for one look, which takes thousands.
+        let is_earlier = crate::has_small_limits() && theirs.is_some_and(|its| first.is_none_or(|first| its < first));
+        let may_be = theirs == first || is_earlier || is_moving && (theirs.is_none() || first.is_none() || theirs >= first);
         same!(may_be, "first_event_since({time}) is {theirs:?}, and not {first:?}");
         if found.is_empty() {
             continue;
@@ -667,7 +668,9 @@ fn compare_events(store: &Engine<Sim>, state: &State, events: &mut Events<'_>, r
             let grows = some.windows(2).all(|pair| pair[0].0.0 < pair[1].0.0);
             grows && some.iter().all(|(at, bytes)| at.0 > from && visible.iter().any(|n| is_event(&events.all[*n], at.0, bytes)))
         };
-        let is_same = is_part && all == expected || is_moving && is_known(&theirs) && is_known(&all);
+        // One answer goes over so many events at the most, however few bytes they have.
+        let is_shorter = crate::has_small_limits() && expected.starts_with(&all) && !all.is_empty();
+        let is_same = is_part && (all == expected || is_shorter) || is_moving && is_known(&theirs) && is_known(&all);
         same!(is_same, "events_after({from}, {most}) gives {}, {} and not {}", theirs.len(), all.len(), expected.len());
     }
     Ok(())

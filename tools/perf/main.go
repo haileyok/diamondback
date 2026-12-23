@@ -69,6 +69,9 @@ func main() {
 	hold := flag.String("connections", "", "only say how much memory so many open connections take, such as 1000,10000, see hold.go")
 	fill := flag.Int("fill", 0, "only give an account so many records, see hold.go")
 	toggle := flag.Int("toggle", 0, "do only so many writes to one account, see toggle.go")
+	spread := flag.String("spread", "", "ask with so many clients at once, such as 1,8,64, on a server that has all of -cores, see spread.go")
+	cores := flag.String("cores", "0-3", "for -spread")
+	seconds := flag.Int("seconds", 3, "for -spread: how long each lasts")
 	flag.Parse()
 	if *get != "" {
 		res, err := http.Get(*get)
@@ -126,6 +129,20 @@ func main() {
 		return
 	}
 
+	if *spread != "" {
+		counts, err1 := numbers(*spread)
+		all, err2 := numbers(*cores)
+		if err := errors.Join(err1, err2); err != nil {
+			log.Fatal(err)
+		}
+		for _, s := range servers {
+			if err := w.spread(s, counts, all, *only, *seconds, *rounds); err != nil {
+				log.Fatalf("%s: %v", s.Name, err)
+			}
+		}
+		return
+	}
+
 	if *toggle > 0 {
 		for _, s := range servers {
 			if err := w.toggle(s, *toggle); err != nil {
@@ -153,13 +170,14 @@ func main() {
 			}
 		}
 	}
+	isAsked := func(k Kind) bool { return *only == "" || slices.Contains(strings.Split(*only, ";"), k.name) }
 	for round := 1 - *warm; round <= *rounds; round++ {
 		random.Shuffle(len(groups), func(i, j int) { groups[i], groups[j] = groups[j], groups[i] })
 		for _, group := range groups {
 			random.Shuffle(len(servers), func(i, j int) { servers[i], servers[j] = servers[j], servers[i] })
 			for _, s := range servers {
 				for _, k := range group {
-					if *only != "" && !slices.Contains(strings.Split(*only, ";"), k.name) && !k.isNeeded {
+					if !isAsked(k) && !(k.isNeeded && slices.ContainsFunc(group, isAsked)) {
 						continue
 					}
 					if s.lacks[k.name] {

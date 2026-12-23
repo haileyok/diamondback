@@ -70,7 +70,7 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 
 - **Signatures.** Most of `curve` is proved. That a signature which we make passes a check of it isn't, as that takes the mathematics of the curves. Tests cover it, with vectors that others made.
 - **`server`, `http`, `oauth`, `backup`, `cipher` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
-- **Much of `store` and `space`.** 341 of 886 functions have a contract in the one, and 69 of 190 in the other.
+- **Much of `store` and `space`.** 342 of 892 functions have a contract in the one, and 69 of 190 in the other.
 
 [docs/STATUS.md](docs/STATUS.md) says for each crate what is proved, what is only tested, and which faults and limits are known.
 
@@ -88,6 +88,8 @@ CPU time for one request in microseconds, the median, measured on 2026-12-22. Th
 | `getRepo`, once the data are in the account's files | 165,112 | 10,423 | 7,604 | 22 times |
 | `getRepo`, all written within the last day | 165,112 | 10,423 | 19,372 | 8.5 times |
 | `uploadBlob` of 1 MB | 5,069 | 3,727 | 3,965 | 1.3 times |
+
+With 64 clients at once, one write for nine reads, the server answers some 130,000 requests a second on four cores, half of them within 0.2 ms.
 
 `createSession` is only 1.8 times cheaper, as nearly all of it is password hashing, and an upload is mostly SHA-256. The export of an account that has just been written costs nearly twice what it costs cocoon.
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the ranges and the rest.

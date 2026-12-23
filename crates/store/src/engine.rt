@@ -221,7 +221,15 @@ impl<D: Disk> Engine<D> {
         self.shared.view(owner, reads)
     }
 
-    /// The durable events behind `position`: as many as fit in `max_bytes`, but at least one if there is any.
+    /// The number and the view of the account with this DID.
+    pub fn view_of(&self, did: &str, reads: Reads) -> Option<(u32, View<D>)> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap();
+        let number = state.accounts().number(did)?;
+        Some((number, shared.view_in(&mut state, number, reads)?))
+    }
+
+    /// The durable events behind `position`: as many as fit in `max_bytes`, but at least one if there is any, and never more than some thousands. So there may be others behind them however little they have.
     pub fn events_after(&self, position: Position, max_bytes: usize, reads: Reads) -> Result<Events, ReadError> {
         let shared = &self.shared;
         let mut from = Cursor::new(position.0);
@@ -357,6 +365,8 @@ impl<D: Disk> Shared<D> {
         }
         let is_large = state.tail() > self.options.tail_bytes;
         drop(state);
+        // Everybody needs the state, and nobody should wait for it as long as a call of the system takes.
+        self.log.wake();
         if was_small && is_large {
             self.call();
         }
@@ -411,6 +421,7 @@ impl<D: Disk> Shared<D> {
     {
         let version = state.applied();
         let (tail, account) = state.show(owner)?;
+        let tail_bytes = account.tail.size();
         Some(View {
             shared: self.clone(),
             owner,
@@ -420,6 +431,7 @@ impl<D: Disk> Shared<D> {
             top: account.top.clone(),
             base: account.base.clone(),
             tail,
+            tail_bytes,
             segments: self.log.segments(),
         })
     }
@@ -571,6 +583,8 @@ impl<D: Disk> Shared<D> {
         if let Some(start) = self.log.roll()? {
             state.go_to(start);
         }
+        drop(state);
+        self.log.wake();
         Ok(())
     }
 
@@ -579,6 +593,8 @@ impl<D: Disk> Shared<D> {
         let mut state = self.state.lock().unwrap();
         let (start, _) = self.log.add(Vec::new(), &[], Use::Empty)?;
         state.go_to(start);
+        drop(state);
+        self.log.wake();
         Ok(Ticket(start))
     }
 
@@ -616,6 +632,7 @@ impl<D: Disk> Shared<D> {
     /// account then.
     pub(crate) fn begin_alone(self: &Arc<Self>, account: u32) -> Result<(View<D>, u64), SubmitError> {
         let begun = self.try_alone(account);
+        self.log.wake();
         if matches!(begun, Err(SubmitError::NotYet)) {
             self.call();
         }
@@ -637,10 +654,6 @@ impl<D: Disk> Shared<D> {
         Ok((view, named))
     }
 
-    pub(crate) fn tail_of(&self, account: u32) -> usize {
-        self.state.lock().unwrap().tail_of(account)
-    }
-
     pub(crate) fn submit_files(&self, files: &Files) -> Result<Ticket, SubmitError> {
         let mut ready = Ready::new(&self.log.secret, Batch::empty(), Some(*files)).ok_or(SubmitError::Malformed)?;
         let mut state = self.state.lock().unwrap();
@@ -652,6 +665,8 @@ impl<D: Disk> Shared<D> {
         if let Some(named) = self.loading.lock().unwrap().get_mut(&files.account) {
             *named += 1;
         }
+        drop(state);
+        self.log.wake();
         Ok(Ticket(told.end()))
     }
 

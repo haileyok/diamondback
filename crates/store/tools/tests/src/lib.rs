@@ -49,6 +49,8 @@ mod positions;
 #[cfg(test)]
 mod readers;
 #[cfg(test)]
+mod recent;
+#[cfg(test)]
 mod review;
 #[cfg(test)]
 mod revs;
@@ -66,6 +68,8 @@ mod tail;
 mod tails;
 #[cfg(test)]
 mod waits;
+#[cfg(test)]
+mod waking;
 #[cfg(test)]
 mod world;
 
@@ -85,6 +89,11 @@ pub fn random(seed: u64) -> impl FnMut() -> u64 {
         state ^= state << 17;
         state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
+}
+
+/// Whether the store was built with small_limits.py.
+pub fn has_small_limits() -> bool {
+    std::env::var("STORE_LIMITS").is_ok_and(|it| it == "small")
 }
 
 /// The dice of a test: `count` seeds from `first` on, which are the same in each run, and then some that nobody has tried before, a quarter as many. If the test fails, it says which

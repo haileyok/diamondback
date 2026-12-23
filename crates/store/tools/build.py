@@ -4,6 +4,9 @@
     tools/build.py WORK [ARGUMENTS OF cargo]        "test -p tests --release" if there are none
 
 WORK is a folder in your scratch directory. What rustc says is about the logic, and not whether Rattle takes the code.
+
+STORE_LIMITS=small in the environment: with small_limits.py. Take another WORK for that, and only tests that don't count reads or wait for all events in one answer:
+`test -p tests --release -- crashes:: house:: keeper:: files:: names:: nodes:: revs:: review:: rows::`.
 """
 
 import os
@@ -14,6 +17,7 @@ here = pathlib.Path(__file__).resolve().parent
 root = here.parents[2]
 sys.path.insert(0, str(root / "tools"))
 import paths  # noqa: E402
+from small_limits import smaller  # noqa: E402
 from strip import convert_file  # noqa: E402
 
 NEEDS = {
@@ -54,6 +58,8 @@ def crate(work, name, needs):
         path = source.relative_to(folder)
         target = work / name / "src" / (path.with_suffix(".rs") if path.suffix == ".rt" else path)
         text = convert_file(source, folder)[0] if path.suffix == ".rt" else source.read_text()
+        if name == "store" and os.environ.get("STORE_LIMITS") == "small":
+            text = smaller(path.stem, text)
         # The tests are in a crate of their own, and some have to see how the store is made. Contracts are written out beside the functions, as they speak of
         # private fields: `test -p store --release` runs those.
         contracts = here / "contracts" / f"{path.stem}.rs"

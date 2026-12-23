@@ -75,6 +75,7 @@ impl World {
         let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
         let time = clock.clone();
         let mut options = Options::new();
+        options.recent_bytes = 0;
         options.by_hand = true;
         options.segment_bytes = 64 << 10;
         options.event_bytes = *random.pick(&[1, 5000, 1 << 20]);
@@ -355,6 +356,7 @@ fn a_clock_that_goes_ahead() {
         let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
         let time = clock.clone();
         let mut options = Options::new();
+        options.recent_bytes = 0;
         options.by_hand = true;
         options.clock = Arc::new(move || time.load(Ordering::Relaxed));
         options.steady = crate::forwards(options.clock.clone());
@@ -395,6 +397,7 @@ fn behind_a_crowd_that_is_gone() {
     let clock = Arc::new(AtomicU64::new(1_780_000_000_000));
     let time = clock.clone();
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.by_hand = true;
     options.clock = Arc::new(move || time.load(Ordering::Relaxed));
     options.steady = crate::forwards(options.clock.clone());
@@ -488,6 +491,7 @@ fn files_come_and_go_under_readers() {
     let (mut events, mut gaps, mut files) = (0, 0, 0);
     for round in 0..8 {
         let mut options = Options::new();
+        options.recent_bytes = 0;
         options.segment_bytes = 64 << 10;
         options.event_bytes = 1;
         options.segment_age_ms = 5;
@@ -577,6 +581,7 @@ fn files_come_and_go_under_readers() {
 #[test]
 fn whoever_is_told_finds_his_event() {
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.report = Arc::new(|text| panic!("{text}"));
     let engine = &Engine::open_on(Memory::default(), &options).unwrap();
     let time_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;

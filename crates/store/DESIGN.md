@@ -428,7 +428,7 @@ The store does this, and a model of it has to do the same (`tools/rig/store` doe
 5. Deleting a key that isn't there is no error. The store can't know without reading.
 6. `list` and `scan_meta`: `after` is a whole key and exclusive, `prefix` is bytes, and keys come back whole. With `reverse` they go down from `after`, or from the prefix's end. If any value of a list can't be read, all of it is `Failed`.
    A cached view says `Cold` also if it has passed over 1,000 deleted keys. Somebody can make so many, and the event loop shouldn't go through them.
-7. `events_after(p, max)`: events with a position above `p`, in order. If there are any, at least one, even if it is larger than `max`. A `p` before the oldest event that is kept starts there.
+7. `events_after(p, max)`: events with a position above `p`, in order. If there are any, at least one, even if it is larger than `max`. There may be more behind them although `max` isn't reached: one answer goes over 2,048 at the most. A `p` before the oldest event that is kept starts there.
    `gap` is `Forgotten` then, and `next` is where to go on. See "Which events are still there". It is `Lost` if some in front of what the answer has can't be read any more. See "An event that can't be read". An answer without events says that there was none up to the last durable one at that moment. Its `next` can be further on than `p`, over
    events of accounts that are gone, but never behind the last durable one. A cached call that has passed over 2,048 of those says `Cold`, as with a list.
 8. `last_event` is the last one ever given, also when none is kept any more, and also if its account was deleted. `None` only in a store that never had an event.
@@ -524,6 +524,10 @@ the account's top. Neither ever says anything else, so a write has nothing to ta
 **Nodes that were written or read lately stay there too** (`nodes.rt`, `Options::node_bytes`, 8 MB, nodes up to 8 KB). A write goes from the root of the tree to its key's place, along eight nodes in a repo of 10,000 records, and mostly the write before it has made
 all of them. Each was a read of its own. An entry belongs to one account: a CID says what a node is, but not whose, and a repo that lacks one is damaged whoever else has it. Imports leave nothing here, nor does a walk that may wait for the disk, or they would push out all
 the others. Damage to a node that is in memory shows only when the housekeeper reads it, or after the next start.
+
+**So do the batches that came to the disk last** (`log.rt`, `Options::recent_bytes`, 4 MB, none that takes more than an eighth of it). They are the ones that waited for the disk, so to keep them costs no copy. Whatever has a place in the log is looked for there first, and
+its sum is checked as if it came from the disk. Most of what a client asks for has just been written: a session that goes on, a record that somebody changes or deletes. A refreshSession made five reads and makes one in three times. Damage to what is in memory shows
+later here too.
 
 Measured (CPU time in us, the best of four runs by turns, and in brackets the median):
 
@@ -812,6 +816,7 @@ By calculation, for more accounts than were measured:
 | events for consumers | 32 MB | the same | 32 MB |
 | rows that were read lately | 16 MB | the same | `Options::row_bytes`, 16 MB |
 | nodes that were written or read lately | 8 MB | the same | `Options::node_bytes`, 8 MB |
+| batches that came to the disk last | 4 MB | the same | `Options::recent_bytes`, 4 MB |
 
 `Options::tail_bytes` counts what the entries take, with the room that the maps and the older versions leave free. A test holds the count against an allocator that counts (`tail::a_map_takes_what_it_says`),
 and `tools/cost.py` measures it for both compilers:
@@ -1387,6 +1392,9 @@ Next would come: a new base and top have what every key had at their position.
 | `busy.py`, with both compilers | what a record and an export cost several threads that read one account, and what if somebody writes to it all the time |
 | `bin/hose`, `bin/submit` | what a commit costs with 100 consumers that wait for it, and one that is behind and catches up; what `submit` costs whoever calls it |
 | `bin/crowd` | how long `submit` waits while consumers ask from before many events that nobody gets |
+
+**With small limits of its own** the store runs the same tests once more (`STORE_LIMITS=small`, `tools/build.py` and `tools/small_limits.py`). `Options` make the log, the memory and the bases small, but what one sheaf of pages, one run of a sort, one look at the events or one read has is built in,
+and a small store never comes to the second of them.
 
 **Each run throws new dice.** Every test with random histories has the seeds that it always has, and a quarter as many that nobody has tried before (`seeds` in `tools/tests/src/lib.rs`). If one fails it says with which, and `STORE_SEED=n` has that one again. `STORE_NEW=n` tries
 more of them, and `STORE_RUNS=n` more or fewer of the known ones. With threads a seed doesn't decide everything, so there it may take several tries. Known seeds alone are known histories: the two faults that this found in the store, a wait that went by the clock and a node with the rev of a record, had

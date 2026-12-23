@@ -733,9 +733,9 @@ fn a_damaged_byte() {
     let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut as_is = 0;
     for seed in crate::seeds(0, 240) {
-        // Nodes that stay in memory hide the damage until the next start.
+        // What stays in memory hides the damage until the next start.
         let mut options = small();
-        options.node_bytes = 0;
+        (options.node_bytes, options.recent_bytes) = (0, 0);
         let mut world = World::new(20_000 + seed, options);
         for _ in 0..4 {
             let ms = (world.random)() % DAY;

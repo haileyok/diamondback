@@ -1333,7 +1333,7 @@ fn who_reads_earlier_answers_keeps_its_place() {
     }
 }
 
-/// The loops share their places: nobody has to go before nearly all are taken, however Linux spreads the clients, and then somebody has to, whichever loop has whom.
+/// The loops share their places: nobody has to go before nearly all are taken, and then somebody has to, whichever loop has whom.
 #[test]
 fn loops_share_places() {
     let try_one = |loops: usize| {
@@ -1374,6 +1374,283 @@ fn loops_share_places() {
             scope.spawn(move || try_one(loops));
         }
     });
+}
+
+/// So many clients of each loop of this server.
+fn clients_by_loop(server: &Server, loops: usize, each: usize) -> Vec<Vec<TcpStream>> {
+    let mut found: std::collections::BTreeMap<Vec<u8>, Vec<TcpStream>> = Default::default();
+    for _ in 0..loops * each {
+        let mut stream = connect(server);
+        stream.write_all(b"GET /where HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        found.entry(read_response(&mut stream).1).or_default().push(stream);
+    }
+    assert!(found.len() == loops && found.values().all(|it| it.len() == each));
+    found.into_values().collect()
+}
+
+/// Sends a body that the server keeps for so long. Ends once it has it all, or has refused it.
+fn give(server: &Server, stream: &mut TcpStream, client: &str, size: usize, ms: usize) -> Option<String> {
+    let kept = server.demo.kept.load(Ordering::SeqCst);
+    let head = format!("POST /keep?ms={ms}&max=9000000 HTTP/1.1\r\nHost: a\r\nX-Client: {client}\r\nContent-Length: {size}\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&vec![7; size]));
+    stream.set_nonblocking(true).unwrap();
+    let mut refused = false;
+    assert!(eventually(60, || {
+        refused = stream.peek(&mut [0]).is_ok_and(|it| it > 0);
+        refused || server.demo.kept.load(Ordering::SeqCst) > kept
+    }));
+    stream.set_nonblocking(false).unwrap();
+    refused.then(|| read_head(stream)[9..12].to_string())
+}
+
+/// In milliseconds. No test waits for this.
+const HOUR: usize = 3_600_000;
+
+/// A loop may have what the others leave of the memory, and its even part for sure. Here are 32 MB, so 8 for each of four.
+#[test]
+fn loops_share_memory() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+        (options.loops, options.memory, options.client_memory) = (4, 32 << 20, 1 << 30);
+        options.client_header = Some("X-Client".to_string());
+    });
+    let mut all = clients_by_loop(&server, 4, 24);
+    let size = 2_000_000;
+    // How many of these are taken until there is no room. While one comes it may take twice as much as it has in the end.
+    let fill = |clients: &mut [TcpStream]| {
+        let count = clients.len();
+        let refused = clients.iter_mut().position(|stream| match give(&server, stream, "10.0.0.1", size, HOUR) {
+            None => false,
+            Some(refused) => refused == "503" || panic!("{refused}"),
+        });
+        refused.unwrap_or(count)
+    };
+    let (first, others) = all.split_first_mut().unwrap();
+    let alone = fill(first);
+    assert!((10..=16).contains(&alone), "{alone} on a loop that has all memory for itself, 32 MB");
+    // Each of the others has its part all the same, at once, and no more.
+    for (index, clients) in others.iter_mut().enumerate() {
+        let taken = fill(&mut clients[..12]);
+        assert!((2..=4).contains(&taken), "{taken} on loop {index}, which has 8 MB for sure");
+    }
+    server.demo.lets_go.store(true, Ordering::SeqCst);
+    for stream in &mut first[..alone] {
+        assert_eq!(read_response(stream).1, b"2000000");
+    }
+    // All of it is free again soon, for whoever needs it. A loop says within a second how much it still has.
+    assert!(eventually(10, || server.demo.given_back.load(Ordering::SeqCst) == server.demo.kept.load(Ordering::SeqCst)));
+    thread::sleep(Duration::from_millis(1_500));
+    server.demo.lets_go.store(false, Ordering::SeqCst);
+    let again = fill(&mut others[1][12..]);
+    assert!(again >= 10, "{again} once nobody else has any");
+    server.demo.lets_go.store(true, Ordering::SeqCst);
+}
+
+/// A loop has most of the memory with uploads that nobody reads yet, and nothing else happens there, so it sleeps without a time limit. The others want their parts, and it gives back what it has beyond
+/// its own all the same.
+#[test]
+fn a_loop_that_sleeps_gives_memory_back() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+        (options.loops, options.memory, options.client_memory) = (4, 32 << 20, 1 << 30);
+        (options.head_ms, options.idle_ms, options.pause_ms) = (1000, 1000, 1000);
+        options.client_header = Some("X-Client".to_string());
+    });
+    // The other loops' clients are gone after a second, so those who come later are theirs.
+    let mut waiting = clients_by_loop(&server, 4, 60).pop().unwrap();
+    for stream in &mut waiting {
+        stream.write_all(b"POST /hold-body HTTP/1.1\r\nHost: a\r\nX-Client: 10.0.0.1\r\nContent-Length: 5000000\r\n\r\n").unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let _ = stream.write(&vec![7; 3_000_000]);
+    }
+    let refused = |waiting: &[TcpStream]| waiting.iter().filter(|it| !matches!(it.peek(&mut [0]), Err(error) if error.kind() == ErrorKind::WouldBlock)).count();
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(refused(&waiting), 0);
+    let mut others: Vec<TcpStream> = (0..60).map(|_| connect(&server)).collect();
+    for stream in &mut others {
+        let _ = give(&server, stream, "10.0.0.2", 400_000, HOUR);
+    }
+    assert!(eventually(5, || refused(&waiting) > 10), "{} of 60 had to go", refused(&waiting));
+    server.demo.lets_go.store(true, Ordering::SeqCst);
+    server.demo.held.lock().unwrap().clear();
+}
+
+/// The more the other loops hold, the less a client may have in this one: all of `client_memory` while they hold nothing, and a quarter of it if a quarter is left.
+#[test]
+fn a_client_has_less_while_memory_is_short() {
+    let taken = |is_short: bool| {
+        let server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+            (options.loops, options.memory, options.client_memory) = (4, 32 << 20, 8 << 20);
+            options.client_header = Some("X-Client".to_string());
+        });
+        let mut all = clients_by_loop(&server, 4, 16);
+        let (first, others) = all.split_first_mut().unwrap();
+        if is_short {
+            // Each from somebody else, until there is no room.
+            for (index, stream) in others.iter_mut().flatten().enumerate() {
+                let _ = give(&server, stream, &format!("10.0.1.{index}"), 2_000_000, HOUR);
+            }
+        }
+        // While one comes it may take twice as much as it has in the end.
+        let taken = first.iter_mut().position(|stream| give(&server, stream, "10.0.0.1", 1_000_000, HOUR).is_some_and(|refused| refused == "429"));
+        server.demo.lets_go.store(true, Ordering::SeqCst);
+        taken.expect("one client takes more than he may have")
+    };
+    let (alone, short) = (taken(false), taken(true));
+    assert!((4..=9).contains(&alone), "{alone} of 1 MB, where he may have 8 MB");
+    assert!((1..=3).contains(&short), "{short} of 1 MB, where he may have 2 MB");
+}
+
+/// Linux wakes the same loop for each client that comes while that one sleeps. Whoever comes and stays goes to the loop with the fewest all the same, also after others have left. A loop that the
+/// machine keeps from running for 10 ms counts as busy and gets nobody, so this may take more than one try.
+#[test]
+fn loops_share_clients() {
+    let try_one = || {
+        let server = server_with("127.0.0.1:1".parse().unwrap(), |options| options.loops = 4);
+        let place_of = |stream: &mut TcpStream| {
+            stream.write_all(b"GET /where HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+            read_response(stream).1
+        };
+        let come = |count: usize| -> Vec<(Vec<u8>, TcpStream)> {
+            let streams: Vec<TcpStream> = (0..count).map(|_| connect(&server)).collect();
+            streams.into_iter().map(|mut stream| (place_of(&mut stream), stream)).collect()
+        };
+        let count = |all: &[(Vec<u8>, TcpStream)]| {
+            let mut counts = std::collections::BTreeMap::new();
+            all.iter().for_each(|(place, _)| *counts.entry(place.clone()).or_insert(0) += 1);
+            counts.into_values().collect::<Vec<usize>>()
+        };
+        let mut all = come(20);
+        let at_once = count(&all);
+        // One at a time, each once the one before has its answer: the loops sleep in between.
+        for _ in 0..4 {
+            all.extend(come(1));
+            thread::sleep(Duration::from_millis(20));
+        }
+        let one_by_one = count(&all);
+        // All of one loop's leave, and those who come next are its.
+        let left = all[0].0.clone();
+        all.retain(|(place, _)| *place != left);
+        thread::sleep(Duration::from_millis(300));
+        let new = come(6).iter().filter(|(place, _)| *place == left).count();
+        (at_once, one_by_one, new)
+    };
+    let mut tries = Vec::new();
+    assert!((0..12).any(|_| {
+        tries.push(try_one());
+        *tries.last().unwrap() == (vec![5; 4], vec![6; 4], 6)
+    }), "never even: {tries:?}");
+}
+
+/// A loop that is busy with one request for long can't take anybody. Others, who come meanwhile, get their answers from the loops that have time.
+#[test]
+fn nobody_waits_for_a_busy_loop() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| options.loops = 2);
+    let mut busy = connect(&server);
+    busy.write_all(b"GET /block?ms=3000 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(eventually(5, || server.demo.blocked.load(Ordering::SeqCst) == 1));
+    thread::sleep(Duration::from_millis(50));
+    let mut others: Vec<TcpStream> = (0..10).map(|_| connect(&server)).collect();
+    let start = Instant::now();
+    for stream in &mut others {
+        stream.write_all(b"GET /hello HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    }
+    let waited: Vec<u128> = others.iter_mut().map(|stream| {
+        read_response(stream);
+        start.elapsed().as_millis()
+    }).collect();
+    assert!(waited.iter().all(|it| *it < 1000), "they waited so many ms: {waited:?}");
+}
+
+/// Connections end in every way that there is, many at once, and what the loops count comes out right: whoever comes afterwards is spread evenly, and there are as many places as before.
+#[test]
+fn counts_stay_right() {
+    let server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+        options.loops = 4;
+        options.connections = 200;
+        options.client_connections = 20;
+        options.head_ms = 1000;
+    });
+    thread::scope(|scope| {
+        for index in 0..16u64 {
+            let server = &server;
+            scope.spawn(move || {
+                let mut random = index * 7919 + 1;
+                for turn in 0..150u64 {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    // Some have more connections than a client may, and are refused.
+                    let mut stream = connect_from([127, 0, (turn % 3) as u8, if random % 5 == 0 { 9 } else { 10 + index as u8 }], server);
+                    stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                    let request: &[u8] = match random % 8 {
+                        0 => b"",
+                        1 => b"GET /hello HTTP/1.1\r\nHost: a\r\n\r\n",
+                        2 => b"GET /hello HTTP/1.1\r\nHo",
+                        3 => b"nonsense\r\n\r\n",
+                        4 => b"GET /later?ms=30 HTTP/1.1\r\nHost: a\r\n\r\n",
+                        5 => b"GET /bytes?n=3000000 HTTP/1.1\r\nHost: a\r\n\r\n",
+                        6 => b"GET /hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                        _ => b"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nhalf",
+                    };
+                    let _ = stream.write_all(request);
+                    if random % 3 == 0 {
+                        let _ = stream.read(&mut [0; 100]);
+                    }
+                    if random % 11 == 0 {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        }
+    });
+    // Time for those that have no request.
+    thread::sleep(Duration::from_millis(2500));
+    let mut all = Vec::new();
+    let mut counts = std::collections::BTreeMap::new();
+    for index in 0..180usize {
+        let mut stream = connect_from([127, 1, (index / 10) as u8, 1], &server);
+        stream.write_all(b"GET /where HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        *counts.entry(read_response(&mut stream).1).or_insert(0) += 1;
+        all.push(stream);
+    }
+    // A loop that the machine keeps from running for 10 ms gets nobody meanwhile.
+    assert!(counts.len() == 4 && counts.values().all(|it| (40..=50).contains(it)), "{:?}", counts.values().collect::<Vec<_>>());
+}
+
+/// The server stops while clients come. Each gets an answer, or its connection ends, or nobody listens any more. Nobody is left without a word.
+#[test]
+fn nobody_is_forgotten_at_the_end() {
+    for round in 0..30u64 {
+        let server = server_with("127.0.0.1:1".parse().unwrap(), |options| {
+            options.loops = 4;
+            options.grace_ms = 500;
+        });
+        let goes_on = AtomicBool::new(true);
+        let address = server.address;
+        let forgotten = thread::scope(|scope| {
+            let clients: Vec<_> = (0..8).map(|_| {
+                let goes_on = &goes_on;
+                scope.spawn(move || {
+                    let mut forgotten = 0;
+                    while goes_on.load(Ordering::SeqCst) {
+                        let Ok(mut stream) = TcpStream::connect(address) else { break };
+                        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                        let _ = stream.write_all(b"GET /hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+                        match stream.read(&mut [0; 1000]) {
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => forgotten += 1,
+                            _ => {}
+                        }
+                    }
+                    forgotten
+                })
+            }).collect();
+            thread::sleep(Duration::from_millis(20 + round));
+            server.stop.stop();
+            thread::sleep(Duration::from_millis(100));
+            goes_on.store(false, Ordering::SeqCst);
+            clients.into_iter().map(|it| it.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(forgotten, 0, "round {round}");
+    }
 }
 
 /// An upload that has to wait since its handler does something else has its time for itself again after that.

@@ -455,11 +455,12 @@ fn converse(rng: &mut Rng, address: SocketAddr, name: &str, report: &Report) {
             let method = last.bytes[..5].to_vec();
             let start = sent.len() - last.bytes.len();
             let mut bytes = last.bytes;
-            // The upstream may then get another body than the one that belongs to the id.
-            report.spoiled.lock().unwrap().insert(last.id);
             for _ in 0..1 + rng.below(3) {
                 spoil(rng, &mut bytes);
             }
+            // The upstream may then get another body than the one that belongs to the id, or this body under the id of one of the requests before it.
+            let is_in = |id: &str| bytes.windows(id.len()).any(|it| it == id.as_bytes());
+            report.spoiled.lock().unwrap().extend(asks.iter().map(|it| it.id.clone()).filter(|it| is_in(it)).chain([last.id]));
             bytes.extend_from_slice(b"GET /hello?id=after HTTP/1.1\r\nHost: a\r\n\r\n");
             // Whether the answer has a body has to be known.
             if method == b"HEAD " || bytes.starts_with(b"HEAD ") {

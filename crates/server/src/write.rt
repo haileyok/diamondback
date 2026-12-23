@@ -18,8 +18,8 @@ use json::Json;
 use lexicon::Validity;
 use oauth::Need;
 use repo::{Action, RepoError, Write};
-use std::collections::{BTreeMap, BTreeSet};
-use store::{Batch, Head, Reads, View};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use store::{Batch, Head, Reads, Record, View};
 use syntax::{Did, Tid};
 
 /// The most writes in one commit, with the deletes that a createRecord adds.
@@ -246,8 +246,8 @@ fn check_record(turn: &Turn, current: Option<&Cid>) -> Result<(), Stop> {
     Err(Fault::named("InvalidSwap", &message).into())
 }
 
-/// Does the writes, one after the other, in one commit. Their records are gone afterwards.
-fn commit(turn: &Turn, found: &Found, head: &Head, writes: &mut [Ready]) -> Result<Committed, Stop> {
+/// Does the writes, one after the other, in one commit. Their records are gone afterwards. `old`: the record that a single write changes or deletes, if somebody has read it.
+fn commit(turn: &Turn, found: &Found, head: &Head, writes: &mut [Ready], old: Option<Record>) -> Result<Committed, Stop> {
     let Some(did) = Did::parse(&found.did) else { return Err(Fault::internal("a DID that isn't one").into()) };
     let signing = found.signing_key()?;
     if writes.iter().any(|write: &Ready| write.action != Action::Delete) {
@@ -282,7 +282,7 @@ fn commit(turn: &Turn, found: &Found, head: &Head, writes: &mut [Ready]) -> Resu
     batch.commits.push(applied.commit);
     // Nobody asks for the blobs before the writes are done. So whoever names one that isn't there has had the tree made, and pays for it.
     let none = BTreeSet::new();
-    let pointed = find_blobs(found, writes, &mut batch).and_then(|blobs| point(turn, found, writes, &blobs, &none, rev, MOST_ROWS, &mut batch));
+    let pointed = find_blobs(found, writes, &mut batch).and_then(|blobs| point(turn, found, writes, old, &blobs, &none, rev, MOST_ROWS, &mut batch));
     let unneeded = match pointed {
         Ok(Some(unneeded)) => unneeded,
         Ok(None) => return Err(Stop::Late(Fault::new(413, "PayloadTooLarge", "Too much changes at once"), weigh(&batch))),
@@ -385,13 +385,35 @@ fn nets(writes: &[Ready]) -> BTreeMap<String, Net> {
     nets
 }
 
-/// Puts the rows into `batch` that say what the account's records point at once all writes are done. `blobs` are the rows of those that
+/// So many bytes of old records are read together.
+const TOGETHER: usize = 1 << 20;
+
+/// The records that a commit changes or deletes, as they were, one after the other. Each batch of deletes reads many, and those of one time mostly stand together.
+struct Olds<'a> {
+    view: &'a View,
+    /// Those that are still to be read
+    keys: &'a [&'a [u8]],
+    read: VecDeque<Option<Record>>,
+}
+
+impl Olds<'_> {
+    fn next(&mut self) -> Result<Option<Record>, Stop> {
+        if self.read.is_empty() {
+            self.read = self.view.records(self.keys, TOGETHER)?.into();
+            self.keys = &self.keys[self.read.len()..];
+        }
+        Ok(self.read.pop_front().flatten())
+    }
+}
+
+/// Puts the rows into `batch` that say what the account's records point at once all writes are done. `old` is as `commit` has it. `blobs` are the rows of those that
 /// the writes name, by key. `later` has the keys of those that records will name which are written next. Gives the blobs that no record
 /// names any more, whose files go. `None`: the rows take more than `room`, by what the store counts.
 pub fn point(
     turn: &Turn,
     found: &Found,
     writes: &[Ready],
+    old: Option<Record>,
     blobs: &BTreeMap<Vec<u8>, Blob>,
     later: &BTreeSet<Vec<u8>>,
     rev: Tid,
@@ -406,11 +428,17 @@ pub fn point(
     let mut losers: BTreeMap<Vec<u8>, (Cid, usize)> = BTreeMap::new();
     let mut size = 0;
     let mut weight = 0;
-    for (key, net) in &nets(writes) {
+    let nets = nets(writes);
+    let changed: Vec<&[u8]> = nets.iter().filter(|(_, net)| !net.is_new).map(|(key, _)| key.as_bytes()).collect();
+    let mut olds = match old {
+        Some(old) => Olds { view, keys: &[], read: VecDeque::from([Some(old)]) },
+        None => Olds { view, keys: &changed, read: VecDeque::new() },
+    };
+    for (key, net) in &nets {
         let begin = batch.meta.len();
         let (collection, rkey) = parts(key);
         let record = key.as_bytes();
-        let old = if net.is_new { None } else { view.record(record)? };
+        let old = if net.is_new { None } else { olds.next()? };
         let write = &writes[net.last];
 
         let mut uses: BTreeMap<Vec<u8>, Cid> = BTreeMap::new();
@@ -610,7 +638,7 @@ pub fn apply_writes(turn: &mut Turn) -> Result<Done, Stop> {
         writes.push(prepare(turn, action, item, record, Some(spare), &format!("$.writes[{}].record", i))?);
     }
     check_commit(turn, &head)?;
-    let done = commit(turn, &found, &head, &mut writes)?;
+    let done = commit(turn, &found, &head, &mut writes, None)?;
     let mut results = Vec::with_capacity(writes.len());
     for (write, cid) in writes.iter().zip(&done.cids) {
         let kind = match write.action {
@@ -655,7 +683,7 @@ pub fn create_record(turn: &mut Turn) -> Result<Done, Stop> {
     }
     writes.push(write);
     check_commit(turn, &head)?;
-    let done = commit(turn, &found, &head, &mut writes)?;
+    let done = commit(turn, &found, &head, &mut writes, None)?;
     let answer = answer.put("commit", done.commit.clone()).maybe("validationStatus", status);
     Ok(done.done(answer))
 }
@@ -671,7 +699,7 @@ pub fn delete_record(turn: &mut Turn) -> Result<Done, Stop> {
     };
     check_commit(turn, &head)?;
     check_record(turn, Some(&current.cid))?;
-    let done = commit(turn, &found, &head, &mut [Ready::delete(key)])?;
+    let done = commit(turn, &found, &head, &mut [Ready::delete(key)], Some(current))?;
     let answer = Obj::new().put("commit", done.commit.clone());
     Ok(done.done(answer))
 }
@@ -682,7 +710,8 @@ pub fn put_record(turn: &mut Turn) -> Result<Done, Stop> {
     // Both, whatever it turns out to be, as in the reference.
     ask(turn, Action::Create, turn.input)?;
     ask(turn, Action::Update, turn.input)?;
-    let current = found.view.record(key_of(turn.input, None).as_bytes())?.map(|record| record.cid);
+    let old = found.view.record(key_of(turn.input, None).as_bytes())?;
+    let current = old.as_ref().map(|record: &Record| record.cid);
     let action = if current.is_some() { Action::Update } else { Action::Create };
     let mut record = turn.input.get("record").unwrap_or(&Json::Null);
     let renewed;
@@ -700,7 +729,7 @@ pub fn put_record(turn: &mut Turn) -> Result<Done, Stop> {
     }
     check_commit(turn, &head)?;
     check_record(turn, current.as_ref())?;
-    let done = commit(turn, &found, &head, &mut [write])?;
+    let done = commit(turn, &found, &head, &mut [write], old)?;
     let answer = answer.put("commit", done.commit.clone()).maybe("validationStatus", status);
     Ok(done.done(answer))
 }

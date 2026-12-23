@@ -77,6 +77,26 @@ Beside it:
 These are the least and the most of the three runs, of which the reference was in one. The 208 was in one of them, and the others had 24 and 31. Ours takes more than that because one thread more looks each second whether the operator has begun a round through all identities, and two look every five seconds for what has to
 go out about spaces: three calls of the system a second, and not 1.4.
 
+## Many clients on many cores
+
+Everything above is one core. This is the server with 4 cores of two threads each, and 64 clients that each ask for the next thing as soon as they have an answer, each over one connection and, if they write, each in an account of its own. The driver and other work had the rest of the machine, at a load of 20 to
+37. Medians of four runs of 3 s, by turns with the program from before the change (`tools/perf`, `-spread`):
+
+| 8 event loops | before | now |
+|---|---|---|
+| createRecord, a second | 12,600 (11,300–19,900) | **27,400 (23,500–35,200)** |
+| half of them within | 4.1 ms | 1.8 ms |
+| nine reads and a write, by turns | 41,100 (39,500–41,400) | **131,500 (82,600–226,200)** |
+| half of them within | 1.38 ms | 0.18 ms |
+| getSession | 120,400 (57,900–208,600) | **181,500 (129,600–239,300)** |
+
+With 16 clients it is about twice as many, too. **Before, more loops brought next to nothing:** all of them wait for new connections, Linux wakes the same one each time as long as that one sleeps, and it kept whomever it accepted. So behind a proxy, which keeps its connections, one core did nearly all
+the work. Now each connection goes to the loop with the fewest, unless that one has been at a single turn for more than 10 ms. The loops share one budget of memory for requests, of which each may have what the others leave. The one-client numbers above don't change by it.
+
+A request costs more CPU than when it has a core for itself, a createRecord 96 us and not 60 to 70: two threads share each core here, and at 27,000 writes a second a tenth of the time goes to waiting for the lock of the store's index, which a write holds while it notes where its records are.
+
+**Several loops on a single core are a loss.** An event for 100 consumers then costs 1.16 times as much as before, since each loop that has some of them is woken. `DIAMONDBACK_LOOPS` is one for each core unless it is set, and a container that gets less of the processor than the program can see should set it.
+
 ## Memory, disk and start
 
 By `several.sh .. -- -small -connections 1000,10000 -fill 1000000` and `start.py`. The records are those of the mixed repo, 353 bytes each with their share of the tree, 200 with each commit.
@@ -139,10 +159,16 @@ Each step was compared with the build before it, both on one core and asked by t
 | 8. Session tokens are signed with a key whose first blocks are hashed, the row of known networks is read once, and a list of four keys takes four from the map and not 64 | refreshSession: 305,000 instructions to 230,000 | token, server, store |
 | 9. A key that signs request after request gets a table of its multiples, 16 KB | a request with a DPoP proof: 177 us to 98 | curve, oauth, server |
 | 10. SHA-256: a round carries on in which bits two of its words differ, four words of a block are loaded at once, and the schedule rotates two words with one shift. Proved again | 64 KB: 204 us to 168. uploadBlob 0.89 to 0.92 | hash |
+| 11. A connection goes to the event loop with the fewest, whichever has accepted it | with many clients and 8 loops 1.5 to 3.2 times as many requests, see "Many clients on many cores" | http, `places.rt` |
+| 12. The old records that a batch changes or deletes are read together, and a single one once and not twice | applyWrites of 200 deletes: 882 us to 682 | server, `write.rt`; store, `view.rt` |
+| 13. The last 4 MB of the log stay in memory | refreshSession: 5% fewer instructions, the kernel's among them. Most others: nothing that we could measure | store, `log.rt` |
+| 14. The disk's thread is woken only once the index's lock is free, an account is looked up once for each request, and the nodes in memory have 16 locks | createRecord with 64 clients: 3 to 4% less | store, server |
 
 **Not reached:** we wanted 30% less for a createRecord, an upload, and what a sign-in does beside its hash. A createRecord and an upload got a tenth each. Of a createRecord four tenths of what is left are the kernel's, and most of the rest is the signature and the hashes that the protocol asks for. An upload is nearly all hash. A sign-in's part without the hash is 4% of it, and what we gained there is within the noise.
 
 ## Looked at, and left
+
+- **What a profiler says of calls of the system.** One that traces each call makes them look dearer than they are: of a createRecord 61% seemed to be the kernel's, and it is 40% without the tracing. Step 13 came from such a number, and brought much less than that had promised.
 
 - **SHA-256** is computed with ordinary instructions here, and 64 KB take 168 us; by turns on the same core OpenSSL takes 134 in the same way, and 27.5 with the processor's own instructions for it.
 - **The kernel can compute SHA-256 for a program** (`AF_ALG`), with those instructions and even from a file that it has in its cache. We haven't measured it. But it's a way into the kernel that a sandbox should rather close.
@@ -249,5 +275,7 @@ tools/perf/steps.py FOLDER getRecord --tree server::read::get_record
 WATCH=1 SERVER=OTHER tools/perf/run.sh rattle OURS           # samples of where the time goes, the kernel's too
 tools/perf/several.sh NONE now=OURS -- -small -connections 1000,10000 -fill 1000000    # KEEP=1, and then start.py with the folder of its state
 ```
+
+For many clients on many cores: `SERVER=OURS OURS_ENV=DIAMONDBACK_LOOPS=8 tools/perf/run.sh start`, and then `tools/perf/run.sh measure -skip reference -spread 16,64 -cores 0-3,24-27`.
 
 `stops.c`, which takes the samples, stops whichever thread answers first. On a machine as busy as this one that isn't always the one that ran, if two of ours want to: so its shares hold for a client that asks alone, and not for sixteen at once.

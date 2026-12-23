@@ -273,15 +273,18 @@ impl<H: Handler> Loop<H> {
             } else if self.listener.is_some() && self.places.are_all_taken() {
                 // Nobody tells us of the clients that wait for a place.
                 LOOKS as u32
-            } else if !self.wheel.is_empty() || self.ends_at != 0 || self.is_resting() {
+            } else if !self.wheel.is_empty() || self.ends_at != 0 || self.is_resting() || self.held > self.places.part(self.options.memory) {
+                // The last of these: another loop may want its part of the memory, and nobody tells us.
                 1000 - (self.now % 1000) as u32
             } else {
                 u32::MAX
             };
+            self.places.turn(self.index, u64::MAX);
             let count = sys::wait(sys::number(&self.epoll), &mut events, timeout);
 
             self.mailbox.awake();
             self.read_clock();
+            self.places.turn(self.index, self.now);
 
             for index in 0..count {
                 let (what, key) = sys::event_at(&events, index);
@@ -319,8 +322,12 @@ impl<H: Handler> Loop<H> {
             self.deliver(message);
             self.make_room();
         }
-        for id in wakes.drain(..) {
-            self.look_at(id, 0);
+        if !wakes.is_empty() {
+            for id in wakes.drain(..) {
+                self.look_at(id, 0);
+            }
+            // The others see what these hold now, though this loop may sleep next.
+            self.make_room();
         }
     }
 
@@ -376,6 +383,7 @@ impl<H: Handler> Loop<H> {
                 self.settle(id, connection, is_kept);
             }
             Message::Fetch(fetch) => self.fetch(*fetch),
+            Message::Client(socket, peer) => self.welcome(socket, peer),
             Message::Look(round) => self.asked = Some(round),
             Message::End(chosen) => self.end_chosen(chosen),
             Message::Stop => self.stop(),
@@ -387,15 +395,27 @@ impl<H: Handler> Loop<H> {
     /// The status with which a client's request is refused for want of memory. For one that needs little an eighth is left on top,
     /// and it doesn't matter how much its client has: others may have the same address.
     pub fn refusal(&mut self, client: &IpAddr, needs_much: bool) -> Option<u16> {
-        let most = if needs_much { self.options.memory } else { self.options.memory + self.options.memory / 8 };
+        let most = |room: usize| if needs_much { room } else { room + room / 8 };
         // Answers that wait in the mailbox will be some connection's.
-        if self.held + self.mailbox.held() > most {
+        if self.held + self.mailbox.held() > most(self.places.part(self.options.memory)) && self.held + self.mailbox.held() > most(self.room()) {
             self.make_room();
-            if self.held + self.mailbox.held() > most {
+            if self.held + self.mailbox.held() > most(self.room()) {
                 return Some(503);
             }
         }
-        if needs_much && self.clients.held(client) > self.options.client_memory { Some(429) } else { None }
+        if needs_much && self.is_too_much(self.clients.held(client)) { Some(429) } else { None }
+    }
+
+    /// How much of the memory for all loops this one may hold now.
+    fn room(&self) -> usize {
+        self.places.room(self.index, self.options.memory)
+    }
+
+    /// Whether a client that holds this much of this loop's memory has to wait before it gets more. While the other loops hold little he may have `client_memory` here, and the less there is left, the
+    /// less he may have: once all is taken, that much on all loops together.
+    fn is_too_much(&self, held: usize) -> bool {
+        let most = |room: usize| (self.options.client_memory as u128 * room as u128 / self.options.memory.max(1) as u128) as usize;
+        held > most(self.places.part(self.options.memory)) && held > most(self.room())
     }
 
     /// Puts a connection into a client's account, or takes it out of all. `false` if the client then has too many.
@@ -462,7 +482,11 @@ impl<H: Handler> Loop<H> {
         if let Some(client) = self.greedy.take() {
             self.trim(client);
         }
-        let most = self.options.memory;
+        self.places.hold(self.index, self.held);
+        if self.held <= self.places.part(self.options.memory) {
+            return;
+        }
+        let most = self.room();
         // It takes a look at every connection, so not again before something has changed.
         if self.held <= most || (self.held < self.searched_held + most / 64 && self.now < self.searched_at + 100) {
             return;
@@ -477,6 +501,7 @@ impl<H: Handler> Loop<H> {
                 self.end_for_room(id);
             }
         }
+        self.places.hold(self.index, self.held);
         self.searched_at = self.now;
         self.searched_held = self.held;
     }
@@ -609,7 +634,7 @@ impl<H: Handler> Loop<H> {
             }
             self.assign(&mut connection, None);
             self.served -= 1;
-            self.places.leave();
+            self.places.close(self.index);
             // If it doesn't listen, that was for want of what this one had.
             let _ = self.listen();
             return;
@@ -1059,19 +1084,12 @@ impl<H: Handler> Loop<H> {
             }
             match sys::accept(listener.as_raw_fd() as u32) {
                 Ok((socket, peer)) => {
-                    sys::set_buffers(sys::number(&socket), self.options.send_buffer, self.options.receive_buffer);
-                    let mut connection = Box::new(Connection::new(TcpStream::from(socket), peer, true, self.now));
-                    connection.deadline = self.now + self.options.head_ms;
-                    connection.kernel = (2 * self.options.send_buffer as usize, 2 * self.options.receive_buffer as usize);
-                    if self.options.client_header.is_none() && !self.assign(&mut connection, Some(one_of(peer.ip()))) {
-                        // It closes as it goes out of scope.
-                        self.assign(&mut connection, None);
-                        self.places.leave();
-                        continue;
+                    let to = self.places.share(self.index, sys::milliseconds());
+                    if to == self.index {
+                        self.welcome(socket, peer);
+                    } else if let Some(Message::Client(socket, peer)) = self.places.hand_over(to, self.index, Message::Client(socket, peer)) {
+                        self.welcome(socket, peer);
                     }
-                    self.served += 1;
-                    let id = self.place();
-                    self.settle(id, connection, true);
                 }
                 Err(error) => {
                     self.places.leave();
@@ -1088,6 +1106,24 @@ impl<H: Handler> Loop<H> {
                 }
             }
         }
+    }
+
+    /// Takes a new connection that `Places::share` has counted as this loop's. If it isn't kept, it closes as it goes out of scope.
+    fn welcome(&mut self, socket: OwnedFd, peer: SocketAddr) {
+        if self.ends_at != 0 {
+            return self.places.close(self.index);
+        }
+        sys::set_buffers(sys::number(&socket), self.options.send_buffer, self.options.receive_buffer);
+        let mut connection = Box::new(Connection::new(TcpStream::from(socket), peer, true, self.now));
+        connection.deadline = self.now + self.options.head_ms;
+        connection.kernel = (2 * self.options.send_buffer as usize, 2 * self.options.receive_buffer as usize);
+        if self.options.client_header.is_none() && !self.assign(&mut connection, Some(one_of(peer.ip()))) {
+            self.assign(&mut connection, None);
+            return self.places.close(self.index);
+        }
+        self.served += 1;
+        let id = self.place();
+        self.settle(id, connection, true);
     }
 
     // ---- The end
@@ -1173,7 +1209,7 @@ fn standing(connection: &mut Connection, now: u64, least: u64) -> Standing {
     Standing::May(kind, if kind == Kind::Rest { connection.began } else { connection.pace(now) })
 }
 
-/// Tells whoever still wanted something of a loop that isn't there any more.
+/// Tells whoever still wanted something of a loop that isn't there any more. A client that was handed to it sees its connection close.
 pub(crate) fn refuse_all(messages: Vec<Message>) {
     for message in messages {
         if let Message::Fetch(fetch) = message {

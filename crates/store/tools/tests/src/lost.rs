@@ -631,6 +631,7 @@ fn the_accounts_are_named() {
 #[test]
 fn more_than_can_be_noted() {
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.by_hand = true;
     options.segment_bytes = 64 << 20;
     let life = Life::with(Sim::new(1), NOW, options);
@@ -677,6 +678,7 @@ fn more_than_can_be_noted() {
 #[test]
 fn it_sleeps_until_the_next_look() {
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.segment_bytes = 64 << 10;
     options.by_hand = true;
     options.mark_ms = HOUR;
@@ -701,6 +703,7 @@ fn the_housekeeper_is_woken() {
     let events = fill(&life, &mut random, 3);
     life.engine.close().unwrap();
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.mark_ms = 100_000;
     let life = Life::with(life.disk.kill(), NOW, options);
     damage(&life, events[3]);
@@ -731,6 +734,7 @@ fn with_threads() {
     let (events, first) = (fill(&life, &mut random, 3), life.first());
     life.engine.close().unwrap();
     let mut options = Options::new();
+    options.recent_bytes = 0;
     options.segment_bytes = 64 << 10;
     options.mark_ms = 20;
     let life = Life::with(life.disk.kill(), NOW, options);

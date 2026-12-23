@@ -174,7 +174,8 @@ how it answers, so what it takes has bounds:
 - **Unfinished requests: it takes about 8,000 at once to shut others out**, through something that lets that many in. `deploy/load-unfinished` in the sandbox, with 40 requests from each address, all
   begun and none finished: beside 100 addresses all others got their answer, the slowest after 0.08 s, and beside 200 about a third of the others was closed out. The server ends an idle connection
   first, then one that only waits for a close, then the slowest unfinished one of the client with the most, and keeps a sixteenth free for newcomers. Through a quick tunnel 200 slow ones are enough,
-  as it carries no more at once (section 7). One visitor alone can't take all room: he may have 1,000 requests and 64 MB under way on each event loop, and gets a 429 beyond that. An office or a mobile
+  as it carries no more at once (section 7). One visitor alone can't take all room: he may have 1,000 requests and 64 MB under way on each event loop, less the
+  fuller the memory for all requests is, and gets a 429 beyond that. An office or a mobile
   network behind one IPv4 address is one visitor.
 - **Memory.** Added up, strangers and invited accounts together can need 4.0 to 4.4 GB, and up to 5.3 with what glibc keeps of what was freed, in a program that rustc has made (`tools/rig/rows.py`).
   That is why it has 6 GB. All of that at once hasn't been tried in the sandbox.

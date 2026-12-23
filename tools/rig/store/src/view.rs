@@ -46,6 +46,19 @@ impl View {
         Record { cid: record.0, rev: record.1, bytes: block.bytes.to_vec() }
     }
 
+    pub fn records(&self, keys: &[&[u8]], bytes: usize) -> Result<Vec<Option<Record>>, ReadError> {
+        let (mut records, mut size) = (Vec::new(), 0);
+        for key in keys {
+            let record = self.record(key)?;
+            size += record.as_ref().map_or(0, |record| record.bytes.len());
+            if size > bytes && !records.is_empty() {
+                break;
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+
     pub fn record(&self, key: &[u8]) -> Result<Option<Record>, ReadError> {
         self.dice.read(self.reads)?;
         Ok(self.owner.records.get(key).map(|record| self.found(record)))
