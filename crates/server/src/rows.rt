@@ -211,11 +211,27 @@ pub fn bare_password(row: &[u8]) -> &[u8] {
     row.strip_prefix(TOUCHED).unwrap_or(row)
 }
 
+/// Whose agent the account is (agents.rt). Only the batch that makes the account writes it, and a program from before knows nothing of it, and leaves it as it is.
+pub const AGENT_OF: &[u8] = b"g/of";
+
+pub fn agent_of(principal: &str) -> Vec<u8> {
+    Members::new().text("did", principal).done()
+}
+
 /// The account's YubiKeys.
 pub const YUBIKEYS: &[u8] = b"y/";
 
 /// Of owner 0: the accounts that have any.
 pub const WITH_YUBIKEYS: &[u8] = b"f/";
+/// The value of that, once a program that writes `Account::looked` has looked at the account: with the epoch that it had then. One that doesn't know this leaves it as it is, or empty.
+pub fn looked_at(epoch: u64) -> Vec<u8> {
+    format!("looked {}", epoch).into_bytes()
+}
+
+/// The epoch in such a value.
+pub fn looked_at_epoch(value: &[u8]) -> Option<u64> {
+    str::from_utf8(value.strip_prefix(b"looked ")?).ok()?.parse().ok()
+}
 
 pub fn with_yubikeys_key(account: u32) -> Vec<u8> {
     format!("f/{:08x}", account).into_bytes()
@@ -734,12 +750,17 @@ pub struct Account {
     /// It got another address without a code from the one before, so whoever reads its mails may not be its owner. Only time ends that, or
     /// the code that puts the old address back: neither a code from the new address nor a new password says who the owner is.
     pub readdressed: Option<Readdressed>,
+    /// For an account with YubiKeys: up to where the last way back went on (`Restore::to`, or 0) when `yubikeys::mend` or a change of the keys last looked at what it has. A program that doesn't know this leaves it
+    /// out of each row that it writes, and by that the next start sees that such a one was here.
+    pub looked: Option<u64>,
 }
 
 /// The epoch of an account all of whose sessions end now, or that begins now (0). It is a time. If the data go back to a copy, the server that went on without them has given out tokens with epochs of its own, and had
 /// it counted them, the next one here would be one of those. As it is no later moment here has a number that was used there.
+///
+/// If the epoch is ahead of the clock, the next one can't be the time. Then it is ahead by as much more as the time says, so that two servers which go on from one copy don't have the same one either.
 pub fn next_epoch(epoch: u64, now: u64) -> u64 {
-    now.max(epoch.saturating_add(1))
+    if epoch < now { now } else { epoch.saturating_add(1 + now % (1 << 32)) }
 }
 
 impl Account {
@@ -763,6 +784,7 @@ impl Account {
             .maybe_number("epoch", if self.epoch > 0 { Some(self.epoch) } else { None })
             .flag("factor", self.wants_code)
             .readdressed(self.readdressed.as_ref())
+            .maybe_number("looked", self.looked)
             .done()
     }
 
@@ -784,6 +806,7 @@ impl Account {
                 Some(at) => Some(Readdressed { at, before: text(&map, "before"), undo: text(&map, "undo"), clock: clock_of(&map)? }),
                 None => None,
             },
+            looked: number(&map, "looked"),
         })
     }
 
@@ -1516,6 +1539,8 @@ pub struct Restore {
     pub at_ms: u64,
     /// How many accounts there were to be told of, or `None` as long as not all of them stand in rows.
     pub accounts: Option<u64>,
+    /// Whether a program did it that raises epochs far enough (`next_epoch`), or that ended all sessions itself. `yubikeys::mend` looks after what another one has left.
+    pub raises: bool,
 }
 
 impl Restore {
@@ -1527,6 +1552,7 @@ impl Restore {
             .number("of", self.of_ms)
             .number("at", self.at_ms)
             .maybe_number("accounts", self.accounts)
+            .flag("raises", self.raises)
             .done()
     }
 
@@ -1539,6 +1565,7 @@ impl Restore {
             of_ms: number(&map, "of")?,
             at_ms: number(&map, "at")?,
             accounts: number(&map, "accounts"),
+            raises: flag(&map, "raises"),
         })
     }
 }
@@ -2224,6 +2251,8 @@ mod tests {
         assert_eq!((untold_rev(&untold_key(8, 1)), untold_rev(&untold_key(0, 1)), untold_rev(b"s/a/7")), (Some(8), Some(0), None));
         assert_eq!((code_of(&invite_key("a-code")), code_of(b"u/a-code")), (Some("a-code"), None));
         assert_eq!((warned(&warning_key(u32::MAX)), warned(b"y/x"), warned(b"g/0000001f")), (Some(u32::MAX), None, None));
+        assert_eq!((looked_at(17), looked_at_epoch(b"looked 17"), looked_at_epoch(&looked_at(u64::MAX))), (b"looked 17".to_vec(), Some(17), Some(u64::MAX)));
+        assert_eq!([b"" as &[u8], b"looked", b"looked ", b"17", b"looked x"].map(looked_at_epoch), [None; 5]);
         assert_eq!((with_yubikeys_of(&with_yubikeys_key(u32::MAX)), with_yubikeys_of(b"f/x"), with_yubikeys_of(b"g/0000001f")), (Some(u32::MAX), None, None));
         assert_eq!((again_of(&again_key(u32::MAX)), again_of(b"w/x"), again_of(b"y/0000001f")), (Some(u32::MAX), None, None));
         assert_eq!((reset_of(&mailed_reset_key("00ff")), reset_of(&mailed_key("delete"))), (Some("00ff"), None));
@@ -2271,11 +2300,12 @@ mod tests {
     ];
 
     /// The same of an account's.
-    const OF_AN_ACCOUNT: [(&str, &str); 42] = [
+    const OF_AN_ACCOUNT: [(&str, &str); 43] = [
         ("a/", "ACCOUNT"),
         ("b/", "STAGED"),
         ("c/", "COMING"),
         ("f/", "BLOBS blob_key blob_key_of"),
+        ("g/of", "AGENT_OF"),
         ("i/g/", "PULLS pull_key"),
         ("i/p", "PULL"),
         ("i/u", "PIECES"),
@@ -2380,6 +2410,7 @@ mod tests {
 
     #[test]
     fn values_stay_as_they_are() {
+        assert_eq!(agent_of("did:web:a.zz"), b"\xa1cdidldid:web:a.zz");
         assert_eq!(owner_value(0x0102, "did:web:a.zz"), b"\0\0\x01\x02did:web:a.zz");
         assert_eq!(again_row(0x0102, "did:web:a.zz"), b"\0\0\0\0\0\0\x01\x02did:web:a.zz");
         assert_eq!((read_again(&again_row(7, "did:web:a.zz")), read_again(b"short")), (Some((7, "did:web:a.zz".to_string())), None));
@@ -2404,8 +2435,9 @@ mod tests {
             epoch: 5,
             wants_code: true,
             readdressed: Some(Readdressed { at: 6, before: some("z@b.zz"), undo: some("ff"), clock: Clock::Runs(7) }),
+            looked: Some(8),
         };
-        let all = "runs=7 undo=ff email=a@b.zz epoch=5 before=z@b.zz factor=true handle=a.zz invite=a-code created=1 takedown=case confirmed=2 noInvites=true \
+        let all = "runs=7 undo=ff email=a@b.zz epoch=5 before=z@b.zz factor=true handle=a.zz invite=a-code looked=8 created=1 takedown=case confirmed=2 noInvites=true \
                    deactivated=3 deleteAfter=4 readdressed=6";
         assert_eq!(shown(&account.write()), all);
         assert_eq!(shown(&Account::read(&account.write()).unwrap().write()), all);
@@ -2566,6 +2598,7 @@ mod tests {
             epoch: 0,
             wants_code: false,
             readdressed: None,
+            looked: None,
         };
         assert_eq!(shown(&account.write()), "handle=a.zz created=1");
         assert_eq!(shown(&Account::read(&account.write()).unwrap().write()), "handle=a.zz created=1");
@@ -2600,6 +2633,7 @@ mod tests {
             epoch: 0,
             wants_code: true,
             readdressed: None,
+            looked: None,
         };
         let known = |account: &Account| {
             let change = Account::read(&account.write()).unwrap().readdressed.unwrap();
@@ -2646,6 +2680,17 @@ mod tests {
         assert_eq!((account.held(start), account.held_address(start)), (Some(Held::Until(start + HELD)), None));
     }
 
+    /// Two servers go on from one copy, and each ends the sessions of an account. None has the other's epoch, also if a clock was far ahead.
+    #[test]
+    fn no_epoch_comes_round_again() {
+        let now = clock::now_ms();
+        for epoch in [0, now - 1, now, now + 1, now + 1000 * HOUR, u64::MAX / 2] {
+            let (one, other) = (next_epoch(epoch, now), next_epoch(epoch, now + 5));
+            assert!(one > epoch && one != other && other > epoch && next_epoch(one, now) > one, "{epoch}");
+        }
+        assert_eq!((next_epoch(0, now), next_epoch(now - 1, now)), (now, now));
+    }
+
     /// Whoever can't sign in can't do anything about a thief.
     #[test]
     fn no_time_goes_by_during_a_takedown() {
@@ -2664,6 +2709,7 @@ mod tests {
             epoch: 0,
             wants_code: false,
             readdressed: Some(Readdressed { at: 0, before: Some("owner@b.zz".to_string()), undo: None, clock }),
+            looked: None,
         };
         let again = |account: Account| Account::read(&account.write()).unwrap();
         let mut held = account(Clock::Runs(at(1)));

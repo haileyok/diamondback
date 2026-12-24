@@ -294,6 +294,8 @@ impl Thief<'_> {
                 let body = format!(r#"{{"handle":"alice.pds.test","email":"{EMAIL}","password":"mallorys-pass"}}"#);
                 self.repeat(20, |thief, _| thief.go(Ask::post(name, &body)));
             }
+            // An app password will do for that.
+            "at.hailey.cocoon.createAgent" => drop(self.repeat(200, |thief, _| post(thief, "{}"))),
             "com.atproto.server.createAppPassword" => drop(self.repeat(200, |thief, number| post(thief, &format!(r#"{{"name":"app {number}"}}"#)))),
             "com.atproto.server.revokeAppPassword" => {
                 self.repeat(400, |thief, number| post(thief, &format!(r#"{{"name":"app {}"}}"#, number / 2)));
@@ -474,9 +476,10 @@ impl Owner<'_> {
 
 /// The thief comes before and after each thing that the owner does. Gives back the methods of which it had no more at first.
 fn meet(loot: Loot, is_reversed: bool) -> BTreeSet<&'static str> {
-    let world = World::with(|config| (config.has_oauth, config.has_rate_limits, config.has_pulls) = (true, true, true));
+    let mut world = World::with(|config| (config.has_oauth, config.has_rate_limits, config.has_pulls) = (true, true, true));
     publish(&world, APP);
     let (made, did, _) = someone(&world, "alice");
+    world.trust(&[&did]);
     // Or whoever has a session could give the account another address, which has rules of its own (accounts/warnings.rs).
     change(&world, &did, |account| account.confirmed = Some(1));
     app_password(&world, &did, "phone", APP_PASSWORD, true);

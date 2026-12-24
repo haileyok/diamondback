@@ -185,6 +185,8 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 |---|---|---|
 | `PLC_WRITES` | `false` | whether anything may be written to the PLC directory. Without it nobody gets a new `did:plc` |
 | `INVITE_REQUIRED` | `true` | whether a sign-up needs a code |
+| `AGENT_PRINCIPALS` | | accounts here, by their DIDs with commas between them, that may make accounts for automated agents of their own, without a code. Each of these says in its DID whose agent it is. Without any nobody can. **Take it and the next one out before you go back to a program that doesn't know them**, or it won't start |
+| `AGENTS_PER_HOUR` | 120 | how many of these each of them may make in an hour. For good: the directory forgets none |
 | `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
 | `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
 | `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. New, and nobody from outside this project has looked at it yet |

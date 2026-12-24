@@ -764,6 +764,15 @@ fn dig_int(row: &[u8], name: &str) -> i64 {
     *number
 }
 
+/// How long this process has run.
+fn process_ms() -> u64 {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap();
+    let up: f64 = read("/proc/uptime").split(' ').next().unwrap().parse().unwrap();
+    // In hundredths of a second, and the name of the program before it may have spaces.
+    let began: f64 = read("/proc/self/stat").rsplit(')').next().unwrap().split(' ').nth(20).unwrap().parse().unwrap();
+    ((up - began / 100.0) * 1000.0) as u64
+}
+
 /// The same for what was revoked: nobody can know whether that is over, so it stays until this process has seen an hour go by. And while the clock is behind nothing goes that is right.
 #[test]
 fn a_revocation_from_a_clock_that_was_ahead() {
@@ -796,7 +805,8 @@ fn a_revocation_from_a_clock_that_was_ahead() {
         crate::accounts::steps::put(&world, 0, vec![(notes().pop().unwrap_or(note.clone()), None), (note_of(until), Some(vec![])), (row.0.clone(), Some(out))]);
         world.deliver();
         is_refused();
-        world.deliver_at(now_ms() + 3_500_000);
+        // What this process has seen so far counts too, and the tests of others may have taken a while.
+        world.deliver_at(now_ms() + 3_500_000 - process_ms());
         assert_eq!((all(b"z/x/").len(), notes().len()), (1, 1), "{is_ahead}");
         world.deliver_at(now_ms() + 3_611_000);
         assert_eq!((all(b"z/x/").len(), notes().len()), (0, 0), "{is_ahead}");

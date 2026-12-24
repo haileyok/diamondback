@@ -384,6 +384,21 @@ itself, in the background, from the server that has them. Then no tunnel's limit
 - **What ends it**: stopPull, a new password, a takedown, the account's end, and, before the repository is here, activateAccount. A restart of this server doesn't.
 - startPull after one that has ended begins anew: the repository is fetched again, which changes nothing if it is the same, and then the blobs that are still missing.
 
+### An account for an agent
+
+With `DIAMONDBACK_AGENT_PRINCIPALS`; without it 501 `MethodNotImplemented`, whoever asks, and it goes to nobody else. No lexicon of atproto has this method. Cocoon had it first, so it has the name and the answers that programs know from there. crates/server/DESIGN.md, "Agent accounts", says how it works.
+
+| Method | In | Out | Errors | Store |
+|---|---|---|---|---|
+| POST at.hailey.cocoon.createAgent; access, app passwords too. An app needs `rpc:at.hailey.cocoon.createAgent?aud=<this server's DID>` and create on `repo:link.ident.endorsement`; `transition:generic` is enough for the second and not for the first; so many an hour as `DIAMONDBACK_AGENTS_PER_HOUR` says | a JSON object. handle, below one of the server's domains, or `a-` and 10 letters and digits; recoveryKey, a did:key. All else in it is ignored | did, handle, password, endorsement (the record's URI, if there is one), endorsed | 403 `Forbidden` "agents can't create agents", "this account may not create agents here"; `InvalidHandle` "an agent's handle ends in X or Y", and the others of a handle; `HandleNotAvailable`; 400 for a recoveryKey as for createAccount; 429 `RateLimitExceeded` "at most N agents an hour"; "This server makes no new DIDs in the PLC directory"; 401 `AccountDeactivated`, `AccountTakedown` | an account as createAccount makes it, without an address, a code or a session; a record `link.ident.endorsement/<the agent's DID>` in the caller's repository. #identity, #account, #commit, #sync of the agent, then #commit of the caller |
+
+- **The DID says whose it is**: `alsoKnownAs` has the handle and then `https://ident.link/agent-of/<the caller's DID>`. recoveryKey stands before the server's own rotation key.
+- **The password** is in this answer and nowhere else.
+- `endorsed` is false if the caller's repository can't take the record, as when it is full, or if other writes there came first 30 times in a row. The account is there all the same, and the caller can write the record later, as any other.
+- One caller's agents are made one after the other. Whoever has waited for 15 seconds gets a 503 `NotEnoughResources`, and no DID.
+- **What an agent can't do**, whatever it signed in with: any method of `com.atproto.identity.*` that takes a session (403 `Forbidden` "agent accounts can't change their identity"), requestEmailUpdate and updateEmail ("agent accounts can't change their email address"), getServiceAuth for createAccount or without `lxm` ("agent accounts can't move to another server"), and createAgent. It gets no YubiKey either.
+- **Nobody has an address at `agents.invalid`** or below it: createAccount, updateEmail and admin.updateAccountEmail refuse it as one that isn't supported. admin.updateAccountEmail gives an agent none at all.
+
 ### Spaces
 
 Later. With `DIAMONDBACK_SPACES=true`; without it all of these but `internal.pds.*` are 501 `MethodNotImplemented`, whoever asks. crates/server/DESIGN.md, "Spaces", says how it works and what stays private. A space is named
@@ -451,7 +466,7 @@ as above, and nobody else gets anything: `deploy/`'s edge answers 404 to all of 
 | admin.getInviteCodes (A/admin/getInviteCodes.ts); moderator | sort (`recent`, `usage`), limit (100, at most 500), cursor | `{cursor, codes}`: the latest first, or those that were used most. A code: code, available (its uses in all, not those that are left), disabled, forAccount, createdBy, createdAt, uses with the latest first | "unknown sort method: X"; "Malformed cursor" | reads all codes for each page. `cursor` is `<ms or uses>::<code>` of the last one, on the last page too |
 | server.getAccountInviteCodes (A/server/getAccountInviteCodes.ts); owner, `checkTakedown`; ours 100 in 5 minutes for each account | includeUsed (true), createAvailable (true) | `{codes}`: its own that aren't turned off, and unless `includeUsed` only those with uses left | `NotFound` "Account not found", also for one that is off | reads |
 | temp.checkSignupQueue (A/temp/checkSignupQueue.ts); **access** and `.signupQueued`; ours 100 in 5 minutes for each account | | `{"activated": true}` | | nothing. Only a server with an entryway lets anybody wait |
-| admin.deleteAccount (A/admin/deleteAccount.ts); **admin** alone | did | nothing, but for one that a restore has left off: there it is `message` | | as server.deleteAccount, in any state and without a code. For a DID that isn't here only `#account`, deleted. For one that a restore has left off there is no event, as it is to come again from an older moment of the backup ([BACKUPS.md](BACKUPS.md#an-account-that-isnt-whole)), and an AppView that hears of a deletion forgets what doesn't come back with the records. Whoever means it says it twice |
+| admin.deleteAccount (A/admin/deleteAccount.ts); **admin** alone | did | nothing, but for one that a restore has left off, or that is shut: there it is `message` | | as server.deleteAccount, in any state and without a code. Also for one with a YubiKey that is shut, as something of it can't be read: that is all that goes through there. For a DID that isn't here only `#account`, deleted. For these two there is no event, as they are to come again from an older moment of the backup ([BACKUPS.md](BACKUPS.md#an-account-that-isnt-whole)), and an AppView that hears of a deletion forgets what doesn't come back with the records. Whoever means it says it twice |
 | admin.disableAccountInvites, admin.enableAccountInvites; moderator | account (a DID), note (nobody keeps it) | nothing, also if there is no such account | | whether it gets codes to give to others |
 | admin.disableInviteCodes (A/admin/disableInviteCodes.ts); moderator | codes, accounts | nothing, also for codes that there aren't | "cannot disable admin invite codes" if `admin` is among the accounts | these codes, and those that the accounts may give to others |
 | admin.sendEmail (A/admin/sendEmail.ts); moderator | recipientDid, content (HTML), subject ("Message via your PDS"), senderDid and comment (nobody reads these two) | `{"sent": true}` | "Recipient not found"; "account does not have an email address" | nothing. The mail goes out before the answer |
@@ -529,6 +544,17 @@ From cocoon's own `allow.yaml`, for M1. "Reference" means that the entry must no
 | (no entry) getServiceAuth for createAccount, by who is taken down | cocoon: a token | whoever is taken down has to be able to move |
 
 ## Where we differ from both
+
+Cocoon alone has createAgent, so here is what differs from cocoon there.
+
+| What | We | Why |
+|---|---|---|
+| An agent's address | none. Cocoon: `<handle>@agents.invalid` | nothing can be sent where there is nothing, by a program from before this one neither |
+| An agent's getServiceAuth for createAccount, or for every method | 403. Cocoon: a token | with it another server takes the DID in as soon as the directory names that one |
+| createAgent while it is off | 501 `MethodNotImplemented`. Cocoon: 403 | whoever has turned nothing on has no such method |
+| createAgent, for an app with `transition:generic` or `rpc:*` | 403 `ScopeMissingError`. Cocoon takes the first | the page says nothing of it, and what the app makes stays when the app is gone. It is as with a token for createAccount |
+| The limit for an hour | an hour from the first one on, in memory. Whatever has got as far as the directory counts, also if no account came of it | the directory forgets no DID |
+| The account and the record | come in one batch | there is no moment with one and not the other |
 
 The reference's or cocoon's side is here only where a client may want to know it.
 

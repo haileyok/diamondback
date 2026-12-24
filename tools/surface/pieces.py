@@ -22,7 +22,7 @@ import time
 import move
 from move import CAR, NOTE, RIG, SCRATCH, I, Move, Place, R, S, Y, encode, file_of, note, verify
 
-CHECKS = 58
+CHECKS = 81
 PIECE = "application/partial-upload"
 KILLS, LATE_KILLS, BREAKS = 16, 10, 20
 # The proxy takes no body that is longer.
@@ -329,16 +329,74 @@ async def with_one_that_hangs(run):
     run.check("and unknown", answer.status, 404)
 
 
+async def torn(port, place, token, at, body, length, cut):
+    """A piece whose line breaks after `cut` bytes, right after the last of them."""
+    try:
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+    except OSError:
+        return
+    lines = [f"PATCH {place} HTTP/1.1", "Host: new.test", "X-Forwarded-For: 10.1.0.2", f"Authorization: Bearer {token}", f"Content-Type: {PIECE}", f"Content-Length: {length}", f"Upload-Offset: {at}", "Upload-Complete: ?0"]
+    writer.write("\r\n".join(lines).encode() + b"\r\n\r\n" + body[:cut])
+    try:
+        await writer.drain()
+        await asyncio.sleep(random.random() * 0.01)
+    except OSError:
+        pass
+    writer.transport.abort()
+
+
+async def with_a_crowd(run):
+    """Five accounts at one address, each with several lines at once that all break, and new uploads in between. Never has an account two files, nor a file more than was sent, and nobody loses their place for good."""
+    port, sources = run.new.server.port, random.Random(5)
+    people = [await run.comes(f"crowd{number}", 6) for number in range(5)]
+    uploads = [Upload(run, token, file) for _, token, _, file in people]
+    for upload in uploads:
+        await upload.begin()
+    is_over, most, others = asyncio.Event(), 0, []
+
+    async def looks():
+        nonlocal most
+        while not is_over.is_set():
+            files = list((run.new.server.folder / "data/blobs").glob("*/upload-*"))
+            most = max(most, len(files))
+            await asyncio.sleep(0)
+
+    async def tears(upload):
+        for _ in range(120):
+            answer = await ask(port, "HEAD", upload.place, upload.token, {})
+            if answer is None or answer.status != 204:
+                others.append(answer and answer.status)
+                continue
+            at = int(answer.headers["upload-offset"])
+            body = upload.file[at : at + 60_000]
+            if at + len(body) >= len(upload.file):
+                break
+            await asyncio.gather(*(torn(port, upload.place, upload.token, at, body, len(body), sources.randrange(1, len(body))) for _ in range(3)))
+
+    looking = asyncio.create_task(looks())
+    await asyncio.gather(*(tears(upload) for upload in uploads))
+    is_over.set()
+    await looking
+    run.check("one file for each account", most, 5)
+    run.check("whoever asks how much is here hears it, or that another one is at it", sorted({status for status in others} - {429, 503}), [])
+    for (did, token, records, _), upload in zip(people, uploads, strict=True):
+        length, _ = await upload.look()
+        while (answer := await upload.piece(MOST)) is not None and answer.status == 204:
+            pass
+        run.check("what the torn lines have brought and the rest are the file", (length > 0, answer and answer.status, await run.is_here(did, token, records)), (True, 200, "all"))
+    run.check("no file is left", await run.uploads(0), [])
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=pathlib.Path, default=RIG / "target/debug/diamondback")
     parser.add_argument("--folder", type=pathlib.Path, default=SCRATCH.with_name("pieces"), help="for the server's state and its log")
-    parser.add_argument("--only", choices=["kills", "breaks", "hangs"])
+    parser.add_argument("--only", choices=["kills", "breaks", "hangs", "crowd"])
     options = parser.parse_args()
     run = Pieces(options.binary.resolve(), options.folder.resolve())
     await run.begin()
     try:
-        for name, scene in (("kills", with_kills), ("breaks", with_breaks), ("hangs", with_one_that_hangs)):
+        for name, scene in (("kills", with_kills), ("breaks", with_breaks), ("hangs", with_one_that_hangs), ("crowd", with_a_crowd)):
             if options.only in (None, name):
                 await scene(run)
         said = [line for line in run.new.server.said() if "panicked" in line or "internal error" in line or "the process ends" in line]

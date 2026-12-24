@@ -13,7 +13,7 @@ use crate::mail;
 use crate::obj::{Obj, text_of, text_param};
 use crate::operator::only;
 use crate::pay::{self, Free, by_password};
-use crate::rows::{self, Account, YubiKey, YubiKeys};
+use crate::rows::{self, Account, Restore, YubiKey, YubiKeys};
 use crate::status;
 use crate::turn::{Done, Question, Server, Stop, Turn, batch};
 use encoding::{base64_decode, base64_encode, hex_encode};
@@ -24,7 +24,7 @@ use say::say;
 use std::collections::BTreeMap;
 use std::thread;
 use std::time::Duration;
-use store::{Batch, Reads, SubmitError, Ticket};
+use store::{Batch, Reads, SubmitError, Ticket, View};
 
 /// What Yubico gives to whoever wants to ask it (https://upgrade.yubico.com/getapikey/).
 pub struct Yubico {
@@ -155,8 +155,8 @@ pub fn password_row(stored: &[u8], has_keys: bool) -> Vec<u8> {
     if has_keys { [rows::TOUCHED, bare].concat() } else { bare.to_vec() }
 }
 
-/// Puts these in the place of what the account has. Of two changes at once only one counts, and a sign-in or a new password in between has to look again.
-pub fn put(found: &Found, keys: Vec<YubiKey>, batch: &mut Batch) -> Result<(), Stop> {
+/// Puts these in the place of what the account has. `epoch` is the one that it has with this batch (`end_what_began`). Of two changes at once only one counts, and a sign-in or a new password in between has to look again.
+pub fn put(found: &Found, keys: Vec<YubiKey>, epoch: u64, batch: &mut Batch) -> Result<(), Stop> {
     let has_keys = !keys.is_empty();
     for key in [rows::YUBIKEYS, rows::PASSWORD, rows::ACCOUNT] {
         batch.expect.push((found.number, key.to_vec(), found.version()));
@@ -165,7 +165,7 @@ pub fn put(found: &Found, keys: Vec<YubiKey>, batch: &mut Batch) -> Result<(), S
         batch.meta.push((found.number, rows::PASSWORD.to_vec(), Some(password_row(&stored, has_keys))));
     }
     batch.meta.push((found.number, rows::YUBIKEYS.to_vec(), if has_keys { Some(YubiKeys(keys).write()) } else { None }));
-    batch.meta.push((0, rows::with_yubikeys_key(found.number), if has_keys { Some(Vec::new()) } else { None }));
+    batch.meta.push((0, rows::with_yubikeys_key(found.number), if has_keys { Some(rows::looked_at(epoch)) } else { None }));
     Ok(())
 }
 
@@ -176,15 +176,20 @@ pub fn spend(found: &Found, pass: &Pass, batch: &mut Batch) -> Result<(), Stop> 
     for key in &mut keys {
         key.last = factor::spend(key.known(), spent).last;
     }
-    put(found, keys, batch)
+    put(found, keys, found.account.epoch, batch)
 }
 
 /// Ends what somebody began before the keys were others: all sessions, grants, tickets of both lists, apps that haven't come yet, and codes from mails. App passwords stay. What the account's row is then.
-pub fn end_what_began(found: &Found, now: u64, batch: &mut Batch) -> Result<Account, Stop> {
+pub fn end_what_began(server: &Server, found: &Found, now: u64, batch: &mut Batch) -> Result<Account, Stop> {
     mail::forget_all(found, batch)?;
-    let account = Account { epoch: rows::next_epoch(found.account.epoch, now), ..found.account.clone() };
+    let account = Account { epoch: rows::next_epoch(found.account.epoch, now), looked: Some(last_way_back(server)), ..found.account.clone() };
     status::put(found, &account, batch);
     Ok(account)
+}
+
+/// Up to where the numbers of the firehose went on when these data last went back, or 0.
+fn last_way_back(server: &Server) -> u64 {
+    server.restores.iter().map(|restore| restore.to).max().unwrap_or(0)
 }
 
 /// For a batch that deletes the account, which takes its own rows along.
@@ -211,19 +216,42 @@ enum Unmended {
     Unwritten(String),
 }
 
-/// At the start, before anybody is let in. A program from before there were YubiKeys writes a new password without the mark, and there that lets somebody in by itself. What they have got by it must not go on
-/// here, and nothing says which session or app password that is: so all of them end, and the mark comes back in the same batch, which is on the disk before this returns. Whoever kills us in the middle finds the rest
-/// of the accounts as they were. Only accounts with keys are looked at. One of which something can't be read is shut (`Server::shut`), as nobody can say who got in there, and the others go on.
+/// What was done to an account with keys by a program that knows less than this one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// It has a new password, which was enough by itself there.
+    Password,
+    /// It has given the account another epoch.
+    Row,
+    /// It has put these data in the place of others, or given them other numbers, and nobody has got in since who could make an app password.
+    Data,
+    /// The same, and what was there since can't be told.
+    Unseen,
+    /// The same, and a program that knows of keys has ended all sessions since. An app password that was made between this time and that may be from before.
+    Apps(u64),
+}
+
+/// At the start, before anybody is let in. A program that knows less than this one may have had these data meanwhile, and what somebody got there without the key must not go on here. There are three signs of that:
+///
+/// - a password without the mark. One from before there were YubiKeys writes it so, and there it lets somebody in by itself;
+/// - an account's row without `Account::looked`, and with another epoch than `f/` says. The oldest adds one to an epoch, and so a token may be good again that was made on another line, by a server that went on without a copy;
+/// - a `Restore` without `raises` that nobody has looked at since. It ends no sessions with that.
+///
+/// Nothing says which session or app password somebody got by it: so all sessions end, and the app passwords too if one could be made there. Making one writes the account's row, so none was if that still has `looked`, nor if
+/// the epoch is the one in `f/`: nobody gets in without the key as long as that stays. DESIGN.md, "After an older program", has the cases. All of that is one batch, which takes the sign away and is on
+/// the disk before this returns. Whoever kills us in the middle finds the rest of the accounts as they were. Only accounts with keys are looked at. One of which something can't be read is shut (`Server::shut`), as nobody
+/// can say who got in there, and the others go on.
 /// `Err`: what was found can't be written, and then nobody may be let in.
 pub fn mend(server: &Server) -> Result<(), String> {
     let mut last: Option<Vec<u8>> = None;
     loop {
         let root = server.store.view(0, Reads::Wait).ok_or("the store has no rows of its own")?;
         let some = root.scan_meta(rows::WITH_YUBIKEYS, last.as_deref(), MOST_LISTED).map_err(|_| "the list of accounts with YubiKeys can't be read")?;
-        for number in some.iter().filter_map(|(key, _)| rows::with_yubikeys_of(key)) {
+        for (key, value) in &some {
+            let Some(number) = rows::with_yubikeys_of(key) else { continue };
             // An older program doesn't know the list, so an account may be gone.
             let Some((_, did)) = server.store.accounts_after(number.checked_sub(1), 1).pop().filter(|(found, _)| *found == number) else { continue };
-            match mend_one(server, number, &did) {
+            match mend_one(server, number, &did, rows::looked_at_epoch(value)) {
                 Ok(()) => {}
                 Err(Unmended::Unread) => {
                     server.shut.lock().unwrap().insert(number);
@@ -233,7 +261,7 @@ pub fn mend(server: &Server) -> Result<(), String> {
                         number, did
                     );
                 }
-                Err(Unmended::Unwritten(why)) => return Err(format!("account {} ({}) got a new password from an older program, and what began with that can't be ended: {}", number, did, why)),
+                Err(Unmended::Unwritten(why)) => return Err(format!("account {} ({}) has a YubiKey, and what an older program has let in there can't be ended: {}", number, did, why)),
             }
         }
         match some.into_iter().last() {
@@ -243,31 +271,91 @@ pub fn mend(server: &Server) -> Result<(), String> {
     }
 }
 
-fn mend_one(server: &Server, number: u32, did: &str) -> Result<(), Unmended> {
-    let unread = |_| Unmended::Unread;
-    let Some(view) = server.store.view(number, Reads::Wait) else { return Ok(()) };
-    let Some(stored) = view.meta(rows::PASSWORD).map_err(unread)? else { return Ok(()) };
-    if stored.starts_with(rows::TOUCHED) || view.meta(rows::YUBIKEYS).map_err(unread)?.is_none() {
+/// `seen`: the epoch that it had when a program last looked at it that writes `Account::looked`, unless one that doesn't has changed its keys since.
+fn mend_one(server: &Server, number: u32, did: &str, seen: Option<u64>) -> Result<(), Unmended> {
+    // Each of these is there if the account has keys, and it is listed only if it has. So one that isn't there is lost.
+    let row = |view: &View, key: &[u8]| view.meta(key).ok().flatten().ok_or(Unmended::Unread);
+    let view = server.store.view(number, Reads::Wait).ok_or(Unmended::Unread)?;
+    let stored: Vec<u8> = row(&view, rows::PASSWORD)?;
+    row(&view, rows::YUBIKEYS)?;
+    let account = Account::read(&row(&view, rows::ACCOUNT)?).ok_or(Unmended::Unread)?;
+    let (looked, epoch, now) = (account.looked, account.epoch, clock::now_ms());
+    let before = if !stored.starts_with(rows::TOUCHED) {
+        Some(Before::Password)
+    } else if looked.is_none() && seen.is_some_and(|seen| seen != epoch) {
+        Some(Before::Row)
+    } else {
+        went_back(server, &account, seen, now)
+    };
+    if before.is_none() && seen == Some(epoch) && looked.is_some() {
         return Ok(());
     }
-    let Some(row) = view.meta(rows::ACCOUNT).map_err(unread)? else { return Ok(()) };
-    let account = Account::read(&row).ok_or(Unmended::Unread)?;
     let found = Found { number, did: did.to_string(), account, view };
     let mut batch = batch();
     for key in [rows::PASSWORD, rows::YUBIKEYS] {
         batch.expect.push((number, key.to_vec(), found.version()));
     }
-    batch.meta.push((number, rows::PASSWORD.to_vec(), Some(password_row(&stored, true))));
-    apps::clear(&found, &mut batch).and_then(|_| end_what_began(&found, clock::now_ms(), &mut batch)).map_err(|_| Unmended::Unread)?;
+    let ended = match before {
+        None | Some(Before::Data) => 0,
+        Some(Before::Apps(from)) => apps::clear_between(&found, from, epoch, &mut batch).map_err(|_| Unmended::Unread)?,
+        Some(_) => apps::clear_between(&found, 0, u64::MAX, &mut batch).map_err(|_| Unmended::Unread)?,
+    };
+    let account = match before {
+        // The first start of this program after one that raises as far, but doesn't say so. Or this one has raised the epoch since the last.
+        None | Some(Before::Apps(_)) => {
+            let account = Account { looked: Some(last_way_back(server)), ..found.account.clone() };
+            status::put(&found, &account, &mut batch);
+            account
+        }
+        Some(_) => {
+            batch.meta.push((number, rows::PASSWORD.to_vec(), Some(password_row(&stored, true))));
+            end_what_began(server, &found, now, &mut batch).map_err(|_| Unmended::Unread)?
+        }
+    };
+    batch.meta.push((0, rows::with_yubikeys_key(number), Some(rows::looked_at(account.epoch))));
     // Before it is so: nothing would say it any more if the process ended right after. If it ends right before, the next one says it once more.
-    say!(
-        "{} ({}) has a YubiKey, and got a new password from an older program, which knows nothing of keys. So its sessions, apps and app passwords end now. Look whether its address is still its owner's: \
-         whoever had that password could change it there. GET /operator/yubikeys names it",
-        found.did, found.account.handle
-    );
+    let handle = &found.account.handle;
+    match before {
+        Some(Before::Password) => say!(
+            "{} ({}) has a YubiKey, and got a new password from an older program, which knows nothing of keys. So its sessions, apps and app passwords end now. Look whether its address is still its owner's: \
+             whoever had that password could change it there. GET /operator/yubikeys names it",
+            did, handle
+        ),
+        Some(Before::Row) => say!("{} ({}) has a YubiKey, and an older program has changed the account. Nobody can say who was signed in there. So its sessions, apps and app passwords end now", did, handle),
+        Some(Before::Data) => say!("{} ({}) has a YubiKey, and an older program has restored or renumbered these data, which ends no sessions there. So its sessions and apps end now. App passwords stay", did, handle),
+        Some(Before::Unseen) => say!(
+            "{} ({}) has a YubiKey, and an older program has restored or renumbered these data, which ends no sessions there. Nobody can say who was signed in since. So its sessions, apps and app passwords end now",
+            did, handle
+        ),
+        Some(Before::Apps(_)) if ended > 0 => say!(
+            "{} ({}) has a YubiKey, and {} of its app passwords were made after an older program had restored or renumbered these data. Nobody can say who made them. So these end now, and all else stays",
+            did, handle, ended
+        ),
+        _ => {}
+    }
     // That ends the process if the disk fails.
     server.wait_for_disk(submit(server, &batch).map_err(Unmended::Unwritten)?);
     Ok(())
+}
+
+/// What a way back by an older program means for this account, if there was one that nobody has looked at.
+fn went_back(server: &Server, account: &Account, seen: Option<u64>, now: u64) -> Option<Before> {
+    let unseen = || server.restores.iter().filter(|restore: &&Restore| !restore.raises && restore.to > account.looked.unwrap_or(0));
+    let last = unseen().map(|restore: &Restore| restore.at_ms).max()?;
+    // Whatever was done here since then is newer than the data are.
+    let from = unseen().map(|restore: &Restore| restore.of_ms.min(restore.at_ms)).min()?;
+    if account.looked.is_some() {
+        // The row is as this program left it, so nothing has raised the epoch since, whatever that is.
+        return Some(Before::Data);
+    }
+    // An epoch from after it is from a program that raises as far as this one, and by that all sessions ended. One that is ahead of the clock says nothing about when that was.
+    let has_ended = account.epoch >= last && account.epoch <= now;
+    match (has_ended, seen) {
+        (false, Some(_)) => Some(Before::Data),
+        (false, None) => Some(Before::Unseen),
+        (true, Some(_)) => None,
+        (true, None) => Some(Before::Apps(from)),
+    }
 }
 
 /// The store may still be making room at the start.
@@ -429,11 +517,18 @@ pub fn list(turn: &mut Turn) -> Result<Done, Stop> {
     let numbers: Vec<u32> = some.iter().filter_map(|(key, _)| rows::with_yubikeys_of(key)).collect();
     let mut all = Vec::new();
     for number in &numbers {
+        let did = || turn.server.store.accounts_after(number.checked_sub(1), 1).pop().filter(|(found, _)| found == number).map_or(String::new(), |(_, did)| did);
+        // One that has become so since the start isn't shut, and hides no other one either.
+        let unread = |what: &str| Obj::new().text("did", &did()).text("handle", "").flag(what, true).put("keys", Json::Array(Vec::new())).done();
         if turn.server.is_shut(*number) {
-            let did = turn.server.store.accounts_after(number.checked_sub(1), 1).pop().filter(|(found, _)| found == number).map_or(String::new(), |(_, did)| did);
-            all.push(Obj::new().text("did", &did).text("handle", "").flag("shut", true).put("keys", Json::Array(Vec::new())).done());
-        } else if let Some(found) = account::by_number(turn, *number)? {
-            all.push(describe(&found)?);
+            all.push(unread("shut"));
+            continue;
+        }
+        match account::by_number(turn, *number).and_then(|found| found.as_ref().map(describe).transpose()) {
+            Ok(Some(about)) => all.push(about),
+            Ok(None) => {}
+            Err(Stop::Fault(_)) => all.push(unread("unreadable")),
+            Err(stop) => return Err(stop),
         }
     }
     let cursor = numbers.last().filter(|_| some.len() == MOST_LISTED).map(|number| number.to_string());
@@ -476,8 +571,8 @@ pub fn remove(turn: &mut Turn) -> Result<Done, Stop> {
     }
     let mut batch = batch();
     let count = left.len();
-    put(&found, left, &mut batch)?;
-    end_what_began(&found, turn.now, &mut batch)?;
+    let account = end_what_began(turn.server, &found, turn.now, &mut batch)?;
+    put(&found, left, account.epoch, &mut batch)?;
     turn.drawn("a line for the log", || {
         let which = id.map_or("all YubiKeys".to_string(), |id| format!("the YubiKey {:?}", id));
         say!("the operator removes {} of {} ({}), which has {} left{}", which, found.did, found.account.handle, count, if count == 0 { ", so its password alone lets somebody in" } else { "" });

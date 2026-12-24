@@ -1,0 +1,193 @@
+//! Accounts for automated agents, which somebody who has an account here makes for programs of their own.
+//!
+//! The one who makes it is its **principal**. The agent's DID says so from its first operation on, by a name in it (`declaration`), and the principal's repository says so too, by a record under
+//! the agent's DID (`ENDORSEMENT`). Only both together mean that the two belong together, and each is written by the one whom it is about: nothing that somebody sends says who the principal is.
+//!
+//! An agent must not be able to change its half. So the account has a row of its own (`rows::AGENT_OF`), which only the batch that makes it writes, and whoever is signed in to such an account
+//! gets at nothing that changes its identity (`may`), or lets it move away.
+//!
+//! The method has cocoon's name, and the same answers, as programs ask for it there. DESIGN.md, "Agent accounts", has what is different.
+
+use crate::account::{self, Found};
+use crate::auth::Who;
+use crate::clock::SECOND;
+use crate::fault::Fault;
+use crate::handle::{self, Asker, has_slur};
+use crate::keys::{self, Use};
+use crate::obj::Obj;
+use crate::plc::Writer;
+use crate::route::Route;
+use crate::rows;
+use crate::signup::{self, New};
+use crate::turn::{Done, Stop, Turn, batch};
+use crate::write;
+use cbor::Value;
+use encoding::base32_encode;
+use hash::sha256;
+use json::Json;
+use oauth::{Action, Need};
+use say::say;
+use syntax::is_handle;
+
+pub const CREATE: &str = oauth::CREATE_AGENT;
+
+/// What an agent's DID says of whom it acts for, before that one's DID.
+const DECLARATION: &str = "https://ident.link/agent-of/";
+/// The records by which a principal says the same. Each has the agent's DID as its key.
+const ENDORSEMENT: &str = "link.ident.endorsement";
+
+/// How long a request waits for its turn, if its principal makes others just now. Whoever has sent it still has to be there when the password comes.
+const WAITS: u64 = 15 * SECOND;
+
+/// So often it tries to get the record into the principal's repository, with other writes coming first each time. After that the account comes without it. It is fewer than a job has tries in all
+/// (job.rt), or the DID would have to be ended because of what the principal writes elsewhere.
+const TRIES: u32 = 30;
+
+/// How many letters and digits an agent's name has if nobody gives it one, behind `a-`.
+const NAME: usize = 10;
+/// How many of these are tried until one of them is no bad word.
+const NAMES: u8 = 20;
+
+/// Whether this account is an agent's. Also if nobody can read whose.
+pub fn is_one(found: &Found) -> Result<bool, Stop> {
+    Ok(found.view.meta(rows::AGENT_OF)?.is_some())
+}
+
+/// Refuses an agent, however it signed in, what changes its identity or gives it an address. That is for its principal, who may have a key to it, and for the operator.
+///
+/// All methods about the identity that take a session are refused, whatever they do. So one that comes later is too, unless somebody thinks of it.
+pub fn may(turn: &Turn, route: &Route) -> Result<(), Stop> {
+    let what = match route.nsid {
+        "com.atproto.server.requestEmailUpdate" | "com.atproto.server.updateEmail" => "their email address",
+        name if name.starts_with("com.atproto.identity.") => "their identity",
+        _ => return Ok(()),
+    };
+    let (Who::User { did, .. } | Who::App(crate::oauth::App { did, .. })) = &turn.who else { return Ok(()) };
+    let is_agent = match &turn.checked {
+        Some(found) if found.did == *did => is_one(found)?,
+        _ => match account::find(turn, did)? {
+            Some(found) => is_one(&found)?,
+            None => false,
+        },
+    };
+    if is_agent { Err(forbidden(&format!("agent accounts can't change {}", what)).into()) } else { Ok(()) }
+}
+
+pub fn forbidden(message: &str) -> Fault {
+    Fault::new(403, "Forbidden", message)
+}
+
+/// at.hailey.cocoon.createAgent
+pub fn create(turn: &mut Turn) -> Result<Done, Stop> {
+    let config = &turn.server.config;
+    turn.who.ask(&Need::Rpc { method: CREATE, service: &config.did })?;
+    turn.who.ask(&Need::Write { action: Action::Create, collection: ENDORSEMENT })?;
+    let did = turn.who.did().unwrap_or("").to_string();
+    let principal = account::if_usable(account::own(turn, &did)?, true)?;
+    if is_one(&principal)? {
+        return Err(forbidden("agents can't create agents").into());
+    }
+    if !config.agent_principals.contains(&did) {
+        return Err(forbidden("this account may not create agents here").into());
+    }
+    let handle = match given(turn, "handle")? {
+        Some(handle) => handle.to_ascii_lowercase(),
+        None => any_name(turn)?,
+    };
+    if !is_handle(handle.as_bytes()) || !config.handle_domains.iter().any(|domain| handle.ends_with(domain.as_str())) {
+        return Err(Fault::named("InvalidHandle", &format!("an agent's handle ends in {}", config.handle_domains.join(" or "))).into());
+    }
+    let handle = handle::check(turn, &handle, Asker::Newcomer)?.handle;
+    let recovery = given(turn, "recoveryKey")?;
+    signup::check_recovery(turn, recovery.as_deref())?;
+    wait_for_turn(turn, &did)?;
+    // The directory hears of the DID before the store does, so from here on nobody else may ask for this name.
+    let key = rows::handle_key(&handle);
+    if !turn.hold(key.clone()) || turn.root.meta(&key)?.is_some() {
+        return Err(Fault::named("HandleNotAvailable", &format!("Handle already taken: {}", handle)).into());
+    }
+    let Some(writer) = Writer::of(config) else { return Err(signup::no_new_dids(&handle).into()) };
+    // Once for each request, whatever comes of it: the directory forgets no DID.
+    let (limits, most, now) = (&turn.server.limits, config.agents_an_hour, turn.steady);
+    if turn.drawn("one more agent", || vec![limits.may_make_agent(&did, most, now) as u8]) != [1] {
+        return Err(Fault::new(429, "RateLimitExceeded", &format!("at most {} agents an hour", most)).into());
+    }
+
+    let letters = base32_encode(&turn.draw("an agent's password", 15));
+    let password = format!("{}-{}", &letters[..12], &letters[12..]);
+    let salt = signup::salt_of(&turn.draw("the password's salt", 16));
+    let stored = turn.hash(&password, salt)?;
+    let (signing, kem) = (keys::draw(turn, Use::Signing)?, keys::draw(turn, Use::Kem)?);
+    let agent = signup::new_did(turn, writer, &handle, &[format!("{}{}", DECLARATION, did)], (&signing, &kem), recovery.as_deref())?;
+
+    let mut batch = batch();
+    let number = turn.draw_account();
+    let epoch = signup::first_epoch(turn, false);
+    // It has no address, so nobody ever writes to it, and nobody gets in with a code from a mail.
+    New { did: &agent, number, handle: &handle, email: None, stored: Some(stored), is_brought: false, invite: None, epoch, signing, kem }.write(turn, &mut batch)?;
+    batch.meta.push((number, rows::AGENT_OF.to_vec(), Some(rows::agent_of(&did))));
+
+    let mut answer = Obj::new().text("did", &agent).text("handle", &handle).text("password", &password);
+    let is_first = turn.server.limits.is_first(&format!("{} is made", agent), turn.steady);
+    if is_first {
+        say!("{} makes the agent account {} ({})", did, agent, handle);
+    }
+    // In the same batch: there is no moment at which one is there and not the other. Only if the principal's repository can't take the record, or never gets to it, the account comes
+    // without it. The principal can write it later, as any other.
+    let record = cbor::map(vec![("$type".to_string(), Value::Text(ENDORSEMENT.to_string())), ("agent".to_string(), Value::Text(agent.clone()))]);
+    let Some(record) = record else { unreachable!() };
+    let added = if turn.conflicts < TRIES { write::add(turn, &principal, format!("{}/{}", ENDORSEMENT, agent), &record) } else { Err(Fault::busy().into()) };
+    let is_endorsed = match added {
+        Ok(more) => {
+            batch.expect.extend(more.expect);
+            batch.commits.extend(more.commits);
+            batch.meta.extend(more.meta);
+            batch.events.extend(more.events);
+            answer = answer.text("endorsement", &format!("at://{}/{}/{}", did, ENDORSEMENT, agent));
+            true
+        }
+        Err(Stop::Fault(fault) | Stop::Late(fault, _)) => {
+            if turn.server.limits.is_first(&format!("{} has no record", agent), turn.steady) {
+                say!("{} has no record of its agent {}, as that can't be written: {}", did, agent, fault.message);
+            }
+            false
+        }
+        Err(stop) => return Err(stop),
+    };
+    Ok(Done::write(answer.flag("endorsed", is_endorsed).response(), batch))
+}
+
+/// One principal's agents are made one after the other. The directory hears of each before the batch that also has the commit in the principal's repository, and of many such at once only one comes first each
+/// time: whoever came too late too often would have to end their DID. Nothing else that the principal writes waits for this, and the next one goes on when this job ends, whatever came of it.
+fn wait_for_turn(turn: &mut Turn, principal: &str) -> Result<(), Stop> {
+    let now = turn.steady;
+    let mut since = [0u8; 8];
+    since.copy_from_slice(&turn.drawn("since when it waits", || now.to_be_bytes().to_vec()));
+    match turn.lead(&format!("agents of {}", principal)) {
+        Err(_) if now >= u64::from_be_bytes(since) + WAITS => Err(Fault::busy().into()),
+        result => result,
+    }
+}
+
+/// A text in the body. No lexicon has looked at it.
+fn given(turn: &Turn, name: &str) -> Result<Option<String>, Fault> {
+    match turn.input.get(name) {
+        None => Ok(None),
+        Some(Json::Text(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(Fault::invalid(&format!("{} has to be a text", name))),
+    }
+}
+
+/// `a-` and some letters and digits, below the first of our domains. The same in every run.
+fn any_name(turn: &mut Turn) -> Result<String, Fault> {
+    let Some(domain) = turn.server.config.handle_domains.first().cloned() else { return Err(Fault::internal("nobody gets a handle here")) };
+    let seed = turn.draw("an agent's name", 32);
+    for number in 0..NAMES {
+        let digest = sha256(&[&seed as &[u8], &[number]].concat());
+        let name = format!("a-{}{}", &base32_encode(&digest)[..NAME], domain);
+        if !has_slur(&name) {
+            return Ok(name);
+        }
+    }
+    Err(Fault::internal("every name that was drawn is a bad word"))
+}

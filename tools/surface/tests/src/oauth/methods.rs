@@ -21,7 +21,7 @@ use std::time::Duration;
 use store::{Batch, Reads};
 
 /// All that an app can be allowed.
-pub const ALL: &str = "atproto transition:generic transition:email transition:chat.bsky account:email?action=manage account:repo?action=manage account:status?action=manage identity:* space:*?authority=*&collection=*&manage=create&manage=update&manage=delete";
+pub const ALL: &str = "atproto transition:generic rpc:at.hailey.cocoon.createAgent?aud=did:web:pds.test transition:email transition:chat.bsky account:email?action=manage account:repo?action=manage account:status?action=manage identity:* space:*?authority=*&collection=*&manage=create&manage=update&manage=delete";
 const SESSION: &str = "com.atproto.server.getSession";
 const SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
 const NOTE: &str = "com.example.note";
@@ -231,6 +231,7 @@ pub fn all(did: &str) -> Vec<(Ask, Needs)> {
         (Ask::get(SERVICE_AUTH, "aud=did:web:a.zz%23x&lxm=com.example.thing"), Needs::These(&["rpc:com.example.thing?aud=did:web:a.zz%23x"])),
         (Ask::get("com.atproto.server.getAccountInviteCodes", ""), UNSUPPORTED),
         (get_session(), Needs::None),
+        (Ask::post("at.hailey.cocoon.createAgent", "{}"), Needs::These(&["rpc:at.hailey.cocoon.createAgent?aud=did:web:pds.test", "repo:link.ident.endorsement?action=create"])),
         (Ask::get("com.atproto.server.listAppPasswords", ""), UNSUPPORTED),
         (Ask::poke("com.atproto.server.requestAccountDelete"), UNSUPPORTED),
         (Ask::poke("com.atproto.server.requestEmailConfirmation"), EMAIL),
@@ -327,7 +328,9 @@ fn feed(world: &World) {
 }
 
 pub fn chat_world() -> World {
-    let world = world();
+    let mut world = world();
+    let alice = did_of(&world, "alice");
+    world.trust(&[&alice]);
     feed(&world);
     publish(&world, "did:web:chat.zz", &entry("#bsky_chat", "https://chat.zz"));
     make_a_space(&world);
@@ -835,6 +838,7 @@ fn nothing_is_written_once_an_app_is_out() {
         "space.applyWrites", "space.clearRecords", "space.createRecord", "space.createSpace", "space.deleteRecord", "space.deleteSpace", "space.importRepo", "space.importSpaceMeta",
         "space.putRecord", "space.removeWriter", "space.updateSpace",
     ];
+    writes.retain(|name| name != "at.hailey.cocoon.createAgent");
     assert_eq!((writes.remove(0).as_str(), writes), ("app.bsky.actor.putPreferences", names.map(|name| format!("com.atproto.{name}")).to_vec()));
 }
 

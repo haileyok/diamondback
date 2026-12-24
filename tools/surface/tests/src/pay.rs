@@ -600,6 +600,8 @@ fn whatever_writes_has_somebody_who_pays() {
     ] {
         writer.asks(post(&format!("repo.{method}"), &format!(r#"{{"repo":"{did}",{rest}}}"#)));
     }
+    writer.world.trust(&[&did]);
+    writer.asks(Ask::post("at.hailey.cocoon.createAgent", "{}").bearer(&token));
     let upload = Ask::upload(UPLOAD, "a/b", b"hello").bearer(&token);
     writer.sees(UPLOAD, 200, |world| world.ask(&upload));
     writer.asks(Ask::upload(IMPORT, CAR, &Elsewhere::with(&did, &notes(0..3)).file()).bearer(&token));

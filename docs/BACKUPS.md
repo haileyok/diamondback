@@ -338,7 +338,8 @@ diamondback renumber --without-looking ~/then
 THEN=http://127.0.0.1:2599
 until curl -sf "$THEN/xrpc/_health" > /dev/null; do sleep 1; done
 
-# 2. A session there
+# 2. A session there. With a YubiKey that takes a touch, so its keys go first, there alone. If it has none, the answer says so, and that is all right
+admin "$THEN/operator/yubikeys/remove" -d "{\"account\":\"$DID\"}"
 admin "$THEN/xrpc/com.atproto.admin.updateAccountPassword" -d "{\"did\":\"$DID\",\"password\":\"$PASSWORD\"}"
 curl -sS "$THEN/xrpc/com.atproto.server.createSession" --json "{\"identifier\":\"$DID\",\"password\":\"$PASSWORD\"}" > then.json
 OLD="Authorization: Bearer $(jq -r .accessJwt then.json)"
@@ -365,6 +366,10 @@ curl -sS -H "$OLD" "$THEN/xrpc/app.bsky.actor.getPreferences" | curl -sS -H "$NE
 admin "$HOST/operator/identity" -d "{\"did\":\"$DID\",\"do\":\"publish\",\"send\":true}"
 curl -sS -H "$NEW" -X POST "$HOST/xrpc/com.atproto.server.activateAccount"
 ```
+
+**An account that had YubiKeys has none now.** Its owner has to add them again on `/account/yubikeys`, and until then the password is enough: tell them. This goes for an account that is shut too (`HAS A YUBIKEY, AND SOMETHING OF IT CAN'T BE READ`): deleting it is all that the server lets you do with it, and nobody else hears of that either.
+
+**An agent's account** (`DIAMONDBACK_AGENT_PRINCIPALS`) can't come this way: the server says in step 2 that agents can't move. Whoever it belongs to makes another one, and you delete this one.
 
 If you want to be rid of an account instead, say the first command of step 3 twice: the first time it goes here, and the second time everybody hears that it was deleted.
 
@@ -451,7 +456,7 @@ about the last second or so. `--end-sessions` ends them there too.
 diamondback renumber "$DIAMONDBACK_DATA"
 ```
 
-Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. **All sessions end, and the access of all apps**, so everybody signs in again: the server that went on may have given out tokens that would count here some day. App passwords are as they were in the copy, also those that somebody has revoked since. After a break-in, or if nobody knows, `--end-sessions` ends those too. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
+Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. **All sessions end, and the access of all apps**, so everybody signs in again: the server that went on may have given out tokens that would count here some day. App passwords are as they were in the copy, also those that somebody has revoked since. A program from before 2026-12-24 ends none here: use the newest one for this. After a break-in, or if nobody knows, `--end-sessions` ends those too. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
 An update of `deploy/quick` that is taken back does this by itself, and so does `docker compose run --rm do back` with `docker/`.
 If the copy had gone on by itself, as while the bucket was away, the backup begins anew with it. Until the log says `THE BACKUP IS WHOLE` a restore brings what the old server had, and its last line says so.
 

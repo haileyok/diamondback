@@ -31,7 +31,7 @@ fn a_did_and_its_operation_are_the_references() {
         let writer = Writer::of(&world.server.config).unwrap();
         let signing = key(case, "signing", Curve::K256).public();
         let kem = key(case, "kem", Curve::P256).public();
-        let genesis = Genesis::new(writer, &text(case, "handle"), &signing, &kem, maybe("own").as_deref());
+        let genesis = Genesis::new(writer, &text(case, "handle"), &[], &signing, &kem, maybe("own").as_deref());
         assert_eq!(genesis.did(), text(case, "did"));
 
         let question = genesis.question(writer);

@@ -17,11 +17,11 @@ use crate::tokens::{self, Ground, Scope};
 use crate::turn::{Done, Stop, Turn, batch};
 use crate::yubikeys;
 use cbor::Cid;
-use curve::PublicKey;
+use curve::{PublicKey, SecretKey};
 use json::Json;
 use mst::{BlockError, Blocks};
 use say::say;
-use store::View;
+use store::{Batch, View};
 use syntax::Did;
 
 /// Of a new password, in UTF-16 units.
@@ -119,18 +119,10 @@ pub fn create_account(turn: &mut Turn) -> Result<Done, Stop> {
     };
     let writer = Writer::of(&turn.server.config);
     if brought.is_none() && writer.is_none() {
-        say!("no account for {}: it needs a new DID, and DIAMONDBACK_PLC_WRITES isn't true", handle);
-        return Err(no_new_dids().into());
+        return Err(no_new_dids(&handle).into());
     }
     let recovery = if brought.is_none() { named("recoveryKey") } else { None };
-    if let Some(key) = &recovery
-        && PublicKey::from_did_key(key).is_none()
-    {
-        return Err(Fault::invalid(&plc::not_a_key(key)).into());
-    }
-    if recovery.as_ref().is_some_and(|key: &String| turn.server.config.is_rotation_key(key)) {
-        return Err(Fault::invalid("The recovery key is one that this server has. It has to be one of your own").into());
-    }
+    check_recovery(turn, recovery.as_deref())?;
 
     // All that we can see for ourselves is right. Only now others are asked: whoever sends a token or a handle chooses which.
     auth::prove(turn)?;
@@ -155,13 +147,8 @@ pub fn create_account(turn: &mut Turn) -> Result<Done, Stop> {
     let mut kem = keys::draw(turn, Use::Kem)?;
     let did = match (&brought, writer) {
         (Some(did), _) => did.clone(),
-        (None, Some(writer)) => {
-            let genesis = Genesis::new(writer, &handle, &signing.public(), &kem.public(), recovery.as_deref());
-            let did = genesis.did().to_string();
-            turn.publish(genesis, writer)?;
-            did
-        }
-        (None, None) => return Err(no_new_dids().into()),
+        (None, Some(writer)) => new_did(turn, writer, &handle, &[], (&signing, &kem), recovery.as_deref())?,
+        (None, None) => return Err(no_new_dids(&handle).into()),
     };
     let document = match did::resolve(turn, &did, true)? {
         Resolved::Found(document) => Some(document),
@@ -176,68 +163,23 @@ pub fn create_account(turn: &mut Turn) -> Result<Done, Stop> {
             kem = key;
         }
     }
-    let Some(parsed) = Did::parse(&did) else { return Err(Fault::internal("a DID that isn't one").into()) };
-
-    // This server can have had an account for a DID that somebody brings, and tokens of that one may still be good for two hours. They have its epoch, which no new
-    // one may have again. If the data went back, somebody else may have had this very number, and tickets go by that.
-    let epoch = if brought.is_some() || !turn.server.restores.is_empty() { rows::next_epoch(0, turn.now) } else { 0 };
+    let is_brought = brought.is_some();
+    let epoch = first_epoch(turn, is_brought);
     let number = turn.draw_account();
-    let rev = turn.server.next_tid();
-    let applied = repo::apply(number, &parsed, None, &NoBlocks, Vec::new(), &signing, rev)?;
-    let account = Account {
-        handle: handle.clone(),
-        // Without a password there is nobody to write to, and in the reference the address stays free.
-        email: if stored.is_some() { Some(email.to_lowercase()) } else { None },
-        created: turn.now,
-        confirmed: None,
-        // The account is still at home elsewhere until its owner says that it moved.
-        deactivated: if brought.is_some() { Some(turn.now) } else { None },
-        delete_after: if brought.is_some() { Some(turn.now + PATIENCE) } else { None },
-        takedown: None,
-        no_invites: false,
-        invite: code.clone(),
-        epoch,
-        wants_code: false,
-        readdressed: None,
-    };
+    // Without a password there is nobody to write to, and in the reference the address stays free.
+    let email = if stored.is_some() { Some(email.to_lowercase()) } else { None };
+    New { did: &did, number, handle: &handle, email, stored, is_brought, invite: code.clone(), epoch, signing, kem }.write(turn, &mut batch)?;
     let jti = tokens::new_id(turn);
     let pair = tokens::make(turn, Ground::Pass(&yubikeys::of_new_account(turn, number)?), &did, Scope::Access, &jti, epoch, None);
 
-    let version = turn.root.version();
-    batch.accounts.push((number, did.clone()));
-    let mut names = vec![rows::handle_key(&handle)];
-    if stored.is_some() {
-        names.push(rows::email_key(&email));
-    }
-    for key in names {
-        batch.expect.push((0, key.clone(), version));
-        batch.meta.push((0, key, Some(rows::owner_value(number, &did))));
-    }
     if let (Some(code), Some(mut invite)) = (&code, invite) {
+        let version = turn.root.version();
         invite.left -= 1;
         batch.expect.push((0, rows::invite_key(code), version));
         batch.meta.push((0, rows::invite_key(code), Some(invite.write())));
         batch.meta.push((0, rows::invite_use_key(code, &did), Some(clock::iso(turn.now).into_bytes())));
     }
-    if let Some(stored) = &stored {
-        networks::begin(turn, number, &did, stored.as_bytes(), &mut batch);
-    }
-    let mut row = |key: &[u8], value: Vec<u8>| batch.meta.push((number, key.to_vec(), Some(value)));
-    row(rows::ACCOUNT, account.write());
-    row(rows::SIGNING_KEY, rows::write_key(&signing));
-    row(rows::KEM_KEY, rows::write_key(&kem));
-    if let Some(stored) = stored {
-        row(rows::PASSWORD, stored.into_bytes());
-    }
-    row(&rows::session_key(&jti), Session { expires: pair.expires, epoch, app: None, next: None, first: None }.write());
-    if brought.is_none() {
-        let time = clock::datetime(turn.now);
-        batch.events.push(frames::identity(number, &did, Some(&handle), time.as_str(), turn.now));
-        batch.events.push(frames::account(number, &did, None, time.as_str(), turn.now));
-        batch.events.push(repo::commit_event(&parsed, &applied, &time, turn.now));
-        batch.events.push(repo::sync_event(&parsed, &applied.commit, &time, turn.now));
-    }
-    batch.commits.push(applied.commit);
+    batch.meta.push((number, rows::session_key(&jti), Some(Session { expires: pair.expires, epoch, app: None, next: None, first: None }.write())));
 
     let mut answer = Obj::new().text("handle", &handle).text("did", &did);
     if let Some(document) = document {
@@ -247,12 +189,113 @@ pub fn create_account(turn: &mut Turn) -> Result<Done, Stop> {
     Ok(Done::write(answer.response(), batch))
 }
 
+/// What an account begins with, whoever makes it.
+pub struct New<'a> {
+    pub did: &'a str,
+    pub number: u32,
+    pub handle: &'a str,
+    /// In lower case.
+    pub email: Option<String>,
+    /// The row for its password.
+    pub stored: Option<String>,
+    /// It has been elsewhere, and is still at home there until its owner says that it moved.
+    pub is_brought: bool,
+    /// The code that it came with.
+    pub invite: Option<String>,
+    pub epoch: u64,
+    pub signing: SecretKey,
+    pub kem: SecretKey,
+}
+
+impl New<'_> {
+    /// Puts all of it into the batch: its names, its rows and its empty repository, and unless it was brought, what others hear of it.
+    pub fn write(self, turn: &Turn, batch: &mut Batch) -> Result<(), Stop> {
+        let New { did, number, handle, email, stored, is_brought, invite, epoch, signing, kem } = self;
+        let Some(parsed) = Did::parse(did) else { return Err(Fault::internal("a DID that isn't one").into()) };
+        let rev = turn.server.next_tid();
+        let applied = repo::apply(number, &parsed, None, &NoBlocks, Vec::new(), &signing, rev)?;
+        let version = turn.root.version();
+        batch.accounts.push((number, did.to_string()));
+        let mut names = vec![rows::handle_key(handle)];
+        if let Some(email) = &email {
+            names.push(rows::email_key(email));
+        }
+        for key in names {
+            batch.expect.push((0, key.clone(), version));
+            batch.meta.push((0, key, Some(rows::owner_value(number, did))));
+        }
+        if let Some(stored) = &stored {
+            networks::begin(turn, number, did, stored.as_bytes(), batch);
+        }
+        let account = Account {
+            handle: handle.to_string(),
+            email,
+            created: turn.now,
+            confirmed: None,
+            deactivated: if is_brought { Some(turn.now) } else { None },
+            delete_after: if is_brought { Some(turn.now + PATIENCE) } else { None },
+            takedown: None,
+            no_invites: false,
+            invite,
+            epoch,
+            wants_code: false,
+            readdressed: None,
+            looked: None,
+        };
+        let mut row = |key: &[u8], value: Vec<u8>| batch.meta.push((number, key.to_vec(), Some(value)));
+        row(rows::ACCOUNT, account.write());
+        row(rows::SIGNING_KEY, rows::write_key(&signing));
+        row(rows::KEM_KEY, rows::write_key(&kem));
+        if let Some(stored) = stored {
+            row(rows::PASSWORD, stored.into_bytes());
+        }
+        if !is_brought {
+            let time = clock::datetime(turn.now);
+            batch.events.push(frames::identity(number, did, Some(handle), time.as_str(), turn.now));
+            batch.events.push(frames::account(number, did, None, time.as_str(), turn.now));
+            batch.events.push(repo::commit_event(&parsed, &applied, &time, turn.now));
+            batch.events.push(repo::sync_event(&parsed, &applied.commit, &time, turn.now));
+        }
+        batch.commits.push(applied.commit);
+        Ok(())
+    }
+}
+
+/// The epoch of a new account.
+///
+/// This server can have had an account for a DID that somebody brings, and tokens of that one may still be good for two hours. They have its epoch, which no new
+/// one may have again. If the data went back, somebody else may have had this very number, and tickets go by that.
+pub fn first_epoch(turn: &Turn, is_brought: bool) -> u64 {
+    if is_brought || !turn.server.restores.is_empty() { rows::next_epoch(0, turn.now) } else { 0 }
+}
+
+/// Refuses what is no key, or one of ours, as the one that is to stand before ours in a new DID.
+pub fn check_recovery(turn: &Turn, recovery: Option<&str>) -> Result<(), Fault> {
+    let Some(key) = recovery else { return Ok(()) };
+    if PublicKey::from_did_key(key).is_none() {
+        return Err(Fault::invalid(&plc::not_a_key(key)));
+    }
+    if turn.server.config.is_rotation_key(key) {
+        return Err(Fault::invalid("The recovery key is one that this server has. It has to be one of your own"));
+    }
+    Ok(())
+}
+
+/// Makes a DID with this handle, `others` as its further names, and these two keys, for signing and for spaces. The directory has it before the account is here.
+pub fn new_did(turn: &Turn, writer: Writer, handle: &str, others: &[String], keys: (&SecretKey, &SecretKey), recovery: Option<&str>) -> Result<String, Stop> {
+    let genesis = Genesis::new(writer, handle, others, &keys.0.public(), &keys.1.public(), recovery);
+    let did = genesis.did().to_string();
+    turn.publish(genesis, writer)?;
+    Ok(did)
+}
+
 /// com.atproto.temp.checkSignupQueue. Nobody has to wait here: whoever has a session is in.
 pub fn check_queue(_: &mut Turn) -> Result<Done, Stop> {
     Ok(Done::read(Obj::new().flag("activated", true).response()))
 }
 
-fn no_new_dids() -> Fault {
+pub fn no_new_dids(handle: &str) -> Fault {
+    say!("no account for {}: it needs a new DID, and DIAMONDBACK_PLC_WRITES isn't true", handle);
     Fault::invalid("This server makes no new DIDs in the PLC directory")
 }
 

@@ -185,6 +185,7 @@ mod whole {
                 seq: 0,
                 ends_sessions: false,
                 ends_apps: false,
+                raises: true,
                 broken: vec![],
                 to: 0,
             };

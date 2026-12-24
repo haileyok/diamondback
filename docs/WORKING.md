@@ -366,9 +366,14 @@ tools/surface/packed.py                   # what is small on its way and becomes
 tools/surface/pull.py                    # an account that one server of ours fetches from another, with kills, breaks and a stop. 1 minute
 tools/surface/older.py OLD NEW           # what a program from before there were spaces leaves of them, and the newer one after it
 tools/surface/yubikeys_attacks.py PROGRAM [--older OLD]   # what somebody tries who has only the password, a stolen key, or a way back to an older program. Exits with 1 if anything of it works
+tools/surface/yubikeys_epochs.py PROGRAM --older OLD [--only NAME]   # tokens from a server that went on without a copy, in every order of an update, a way back and an update again. 2 minutes
 tools/surface/yubikeys_mends.py PROGRAM --older OLD [--only NAME]   # the same with a key that goes, a copy that comes back, kills at the start, and a file that is gone. 3 minutes
+tools/surface/yubikeys_walks.py PROGRAM --older OLD --middle MIDDLE [--walks N] [--seed N] [--begins new|mid] [--only NAME]   # back and forth at random between three programs and copies of the data. MIDDLE is 45fa4b8, which knows keys and not the marks. "KNOWN" is what nothing can see (docs/DOCKER.md, "Back"). 5 minutes
+tools/surface/yubikeys_release.py PROGRAM --older OLD --middle MIDDLE [--only NAME]   # the first start on the data of the program in use, MIDDLE, and what an operator does with a shut account
 tools/surface/yubikeys.py PROGRAM [--older OLD]   # signing in with YubiKeys, and a stand-in for Yubico. 10 s. OLD is a program from before there were any
 tools/surface/dids.py --directory DID_METHOD_PLC   # DIDs, handles and keys against the PLC directory's own server (its checkout, built): owners, the operator, another address, another rotation key, kills
+tools/surface/agents_attacks.py --directory DID_METHOD_PLC   # what somebody tries who may not make one, what an agent tries, and many at once beside other writes and kills
+tools/surface/agents.py --directory DID_METHOD_PLC [--older OLD]   # accounts for automated agents, against the same: a kill between the directory and the store, a restore, and a program from before there were any
 tools/surface/goat.py --directory DID_METHOD_PLC   # what an owner does with goat, against the same. In a network of its own: it says how
 tools/moves/run.py PROGRAM               # accounts that move, with the tools that people use: tools/moves/README.md
 docker/rehearsal/rehearse.py             # the compose project of docs/DOCKER.md, from an empty folder on, in the same network: the top of the file says what it wants. Twenty minutes
@@ -377,6 +382,7 @@ REFERENCE=CHECKOUT tools/moves/spaces.py PROGRAM   # a space between the referen
 tools/oauth/library.py                   # apps that sign people in, by the reference's own client library. 10 s
 tools/oauth/browser.py                   # the sign-in page in Chromium, and other sites that try to use it. 20 s
 tools/oauth/library.py --slow 230        # files that take longer than an app's proof is good. 4 minutes, and nearly nothing for the processor
+tools/oauth/makers.py [NAME..]           # the same for accounts of automated agents
 tools/oauth/touches.py [NAME..]          # mistakes planted into the checks for YubiKeys, which the tests have to notice
 tools/surface/races.py BINARY            # what the operator does to an account against what others do at the same moment, for the two builds of tools/rig/races.sh
 ```

@@ -97,7 +97,7 @@ MUTANTS = [
     ("any action", "crates/oauth/src/scope.rt", '["create", "update", "delete"].contains(&action.as_str())', "action.len() < 99"),
     ("no action is none", "crates/oauth/src/scope.rt", "actions.is_empty() || actions.iter().any(|one| one == action)", "actions.iter().any(|one| one == action)"),
     ("all of everything", "crates/oauth/src/scope.rt", "if is_all || (service", "if (service"),
-    ("any service", "crates/oauth/src/scope.rt", '(service != "*" && !is_service(&service))', "false"),
+    ("any service", "crates/oauth/src/scope.rt", '(service != "*" && !is_service(&service) && !is_servers)', "false"),
     ("a DID of any kind", "crates/oauth/src/scope.rt", "        _ => false,\n    };\n    is_right && is_did", "        _ => true,\n    };\n    is_right && is_did"),
     ("to read is to manage", "crates/oauth/src/scope.rt", 'manages: actions.iter().any(|action| action == "manage")', "manages: true"),
     ("a handle is all of the identity", "crates/oauth/src/scope.rt", '"handle" => Some(Scope::Identity { is_all: false })', '"handle" => Some(Scope::Identity { is_all: true })'),

@@ -545,6 +545,7 @@ fn powers_in_words() {
         ("blob?accept=a/b.%C2%A0This%E2%80%AEc%0A", "Upload files of these types: a/b.%C2%A0this%E2%80%AEc%0A"),
         ("rpc:*?aud=did:web:a.zz%23b", "* Do anything as you that the service did:web:a.zz#b offers"),
         ("rpc:app.zz.a?aud=*", "* Ask any service as you for: app.zz.a"),
+        ("rpc:at.hailey.cocoon.createAgent?aud=did:web:a.zz", "* Make accounts on your server for programs, each of which says that it acts for you, and sign in to them"),
         ("rpc:com.atproto.server.createAccount?aud=*", "! Open an account with your identity on any other server. That is how an account moves away"),
         ("rpc:com.atproto.server.createAccount?aud=did:web:a.zz%23b", "! Open an account with your identity on the server did:web:a.zz#b. That is how an account moves away"),
         ("rpc?lxm=app.zz.a&lxm=app.zz.b&aud=did:web:a.zz%23b", "Ask the service did:web:a.zz#b as you for: app.zz.a, app.zz.b"),

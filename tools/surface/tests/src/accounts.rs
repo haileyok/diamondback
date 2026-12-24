@@ -1,6 +1,7 @@
 //! Accounts, sessions, credentials and identity.
 
 mod admin;
+mod agents;
 mod after;
 mod apps;
 mod appview;

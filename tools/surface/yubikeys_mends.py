@@ -74,26 +74,41 @@ class Mends(Attacks):
         await self.stop()
         self.back_here()
         ended = lambda: self.server.log.read_text().count("got a new password from an older program")  # noqa: E731
-        first, seen = ended(), []
-        for _ in range(60):
-            wanted, until = ended() + random.randrange(1, 4), time.monotonic() + 10
-            await self.server.begin()
-            # Nobody else has anything to do meanwhile, and each account takes only a moment.
-            while ended() < wanted and time.monotonic() < until:
-                pass
-            self.server.signal(signal.SIGKILL)
-            await self.server.end()
-            seen.append(ended() - first)
-            # The rest of them is ended, if not all of them said so.
-            if len(seen) > 1 and seen[-1] == seen[-2]:
+        folders, kept = ("data", "backup"), yubikeys.SCRATCH / "of-the-older"
+        for one in folders:
+            shutil.copytree(yubikeys.SCRATCH / one, kept / one)
+        middle = []
+        # A machine that has much else to do may let the server get through before the kill comes. Then it begins with the same data once more.
+        for attempt in range(20):
+            for one in folders if attempt else ():
+                shutil.rmtree(yubikeys.SCRATCH / one)
+                shutil.copytree(kept / one, yubikeys.SCRATCH / one)
+            seen = [ended()]
+            for _ in range(60):
+                wanted, until = ended() + random.randrange(1, 4), time.monotonic() + 10
+                await self.server.begin()
+                # Nobody else has anything to do meanwhile, and each account takes only a moment.
+                while ended() < wanted and time.monotonic() < until:
+                    pass
+                self.server.signal(signal.SIGKILL)
+                await self.server.end()
+                seen.append(ended())
+                # The rest of them is ended, if not all of them said so.
+                if seen[-1] == seen[-2]:
+                    break
+            middle += [count - seen[0] for count in seen[1:] if 0 < count - seen[0] < len(people)]
+            if len(middle) > 3:
                 break
+        shutil.rmtree(kept)
         await self.start()
         left = [handle for handle, (session, app, by_app) in got.items() if await self.alive(session) or await self.alive(by_app) or (await self.enter(handle, password=app)).status == 200]
         alone = [handle for handle in got if (await self.enter(handle, password=THEIRS)).status == 200]
         touched = [handle for _, handle, key, *_ in people if (await self.enter(handle, key.touch(), password=THEIRS)).status != 200]
-        self.held(f"{len(seen)} kills in the middle of it leave nothing", not left and not alone and not touched and len(set(seen)) > 3, (left, alone, touched, seen))
-        # A kill after the write and before the line leaves an account ended, and nobody told of it.
-        self.held("and the log names each of them", ended() - first >= 30, ended() - first)
+        self.held(f"{len(middle)} kills in the middle of it leave nothing", not left and not alone and not touched and len(middle) > 3, (left, alone, touched, middle))
+        # The line comes before the write, so an account can be named twice, and a number of lines would say nothing.
+        lines = [line for line in self.server.log.read_text().splitlines() if "got a new password from an older program" in line]
+        silent = [handle for handle in got if not any(f"({handle})" in line for line in lines)]
+        self.held("and the log names each of them", not silent, (len(lines), silent))
 
     async def all_that_began_there(self):
         """Every kind of thing that somebody can get there with the password alone."""
@@ -316,10 +331,8 @@ class Mends(Attacks):
         await self.start()
         self.held("a full disk at the start lets nobody in", starts in (None, "waits") and await self.alive(session) == 0, (starts, self.server.log.read_text()[said:][:300]))
 
-    async def a_file_that_is_damaged(self):
-        """One account's file is gone, of somebody who has a key and was never at the older program. All others are to go on."""
-        handle, key, before, _ = await self.person("broken")
-        other, its, _, _ = await self.person("whole")
+    async def loses_its_files(self, before):
+        """Stops the server and takes the files of this account away. Gives its number in their names, and what they were."""
         text = "x" * 90_000
         client = Client(self.server.port, self.next_address())
         made = []
@@ -351,6 +364,13 @@ class Mends(Attacks):
         kept = [(file, file.read_bytes()) for file in tops]
         for file in tops:
             file.unlink()
+        return number, kept
+
+    async def a_file_that_is_damaged(self):
+        """One account's file is gone, of somebody who has a key and was never at the older program. All others are to go on."""
+        handle, key, before, _ = await self.person("broken")
+        other, its, _, _ = await self.person("whole")
+        number, kept = await self.loses_its_files(before)
         said = len(self.server.log.read_text())
         starts = await self.server.start()
         found = starts is not None and (await self.enter(other, its.touch())).status

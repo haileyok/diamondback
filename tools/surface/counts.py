@@ -23,7 +23,11 @@ def routes():
     names = []
     for name, module, constant in re.findall(r'\b(?:get|post)\(\s*(?:"([\w.]+)"|(\w+)::([A-Z]+))', table):
         if constant:
-            [name] = re.findall(rf'const {constant}: &str = "([\w.]+)";', (SOURCE / f"{module}.rt").read_text())
+            source = (SOURCE / f"{module}.rt").read_text()
+            # It may have its name from crates/oauth, where scopes name it too.
+            if named := re.findall(rf"const {constant}: &str = oauth::(\w+);", source):
+                [constant], source = named, (SOURCE.parent.parent / "oauth/src/scope.rt").read_text()
+            [name] = re.findall(rf'const {constant}: &str = "([\w.]+)";', source)
         names.append(name)
     assert len(set(names)) == len(names) == int(size), f"{len(names)} names were found for {size} routes"
     return names

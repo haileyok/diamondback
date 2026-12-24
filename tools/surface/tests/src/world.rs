@@ -255,6 +255,8 @@ impl World {
             plc_operations_an_hour: None,
             end_dids: Vec::new(),
             invite_required: false,
+            agent_principals: Vec::new(),
+            agents_an_hour: 120,
             account_data: 3_000_000_000,
             blob_limit: 100_000,
             pass_limit: 1 << 20,
@@ -292,6 +294,11 @@ impl World {
             folder,
             has_files: false,
         }
+    }
+
+    /// These may make accounts for agents from now on, and nobody else.
+    pub fn trust(&mut self, dids: &[&str]) {
+        Arc::get_mut(&mut self.server).unwrap().config.agent_principals = dids.iter().map(|did| did.to_string()).collect();
     }
 
     /// The process dies, and another one starts with what the store and the disk have.

@@ -5,6 +5,7 @@ use crate::clock;
 use crate::did;
 use crate::fault::Fault;
 use crate::obj::Obj;
+use crate::restored;
 use crate::rows::{self, Account, Held};
 use crate::turn::{Done, Server, Stop, Turn};
 use curve::{PublicKey, SecretKey};
@@ -30,7 +31,8 @@ fn open(turn: &Turn, number: u32, did: String) -> Result<Option<Found>, Stop> {
 /// An error if nobody gets into this account until the server starts again (`yubikeys::mend`). Whatever finds an account for somebody who wants to get in, or is in, asks this.
 pub fn is_open(turn: &Turn, number: u32) -> Result<(), Stop> {
     if turn.server.is_shut(number) {
-        return Err(Fault::new(503, "AccountShut", "This account couldn't be read when the server began, and stays shut until it begins again. The operator can see that in its log.").into());
+        // Also strangers hear this, and they needn't know what it has or what is wrong. The log says it, and GET /operator/yubikeys.
+        return Err(Fault::new(503, "AccountUnavailable", "This account isn't available at the moment. The server's operator can say more.").into());
     }
     Ok(())
 }
@@ -75,11 +77,40 @@ pub fn find(turn: &Turn, name: &str) -> Result<Option<Found>, Stop> {
     }
 }
 
-/// By DID, for what everybody may read of all accounts together: one that is shut mustn't end that for all others.
+/// By DID, for the operator who deletes it. Also one that is shut, whatever can be read of it, and then the second is true: nobody gets in there, so it may be the only way to go on.
+pub fn to_delete(turn: &Turn, did: &str) -> Result<Option<(Found, bool)>, Stop> {
+    let Some((number, view)) = turn.server.store.view_of(did, turn.reads) else { return Ok(None) };
+    if !turn.server.is_shut(number) {
+        return Ok(read(number, did.to_string(), view)?.map(|found| (found, false)));
+    }
+    let account = match view.meta(rows::ACCOUNT) {
+        Ok(row) => row.and_then(|row: Vec<u8>| Account::read(&row)),
+        Err(ReadError::Failed) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let account = match account {
+        Some(account) => account,
+        None => restored::unread(turn, number)?,
+    };
+    Ok(Some((Found { number, did: did.to_string(), account, view }, true)))
+}
+
+/// By DID, for an answer about many accounts: one that is shut or can't be read mustn't end that for all others. The first is there as always, and the second isn't.
 pub fn listed(turn: &Turn, did: &str) -> Result<Option<Found>, Stop> {
-    match turn.server.store.view_of(did, turn.reads) {
-        Some((number, view)) => read(number, did.to_string(), view),
-        None => Ok(None),
+    let Some((number, view)) = turn.server.store.view_of(did, turn.reads) else { return Ok(None) };
+    or_left_out(turn, did, read(number, did.to_string(), view))
+}
+
+/// What an answer about many accounts has of this one, or `None` if it can't be read.
+pub fn or_left_out<T>(turn: &Turn, did: &str, found: Result<Option<T>, Stop>) -> Result<Option<T>, Stop> {
+    match found {
+        Err(Stop::Fault(_)) => {
+            if turn.server.limits.is_first(&format!("{} can't be read", did), clock::steady_ms()) {
+                say!("something of {} can't be read, so what lists many accounts leaves it out", did);
+            }
+            Ok(None)
+        }
+        found => found,
     }
 }
 

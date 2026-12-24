@@ -73,7 +73,7 @@ fn begins_at(before: &[Restore], restore: &Restore, spoken: u64, silent_ms: u64)
 /// `spoken`: how far the log of the server went that these data are from, by the last that came from it, and `silent_ms`: how long ago that was. `broken`: accounts of which something is missing, and when each was whole last, or 0. Others hear nothing of them, and they are off: taken down and deactivated, with what the newest state has of their rows.
 pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, (spoken, silent_ms): (u64, u64), broken: &[(u32, u64)], ends_sessions: bool, ends_apps: bool, settle: F) -> Result<u64, String> {
     let before = store.view(0, Reads::Wait).map_or(Ok(Vec::new()), |root| read(&root)).map_err(|_| "the restored store's own rows can't be read".to_string())?;
-    let restore = &Restore { at_ms: begins_at(&before, restore, spoken, silent_ms), ..*restore };
+    let restore = &Restore { at_ms: begins_at(&before, restore, spoken, silent_ms), raises: restore.raises || ends_sessions, ..*restore };
     let mut settle = settle;
     let mut submit = |all: Batch| -> Result<(), String> {
         for _ in 0..1000 {
@@ -111,7 +111,9 @@ pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, (spoken, silent_ms): (
         }
         after = next;
     }
-    let named = names_of(store, broken).map_err(|_| "the restored store's own rows can't be read".to_string())?;
+    let is_unread = |number: u32| store.view(number, Reads::Wait).is_some_and(|view| view.meta(rows::ACCOUNT).is_err());
+    let unread: Vec<u32> = broken.iter().map(|(number, _)| *number).filter(|number| is_unread(*number)).collect();
+    let named = store.view(0, Reads::Wait).map_or(Ok(Names::new()), |root| names_of(&root, &unread)).map_err(|_| "the restored store's own rows can't be read".to_string())?;
     let mut last = None;
     let mut count = 0;
     loop {
@@ -123,7 +125,7 @@ pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, (spoken, silent_ms): (
             let Some(view) = store.view(number, Reads::Wait) else { continue };
             if let Some((_, whole_ms)) = broken.iter().find(|(its, _)| *its == number) {
                 let account = view.meta(rows::ACCOUNT).ok().flatten().and_then(|row: Vec<u8>| Account::read(&row));
-                turn_off(&mut batch, restore, Found { number, account: account.unwrap_or_else(|| unknown(restore, named.get(&number))), did, view }, *whole_ms);
+                turn_off(&mut batch, restore, Found { number, account: account.unwrap_or_else(|| unknown(restore.of_ms, named.get(&number))), did, view }, *whole_ms);
                 continue;
             }
             let rev = view.head().map_or(0, |head| head.rev.as_u64());
@@ -156,9 +158,9 @@ pub fn mark<F: FnMut()>(store: &Store, restore: &Restore, (spoken, silent_ms): (
 }
 
 /// The epoch of an account all of whose sessions end with a restore. The server that went on has added one with each new password and each takedown, and may have given out tokens that say so. No account had a thousand of these
-/// in the time that is lost.
+/// in the time that is lost. And somebody may go back to the same copy twice, so it isn't the same for both, also if a clock was far ahead (`rows::next_epoch`).
 fn ended(epoch: u64, restore: &Restore) -> u64 {
-    epoch.saturating_add(1000).max(restore.at_ms)
+    rows::next_epoch(epoch.saturating_add(1000).max(restore.at_ms), clock::now_ms())
 }
 
 /// Why an account is taken down that isn't whole. It stands where a moderator's reference does.
@@ -167,11 +169,8 @@ pub const UNWHOLE: &str = "a restore has brought it back without something that 
 /// The handle and the address of accounts, by the server's own rows, for those whose own can't be read.
 type Names = BTreeMap<u32, (Option<String>, Option<String>)>;
 
-fn names_of(store: &Store, broken: &[(u32, u64)]) -> Result<Names, ReadError> {
+fn names_of(root: &View, unread: &[u32]) -> Result<Names, ReadError> {
     let mut names = Names::new();
-    let Some(root) = store.view(0, Reads::Wait) else { return Ok(names) };
-    let is_unread = |number: u32| store.view(number, Reads::Wait).is_some_and(|view| view.meta(rows::ACCOUNT).is_err());
-    let unread: Vec<u32> = broken.iter().map(|(number, _)| *number).filter(|number| is_unread(*number)).collect();
     for prefix in [b"h/", b"e/"] {
         let mut last: Option<Vec<u8>> = None;
         while !unread.is_empty() {
@@ -191,13 +190,18 @@ fn names_of(store: &Store, broken: &[(u32, u64)]) -> Result<Names, ReadError> {
     Ok(names)
 }
 
+/// The row of an account that is to be deleted, as far as anybody knows it, as its own can't be read.
+pub fn unread(turn: &Turn, account: u32) -> Result<Account, Stop> {
+    Ok(unknown(turn.now, names_of(&turn.root, &[account])?.get(&account)))
+}
+
 /// The row of an account whose own can't be read. Nobody knows whether it was taken down.
-fn unknown(restore: &Restore, names: Option<&(Option<String>, Option<String>)>) -> Account {
+fn unknown(created: u64, names: Option<&(Option<String>, Option<String>)>) -> Account {
     let (handle, email) = names.cloned().unwrap_or_default();
     Account {
         handle: handle.unwrap_or_else(|| "handle.invalid".to_string()),
         email,
-        created: restore.of_ms,
+        created,
         confirmed: None,
         deactivated: None,
         delete_after: None,
@@ -207,6 +211,7 @@ fn unknown(restore: &Restore, names: Option<&(Option<String>, Option<String>)>) 
         epoch: 0,
         wants_code: false,
         readdressed: None,
+        looked: None,
     }
 }
 
@@ -609,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_restored_server_that_is_restored() {
-        let restore = |to: u64, at_ms: u64| Restore { life: 1, from: to - 1000, to, of_ms: 0, at_ms, accounts: None };
+        let restore = |to: u64, at_ms: u64| Restore { life: 1, from: to - 1000, to, of_ms: 0, at_ms, accounts: None, raises: true };
         let before = [restore(5_000, 77), restore(1_000_000, 900_000)];
         // The first one has long been overtaken by the clocks.
         assert_eq!(begins_at(&[], &restore(1 << 40, 5), 2_000_000, 0), 5);

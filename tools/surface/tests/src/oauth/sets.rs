@@ -72,13 +72,15 @@ fn what_a_set_lists_as_the_reference_sees_it() {
 /// Whoever has the set may change it tomorrow, so an account doesn't move away by what one lists, not even by one under the method's own name.
 #[test]
 fn no_set_moves_an_account_away() {
-    let id = "com.atproto.server.authFull";
-    let listed = |methods: &str| {
+    let listed_by = |id: &str, methods: &str| {
         let set = Arc::new(Set::read(id, &value(&lexicon(id, &format!(r#"{{"type":"permission","resource":"rpc","aud":"*","lxm":[{methods}]}}"#)))).unwrap());
         expand(&format!("atproto include:{id}"), &[(id.to_string(), set)]).unwrap()
     };
+    let listed = |methods: &str| listed_by("com.atproto.server.authFull", methods);
     assert_eq!(listed(r#""com.atproto.server.createAccount","com.atproto.server.getSession""#), "rpc:com.atproto.server.getSession?aud=* atproto");
     assert_eq!(listed(r#""com.atproto.server.createAccount""#), "atproto");
+    // Nor does one make agents.
+    assert_eq!(listed_by("at.hailey.cocoon.authFull", r#""at.hailey.cocoon.createAgent","at.hailey.cocoon.other""#), "rpc:at.hailey.cocoon.other?aud=* atproto");
 }
 
 /// How much there may be.

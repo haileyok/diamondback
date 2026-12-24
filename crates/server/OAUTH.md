@@ -328,6 +328,9 @@ missing (`METHODS_TABLE=FILE`), and it fails if the file says something else. Wh
 
 A refusal is 403 `ScopeMissingError` and names the scope in the reference's spelling: `Missing required scope "repo:app.bsky.feed.post?action=create"`. An app that asks for exactly that gets in: `what_each_method_needs` does so for every method.
 
+**Agents by an app.** `rpc:at.hailey.cocoon.createAgent?aud=<this server's DID>` lets an app make accounts for agents (DESIGN.md, "Agent accounts"). The service has no `#name`, as it is the server itself, and this is the only method for which such an `aud` is taken: programs that know the method from cocoon ask for it like that. For all others it is no scope, as in the reference. `transition:generic`,
+`rpc:*?aud=..` and permission sets don't have it, and the page has a line of its own for it.
+
 **Moving away with an app.** Web pages that move accounts sign in at the old server with OAuth, and ask for `rpc:com.atproto.server.createAccount?aud=*` and `identity:*`. A token for createAccount proves to another server that whoever has it speaks for this DID. So:
 
 - It takes a scope that names the method (`CREATE_ACCOUNT` in crates/oauth). `transition:generic` and `rpc:*?aud=..` say nothing of it on the page, and a permission set is left without it when it is read, since its owner may change the set after somebody has allowed it.

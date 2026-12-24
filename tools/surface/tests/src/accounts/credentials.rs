@@ -78,6 +78,7 @@ fn world_with(vectors: &Json, change: impl FnOnce(&mut server::Config)) -> World
             epoch: 0,
             wants_code: false,
             readdressed: None,
+            looked: None,
         };
         let batch = Batch {
             expect: Vec::new(),

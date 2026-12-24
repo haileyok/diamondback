@@ -17,6 +17,7 @@ something else. AppView, moderation and reports are view.zz, mods.zz and reports
 | app.bsky.graph.getFollows (not ours) | `actor=a.zz` | `rpc:app.bsky.graph.getFollows?aud=did:web:view.zz%23bsky_appview` |
 | app.bsky.notification.registerPush | `{"serviceDid":"did:web:view.zz","token":"t","platform":"ios","appId":"a"}` | `rpc:app.bsky.notification.registerPush?aud=did:web:view.zz%23bsky_notif` |
 | app.bsky.notification.unregisterPush | `{"serviceDid":"did:web:view.zz","token":"t","platform":"ios","appId":"a"}` | `rpc:app.bsky.notification.unregisterPush?aud=did:web:view.zz%23bsky_notif` |
+| at.hailey.cocoon.createAgent | `{}` | `rpc:at.hailey.cocoon.createAgent?aud=did:web:pds.test` and `repo:link.ident.endorsement?action=create` |
 | at.hailey.diamondback.getPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
 | at.hailey.diamondback.startPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |
 | at.hailey.diamondback.stopPull |  | **no app**: 403 OAuth credentials are not supported for this endpoint |

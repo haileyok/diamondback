@@ -677,6 +677,7 @@ fn an_account_that_comes_after_the_look_at_the_token() {
                     epoch: now_ms(),
                     wants_code: false,
                     readdressed: None,
+                    looked: None,
                     invite: None,
                 };
                 let batch = Batch { expect: vec![], accounts: vec![(number, did)], commits: vec![], meta: vec![(number, b"a/".to_vec(), Some(account.write()))], deletions: vec![], events: vec![] };

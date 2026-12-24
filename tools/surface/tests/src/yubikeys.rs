@@ -509,8 +509,8 @@ fn what_an_older_program_let_in_ends_here() {
     server::mend_yubikeys(&world.server).unwrap();
     assert_eq!(go(&world, &refresh(&session.at("refreshJwt"))).status, 400);
 
-    // An account that is gone, or has no key, is no reason not to start.
-    put(&world, 0, vec![(b"f/0000ffff".to_vec(), Some(Vec::new())), (format!("f/{bob:08x}").into_bytes(), Some(Vec::new()))]);
+    // An account that is gone is no reason not to start.
+    put(&world, 0, vec![(b"f/0000ffff".to_vec(), Some(Vec::new()))]);
     server::mend_yubikeys(&world.server).unwrap();
     assert!(rows(&world, bob, "") == his);
 }
@@ -556,6 +556,8 @@ fn an_account_that_cannot_be_read_is_shut() {
         ];
         for (number, answer) in answers.iter().enumerate() {
             assert_eq!(answer.status, 503, "{number}: {}", answer.text());
+            // Strangers hear that too, so it says neither what is wrong nor what the account has.
+            assert!(!["shut", "key", "read", "log"].iter().any(|word| answer.text().to_lowercase().contains(word)), "{number}: {}", answer.text());
         }
         go(world, &Ask::post(SIGN_IN, r#"{"identifier":"bob.pds.test","password":"bob-pass"}"#)).ok();
         let all = operator(world, Ask::get("/operator/yubikeys", "")).ok();
@@ -573,6 +575,229 @@ fn an_account_that_cannot_be_read_is_shut() {
     go(&next, &sign_in("phone-pass", "")).is(401, "AuthenticationRequired", "Invalid identifier or password");
     enter(&next, "").is(401, "AuthFactorTokenRequired", TOUCH);
     enter(&next, &key.touch()).ok();
+}
+
+/// The list says that Alice has keys, and one of the rows that go with that is gone. Then nobody can say what is so, and nobody gets in, not even by what looks like a password without a key.
+#[test]
+fn an_account_that_lacks_a_row_is_shut() {
+    for lost in [b"y/", b"p/", b"a/"] {
+        let what = String::from_utf8_lossy(lost);
+        let (first, mut key) = with_key();
+        let alice = number(&first);
+        let session = enter(&first, &key.touch()).ok();
+        let bare = quick_hash("alice-pass", &[7; 16]).into_bytes();
+        put(&first, alice, vec![(b"p/".to_vec(), Some(bare)), (lost.to_vec(), None)]);
+        if lost == b"p/" {
+            put(&first, alice, vec![(b"p/".to_vec(), None)]);
+        }
+        let world = restarted(&first, first.server.store.standin_copy());
+        server::mend_yubikeys(&world.server).unwrap();
+        for code in [String::new(), key.touch()] {
+            assert_eq!(enter(&world, &code).status, 503, "{what}");
+        }
+        assert_eq!(go(&world, &refresh(&session.at("refreshJwt"))).status, 503, "{what}");
+        assert_eq!(operator(&world, Ask::get("/operator/yubikeys", "")).ok().at("accounts/0/shut"), "true", "{what}");
+        go(&world, &Ask::post(SIGN_IN, r#"{"identifier":"bob.pds.test","password":"bob-pass"}"#)).ok();
+    }
+}
+
+/// The epoch of Alice's account.
+fn epoch(world: &World) -> u64 {
+    server::Account::read(&row(world, number(world), b"a/").unwrap()).unwrap().epoch
+}
+
+/// What a program that knows less has left behind, beside a new password.
+struct Left {
+    what: &'static str,
+    /// What `f/` says: the epoch that it is less by, or nothing.
+    seen: Option<u64>,
+    has_looked: bool,
+    /// A way back, so many milliseconds after the epoch, and whether it raises.
+    back: Option<(i64, bool)>,
+    /// An app password, made so long after the epoch.
+    made: i64,
+    ends_sessions: bool,
+    ends_apps: bool,
+}
+
+/// The sessions end once, and the app passwords if somebody without the key may have made one. Nothing ends without a sign of that.
+#[test]
+fn a_program_that_knows_less_was_here() {
+    let as_we_left_it = Left { what: "nothing", seen: Some(0), has_looked: true, back: None, made: -100, ends_sessions: false, ends_apps: false };
+    // A way back that ended nothing is newer than the epoch, or something has ended all sessions since. The data are 50 ms older than that.
+    let (after, before) = (Some((1000, false)), Some((-1000, false)));
+    let cases = [
+        // The oldest adds one with a takedown, and once more with its end. The session is from after that, as a token of another line would be.
+        Left { what: "another epoch", seen: Some(1), has_looked: false, ends_sessions: true, ends_apps: true, ..as_we_left_it },
+        Left { what: "another epoch, and a way back before it", seen: Some(1), has_looked: false, back: before, ends_sessions: true, ends_apps: true, ..as_we_left_it },
+        Left { what: "its row, with the same epoch", has_looked: false, ..as_we_left_it },
+        Left { what: "its data", back: after, ends_sessions: true, ..as_we_left_it },
+        Left { what: "its data and its row", has_looked: false, back: after, ends_sessions: true, ..as_we_left_it },
+        Left { what: "its data, and a touch in between", seen: None, back: after, ends_sessions: true, ..as_we_left_it },
+        Left { what: "its data and its row, and a touch in between", seen: None, has_looked: false, back: after, ends_sessions: true, ends_apps: true, ..as_we_left_it },
+        Left { what: "data that were looked at, and its row", has_looked: false, back: before, ..as_we_left_it },
+        Left { what: "a way back before the epoch, and an older app password", seen: None, has_looked: false, back: before, made: -1100, ..as_we_left_it },
+        Left { what: "the same, and one from right after the data", seen: None, has_looked: false, back: before, made: -1040, ends_apps: true, ..as_we_left_it },
+        Left { what: "the same, and one from shortly before the epoch", seen: None, has_looked: false, back: before, ends_apps: true, ..as_we_left_it },
+        Left { what: "the same, and one from after it", seen: None, has_looked: false, back: before, made: 1, ..as_we_left_it },
+        Left { what: "our data", back: Some((1000, true)), ..as_we_left_it },
+        Left { what: "an update", seen: None, has_looked: false, ..as_we_left_it },
+        Left { what: "an update of data that we brought back", seen: None, has_looked: false, back: Some((1000, true)), ..as_we_left_it },
+        as_we_left_it,
+    ];
+    for left in &cases {
+        let what = left.what;
+        let (first, mut key) = with_key();
+        let (did, alice, now) = (did(&first), number(&first), epoch(&first));
+        let at = |after: i64| now.checked_add_signed(after).unwrap();
+        app_password(&first, &did, "phone", "phone-pass", false);
+        let mut app = server::AppPassword::read(&row(&first, alice, b"w/phone").unwrap()).unwrap();
+        app.created = at(left.made);
+        put(&first, alice, vec![(b"w/phone".to_vec(), Some(app.write()))]);
+        let session = enter(&first, &key.touch()).ok();
+        let app = exchange(&first, &login_with_touch(&first, &key.touch())).ok();
+        if !left.has_looked {
+            change(&first, &did, |account| account.looked = None);
+        }
+        let listed = format!("f/{alice:08x}").into_bytes();
+        put(&first, 0, vec![(listed.clone(), Some(left.seen.map_or(Vec::new(), |less| format!("looked {}", now - less).into_bytes())))]);
+        if let Some((after, raises)) = left.back {
+            let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: at(after - 50), at_ms: at(after), accounts: Some(0), raises };
+            put(&first, 0, vec![(b"s/j/0000020000000000".to_vec(), Some(restore.write()))]);
+        }
+        let bobs = go(&first, &Ask::post(SIGN_IN, r#"{"identifier":"bob.pds.test","password":"bob-pass"}"#)).ok();
+
+        let world = restarted(&first, first.server.store.standin_copy());
+        server::mend_yubikeys(&world.server).unwrap();
+        assert_eq!(is_in(&world, &session), !left.ends_sessions, "{what}");
+        assert_eq!(renew_app(&world, &app.at("refresh_token")).status == 200, !left.ends_sessions, "{what}");
+        assert_eq!(go(&world, &sign_in("phone-pass", "")).status == 200, !left.ends_apps, "{what}");
+        assert!(is_in(&world, &bobs), "{what}");
+        let says = |world: &World| String::from_utf8(row(world, 0, &listed).unwrap()).unwrap();
+        assert_eq!(says(&world), format!("looked {}", epoch(&world)), "{what}");
+        enter(&world, "").is(401, "AuthFactorTokenRequired", TOUCH);
+
+        // The next start has nothing to do.
+        let session = enter(&world, &key.touch()).ok();
+        let next = restarted(&world, world.server.store.standin_copy());
+        let before = [0, alice].map(|owner| rows(&next, owner, ""));
+        server::mend_yubikeys(&next.server).unwrap();
+        assert!([0, alice].map(|owner| rows(&next, owner, "")) == before, "{what}");
+        assert!(is_in(&next, &session), "{what}");
+        // Not even after what this program writes itself, and after an older one has been here it has.
+        go(&next, &Ask::post("com.atproto.admin.updateAccountEmail", &format!(r#"{{"account":"{did}","email":"other@example.com"}}"#)).admin()).ok();
+        server::mend_yubikeys(&next.server).unwrap();
+        assert!(is_in(&next, &session), "{what}");
+        change(&next, &did, |account| account.looked = None);
+        put(&next, 0, vec![(listed.clone(), Some(format!("looked {}", epoch(&next) - 1).into_bytes()))]);
+        server::mend_yubikeys(&next.server).unwrap();
+        assert!(!is_in(&next, &session), "{what}");
+    }
+}
+
+fn is_in(world: &World, session: &Reply) -> bool {
+    go(world, &Ask::get("com.atproto.server.getSession", "").bearer(&session.at("accessJwt"))).status == 200
+}
+
+/// The clock was ahead when the epoch was raised, so the epoch says nothing about whether that was before the way back or after it. Then it counts as before.
+#[test]
+fn a_way_back_with_an_epoch_that_is_ahead() {
+    for seen in [false, true] {
+        let (first, mut key) = with_key();
+        app_password(&first, &did(&first), "phone", "phone-pass", false);
+        change(&first, &did(&first), |account| (account.epoch, account.looked) = (now_ms() + 3_600_000, None));
+        let session = enter(&first, &key.touch()).ok();
+        let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: Some(0), raises: false };
+        let value = if seen { format!("looked {}", epoch(&first)).into_bytes() } else { Vec::new() };
+        put(&first, 0, vec![(b"s/j/0000020000000000".to_vec(), Some(restore.write())), (format!("f/{:08x}", number(&first)).into_bytes(), Some(value))]);
+        let world = restarted(&first, first.server.store.standin_copy());
+        server::mend_yubikeys(&world.server).unwrap();
+        assert!(!is_in(&world, &session), "{seen}");
+        assert_eq!(go(&world, &sign_in("phone-pass", "")).status == 200, seen);
+    }
+}
+
+/// `f/` says the epoch that the account has, after each change of the keys, and after the next start if something else has raised it. So an ordinary write by a program that knows less ends nothing.
+#[test]
+fn the_list_has_the_epoch() {
+    let (world, mut key) = with_key();
+    let mut second = new_key(&world, 2);
+    let listed = format!("f/{:08x}", number(&world)).into_bytes();
+    let is_right = |world: &World| row(world, 0, &listed) == Some(format!("looked {}", epoch(world)).into_bytes());
+    assert!(is_right(&world), "the first key");
+    let page = shown(&world, "alice", &key.touch());
+    assert!(is_right(&world), "a touch");
+    add(&world, &ticket(&page), &second.touch(), "in the drawer");
+    assert!(is_right(&world) && keys_of(&world).len() == 2, "another key");
+    assert_eq!(remove(&world, &ticket(&page), &second).status, 200);
+    assert!(is_right(&world) && keys_of(&world).len() == 1, "without it");
+    let page = shown(&world, "alice", &key.touch());
+    // Its codes begin anew for this account, as it isn't known here any more.
+    add(&world, &ticket(&page), &second.touch(), "in the drawer");
+    operator(&world, Ask::post("/operator/yubikeys/remove", &format!(r#"{{"account":"alice.pds.test","key":"{}"}}"#, second.id))).ok();
+    assert!(is_right(&world) && keys_of(&world).len() == 1, "the operator removes one");
+    for down in ["true", "false"] {
+        let order = format!(r#"{{"subject":{{"$type":"com.atproto.admin.defs#repoRef","did":"{}"}},"takedown":{{"applied":{down}}}}}"#, did(&world));
+        go(&world, &Ask::post("com.atproto.admin.updateSubjectStatus", &order).admin()).ok();
+    }
+    assert!(!is_right(&world));
+    let next = restarted(&world, world.server.store.standin_copy());
+    server::mend_yubikeys(&next.server).unwrap();
+    assert!(is_right(&next), "the next start");
+    let session = enter(&next, &key.touch()).ok();
+    change(&next, &did(&next), |account| account.looked = None);
+    server::mend_yubikeys(&next.server).unwrap();
+    assert!(is_in(&next, &session) && is_right(&next));
+}
+
+/// The rows of accounts are written with a restore that raises, and the restore says so. So the next start ends nothing more.
+#[test]
+fn our_own_restore_says_that_it_raises() {
+    let (first, mut key) = with_key();
+    let store = first.server.store.standin_copy();
+    let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: None, raises: true };
+    server::mark_restore(&store, &restore, (1 << 30, 0), &[], false, false, || ()).unwrap();
+    let session = enter(&first, &key.touch()).ok();
+    put(&first, 0, vec![(b"s/j/0000020000000000".to_vec(), rows(&World::over(store, |_| ()), 0, "s/j/").pop().map(|row| row.1))]);
+    let world = restarted(&first, first.server.store.standin_copy());
+    server::mend_yubikeys(&world.server).unwrap();
+    assert!(is_in(&world, &session));
+}
+
+/// One account that can't be read is left out of what lists many, and hides nobody else: both one with a key, which is shut, and one without. The operator sees that something is wrong.
+#[test]
+fn one_that_cannot_be_read_hides_no_other() {
+    let (first, _) = with_key();
+    let (alice, damaged) = (number(&first), did(&first));
+    crate::oauth::pages::account(&first, "carol");
+    let owner = |name: &str| row(&first, 0, format!("h/{name}.pds.test").as_bytes()).unwrap();
+    let whole = ["bob", "carol"].map(|name| String::from_utf8(owner(name)[4..].to_vec()).unwrap());
+    let kept = row(&first, alice, b"a/").unwrap();
+    put(&first, alice, vec![(b"a/".to_vec(), Some(b"x".to_vec()))]);
+    let shut = restarted(&first, first.server.store.standin_copy());
+    server::mend_yubikeys(&shut.server).unwrap();
+    for (what, world) in [("since the start", &first), ("shut", &shut)] {
+        let list = "com.atproto.sync.listRepos";
+        let all = go(world, &Ask::get(list, "")).ok().text();
+        assert!(whole.iter().all(|did| all.contains(did)) && !all.contains(&damaged), "{what}: {all}");
+        // One after the other, also from a place that was the damaged one's
+        let mut cursor = format!("limit=1&cursor={}::{damaged}", server::Account::read(&kept).unwrap().created);
+        let mut seen = String::new();
+        for _ in 0..5 {
+            let page = go(world, &Ask::get(list, &cursor)).ok();
+            seen += &page.text();
+            if !page.has("cursor") {
+                break;
+            }
+            cursor = format!("limit=1&cursor={}", page.at("cursor"));
+        }
+        assert!(seen.contains(&whole[1]), "{what}: {seen}");
+        let infos = go(world, &Ask::get("com.atproto.admin.getAccountInfos", &format!("dids={damaged}&dids={}", whole[0])).admin()).ok();
+        assert_eq!((infos.at("infos/0/did"), infos.has("infos/1")), (whole[0].clone(), false), "{what}");
+        let keys = operator(world, Ask::get("/operator/yubikeys", "")).ok();
+        assert_eq!((keys.at("accounts/0/did"), keys.has("accounts/0/shut"), keys.has("accounts/0/unreadable")), (damaged.clone(), what == "shut", what != "shut"), "{what}");
+        assert_eq!(go(world, &Ask::post("internal.pds.recountSpacesMigration", "{}").admin()).ok().at("stored/total"), "3", "{what}");
+    }
 }
 
 /// The data go back to a copy, and somebody has tokens from the server that went on without it. That one may have been an older program, which adds one to an epoch. None of these may count here, not even after
@@ -597,7 +822,7 @@ fn nothing_from_a_line_that_was_given_up_counts() {
             theirs.push((enter(&gone, "").ok(), ticket(&shown(&gone, "alice", ""))));
         }
 
-        let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms() + 10, accounts: None };
+        let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms() + 10, accounts: None, raises: true };
         server::mark_restore(&store, &restore, (1 << 30, 0), &[], ends_sessions, ends_apps, || ()).unwrap();
         let world = restarted(&gone, store);
         let is_in = |session: &Reply| go(&world, &Ask::get("com.atproto.server.getSession", "").bearer(&session.at("accessJwt"))).status == 200;
@@ -1008,4 +1233,150 @@ fn the_operator_removes_what_was_lost() {
     // Nobody but the operator
     let ask = Ask::post("/operator/yubikeys/remove", r#"{"account":"alice.pds.test"}"#);
     assert_eq!(walk_job(&world, &mut ask.job_of(OPERATOR.iter().find(|route| route.nsid == ask.nsid).unwrap()), |_, _| Act::Go).reply.status, 401);
+}
+
+/// The clock was far ahead for a while, so an account's epoch is a time that comes much later: here up to the last that Linux's clock can show. It gets in all the same, and each end of its sessions ends them.
+#[test]
+fn an_epoch_far_ahead_ends_sessions_too() {
+    let (world, mut key) = with_key();
+    let did = did(&world);
+    let is_in = |session: &Reply| go(&world, &Ask::get("com.atproto.server.getSession", "").bearer(&session.at("accessJwt"))).status == 200;
+    for far in [now_ms() + 1000, now_ms() + 315_000_000_000, i64::MAX as u64 / 1_000_000] {
+        change(&world, &did, |account| account.epoch = far);
+        let mut before = Vec::new();
+        for down in ["true", "false", "true", "false"] {
+            if down == "true" {
+                enter(&world, "").is(401, "AuthFactorTokenRequired", TOUCH);
+                let session = enter(&world, &key.touch()).ok();
+                assert!(is_in(&session), "{far}");
+                before.push(session);
+            }
+            let order = format!(r#"{{"subject":{{"$type":"com.atproto.admin.defs#repoRef","did":"{did}"}},"takedown":{{"applied":{down}}}}}"#);
+            go(&world, &Ask::post("com.atproto.admin.updateSubjectStatus", &order).admin()).ok();
+            assert!(before.iter().all(|session| !is_in(session)), "{far}");
+        }
+    }
+}
+
+/// The same copy is put back twice. What somebody got in the first of these lines must not count in the second.
+#[test]
+fn two_ways_back_to_one_copy() {
+    two_ways_back(0);
+}
+
+/// And the clock was far ahead when the account's epoch was last raised. Then both lines begin with the same one.
+#[test]
+fn two_ways_back_with_a_clock_that_was_ahead() {
+    two_ways_back(315_000_000_000);
+}
+
+fn two_ways_back(ahead: u64) {
+    let gone = world();
+    let did = did(&gone);
+    // The copy is one and the same, so its epoch is too.
+    change(&gone, &did, |account| account.epoch = now_ms() + ahead);
+    let marked = |at_ms: u64| {
+        let store = gone.server.store.standin_copy();
+        let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms, accounts: None, raises: true };
+        server::mark_restore(&store, &restore, (1 << 30, 0), &[], true, false, || ()).unwrap();
+        store
+    };
+    let one = restarted(&gone, marked(now_ms() + 2000));
+    let session = enter(&one, "").ok();
+    let two = restarted(&one, marked(now_ms() + 60_000));
+    assert_eq!(go(&two, &Ask::get("com.atproto.server.getSession", "").bearer(&session.at("accessJwt"))).status, 400, "ahead by {ahead}");
+}
+
+/// A restore has brought an account back without the file in which its keys were, or something else of it can't be read. Nobody gets in, and the operator can delete it, so that it can come anew (docs/BACKUPS.md, "An account that
+/// isn't whole"). That is all: nothing else goes through, whoever asks.
+#[test]
+fn an_account_that_is_shut_can_be_deleted() {
+    for (lost, is_left_off) in [(b"y/", true), (b"y/", false), (b"p/", false), (b"a/", false), (b"a/", true)] {
+        for with in [None, Some(b"x".to_vec())] {
+            // Only the account's row is looked at for whether it can be read as one.
+            if lost != b"a/" && with.is_some() {
+                continue;
+            }
+            let what = format!("{} {is_left_off} {}", String::from_utf8_lossy(lost), with.is_some());
+            let (first, mut key) = with_key();
+            let (alice, did) = (number(&first), did(&first));
+            let session = enter(&first, &key.touch()).ok();
+            put(&first, alice, vec![(lost.to_vec(), with.clone())]);
+            let store = first.server.store.standin_copy();
+            if is_left_off {
+                let restore = server::Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: None, raises: true };
+                server::mark_restore(&store, &restore, (1 << 30, 0), &[(alice, 0)], false, false, || ()).unwrap();
+            }
+            let world = restarted(&first, store);
+            if is_left_off && lost == b"a/" {
+                // The restore has written a new one.
+                put(&world, alice, vec![(b"a/".to_vec(), with.clone())]);
+            }
+            server::mend_yubikeys(&world.server).unwrap();
+            let repo = format!(r#"{{"$type":"com.atproto.admin.defs#repoRef","did":"{did}"}}"#);
+            let refused = [
+                enter(&world, ""),
+                enter(&world, &key.touch()),
+                go(&world, &refresh(&session.at("refreshJwt"))),
+                go(&world, &Ask::post("com.atproto.admin.updateSubjectStatus", &format!(r#"{{"subject":{repo},"takedown":{{"applied":false}}}}"#)).admin()),
+                go(&world, &Ask::post("com.atproto.admin.updateAccountPassword", &format!(r#"{{"did":"{did}","password":"another one"}}"#)).admin()),
+                go(&world, &Ask::post("com.atproto.server.deleteAccount", &format!(r#"{{"did":"{did}","password":"alice-pass","token":"x"}}"#))),
+                operator(&world, Ask::post("/operator/yubikeys/remove", &format!(r#"{{"account":"{did}"}}"#))),
+            ];
+            assert_eq!(refused.map(|reply| reply.status), [503; 7], "{what}");
+            let delete = Ask::post("com.atproto.admin.deleteAccount", &format!(r#"{{"did":"{did}"}}"#));
+            assert_eq!(go(&world, &delete).status, 401, "{what}");
+            assert!(world.server.store.account(&did).is_some(), "{what}");
+            let answer = go(&world, &delete.admin()).ok();
+            assert!(answer.text().contains("no other server was told so") && answer.text().contains("a restore had left it off") == is_left_off, "{what}: {}", answer.text());
+            // Nothing leads there any more, and somebody can have the names.
+            assert!(world.server.store.account(&did).is_none(), "{what}");
+            let left: Vec<String> = ["h/", "e/", "f/"].into_iter().flat_map(|prefix| rows(&world, 0, prefix)).map(|(key, _)| key).filter(|key| !key.contains("bob")).collect();
+            assert!(left.is_empty(), "{what}: {left:?}");
+            crate::oauth::pages::account(&world, "alice");
+            enter(&world, "").ok();
+        }
+    }
+}
+
+/// docs/BACKUPS.md, "An account that isn't whole", step 2: the operator gets into an account with a YubiKey on a second server, which nobody else can reach. A password alone isn't enough there before the keys are gone.
+#[test]
+fn the_operator_gets_in_at_a_second_server() {
+    let (world, _) = with_key();
+    let account = format!(r#""{}""#, did(&world));
+    let new_password = || go(&world, &Ask::post("com.atproto.admin.updateAccountPassword", &format!(r#"{{"did":{account},"password":"for the operator"}}"#)).admin()).ok();
+    let sign_in = || go(&world, &Ask::post(SIGN_IN, &format!(r#"{{"identifier":{account},"password":"for the operator"}}"#)));
+    new_password();
+    sign_in().is(401, "AuthFactorTokenRequired", TOUCH);
+    operator(&world, Ask::post("/operator/yubikeys/remove", &format!(r#"{{"account":{account}}}"#))).ok();
+    new_password();
+    assert!(is_in(&world, &sign_in().ok()));
+}
+
+/// docs/BACKUPS.md, "An account that isn't whole", also for one that is shut: it is to come anew, and others keep what they have of it. If it isn't to come, the operator says so once more, perhaps to the next process.
+#[test]
+fn nobody_hears_that_a_shut_account_goes() {
+    let told = |world: &World, did: &str| {
+        let is_it = |event: &cbor::Value| matches!((event.get("status"), event.get("did")), (Some(cbor::Value::Text(status)), Some(cbor::Value::Text(whose))) if status == "deleted" && whose == did);
+        world.events().iter().filter(|(name, event)| name == "#account" && is_it(event)).count()
+    };
+    let delete = |did: &str| Ask::post("com.atproto.admin.deleteAccount", &format!(r#"{{"did":"{did}"}}"#)).admin();
+    for restarts in [false, true] {
+        let (first, _) = with_key();
+        let (alice, did) = (number(&first), did(&first));
+        put(&first, alice, vec![(b"y/".to_vec(), None)]);
+        let mut world = restarted(&first, first.server.store.standin_copy());
+        server::mend_yubikeys(&world.server).unwrap();
+        let answer = go(&world, &delete(&did)).ok();
+        assert!(told(&world, &did) == 0 && answer.text().contains("something of it couldn't be read"), "{}", answer.text());
+        if restarts {
+            world = restarted(&world, world.server.store.standin_copy());
+            server::mend_yubikeys(&world.server).unwrap();
+        }
+        assert_eq!((go(&world, &delete(&did)).ok().text(), told(&world, &did)), (String::new(), 1));
+    }
+    // Of a whole one they hear at once.
+    let (world, _) = with_key();
+    let did = did(&world);
+    assert_eq!((go(&world, &delete(&did)).ok().text(), told(&world, &did)), (String::new(), 1));
 }

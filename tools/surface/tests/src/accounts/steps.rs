@@ -418,6 +418,7 @@ pub fn settle_in(world: &World, did: &str) {
         epoch: 0,
         wants_code: false,
         readdressed: None,
+        looked: None,
     };
     let batch = store::Batch {
         expect: Vec::new(),
