@@ -6,7 +6,7 @@ use crate::account;
 use crate::clock;
 use crate::fault::Fault;
 use crate::oauth::grants;
-use crate::oauth::page::{self, Form, Note};
+use crate::oauth::page::{self, Asks, Form, Note};
 use crate::oauth::sets::{self, Whole};
 use crate::obj::text_of;
 use crate::rows::{self, Allowed};
@@ -39,7 +39,7 @@ pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
     };
     let here = who_is_here(turn, &whole.scope)?;
     let identifier = request.hint.as_deref().unwrap_or("");
-    let form = Form { client, uri, request: &request, whole: &whole, here: &here, identifier, wants_code: false, note: None };
+    let form = Form { client, uri, request: &request, whole: &whole, here: &here, identifier, asks: Asks::Password, note: None };
     Ok(Done::read(page::ask(turn.server, 200, &form)))
 }
 
@@ -48,7 +48,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
     let input = turn.input;
     let sent = |name: &str| text_of(input, name).unwrap_or_default();
     let (client, uri, identifier, password) = (sent("client_id"), sent("request_uri"), sent("identifier"), sent("password"));
-    let field = text_of(input, "code");
+    let asked = Asks::of(input);
     let answer = sent("answer");
     let request = open(turn, &client, &uri, ANSWERED_WITHIN)?;
     if answer == "deny" {
@@ -72,40 +72,44 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
         Ok(whole) => whole,
         Err(back) => return Ok(back),
     };
-    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| -> Result<Response, Stop> {
+    let again = |turn: &Turn, status: u16, asks: Asks, is_bad: bool, text: &str| -> Result<Response, Stop> {
         let here = who_is_here(turn, &whole.scope)?;
         let note = Some(Note { is_bad, text: text.to_string() });
-        Ok(page::ask(turn.server, status, &Form { client: &client, uri: &uri, request: &request, whole: &whole, here: &here, identifier: &identifier, wants_code, note }))
+        Ok(page::ask(turn.server, status, &Form { client: &client, uri: &uri, request: &request, whole: &whole, here: &here, identifier: &identifier, asks, note }))
     };
-    let code = field.as_deref().map(|code| code.trim()).filter(|code| !code.is_empty());
+    let code = asked.1.as_deref();
     let mark = code.map(|code| hex_encode(&sha256(code.as_bytes())));
-    // Whoever presses the button twice sends the same code from a mail twice, and the first time has used it up.
+    // Whoever presses the button twice sends the same code from a mail twice, and the first time has used it up. One from a YubiKey is good once all the same.
     let had_code = before.as_ref().filter(|before| before.mailed.is_some() && before.mailed == mark).map(|before| before.did.as_str());
     let login = Login { identifier: &identifier, password: &password, code, had_code };
-    let (found, app, mut batch) = match session::sign_in(turn, &login) {
-        Ok(Entry::Open { found, app, batch }) => (found, app, batch),
+    let (found, app, pass, mut batch) = match session::sign_in(turn, &login) {
+        Ok(Entry::Open { found, app, pass, batch }) => (found, app, pass, batch),
         Ok(Entry::Code { hint, batch }) => {
-            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint))?);
+            let mut done = Done::read(again(turn, 200, Asks::Mailed, false, &was_mailed(&hint))?);
             done.batch = batch;
             return Ok(done);
         }
+        Ok(Entry::Touch(why)) => return Ok(Done::read(again(turn, why.status(), Asks::Touch, why.is_bad(), why.on_page())?)),
         Err(Stop::Fault(fault)) if fault.status < 500 => {
             let (status, text) = why_not(&fault);
-            return Ok(Done::read(again(turn, status, field.is_some(), true, text)?));
+            return Ok(Done::read(again(turn, status, asked.0, true, text)?));
         }
         Err(stop) => return Err(stop),
     };
     if app.is_some() {
         // It was made for one app, to do less than all, and can't let in another one.
-        return Ok(Done::read(again(turn, 400, false, true, NO_APP)?));
+        return Ok(Done::read(again(turn, 400, Asks::Password, true, NO_APP)?));
     }
     if found.account.takedown.is_some() {
-        return Ok(finish(again(turn, 400, false, true, TAKEN_DOWN)?, batch));
+        return Ok(finish(again(turn, 400, Asks::Password, true, TAKEN_DOWN)?, batch));
     }
 
     match &before {
         // Whoever presses the button twice gets the same answer twice, since their browser goes by the last one only.
-        Some(before) if before.account == found.number && found.account.still_has(before.epoch) => {}
+        Some(before) if before.account == found.number && found.account.still_has(before.epoch) => {
+            // If the batch writes that a YubiKey was touched
+            batch.expect.push((0, key.clone(), turn.root.version()));
+        }
         Some(_) => return Err(answered().into()),
         None => {
             let (server, now) = (turn.server, turn.steady);
@@ -117,7 +121,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
                 vec![may as u8]
             };
             if turn.drawn("whether an app may be let in", count) != [1] {
-                return Ok(Done::read(again(turn, 429, field.is_some(), true, "This account has let in as many apps as it may within a day.")?));
+                return Ok(Done::read(again(turn, 429, asked.0, true, "This account has let in as many apps as it may within a day.")?));
             }
             let scope = belong_to(&whole.scope, &found.did);
             // A type of spaces that lists no collection today may list one tomorrow, so that is looked up at each refresh too.
@@ -125,7 +129,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
             let allowed = Allowed {
                 at: turn.now,
                 did: found.did.clone(),
-                account: found.number,
+                account: pass.account() as u32,
                 epoch: found.account.epoch,
                 client: hex_encode(&request.client),
                 redirect: request.redirect.clone(),
@@ -140,7 +144,7 @@ pub fn decide(turn: &mut Turn) -> Result<Done, Stop> {
             // Of two at once only one is the first.
             batch.expect.push((0, key.clone(), turn.root.version()));
             batch.meta.push((0, key, Some(allowed.write())));
-            grants::expect(&found, &request.id, &client, now, &mut batch)?;
+            grants::expect(&pass, &found, &request.id, &client, now, &mut batch)?;
         }
     }
     let code = Code::of(request.id, &found.did, &turn.server.apps.code_key).text();

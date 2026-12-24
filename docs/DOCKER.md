@@ -198,6 +198,37 @@ The server itself doesn't know the password: the egress proxy has it. A mail ser
 of accounts, or before many of them move away on one day, give it more, and look what your provider allows. A mail that the mail server refuses counts too. **All people here share these numbers**, and anybody can have a mail with a code sent to an account whose address they know. So whoever knows some of them can use up a day's mails, and until the next day nobody gets a code. You can still
 give somebody a new password: `docker exec diamondback pds password`.
 
+## YubiKeys
+
+People here can protect their account with a YubiKey: then their password alone lets nobody in. Yubico's own service checks each touch, and wants to know who asks. Get an ID and a key for that at [upgrade.yubico.com/getapikey](https://upgrade.yubico.com/getapikey/), for a mail address and a touch of any YubiKey, and write both into `.env`:
+
+```bash
+DIAMONDBACK_YUBICO_ID=12345
+DIAMONDBACK_YUBICO_KEY=...                # as Yubico shows it. It is a secret
+```
+
+```bash
+docker compose run --rm setup && docker compose up -d
+```
+
+Then whoever has an account opens `https://YOUR-HOSTNAME/account/yubikeys` and adds theirs. **Two are better than one**, in case one gets lost: there are no backup codes. When the first one is added, all apps are signed out. Bluesky's app then asks for a code when signing in: click into the field and touch the key. App passwords go on without a touch, so remove those that nobody needs. The page also shows the account's address: without a key, whoever reads the mails there can set a new password and needs nothing else, and the page says so before the last key goes.
+
+**If somebody has lost all their keys** only you can help. Make sure that it is really them: a mail alone doesn't prove that, as a stolen postbox is one of the things that the key is there for.
+
+```bash
+docker exec diamondback pds yubikey                                      # who has one
+docker exec diamondback pds yubikey alice.pds.example.com                # theirs, and the account's address. Is it still its owner's? Without a key a mail there is enough
+docker exec diamondback pds yubikey alice.pds.example.com --remove       # takes all of them away. With the first 12 letters of a key behind it, only that one
+```
+
+All apps and browsers of that account are signed out then, whether the last key goes or only one, and also if its owner removes one at `/account/yubikeys`. **App passwords go on.** So if a key was stolen and not lost, its owner should look through their app passwords and remove all that they don't know. `pds password` gives a new password, which removes all of them, and leaves the keys.
+
+- **Don't take the two settings out once somebody has a key.** They don't fall back to the password alone: they can't sign in until the settings are back. `setup` and `pds state` say so. Another ID and key from Yubico are as good as the first ones, so there is no need to keep a copy.
+- **If Yubico can't be reached**, nobody with a key can sign in for that long. Whoever is signed in stays so.
+- **What Yubico hears** is the code, which names the key, and your ID. It doesn't hear who signs in, or where. The egress proxy lets questions to `api.yubico.com` out only with these settings, and only this one question.
+- **Restored data have the keys that they had then.** So with data from before somebody added theirs, that account is open to the password alone again, until they add it once more. The same goes for the way back to a copy.
+- **The way back to a program from before there were YubiKeys**: that one doesn't start until you take both settings out. Then whoever has a key **can't sign in there with their password at all**, with or without a touch. App passwords and sessions go on. If you give somebody a new password there, or they get one by mail, that password **is enough by itself, for as long as the older program runs**. Back at the newer one it takes the touch again, and **whoever got a new password there is signed out everywhere**: the first start ends all sessions, apps and app passwords of that account, as some of them may have begun with the password alone. The log names each such account. What was done there stays done: look whether the account still has its owner's address (`pds yubikey HANDLE` shows it), and give it a new password if somebody else may know this one.
+
 ## Backups
 
 Everything that the server keeps can go to an S3-compatible bucket, to a folder on another disk, or to both, encrypted and a second behind. [BACKUPS.md](BACKUPS.md) has all of it, above all [what to do when somebody breaks in](BACKUPS.md#if-somebody-breaks-into-the-server). Files stay on the server's own disk too: a bucket is for the backup only.
@@ -231,7 +262,7 @@ On the same machine or on a new one. You need the image, `compose.yaml`, `.env` 
    docker exec diamondback pds state
    ```
 
-**The last line says whether all is there**, and so does the exit status, as in the table in [BACKUPS.md](BACKUPS.md#at-three-in-the-morning): 0 if it is, 2 if a key is another one, 4 if something is missing. Then read what before you start it. 1 is anything else: it says why, and the same command goes on where it was. The other commands of that page go the same way: `docker compose run --rm do restore --before 2026-12-22T03:12:00Z`, and with the server stopped `do refetch 7` and `do renumber`, without naming the folder.
+**The last line says whether all is there**, and so does the exit status, as in the table in [BACKUPS.md](BACKUPS.md#at-three-in-the-morning): 0 if it is, 2 if a key is another one, 4 if something is missing, or may be. Then the data are there all the same, and the last line says what they lack, such as three pictures. Read that before you start it. 1 is anything else: it says why, and the same command goes on where it was. The other commands of that page go the same way: `docker compose run --rm do restore --before 2026-12-22T03:12:00Z`, and with the server stopped `do refetch 7` and `do renumber`, without naming the folder.
 
 **Do it once now, as a drill**: copy `compose.yaml`, `.env` and `keys` into another folder, write `COMPOSE_PROJECT_NAME=drill`, `DATA_FOLDER=./data` and `KEYS_FOLDER=./keys` into that `.env`, so that nothing there names the folders of the real one, and run the restore there. A `BACKUP_FOLDER` has to be its whole path. It says `THE OLD SERVER STILL RUNS`, as it should. **Don't** start it: it would answer in your server's place. Then `docker compose down --volumes` there, or two containers of the drill go on for ever, and remove that folder.
 
@@ -245,6 +276,7 @@ From any folder and without this repository, but for those with `compose`, which
 | An invite code | `docker exec diamondback pds invite` |
 | An account | `docker exec diamondback pds account alice.pds.example.com alice@example.org` |
 | A new password for somebody | `docker exec diamondback pds password alice.pds.example.com`. It prints one, and ends all their sessions |
+| Somebody has lost their YubiKey | `docker exec diamondback pds yubikey alice.pds.example.com --remove`: [YubiKeys](#yubikeys) |
 | What the server says | `docker logs diamondback`, and the same with `-egress`, `-tunnel`, `-network` and `-setup` behind the name |
 | Follow all of them | `docker compose logs -f` |
 | The backup | `docker exec diamondback pds check-backup` |
@@ -278,6 +310,8 @@ docker compose stop server
 docker compose run --rm do back      # the newest copy that is from this program
 docker compose up -d
 ```
+
+**Everybody has to sign in again then**, in all apps. App passwords, passwords and YubiKeys are those that the copy has: what somebody has revoked or changed since is as it was before, so tell whoever did. (A program from before 2026-12-24 doesn't do that when you go back to it: the sessions that the copy has go on. What began since the copy is refused at first, but an access token from then can be good again for the rest of its two hours, if an account's sessions are ended there more than once, as by a new password or a takedown. If you have to go back that far, wait two hours before you start a newer program again.)
 
 What was written since the copy isn't deleted: it is in `before/aside-..`, and nowhere else are the accounts that were made since, with the keys that sign for them. No server may ever start with those data. Nobody removes that folder but you, and `pds state` reminds you of it. If the command is cut off, the same one goes on, and nothing begins with the data before it is done. Once it is done, the same one does nothing more: to go back to a copy that is older still, it is `do back --further`.
 
@@ -433,6 +467,11 @@ If `docker compose up -d` says `service "setup" didn't complete successfully`, t
 | `NO MORE THAN 50 MAILS IN AN HOUR AND 200 IN A DAY GO OUT` | the same for mails: [Mail](#mail) |
 | `it can't write down what goes out` | the disk with Docker's own folder is full or broken. Until that is over nobody signs up or moves, and no mail goes |
 | `No space left on device`, or the server ends again and again on a full disk | it takes no uploads once less than `DIAMONDBACK_KEEP_FREE` is left, and goes on. But if something else has filled the disk to the last byte, it can't write and ends, and it can't start before there is room. Nothing that it has answered is lost. Make room, first of all by copies that you don't need, in `before` |
+| `.. WITH A YUBIKEY CAN'T SIGN IN` | `DIAMONDBACK_YUBICO_ID` and `DIAMONDBACK_YUBICO_KEY` aren't in `.env` any more. Put them back, or get new ones: [YubiKeys](#yubikeys) |
+| `.. got a new password from an older program, which knows nothing of keys` | the account's sessions, apps and app passwords end. Look at its address with `pds yubikey HANDLE`: [YubiKeys](#yubikeys) |
+| `ACCOUNT .. HAS A YUBIKEY, AND SOMETHING OF IT CAN'T BE READ` | all others go on. Nobody gets in at this account until the server has started again and can read it: [BACKUPS.md](BACKUPS.md#when-the-server-cant-read-its-own-files) |
+| `account .. got a new password from an older program, and what began with that can't be ended: ..` | the server doesn't start, as somebody might be let in who mustn't be. What stands behind it says why, mostly that the disk is full |
+| `a YubiKey couldn't be checked by YubiCloud: ..` | what stands behind it says why: Yubico isn't there, or the ID and the key don't belong together |
 | Posts don't show in Bluesky's app | the relay reads the server only after it was asked, and that is at the first event after a start. Post something, and look into `docker logs diamondback` for lines about crawling. A new server can take some minutes. And a relay that couldn't reach the server for two or three minutes gives it up. The server asks all of them again, but not within 20 minutes of the last time: `docker compose restart server`, and then post something |
 | `up` waits for minutes | the server doesn't get ready. `docker logs diamondback` says what it waits for, or why it ends again and again |
 | The app says that the handle is invalid | [Handles](#handles) |

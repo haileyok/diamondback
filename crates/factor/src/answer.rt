@@ -1,0 +1,232 @@
+//! What an answer from Yubico is worth (the validation protocol, version 2.0).
+
+use crate::same::is_same;
+use hash::hmac_sha1;
+use std::marker::Model;
+
+/// A line `name=value` of an answer, but for the line `h`, whose value is the signature.
+#[derive(Drop)]
+pub struct Field {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl Model for Field {
+    ghost Value = { specs.Field };
+    ghost Field = { λ name value. record { name = name; value = value } };
+}
+
+/// What was asked, and the secret that Yubico shares with this server.
+#[derive(Clone, Copy)]
+pub struct Question<'a> {
+    pub secret: &'a [u8],
+    pub otp: &'a [u8; 44],
+    pub nonce: &'a [u8],
+}
+
+impl<'a> Model for Question<'a> {
+    ghost Value = { specs.Question };
+    ghost Question = { λ secret otp nonce. record { secret = secret.now; otp = otp.now; nonce = nonce.now } };
+}
+
+/// Why an answer is worth nothing. This is for the operator's log.
+#[derive(Clone, Copy)]
+pub enum Fault {
+    /// None came.
+    Silent,
+    /// Its signature isn't Yubico's.
+    Unsigned,
+    /// It is about another OTP, or another question about this one.
+    Other,
+    /// It says neither yes nor no.
+    Undecided,
+}
+
+/// What Yubico said of one OTP. Only `judge` makes one that says anything.
+#[derive(Clone, Copy)]
+pub struct Answer {
+    said: Said,
+}
+
+#[derive(Clone, Copy)]
+enum Said {
+    Nothing(Fault),
+    Wrong,
+    Used,
+    /// The OTP, and how often its key was plugged in and touched when it was made.
+    Right([u8; 44], u64),
+}
+
+impl Model for Said {
+    ghost Value = { specs.Answer };
+    ghost Nothing = { λ _. specs.silent };
+    ghost Wrong = { specs.bad };
+    ghost Used = { specs.replayed };
+    ghost Right = { λ otp count. specs.confirmed otp count };
+}
+
+impl Model for Answer {
+    ghost Value = { specs.Answer };
+    ghost Answer = { λ said. said };
+}
+
+impl Answer {
+    /// No answer came.
+    pub fn none() -> Answer
+        ensures { result ≡ specs.silent }
+    {
+        nothing(Fault::Silent)
+    }
+
+    /// Why this is worth nothing, if that is so.
+    pub fn fault(&self) -> Option<Fault> {
+        match self.said {
+            Said::Nothing(fault) => Some(fault),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn said(&self) -> Verdict
+        ensures { result ≡ self.now }
+    {
+        match self.said {
+            Said::Nothing(_) => Verdict::Nothing,
+            Said::Wrong => Verdict::Wrong,
+            Said::Used => Verdict::Used,
+            Said::Right(otp, count) => Verdict::Right(otp, count),
+        }
+    }
+}
+
+/// The same without the reason, for the rest of this crate.
+#[derive(Clone, Copy)]
+pub(crate) enum Verdict {
+    Nothing,
+    Wrong,
+    Used,
+    Right([u8; 44], u64),
+}
+
+impl Model for Verdict {
+    ghost Value = { specs.Answer };
+    ghost Nothing = { specs.silent };
+    ghost Wrong = { specs.bad };
+    ghost Used = { specs.replayed };
+    ghost Right = { λ otp count. specs.confirmed otp count };
+}
+
+fn nothing(fault: Fault) -> Answer
+    ensures { result ≡ specs.silent }
+{
+    Answer { said: Said::Nothing(fault) }
+}
+
+/// What the answer with these fields and this signature says of what was asked.
+///
+/// The fields have to come in the order of their names, as the signature is over them in that order. In any other they are worth nothing.
+pub fn judge(question: Question<'_>, signature: &[u8], fields: &[Field]) -> Answer
+    ensures { result ≡ specs.judge question signature.now fields.now }
+{
+    if !is_same(&hmac_sha1(question.secret, &signed(fields)), signature) {
+        return nothing(Fault::Unsigned);
+    }
+    if !names_no_other(fields, b"otp", question.otp) || !names_no_other(fields, b"nonce", question.nonce) {
+        return nothing(Fault::Other);
+    }
+    // Yubico may leave out what it couldn't read.
+    if says(fields, b"status", b"BAD_OTP") {
+        return Answer { said: Said::Wrong };
+    }
+    if !says(fields, b"otp", question.otp) || !says(fields, b"nonce", question.nonce) {
+        return nothing(Fault::Other);
+    }
+    if says(fields, b"status", b"REPLAYED_OTP") || says(fields, b"status", b"REPLAYED_REQUEST") {
+        return Answer { said: Said::Used };
+    }
+    if !says(fields, b"status", b"OK") {
+        return nothing(Fault::Undecided);
+    }
+    match count(fields) {
+        Some(count) => Answer { said: Said::Right(*question.otp, count) },
+        None => nothing(Fault::Undecided),
+    }
+}
+
+/// What the signature is over: `name=value` of each field, with `&` between them.
+fn signed(fields: &[Field]) -> Vec<u8>
+    ensures { result ≡ specs.signed fields.now }
+{
+    let mut text = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        if i > 0 {
+            text.push(b'&');
+        }
+        text.extend_from_slice(&fields[i].name);
+        text.push(b'=');
+        text.extend_from_slice(&fields[i].value);
+        i += 1;
+    }
+    text
+}
+
+fn value_of<'a>(fields: &'a [Field], name: &[u8]) -> Option<&'a [u8]>
+    ensures { specs.lent result ≡ specs.value_of name.now fields.now }
+{
+    let mut i = 0;
+    while i < fields.len() {
+        if is_same(&fields[i].name, name) {
+            return Some(&fields[i].value);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn says(fields: &[Field], name: &[u8], value: &[u8]) -> bool
+    ensures { result ≡ specs.says name.now value.now fields.now }
+{
+    match value_of(fields, name) {
+        Some(said) => is_same(said, value),
+        None => false,
+    }
+}
+
+fn names_no_other(fields: &[Field], name: &[u8], value: &[u8]) -> bool
+    ensures { result ≡ specs.names_no_other name.now value.now fields.now }
+{
+    match value_of(fields, name) {
+        Some(said) => is_same(said, value),
+        None => true,
+    }
+}
+
+/// How often the key was plugged in, and how often it was touched since, as one number that is higher for each new OTP of a key.
+fn count(fields: &[Field]) -> Option<u64>
+    ensures { result ≡ specs.count fields.now }
+{
+    let session = number(value_of(fields, b"sessioncounter")?)?;
+    let touch = number(value_of(fields, b"sessionuse")?)?;
+    Some(session * 1000000000 + touch)
+}
+
+/// A number of at most nine digits.
+fn number(text: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.number text.now }
+    ensures small { (n : ℕ) → result ≡ Some n → n < 1000000000 }
+{
+    if text.len() == 0 {
+        return None;
+    }
+    let mut n = 0u64;
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c < 48 || c > 57 || n >= 100000000 {
+            return None;
+        }
+        n = n * 10 + (c - 48) as u64;
+        i += 1;
+    }
+    Some(n)
+}

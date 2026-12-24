@@ -31,7 +31,7 @@ and somebody who follows that. Nobody has moved an account that anybody cares ab
 | Muted accounts, notifications, chats | don't move, as they aren't at your PDS. They go by your DID |
 | Your handle | comes along if it is a domain of your own. One below the old server's name ends there |
 | App passwords, apps that you signed in to | **don't come along.** Make new passwords, and sign in to the apps again |
-| Your password, the second factor | are new. You choose a password at the new server |
+| Your password, the second factor | are new. You choose a password at the new server. A YubiKey that you added at a diamondback stays behind, so **until you add it at the new server the password alone is enough there** |
 | Permissioned spaces | come along if both servers have them, with [a step more](#an-account-with-spaces) |
 
 **You are active at one server at a time.** The new account is off until the last step but one, and nobody sees it. The DID's document says where you live, and as soon as it names the new server, everybody
@@ -70,6 +70,8 @@ goat blob export -o blobs "$WHO"
 
 **If signing in takes a code from a mail as well**, `login` ends with `AuthFactorTokenRequired`, and the mail is on its way. Put its code into `SIGN_IN_CODE` and do that line once more. It is another code than the one for the DID, and good for one time. That holds for
 all commands on this page that sign in at the old server.
+
+**If the old server is a diamondback and you have a YubiKey there**, no mail comes for signing in. Type `SIGN_IN_CODE=`, touch the key, and it types the rest and presses Enter. Do that anew before each command that signs in, as every touch is good once. The code for the DID still comes by mail.
 
 **Don't post, like or follow while you move.** What you write at the old server after its repository was fetched isn't at the new one.
 
@@ -473,7 +475,7 @@ reach you, as the DID names a server where the account is still off.
 | No mail comes | look into the spam. The server may send none, and a diamondback that doesn't says so. Then its operator can put a key of yours into your DID, and [you sign for yourself](#the-old-server-is-gone-or-sends-no-code) |
 | `The email address of this account was changed lately, ...` | wait until the time that it names, or use the code in the mail that went to the address before |
 | `This server changes no DIDs in the PLC directory` | the operator has turned that off (`DIAMONDBACK_PLC_WRITES`). Ask them, or use a key of your own |
-| `AuthFactorTokenRequired` | signing in takes a code too, and it has just been mailed. See "Before you go" |
+| `AuthFactorTokenRequired` | signing in takes a code too, and it has just been mailed, or it takes a touch of your YubiKey: the message says which. See "Before you go" |
 | `failed exporting repo` with `bsky.social` in it | goat was told that address. See [From Bluesky's servers](#from-blueskys-servers) |
 | 413 `PayloadTooLarge`, or a 413 with a page of HTML | the first is the server's: a file is larger than it takes, or the repository is. The second comes from a proxy in front of it: ask the operator for a way past it |
 | `The repository isn't whole: ...` | the import was cut off. Send the same file again, then activate |

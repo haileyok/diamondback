@@ -44,7 +44,7 @@ env -i EGRESS_STORAGE_URL="$DIAMONDBACK_BACKUP_BUCKET" "$(type -P egress)" -list
 diamondback restore "$DIAMONDBACK_DATA"
 ```
 
-It takes about ten seconds for a gigabyte. **The last line says whether all is there**, and so does the exit status: 0 if it is, 2 if a secret is another one, 3 if the old server still runs, 4 if some accounts or the newest moment aren't there. The lines to look for:
+It takes about ten seconds for a gigabyte. **The last line says whether all is there**, and so does the exit status: 0 if it is, 2 if a secret is another one, 3 if the old server still runs, 4 if something isn't: some accounts, some pictures or videos, what was damaged before it was backed up, the newest moment, or with `--before` something that may be from before the moment that was asked for. **With 4 the data are there all the same, and a server can be started with them**: the last line says what they lack, and how much of it. (Programs from before 2026-12-24 say nothing of pictures and of what was damaged in the last line, and end with 0. There look for `LACKS THE BLOB` and `DAMAGED ALREADY`.) The lines to look for:
 
 | It says | |
 |---|---|
@@ -52,8 +52,11 @@ It takes about ten seconds for a gigabyte. **The last line says whether all is t
 | `the old server gave a sign 40 seconds ago ..` | it waits, for three minutes at the most, to be sure that the old one has ended. Let it |
 | `THE OLD SERVER STILL RUNS` | it does. Find it and stop it. Then remove the new folder, and begin again with step 2. If it has ended for sure, somebody else writes to your bucket: `diamondback restore --no-wait` |
 | **`THESE DATA ARE THERE, BUT NOT THE NEWEST ..`**, in the last line | a part of the backup is gone or damaged, and the line says up to when the old server had sent it. Or the bucket was away for so long that the server had to go on without it, and then this comes from before that. If the bucket keeps versions, look there first: [below](#if-somebody-breaks-into-the-server) |
+| **`.. the state at .. was wanted ..`**, in such a last line after `--before` | a part of the log from before that moment is gone, or may be, as nobody knows of when something is that isn't there. The line says from when the data are. With an earlier moment, from in front of what is gone, the status is 0 |
 | **`ALL IS THERE BUT FOR 2 ACCOUNTS ..`**, in the last line | these accounts are off, and the lines before name them. Everybody else goes on: [An account that isn't whole](#an-account-that-isnt-whole) can wait until the morning. If they are many, look at the lines above that one before you start the server: they say when everybody was whole, and how much everybody would lose by going back to that moment |
-| `THE BACKUP LACKS THE BLOB ..` | a picture or a video from the last seconds is gone. The rest is there |
+| **`THE POSTS ARE ALL THERE, 3 PICTURES OR VIDEOS ARE NOT ..`**, in the last line | go on. The lines `THE BACKUP LACKS THE BLOB ..` name them, and whose they are. Mostly they are from the last seconds, or the old server had lost them itself. Whoever uploads one again brings it back |
+| **`NOT ALL IS AS IT WAS WRITTEN: ..`**, in the last line | go on. The old server's disk had spoilt something before it was backed up, and the lines `DAMAGED ALREADY WHEN IT WAS BACKED UP` say in which files. What was in those places is gone, unless an earlier moment still has it |
+| **`.. the other backup of this server, .., speaks of a log up to ..`**, in the last line | the bucket and the folder don't agree, and the one that had come further has lost something. This is the newest state that either of them can give. If the other one's bucket keeps versions, look there first |
 | `THE ROTATION KEY ISN'T THE ONE THAT ..` | your sheet is an old one. Look for the right one before you go on: without that key no account can ever move away |
 | `THIS POINT CAN'T BE RESTORED: ..` | something is missing in the backup. It takes the newest moment that is whole, by itself |
 | `DAMAGED IN THE BACKUP: ..` | that object isn't as it was written. It goes on without it |
@@ -172,7 +175,7 @@ export DIAMONDBACK_BACKUP_FOLDER=/mnt/backup/diamondback
 export DIAMONDBACK_BACKUP_KEY_FILE=$PWD/backup-key
 ```
 
-With both set there are two backups, and neither waits for the other. A restore takes the one that knows more.
+With both set there are two backups, and neither waits for the other. A restore takes the one from which the newest state can be made. If the other one speaks of something newer still, which can't be made from it, the last line says so, with status 4.
 
 **3. Make the emergency sheet**, with bash, in the terminal in which all of the server's settings are exported. It has every setting and every secret in one file:
 
@@ -251,7 +254,7 @@ A `BACKUP_FOLDER` belongs to the container's user, and nobody else can read it. 
 | The key of the backup is gone | **the backup** |
 | The rotation key is gone | **the DIDs of all accounts that were made here** |
 
-A video that was uploaded in the last seconds may lack in the backup while the post about it is there. A restore names such blobs.
+A video that was uploaded in the last seconds may lack in the backup while the post about it is there. And a picture that somebody took away again within a second or two never gets there, so a moment from in between lacks it. A restore names such blobs, and ends with 4.
 
 ## Watching it
 
@@ -379,8 +382,8 @@ From another machine, with the emergency sheet and without the server:
 diamondback check-backup --within 10
 ```
 
-It compares all that the newest point needs with what is there, says how old that is, and ends with 0 if it could be restored, and with 1 if something is missing or the last sign is more than so many minutes old. It reads names and sizes, and the last day's log. With `--all` it reads and opens every object that is needed,
-so a disk that has lost something shows. That takes as long as a restore, and costs as much, so once a month is enough for a bucket, whose keeper looks after the sums too. **Only a restore puts it all together.** With `deploy/` it is `deploy/backup check`.
+It compares all that the newest point needs with what is there, says how old that is, and ends with 0 if it could be restored, and with 1 if something is missing, a picture too, or if the last sign is more than so many minutes old. What the server has named and not sent yet, `is still on its way`: that is no loss as long as the server runs, and the status stays 0, but with `--within` it may be on its way for so many minutes and no longer. It reads names and sizes, and the last day's log. With `--all` it reads and opens every object that is needed,
+so a disk that has lost something shows. That takes as long as a restore, and costs as much, so once a month is enough for a bucket, whose keeper looks after the sums too. **Only a restore puts it all together.** It can't know of a picture that the server itself hasn't got, as after a restore that ended with 4: the server's log names those at its start. (Programs from before 2026-12-24 end with 0 when pictures are missing. There look for `is missing`.) With `deploy/` it is `deploy/backup check`.
 
 ## A drill
 
@@ -435,7 +438,12 @@ If you know a number of the old server's firehose that may be higher than what t
 diamondback restore --before 2026-12-22T03:12:00Z "$DIAMONDBACK_DATA"      # in UTC. With deploy/: deploy/restore --before ..
 ```
 
-It says which moment it is. **All that was written since then is lost.** All sessions and app passwords end, as somebody may have changed a password since that moment because it was stolen. With `--keep-sessions` they stay.
+It says which moment it is. If a part of the log is gone that may be from before the moment that you asked for, the last line says so, and the status is 4. **Programs from before 2026-12-24 may say nothing then, and end with 0.** With one of those compare the time behind `IS THERE, as .. was at` with the one that you asked for: if more has been written in between, that is gone.
+
+**All that was written since then is lost.** All sessions and app passwords end, as somebody may have changed a password since that moment because it was stolen. With `--keep-sessions` they stay.
+
+**What `--keep-sessions` risks:** all that was ended after that moment is good again. A session that somebody has signed out, one of a thief that a new password has ended, an app password that was revoked, the access of an app, an account without the YubiKey that its owner has added since. Nobody can tell those from the others, as the backup's moment knows nothing of it. What began after that moment is never good again. Use it for a mistake of your own, and not after a break-in. A restore of the newest moment keeps sessions by itself, and there it is
+about the last second or so. `--end-sessions` ends them there too.
 
 **To a copy of the data folder that you have made yourself,** as before an update. A server with a backup refuses to start with it, and says `THIS SERVER'S DATA ARE OLDER THAN ITS BACKUP`. It is right: it would give out the firehose's numbers a second time, and whoever follows it would miss events and never hear of it. If you mean it:
 
@@ -443,7 +451,7 @@ It says which moment it is. **All that was written since then is lost.** All ses
 diamondback renumber "$DIAMONDBACK_DATA"
 ```
 
-Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
+Then the numbers jump ahead, others hear of all accounts, and the server goes on with that copy and with its backup. **All sessions end, and the access of all apps**, so everybody signs in again: the server that went on may have given out tokens that would count here some day. App passwords are as they were in the copy, also those that somebody has revoked since. After a break-in, or if nobody knows, `--end-sessions` ends those too. It works without a backup too. The server that had newer data must be over for good. So this waits until nothing has come from it for three minutes. If you know that it has ended, `--old-has-ended` says so.
 An update of `deploy/quick` that is taken back does this by itself, and so does `docker compose run --rm do back` with `docker/`.
 If the copy had gone on by itself, as while the bucket was away, the backup begins anew with it. Until the log says `THE BACKUP IS WHOLE` a restore brings what the old server had, and its last line says so.
 

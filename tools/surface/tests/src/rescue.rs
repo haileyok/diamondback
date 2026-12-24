@@ -12,6 +12,7 @@ use crate::oauth::pushes::{APP, nonce, publish};
 use crate::oauth::tokens::{Caller, Login};
 use crate::records::{NOTE, create};
 use crate::world::{Ask, Reply, World};
+use crate::yubikeys;
 use server::{APART, Auth, Mailed, OAUTH, ROUTES, Route, Verb};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -159,6 +160,8 @@ impl Thief<'_> {
         match name {
             _ if matches!(route.auth, Auth::Admin | Auth::Moderator) => assert_eq!(post(self, "{}").status, 401),
             // These only pass something on.
+            // This server has no YubiKeys. A thief who has the password of an account without one could register their own, and then the operator has to remove it (SURFACE.md, "YubiKeys").
+            yubikeys::PATH | yubikeys::ADD | yubikeys::REMOVE => {}
             "app.bsky.notification.registerPush" | "app.bsky.notification.unregisterPush" | "com.atproto.moderation.createReport" => {}
             "com.atproto.server.createSession" => {
                 let replies = self.repeat(700, |thief, _| thief.go(sign_in(&did, password)));

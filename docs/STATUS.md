@@ -24,9 +24,10 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | encoding | pass | 304 | **proved**, all 26 functions |
 | cbor | pass | 286 | **proved**, 34 of 35. The other one prints an error for a log (`Debug`), has no contract, and is only shown to be safe |
 | car | pass | 75 | **proved**, 8 of 9, and the ninth is a `Debug` too |
-| hash | pass | 251 | **proved**, all 45: SHA-256, SHA-1, HMAC, PBKDF2 and the keyed tag |
+| hash | pass | 257 | **proved**, all 46: SHA-256, SHA-1, HMAC with either, PBKDF2 and the keyed tag |
 | curve | pass | 409 | **not proved.** 134 of 173 pass their trial. 16 have no contract. Of the other 23 it is shown that they don't overflow or leave their arrays, but not that what they return is right: the inverses, the formulas for adding points, and multiplying one. [curve/DESIGN.md](../crates/curve/DESIGN.md) has the list, and what each one takes |
 | password | pass | 141 | **proved**, all 18 |
+| factor | pass | 115 | **proved**, 21 of 22. The other one says for the log why an answer is worth nothing |
 | syntax | pass | 351 | **proved**, all 93 |
 | token | pass | 166 | **proved**, 29 of 32. What `milliseconds` and `expires` return isn't said, nor `Debug` |
 | mst | pass | 2,061 | **proved**, all 79 |
@@ -39,7 +40,7 @@ proof of the crate ([WORKING.md](WORKING.md), "Proving").
 | gzip | pass | 124 | **not proved.** 14 of 114 passed a trial |
 | http | pass, also against real sockets | - | no contracts |
 | cipher | pass, against vectors that OpenSSL made | - | no contracts |
-| backup | pass. `tools/backup` has the tests with whole servers, see below | - | no contracts |
+| backup | pass. `tools/backup` has the tests with whole servers, see below | 73 | **proved**, but that says less here than for all others: 24 of its 437 functions have a contract and do what it says, those that decide whether a restore may say that nothing is missing. The others have none. [backup/DESIGN.md](../crates/backup/DESIGN.md), "What is proved, and what isn't", has what that comes to, and what it takes for granted |
 | oauth, server | pass | - | no contracts |
 | say, diamondback | pass. The first writes the log, the second is the program with its settings and its signals | - | no contracts, but for one small function |
 
@@ -125,6 +126,14 @@ The specs of json and lexicon are to be read without their `Lemmas`.
 What that leaves open: which paths, records and commits the reader of a repo refuses (the last claim is about archives in general, not about what a repo's may have), the reader of a space's own archive, and everything about tokens, MACs and
 signatures. For those there are the vectors.
 
+### Signing in with a YubiKey
+
+If an account has a YubiKey, its own password alone doesn't let anybody in. `crates/factor` decides that, in a function that all ways in go through, and its `specs/Promises.antt` has ten claims about it, to be read, all proved and joined to the program's own
+functions by their contracts: that it takes a touch of one of the account's own keys, which Yubico confirmed in an answer with its signature to this very question, and which wasn't used here before; that this holds too if the server isn't set up for YubiKeys or no
+answer comes; and that without the right password the result is the same for every account.
+
+**The proof ends at that function.** That the server gathers the right facts, that of two sign-ins at once only one gets in, and that the store keeps the keys, is tested and not proved. [factor/DESIGN.md](../crates/factor/DESIGN.md), "Where the proof ends", has the whole list.
+
 ### HTTP
 
 Two theorems about what a client can send us (crates/http_wire/specs, `Bodies.antt`, `Inbox.antt` and `ReadFrames.antt`, to be read, with their proofs in `Lemmas/`):
@@ -185,8 +194,9 @@ some for a harmless change too, and they were for a step of the proof. [WORKING.
 | http | There is no proof to ask. The tests notice all 33 in the five things above (`tools/tree-specs/planted/http.py`), and 60 of 61 in how places are given and taken (`tools/net/planted.py`). Four and seven of these got past them at first, and have tests since |
 | space | Of 208 the tests notice 206 (`tools/space/mutants.py`). Nobody can see the other two: one takes an input of 4 TB, and in the other a key on the wrong curve is refused one step later, with the same words |
 | store | Of 46 in how a repository comes as a whole (`planted/load.py`) the tests notice all, and of two more nobody can see anything (`planted/load_harmless.py`). Of 47 in the accounts, 46 make a contract false, and the last one, which refuses what is allowed, fails a test. The tests notice 46 as well. The one that they miss gives out a number that is one too low after a checkpoint, which does no harm as long as a checkpoint's own number is above all of its accounts' |
+| factor | Each of 29 is refused by the prover (`tools/data/planted/factor.py`) |
 | server | Of 41 in imports and the reserved keys the tests notice 40, and nobody can see the last one. Of 86 in repositories that no batch has room for they notice 82. [server/DESIGN.md](../crates/server/DESIGN.md) says what the other four are, and has the rest together with [OAUTH.md](../crates/server/OAUTH.md) |
-| backup | Of 84 the crate's tests notice all (`tools/backup/mutants.py`): in what is removed, also when the clock was wrong, in how the lives of a server follow on each other, in the first start after a restore, and in what is taken for sent. One got past them at first, and has a test since. Of 33 more in what a whole server does (`tools/backup/plants.py`), such as a piece of the log that goes out before the files that it names, a group that is left out, an older copy that isn't noticed and numbers that don't jump far enough, the scripts in `tools/backup` notice 29. One of these, `new-names`, shows in about half of the runs. The other four get past them: a restore that doesn't go on inside of a larger piece (`strict-line`) and an object that is shorter than any of ours (`trusts-lengths`), which only the crate's tests notice, a checkpoint that is called good for a moment too early (`early-checkpoint`, in none of 28 rounds), which nothing notices, and a log that goes out without a pause (`never-rests`, in none of 16), which holds up no checkpoint any more |
+| backup | Of 105 the crate's tests notice all (`tools/backup/mutants.py`): in what is removed, also when the clock was wrong, in how the lives of a server follow on each other, in the first start after a restore, in what is taken for sent, in which names speak of a newer life, and in what `check-backup` says that is missing. Eight got past them at first, and have tests since. In what decides whether a restore may say that nothing is missing the proof refuses 29 of 29 (`tools/backup/planted.py`). Of 33 more in what a whole server does (`tools/backup/plants.py`), such as a piece of the log that goes out before the files that it names, a group that is left out, an older copy that isn't noticed and numbers that don't jump far enough, the scripts in `tools/backup` notice 29. One of these, `new-names`, shows in about half of the runs. The other four get past them: a restore that doesn't go on inside of a larger piece (`strict-line`) and an object that is shorter than any of ours (`trusts-lengths`), which only the crate's tests notice, a checkpoint that is called good for a moment too early (`early-checkpoint`, in none of 28 rounds), which nothing notices, and a log that goes out without a pause (`never-rests`, in none of 16), which holds up no checkpoint any more |
 
 These bugs are those that came to mind, and a test tries only the cuts and the states that it has. So this isn't a proof either.
 
@@ -197,7 +207,7 @@ program that Rattle's compiler makes with `--checked`. The harness isn't public 
 What still differs is on purpose: `conformance/allow.yaml` has each difference with its reason. [RESULTS.md](../conformance/RESULTS.md) has the names. M2's scenarios don't
 ask for 16 of the methods, so scripts compare those with the reference: `tools/surface/admin.py` and `tools/surface/apps.py`.
 
-**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 260 checks. `tools/surface/move.py` moves an account between two servers, with a space: 180 checks. `tools/surface/older.py` runs a program from before there were spaces on data that have some, and the newer one after it: 66 checks. `tools/surface/crawl.py` looks at how the
+**The whole program.** `tools/surface/life.py` goes through one account's life, with the server killed between the scenes: 260 checks. `tools/surface/move.py` moves an account between two servers, with a space: 174 checks. `tools/surface/older.py` runs a program from before there were spaces on data that have some, and the newer one after it: 66 checks. `tools/surface/yubikeys.py` signs in with YubiKeys, with a stand-in for Yubico that also lies and keeps silent, across kills, a restore, and a program from before there were any: 51 checks, with the build that has no checks of its own and no proof. `tools/surface/yubikeys_attacks.py` and `tools/surface/yubikeys_mends.py` are somebody who wants to get in without the key, by an older program and by a copy too, and with a file of an account that is gone: 26 and 54 checks, and nobody got in. `tools/surface/crawl.py` looks at how the
 server asks relays to crawl it: 29 checks. All pass with both builds.
 
 **Moving, with the tools that people use:** `tools/moves/run.py` takes accounts from the reference to this server, back, and from one of ours to the other, with goat, with the script of Bluesky's documentation, with the requests of the page Airport, with PDS MOOver's own code in Chromium, and with
@@ -215,6 +225,8 @@ other keys with two kills. `tools/surface/goat.py` does what an owner does, with
 
 **OAuth** with clients that others wrote: `tools/oauth/library.py` with the reference's own client library, and `tools/oauth/browser.py` in a real browser. All 35 and 24 checks pass with both builds.
 
+**YubiKeys.** 64 mistakes were planted into what the server does around the proof (`tools/oauth/touches.py`), and a test has noticed each. No real key and no server of Yubico's was in any test.
+
 **Kills.** Nothing that had been called durable was lost:
 
 - the store alone, on real files (`crates/store/tools/tests/src/bin/kill.rs`): 800 writers killed, 253,611 batches, 424 comparisons;
@@ -228,7 +240,7 @@ goes on and the old one has to be refused, or somebody asks for an earlier momen
 - to MinIO, Garage, SeaweedFS, versitygw and RustFS, 8 rounds each, through our own egress proxy;
 - to a bucket that takes up to 1.5 s for each piece of the log, with repositories that are imported in one batch of 28 MB, larger than any piece;
 - to a bucket that fails 5 % of the requests, loses 5 %, answers 10 % late and lets 1 % hang, to a slow one, and to a bucket and a folder at once;
-- `rot.py` damages and removes one object after the other: 14 checks. `after.py` has accounts that moved away after the restored moment, sessions, spaces, and lives that follow on each other: 58 checks;
+- `rot.py` damages and removes one object after the other: 19 checks. `after.py` has accounts that moved away after the restored moment, sessions, spaces, and lives that follow on each other: 60 checks;
 - the first start of a restored server, cut off at any moment; and a folder from an old restore, which has to be refused once the old server has gone on;
 - `stranger.py`: a bucket of whose answers half are empty, cut, far too long, not HTTP, or have dates, sizes and names that nobody would write. The server has to stay, and to be whole again once the bucket is. `a_bucket_of_a_stranger` in the crate's tests does the same with 60 folders;
 - `rare.py`: two servers begin with one place in the same seconds, while the bucket takes 9 s for a claim or doesn't answer. Only one goes on, and what it has can be restored. And a server is killed while it mends one of two gaps in 130 MB of log: the next one mends both, and calls nothing safe before that. And something in front of the bucket says 404 to everything for a while. And an older copy goes on by itself while the bucket is away, is refused after that, and gets other numbers: a restore brings what that server has, and nothing that the old one had written at the same positions;
@@ -239,8 +251,9 @@ goes on and the old one has to be refused, or somebody asks for an earlier momen
 - `many.py`: a bucket with two million small pieces of the log, as a server leaves them that may not delete;
 - `clocks.py`: the clock is set back by hours and ahead by days while the server runs, and while the backup is away. The signs of life go on, the line that it is behind comes after five minutes, and a restored server whose clock is behind gives out higher revs than the old one all the same.
 
-- with `deploy/`: the machine is gone, and an instance comes back from the copy of its secrets and the bucket, under another name, with a relay, an AppView and the directory's server beside it. And updates that fail or are taken back, with a bucket and a folder at once
-  (`deploy/check-connected --only restored`);
+- lives of a server by this program and by the one from before 2026-12-24 in turn, in one backup, and restores by either of them: 12 rounds of `kills.py` each;
+- with `deploy/`: the machine is gone, and an instance comes back from the copy of its secrets and the bucket, under another name, with a relay, an AppView and the directory's server beside it. And updates that fail or are taken back, with a bucket and a folder at once.
+  From a backup without one picture it opens too, and with a hole in the log only if somebody says `--as-they-are` (`deploy/check-connected --only restored`);
 - with `docker/`: to a bucket on the internet and to one at home by its address, to a folder at the same time, and back into a new folder, by the commands of [DOCKER.md](DOCKER.md) (`docker/rehearsal/rehearse.py`). The commands of [BACKUPS.md](BACKUPS.md) for a server without `deploy/` were run as they stand there.
 
 **Not tried:** Amazon's own S3, or any other that one pays for. A real bucket with more than some ten thousand objects, as the one with two million is a stand-in. A backup that is weeks old: what is removed then is only tried with made-up histories.

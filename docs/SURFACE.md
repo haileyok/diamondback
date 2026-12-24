@@ -11,7 +11,7 @@ Paths: `P/` is packages/pds/src, `A/` is `P/api/com/atproto`, `X/` is packages/x
 | | M1 | M2 | Later |
 |---|---|---|---|
 | XRPC methods (112) | 26 | 53 | 33 |
-| Other routes | `/`, `/robots.txt`, `/xrpc/_health`, `/.well-known/atproto-did` | everything else goes on to other servers | The methods of spaces are here with `DIAMONDBACK_SPACES`. OAuth, `/account` and `/.well-known/oauth-*`, which are here with `DIAMONDBACK_OAUTH`. `/.well-known/change-password`, which isn't |
+| Other routes | `/`, `/robots.txt`, `/xrpc/_health`, `/.well-known/atproto-did` | everything else goes on to other servers | The methods of spaces are here with `DIAMONDBACK_SPACES`. OAuth, `/account` and `/.well-known/oauth-*`, which are here with `DIAMONDBACK_OAUTH`. `/account/yubikeys`, which is ours, and always here. `/.well-known/change-password`, which isn't |
 | Harness steps, by the endpoint they call (5,534) | 1,872 | 1,658 | 2,004 |
 | Harness scenarios, by the last milestone they need (336) | 102 (1,546 steps) | 115 (1,765) | 119 (2,223) |
 
@@ -119,8 +119,8 @@ Out: `{accessJwt, refreshJwt, did, didDoc, handle, email, emailConfirmed, emailA
 (the reference's `PDS_ENABLE_DID_DOC_WITH_SESSION`, util.ts:58), here and in the next two; without it nobody is asked for the document. createAccount and describeRepo always have it.
 401 "Password too long. Consider resetting your password." (over 512, line 57); 401 "Invalid identifier or password" for an unknown account and for a wrong password alike
 (account-manager.ts:716-732). An `authFactorToken` that isn't empty is checked and used up, also for an account that wants none (736-741; with an app password it isn't looked at): 400 `InvalidToken` "Token is invalid", `ExpiredToken` "Token is
-expired". Without one, an account that wants a code (updateEmail) gets a mail with it and 401 `AuthFactorTokenRequired` "A sign in code has been sent to your email address" (743-760), but not with an app password. 401 `AccountTakedown` "Account has been taken down" unless `allowTakendown` (82), and that session has scope `com.atproto.takendown` and no refresh row.
-Never sooner than 350 ms after it began. Store: reads account, password, app passwords; writes session, and with an app password its mark.
+expired". Without one, an account that wants a code (updateEmail) gets a mail with it and 401 `AuthFactorTokenRequired` "A sign in code has been sent to your email address" (743-760), but not with an app password. An account with a YubiKey needs a touch of that instead, and gets no mail: "YubiKeys" below. 401 `AccountTakedown` "Account has been taken down" unless `allowTakendown` (82), and that session has scope `com.atproto.takendown` and no refresh row.
+Never sooner than 350 ms after it began. Store: reads account, password, app passwords, YubiKeys; writes session, the count of a YubiKey, and with an app password its mark.
 
 **server.getSession** (A/server/getSession.ts). Auth: access, plus `.signupQueued`. Out: as createSession without the tokens. 400 "Could not find user info for account: X" (47).
 
@@ -285,6 +285,36 @@ supported, please use a different email."; code, if a token was sent; `TokenRequ
 activateAccount needs a DID whose document says that the account lives here. For did:plc the directory's data are asked (`<plc>/<did>/data`), and then in this order: "Server rotation key not included in PLC DID data"; "DID document atproto_pds service
 endpoint does not match PDS public url"; "DID document verification method does not match expected signing key". For every other DID its document, and the last two.
 A takedown, and its end too, ends all sessions but not the app passwords (account-manager.ts:468). A takedown or an end for a DID that isn't here is answered with 200 and sends #account "deleted".
+
+### YubiKeys
+
+Ours: neither the reference nor any lexicon has them. The owner of an account registers up to five at `/account/yubikeys`, a page of this server. From then on **the account's own password alone doesn't sign in: it takes a touch of one of these keys too.** The key types a code of 44 letters (Yubico OTP), and this server asks YubiCloud about it.
+There are no codes from authenticator apps, no backup codes and no passkeys. The operator has to set `DIAMONDBACK_YUBICO_ID` and `DIAMONDBACK_YUBICO_KEY`. Without them the page says that this server has no YubiKeys.
+
+What createSession says about an account with a YubiKey, if the account's own password is right:
+
+| `authFactorToken` | |
+|---|---|
+| none | 401 `AuthFactorTokenRequired` "This account needs its YubiKey too. Click into the field for the code, and touch the key." No mail goes out, also if the account wanted a mailed code before |
+| a new code of one of the account's keys, which Yubico confirms | a session. Blanks, dashes and capitals in it don't matter |
+| anything else, and also a code of a key that isn't this account's, about which nobody asks Yubico | 400 `InvalidToken` "Token is invalid. That wasn't a code of a YubiKey that this account has. ..." |
+| a code that was used before | 400 `InvalidToken` "Token is invalid. That code was used before, ..." Each is good once. A code from before one that was used here isn't good any more either |
+| any, after 10 that were wrong or used within 15 minutes, from the same address | 429 `RateLimitExceeded`. From another address the owner still gets in |
+| any, if Yubico gives no answer that counts within 6 seconds | 503 `SecondFactorUnavailable`. Nobody gets in, and it doesn't count as a wrong code |
+| any, if the operator has taken the settings away | the same 503, with other words. The password alone is never enough again by that |
+
+With a wrong password the answer is the same as for every other account, whatever is in `authFactorToken`, and nobody asks Yubico. **App passwords go on without a touch**, as they do without the mailed code. OAuth's page and its list of apps want the touch too.
+
+| Route | |
+|---|---|
+| GET `/account/yubikeys` | asks for handle, password, and a touch if there are keys already |
+| POST `/account/yubikeys` | the account's keys, each with its name, the 12 letters with which its codes begin, and the day when it was added. It also has the account's address, as whoever reads the mails there can set a new password, and says before the last key goes that this is enough then. App passwords don't open it |
+| POST `/account/yubikeys/add` | adds one, by a touch of it, which Yubico has to confirm. With the first one **all sessions and all apps are signed out**, as they began with the password alone. App passwords stay |
+| POST `/account/yubikeys/remove` | takes one away. **All sessions and all apps are signed out** then too, and so is every other browser that has this page open: whoever has the key that goes may have signed in with it, and nothing says which session began with which key. App passwords stay, so whoever had a key stolen should look through those. After the last one the password alone is enough again |
+
+The last two take the ticket that came with the list. It is good for 10 minutes, for this page only. The page has all that OAuth's sign-in page has against others' pages ([OAUTH.md](../crates/server/OAUTH.md), "The page"), and is there without `DIAMONDBACK_OAUTH` too.
+
+A new password, by mail or from the operator, **takes no key away**. So whoever has lost all of theirs has to ask the operator, who can remove them (below). The keys go with the account when that is deleted, and stay through a takedown. They don't move to another server.
 
 ### The identity, and an account that moves
 
@@ -452,6 +482,8 @@ parameter that isn't known is a 400, so nobody is misunderstood because of a sli
 | POST /operator/identities | `do`, `send`, `pause` (milliseconds after each account, 500), `anyway` | begins a round through all accounts, and answers at once, as the next. 409 `RoundUnderWay` if there is one. Besides it has `addressesBefore`: `{address, answers}` for each of `DIAMONDBACK_HOSTNAMES_BEFORE`, by what com.atproto.server.describeServer says there. `answers` is `this server`, `another server` (it goes by the old name itself), `something else`, `nobody` or `not known` |
 | GET /operator/identities | `is`, `limit` (100, at most 500), `cursor` | `{server, before, alsoRanAs, round: {do, send, state, began, ended, why, again, accounts, seen, minutesLeft, counts}, found, cursor}`: how far the last round is, how long it still takes at most (with `DIAMONDBACK_PLC_OPERATIONS_AN_HOUR`, if that is set, in mind), and what it has found at each account that isn't right. `state` is runs, waits (for the directory: `why`, `again`), stands (until `go-on`) or over. `is` picks those of one kind |
 | POST /operator/identities/stop, /operator/identities/go-on | | the same without `found`. 409 `NoRound` |
+| GET /operator/yubikeys | `account` (a DID or a handle), or `cursor` | `{"set", "accounts": [{"did", "handle", "email", "keys": [{"id", "name", "added"}], "unreadable", "shut"}], "cursor"}`, where `unreadable` and `shut` are only there if they are true: who has a YubiKey, or the keys of one account. `shut`: the account couldn't be read when the server began, and nobody gets in there before it begins again. `set` is whether this server can ask Yubico. If it is false, none of them can sign in with their password |
+| POST /operator/yubikeys/remove | `account`, `key` (the first 12 letters of its codes; without it all go) | `{"did", "left"}`. For somebody who has lost theirs. All sessions and apps of the account are signed out, and app passwords stay. After the last one the password alone is enough. The log says that it happened |
 
 With `send`, both answer 409 `ServerStillThere` if `another server` is at an address from which accounts would be moved: these data may be a copy of its data. And nothing is sent if the directory's answer for a DID has no `ETag` with the CID of its last operation, as the directory may not look at `If-Match` then: 409 `DirectoryWithoutIfMatch`, or the round `stands`. `"anyway": true` goes on all the same.
 
@@ -654,11 +686,13 @@ The reference's or cocoon's side is here only where a client may want to know it
 | The limits for mails, updateHandle, createAppPassword, and changes of the address without a code, after a new password, a takedown or its end | they begin anew | an owner who has just put out a thief has to be able to move the account, delete it, or give it its name back, whatever the thief has used up |
 | The limits for writing records, uploadBlob and importRepo then | they begin anew too, but all that an account has had in one window is twice the limit, however many new passwords there are: 10,000 points an hour and 70,000 a day, 60,000 and 120,000 for imports into an account that isn't active, 2,000 uploads a day, 40 imports an hour | the owner has to be able to delete what a thief has posted |
 | updateEmail with `emailAuthFactor: false` and without a code | counts as a requestEmailUpdate: 5 an hour and 15 a day, then 429 | it sends the same mail |
+| createSession for an account with a YubiKey | wants a touch of it, and mails nothing: "YubiKeys" | the reference has no such thing |
+| createSession, if nobody can say whether a code is right | 503 `SecondFactorUnavailable`, which no lexicon names | it is no fault of the client's, and an app shouldn't say that the code was wrong |
 | createSession with an app password and an `authFactorToken` | the token isn't looked at | such a password needs none, and we count wrong ones |
 | createSession with the right `authFactorToken` for an account that is taken down, without `allowTakendown` | 401 `AccountTakedown`, and the code goes on working | an app asks once more with `allowTakendown`, and the owner has the code before them |
 | confirmEmail and requestEmailConfirmation with the session of an app password | 400 `InvalidToken` "Bad token scope" | the address is the owner's business, and an app password isn't for that. Whoever signs in to an app with an app password can't confirm their address there |
 | An access token from before a new password, a takedown or its end, **at every method that takes one** | 400 `ExpiredToken` "Token has been revoked", or 401 `AccountTakedown` while the account is taken down | whoever sets a new password expects that nobody else is in from then on. Apps answer to this error with a refresh, which fails with the same words, and then ask for the password. **Leaving after a takedown**: requestPlcOperationSignature and signPlcOperation don't take the session from before either. The app has to sign in again, with createSession and `allowTakendown: true`, and use that access token for both. **getSession** says 401 `AccountTakedown` to a session from before, where the reference says 400 "Could not find user info for account". That tells the app more. **The scope comes after this**: a session that began with `allowTakendown` hears `ExpiredToken` at every method once the takedown has ended. The reference says 400 `InvalidToken` "Bad token scope" at most of them, and apps don't refresh on that |
-| Access tokens after a takedown, its end or a new password, and those of an account that came with its DID | have a claim `epoch`, which counts these, from 0 or from the time when the account came. If it is 0 there is none. A service token whose `aud` is this server has it too, and ends with the sessions: 400 `ExpiredToken` "Token has been revoked" | the row above needs it. Nothing reads it but this server |
+| Access tokens after a takedown, its end or a new password, and those of an account that came with its DID | have a claim `epoch`, another one after each of these: 0 at first, or the time when the account came, and then the time when it was. If it is 0 there is none. A service token whose `aud` is this server has it too, and ends with the sessions: 400 `ExpiredToken` "Token has been revoked" | the row above needs it. Nothing reads it but this server |
 | An access token of an app password that is revoked, and a service token for this very server that it got, **at every method that takes one** | 400 `ExpiredToken` "Token has been revoked", at once | somebody who revokes an app password believes that this program is out. A request of it that is under way writes nothing either. All other sessions go on |
 | The access tokens of sessions that began with an app password | have a claim `app`, 16 hex digits that stand for the app password. So have their service tokens whose `aud` is this server. One without it is refused with 400 `ExpiredToken` "Token has been revoked" | the row above needs it. Nothing reads it but this server. Only a server from before has made any without it, and an app that hears this refreshes |
 | A request that is under way when a new password, a takedown or its end comes | writes nothing: the answer is the one for a token from before | whoever has just put a thief out sees nothing new of them |

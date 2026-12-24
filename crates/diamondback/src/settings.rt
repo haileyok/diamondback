@@ -2,10 +2,10 @@
 //! says what a secret was.
 
 use curve::{Curve, PublicKey, SecretKey};
-use encoding::{base58_decode, hex_decode};
+use encoding::{base58_decode, base64_decode, hex_decode};
 use http::ServerOptions;
 use say::say;
-use server::{Config, Service, check_app_name, origin_of};
+use server::{Config, Service, Yubico, check_app_name, origin_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
@@ -161,6 +161,7 @@ pub fn read<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> Result<Se
             Some(text) => names_of_apps("OAUTH_REFUSED", &text, "the client_id of each app that may not sign in, with spaces between them")?,
             None => Vec::new(),
         },
+        yubico: rest.yubico()?,
         has_spaces: rest.flag("SPACES", false)?,
         has_pulls: rest.flag("PULL", false)?,
         documents_in_sessions: rest.flag("DID_DOC_IN_SESSIONS", false)?,
@@ -380,6 +381,22 @@ impl Rest {
             names.push(text.to_string());
         }
         Ok(names)
+    }
+
+    /// Who we are for Yubico. One without the other is a mistake, and whoever makes it would think that there are YubiKeys here.
+    fn yubico(&mut self) -> Result<Option<Yubico>, String> {
+        let has_key = self.0.contains_key("YUBICO_KEY") || self.0.contains_key("YUBICO_KEY_FILE");
+        let id = match self.take("YUBICO_ID") {
+            None if !has_key => return Ok(None),
+            None => return Err(format!("{}YUBICO_KEY is set, and {}YUBICO_ID isn't", PREFIX, PREFIX)),
+            Some(id) => id,
+        };
+        if id.len() > 20 || !id.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(wrong("YUBICO_ID", "the number that Yubico gave you with the key"));
+        }
+        let key = base64_decode(&self.secret("YUBICO_KEY")?).filter(|key: &Vec<u8>| key.len() >= 16);
+        let key = key.ok_or_else(|| wrong("YUBICO_KEY", "the secret key that Yubico gave you, in base64"))?;
+        Ok(Some(Yubico { id, key }))
     }
 
     /// Rotation keys from before, with whitespace or commas between them. There may be none.
@@ -919,6 +936,20 @@ mod tests {
         }
         for value in ["-1", "10MB", "1e6"] {
             assert!(read_with("PASS_LIMIT", Some(value)).is_err(), "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn who_we_are_for_yubico() {
+        let read_both = |id: &str, key: &str| {
+            read_all(&[("YUBICO_ID", id), ("YUBICO_KEY", key)])
+        };
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhM=";
+        assert!(matches!(read_both("87", key).ok().and_then(|it| it.config.yubico), Some(yubico) if yubico.id == "87" && yubico.key == (0..20).collect::<Vec<u8>>()));
+        assert!(matches!(read_both("", "").map(|it| it.config.yubico), Ok(None)));
+        for (id, wrong) in [("87", ""), ("", key), ("x", key), ("8 7", key), ("87", "AAEC"), ("87", "not base64!"), ("87&x=1", key)] {
+            let Err(why) = read_both(id, wrong) else { panic!("{:?} and {:?} are taken", id, wrong) };
+            assert!(why.contains("YUBICO") && (wrong.is_empty() || !why.contains(wrong)), "{}", why);
         }
     }
 

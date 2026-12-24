@@ -89,6 +89,9 @@ func TestProblems(t *testing.T) {
 		{"DIAMONDBACK_CRAWLERS", "https://BSKY.network/, https://relay.example.org", nil},
 		{"DIAMONDBACK_BACKUP_BUCKET", "http://192.168.1.20:9000/b", []string{"DIAMONDBACK_BACKUP_ACCESS_KEY is missing", "DIAMONDBACK_BACKUP_SECRET_KEY is missing"}},
 		{"DIAMONDBACK_BACKUP_BUCKET", "http://nas:9000/b", []string{"only by its address"}},
+		{"DIAMONDBACK_YUBICO_ID", "87", []string{"belong together"}},
+		{"DIAMONDBACK_YUBICO_KEY", "AAECAwQFBgcICQoLDA0ODxAREhM=", []string{"belong together"}},
+		{"DIAMONDBACK_YUBICO_KEY_FILE", "/x", []string{"that is DIAMONDBACK_YUBICO_KEY here"}},
 		{"ANY_FILE_SYSTEM", "yes", []string{"true or false"}},
 	} {
 		text := said(example(t, c.name, c.value))
@@ -212,11 +215,74 @@ func TestNames(t *testing.T) {
 			t.Errorf("compose.yaml makes nothing of %s", name)
 		}
 	}
-	for _, rule := range example(t, "DIAMONDBACK_MODERATION", "did:web:a.example.org").rules() {
+	for _, rule := range example(t, "DIAMONDBACK_MODERATION", "did:web:a.example.org", "DIAMONDBACK_YUBICO_ID", "87").rules() {
 		_, others, _ := strings.Cut(compose, "environment: &others\n")
 		others, _, _ = strings.Cut(others, "    healthcheck:")
 		if rule.from != prefix+"HOSTNAME" && rule.from != prefix+"OAUTH" && !strings.Contains(others, rule.from+":") {
 			t.Errorf("the egress proxy isn't told %s", rule.from)
+		}
+	}
+}
+
+// Whoever takes the last key away hears before what is left: the password, and the address that a new one goes to.
+func TestWithoutAKey(t *testing.T) {
+	one, two := struct{ ID, Name, Added string }{ID: "cccccccccccb"}, struct{ ID, Name, Added string }{ID: "cccccccccccd"}
+	its := func(email string, keys ...struct{ ID, Name, Added string }) theirYubiKeys {
+		return theirYubiKeys{Email: email, Keys: keys}
+	}
+	const alone, mails = "password alone is enough", "whoever reads the mails to a@b.example"
+	for _, c := range []struct {
+		its         theirYubiKeys
+		key         string
+		says, tells bool
+	}{
+		{its("a@b.example", one), "", true, true}, {its("a@b.example", one), one.ID, true, true}, {its("a@b.example", one), two.ID, false, false},
+		{its("a@b.example", one, two), "", true, true}, {its("a@b.example", one, two), one.ID, false, false}, {its("", one), "", true, false},
+		{its("a@b.example"), "", false, false}, {theirYubiKeys{Email: "a@b.example", Unreadable: true}, "", true, true},
+	} {
+		if text := c.its.without(c.key); strings.Contains(text, alone) != c.says || strings.Contains(text, mails) != c.tells {
+			t.Errorf("%+v %q: %q", c.its, c.key, text)
+		}
+	}
+}
+
+func TestYubiKeys(t *testing.T) {
+	const rule = "GET https://api.yubico.com/wsapi/2.0/verify?"
+	with := example(t, "DIAMONDBACK_YUBICO_ID", "87", "DIAMONDBACK_YUBICO_KEY", "AAECAwQFBgcICQoLDA0ODxAREhM=")
+	if text := said(with); text != "" {
+		t.Error(text)
+	}
+	told := strings.Join(with.egressArguments(), "\n")
+	if !strings.Contains(told, rule) || strings.Contains(told, "AAEC") || !strings.Contains(strings.Join(with.talks(), "\n"), "api.yubico.com") {
+		t.Error(told)
+	}
+	if its := strings.Join(with.serverEnvironment(false), "\n"); !strings.Contains(its, "DIAMONDBACK_YUBICO_ID=87\nDIAMONDBACK_YUBICO_KEY=AAEC") {
+		t.Error(its)
+	}
+	without := example(t)
+	if strings.Contains(strings.Join(without.egressArguments(), "\n")+strings.Join(without.talks(), "\n"), "yubico") {
+		t.Error("something goes to Yubico though nobody has said so")
+	}
+	// Somebody takes them out again, and starts it more than once.
+	path := t.TempDir() + "/last-start"
+	if text := (last{}).next(without).yubicoIsGone(without); text != "" {
+		t.Error(text)
+	}
+	(last{}).next(with).write(path)
+	for range 2 {
+		was, err := readLast(path)
+		if err != nil || !strings.Contains(was.yubicoIsGone(without), "CAN'T SIGN IN") || was.yubicoIsGone(with) != "" {
+			t.Errorf("%+v %v", was, err)
+		}
+		was.next(without).write(path)
+	}
+	for _, c := range []struct {
+		isSet, more bool
+		count, bad  int
+	}{{true, false, 1, 0}, {true, true, 500, 0}, {false, false, 0, 0}, {false, false, 1, 1}, {false, true, 500, 1}} {
+		r := &report{}
+		if r.yubikeys(c.isSet, c.count, c.more); r.bad != c.bad {
+			t.Errorf("%+v: %d", c, r.bad)
 		}
 	}
 }

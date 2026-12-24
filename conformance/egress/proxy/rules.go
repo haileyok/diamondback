@@ -10,7 +10,8 @@ import (
 
 // Rule is one kind of request that may go out: these methods, to this host at
 // port 443, and to this path. A path that ends in / stands for all below it, with
-// any query, and another one for itself alone and without a query. The method TXT
+// any query, and another one for itself alone and without a query. With a ? at its end
+// it is for itself alone too, and has to have a query, whichever. The method TXT
 // is the question for the host's TXT records, and has no path.
 //
 // Three rules name nobody. "GET https://*/" is any public host, for what a stranger
@@ -78,7 +79,7 @@ func ParseRule(text string) (Rule, error) {
 			if methods != http.MethodPost {
 				return r, fmt.Errorf("%q: that path is for POST alone", text)
 			}
-		} else if strings.ContainsAny(path, "?#%*") || strings.Contains(path, "..") {
+		} else if path = strings.TrimSuffix(path, "?"); strings.ContainsAny(path, "?#%*") || strings.Contains(path, "..") {
 			return r, fmt.Errorf("%q: that path can't be compared", text)
 		}
 		if host == anybody {
@@ -158,7 +159,7 @@ func (p *Proxy) checkRules(method string, u *url.URL) error {
 					}
 					continue
 				}
-				if r.Host == host && slices.Contains(r.Methods, method) && (r.Path == path && whole || !crawl && strings.HasSuffix(r.Path, "/") && strings.HasPrefix(path, r.Path)) {
+				if r.Host == host && slices.Contains(r.Methods, method) && (r.Path == path && whole || r.Path == path+"?" && u.RawQuery != "" || !crawl && strings.HasSuffix(r.Path, "/") && strings.HasPrefix(path, r.Path)) {
 					return nil
 				}
 			}
@@ -170,6 +171,9 @@ func (p *Proxy) checkRules(method string, u *url.URL) error {
 	return fail(ErrTarget, "%s to %s is none of the requests that this proxy lets out", method, u.Host)
 }
 
+// onlyByName are hosts that no stranger can have us ask, though no rule names them: there is one only where the operator has given the server a key for it.
+var onlyByName = []string{"api.yubico.com"}
+
 // checkAnybody is for a host that no rule names, where a stranger may have us ask.
 func (p *Proxy) checkAnybody(host string) error {
 	if !isPublicName(host) {
@@ -180,7 +184,7 @@ func (p *Proxy) checkAnybody(host string) error {
 			return fail(ErrTarget, "%s is asked only for what its own rule says", host)
 		}
 	}
-	for _, name := range p.cfg.ReadOnly {
+	for _, name := range slices.Concat(p.cfg.ReadOnly, onlyByName) {
 		if host == name || strings.HasSuffix(host, "."+name) {
 			return fail(ErrTarget, "%s is asked only by a rule of its own", name)
 		}

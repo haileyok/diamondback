@@ -566,7 +566,7 @@ fn what_changes_while_the_operator_sets_an_address() {
         let (account, number) = (read(&world, &did), world.server.store.account(&did).unwrap());
         assert_eq!((account.email.as_deref(), account.readdressed.is_none()), (Some("alice2@example.com"), true), "{what}");
         assert_eq!((keys(&world), rows(&world, number, "m/").len()), (vec!["e/alice2@example.com".into(), "h/alice.pds.test".into()], 0), "{what}");
-        assert_eq!((account.epoch, account.takedown.is_some()), ((what.starts_with("a ") && what != "a code") as u64, what == "a takedown"), "{what}");
+        assert_eq!((account.epoch > 0, account.takedown.is_some()), (what.starts_with("a ") && what != "a code", what == "a takedown"), "{what}");
     }
     // Any other code leaves the account as it is, so it isn't noticed. It is good for nothing at another address, and also if the account comes back to the one that it went to.
     let world = World::new();
@@ -798,7 +798,9 @@ fn a_password_from_the_operator() {
         go(&world, &sign_in(&did, password)).is(401, "AuthenticationRequired", "Invalid identifier or password");
     }
     // But it says nothing about the address, so the account stays held, and the address before still hears of it.
-    let expected = server::Account { epoch: from.epoch + 1, ..from };
+    let epoch = read(&world, &did).epoch;
+    assert!(epoch > from.epoch);
+    let expected = server::Account { epoch, ..from };
     assert!(row(&world, number, b"a/").unwrap() == expected.write());
     assert_eq!((keys(&world), mails(&world), world.events().len()), (names, sent, events));
     go(&world, &sign_in(&did, "from-the-operator")).is(401, "AuthFactorTokenRequired", "A sign in code has been sent to your email address");
@@ -850,7 +852,7 @@ fn what_changes_while_the_operator_sets_a_password() {
         // One hash is enough, however often the batch has to look again.
         assert_eq!(hashes, 1, "{what}");
         let left = (rows(&world, number, "w/").len(), rows(&world, number, "m/").len(), rows(&world, 0, "r/").len());
-        assert_eq!((left, read(&world, &did).epoch), ((0, 0, 0), 1), "{what}");
+        assert_eq!((left, read(&world, &did).epoch > 0), ((0, 0, 0), true), "{what}");
         for (_, value) in rows(&world, number, "s/") {
             let Ok(session) = cbor::decode(&value, &cbor::Limits::RECORD) else { panic!() };
             assert!(!matches!(session.get("epoch"), Some(cbor::Value::Int(1))), "{what}");

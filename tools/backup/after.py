@@ -363,6 +363,9 @@ class Tests:
         again = await self.to_look_at("spaces-again")
         again.environment["DIAMONDBACK_SPACES"] = "true"
         await again.start()
+        check(await self.post(author, "with the old session") in (400, 401), "spaces: `renumber` has ended the sessions, though the point was the newest")
+        author = (await self.client.post("com.atproto.server.createSession", {"identifier": did, "password": "a password"})).json()
+        token = author["accessJwt"]
         # Its public repository has said something by itself, and that says nothing of the spaces.
         assert await self.post(author, "right away") == 200
         await self.until("others have heard of all accounts", lambda it: it["restored"]["accountsLeft"] == 0)

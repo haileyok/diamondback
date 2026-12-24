@@ -30,7 +30,8 @@ pub fn hex_write(bytes: &[u8], out: &mut Vec<u8>);              // the text at t
 // ---- hash
 pub struct Sha256 { .. }                                        // new(), update(&mut self, &[u8]), finish(self) -> [u8; 32]
 pub fn sha256(bytes: &[u8]) -> [u8; 32];
-pub fn sha1(bytes: &[u8]) -> [u8; 20];                          // WebSocket handshake only
+pub fn sha1(bytes: &[u8]) -> [u8; 20];                          // WebSocket handshake, and below
+pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20];       // what YubiCloud signs with
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32];
 pub struct HmacKey { .. }                                       // new(key: &[u8]), mac(&self, message: &[u8]) -> [u8; 32]: for a key that is used often.
                                                                 // As secret as the key, so it has no Debug and no Clone

@@ -10,8 +10,10 @@ use crate::networks;
 use crate::obj::{Obj, flag_of, text_of};
 use crate::pay::Payer;
 use crate::rows::{self, AppPassword, Session};
-use crate::tokens::{self, Scope};
+use crate::tokens::{self, Ground, Scope};
 use crate::turn::{Done, Stop, Turn, batch};
+use crate::yubikeys::{self, Why};
+use factor::{Outcome, Pass, Password};
 use http::{Body, Response};
 use oauth::{Need, Part};
 use store::Batch;
@@ -46,21 +48,23 @@ pub struct Login<'a> {
     /// A handle, a DID or an address.
     pub identifier: &'a str,
     pub password: &'a str,
-    /// From a mail. An empty one counts as none.
+    /// From a mail, or typed by a YubiKey. An empty one counts as none.
     pub code: Option<&'a str>,
     /// The DID of the account whose code this was, if it was right a moment ago and is used up by now. That account needs no other one for the same
-    /// thing once more. Whoever says so has to know it from a row.
+    /// thing once more. Whoever says so has to know it from a row. It helps nobody whose account has a YubiKey: each of its codes is good once.
     pub had_code: Option<&'a str>,
 }
 
 /// The password is right.
 pub enum Entry {
     /// And the code too, if the account wants one. `app`: it was this app password. `batch` uses the code up, and expects that
-    /// neither the account nor the password changes meanwhile. Whoever lets somebody in has to write it.
-    Open { found: Found, app: Option<(String, AppPassword)>, batch: Batch },
+    /// neither the account nor the password changes meanwhile. Whoever lets somebody in has to write it. What makes a session, or lets in an app, takes the `pass`.
+    Open { found: Found, app: Option<(String, AppPassword)>, pass: Pass, batch: Batch },
     /// The account wants a code. It is in a mail to the address that `hint` half shows. `batch` has to be written,
     /// whatever the answer is. There is none if the mail went out a moment ago.
     Code { hint: String, batch: Option<Batch> },
+    /// The account has YubiKeys, and no code came that is good, for this reason.
+    Touch(Why),
 }
 
 /// What the code from a mail is for, wherever somebody signs in.
@@ -84,10 +88,12 @@ pub fn sign_in(turn: &mut Turn, login: &Login) -> Result<Entry, Stop> {
         *turn.about = found.did.clone();
     }
 
+    // Without what it says of YubiKeys.
+    let password_of = |found: &Found| -> Result<Option<Vec<u8>>, Stop> { Ok(found.view.meta(rows::PASSWORD)?.map(|row| rows::bare_password(&row).to_vec())) };
     let (stored, app) = match &found {
         // An app password isn't enough to get at an account that is taken down, so there it's as good as a wrong one.
-        Some(found) if found.account.takedown.is_some() => (found.view.meta(rows::PASSWORD)?, None),
-        Some(found) => (found.view.meta(rows::PASSWORD)?, apps::find(turn.server, found, password)?),
+        Some(found) if found.account.takedown.is_some() => (password_of(found)?, None),
+        Some(found) => (password_of(found)?, apps::find(turn.server, found, password)?),
         None => (None, None),
     };
     let seen = match (&found, &stored) {
@@ -109,18 +115,33 @@ pub fn sign_in(turn: &mut Turn, login: &Login) -> Result<Entry, Stop> {
             false
         }
     };
-    let Some(found) = found.filter(|_| is_owner || app.is_some()) else {
+    let whose = match (&app, is_owner) {
+        (Some(_), _) => Password::App,
+        (None, true) => Password::Main,
+        (None, false) => Password::Wrong,
+    };
+    if let (Some(found), Password::App | Password::Main) = (&found, whose) {
+        *turn.payer = Some(Payer::of_password(found, app.as_ref().map(|app| app.1.mark())));
+    }
+    let code = login.code.unwrap_or("");
+    let outcome = match &found {
+        Some(found) => yubikeys::decide(turn, found, whose, code)?,
+        None => Outcome::Refused,
+    };
+    if let Some(why) = yubikeys::why(&outcome) {
+        return Ok(Entry::Touch(why));
+    }
+    let (Some(found), Outcome::In(pass)) = (found, outcome) else {
         turn.server.limits.count_wrong(turn.client, turn.steady);
         return Err(refused().into());
     };
 
-    *turn.payer = Some(Payer::of_password(&found, app.as_ref().map(|app| app.1.mark())));
     // Only now: who doesn't know the password must not use up the guesses that there are at a code, nor cause a mail. An app password
     // needs no code, so none is looked at. Otherwise whoever has one could use up the guesses, and the owner's own password would do no
     // more.
     let mut batch = batch();
-    let code = login.code.unwrap_or("");
-    let needs_code = is_owner && login.had_code != Some(found.did.as_str());
+    // Whoever has a YubiKey needs no mail.
+    let needs_code = pass.is_main() && pass.spent().is_none() && login.had_code != Some(found.did.as_str());
     if needs_code && !code.is_empty() {
         mail::check(turn, &found, FACTOR, code)?;
         mail::spend(&found, FACTOR, &mut batch);
@@ -131,9 +152,12 @@ pub fn sign_in(turn: &mut Turn, login: &Login) -> Result<Entry, Stop> {
         let hint = half_shown(email);
         return Ok(Entry::Code { hint, batch: mail_code(turn, &found)? });
     }
+    yubikeys::spend(&found, &pass, &mut batch)?;
     // A takedown or a new password ends all sessions, so none may start while that happens.
     batch.expect.push((found.number, rows::ACCOUNT.to_vec(), found.version()));
     batch.expect.push((found.number, rows::PASSWORD.to_vec(), found.version()));
+    // Nor while somebody registers the first key.
+    batch.expect.push((found.number, rows::YUBIKEYS.to_vec(), found.version()));
     if let Some((name, _)) = &app {
         // It may be revoked too.
         batch.expect.push((found.number, apps::key(name), found.version()));
@@ -144,7 +168,7 @@ pub fn sign_in(turn: &mut Turn, login: &Login) -> Result<Entry, Stop> {
     {
         networks::keep(turn, &found, &stored, seen, &mut batch);
     }
-    Ok(Entry::Open { found, app, batch })
+    Ok(Entry::Open { found, app, pass, batch })
 }
 
 fn mail_code(turn: &mut Turn, found: &Found) -> Result<Option<Batch>, Stop> {
@@ -170,14 +194,15 @@ pub fn create(turn: &mut Turn) -> Result<Done, Stop> {
     let input = |name: &str| text_of(turn.input, name).unwrap_or_default();
     let (identifier, password, code) = (input("identifier"), input("password"), input("authFactorToken"));
     let login = Login { identifier: &identifier, password: &password, code: Some(code.as_str()), had_code: None };
-    let (found, app, mut batch) = match sign_in(turn, &login)? {
-        Entry::Open { found, app, batch } => (found, app, batch),
+    let (found, app, pass, mut batch) = match sign_in(turn, &login)? {
+        Entry::Open { found, app, pass, batch } => (found, app, pass, batch),
         Entry::Code { batch, .. } => {
             let fault = Fault::denied("AuthFactorTokenRequired", "A sign in code has been sent to your email address");
             let mut done = Done::read(fault.response());
             done.batch = batch;
             return Ok(done);
         }
+        Entry::Touch(why) => return Err(why.fault().into()),
     };
     let is_down = found.account.takedown.is_some();
     if is_down && flag_of(turn.input, "allowTakendown") != Some(true) {
@@ -190,7 +215,7 @@ pub fn create(turn: &mut Turn) -> Result<Done, Stop> {
         Some((_, app)) => Some(apps::mark(&found, app, &mut batch)?),
         None => None,
     };
-    let pair = tokens::make(turn, &found.did, scope, &jti, found.account.epoch, mark.as_deref());
+    let pair = tokens::make(turn, Ground::Pass(&pass), &found.did, scope, &jti, found.account.epoch, mark.as_deref());
     let answer = Obj::new().text("accessJwt", &pair.access).text("refreshJwt", &pair.refresh);
     let response = found.describe(turn, answer, true)?.response();
     if is_down {
@@ -282,7 +307,7 @@ pub fn refresh(turn: &mut Turn) -> Result<Done, Stop> {
         Some(app) => Some(apps::mark(&found, app, &mut batch)?),
         None => None,
     };
-    let pair = tokens::make(turn, &did, scope_of(app.as_ref()), &next, found.account.epoch, mark.as_deref());
+    let pair = tokens::make(turn, Ground::Session(&session), &did, scope_of(app.as_ref()), &next, found.account.epoch, mark.as_deref());
     let answer = Obj::new().text("accessJwt", &pair.access).text("refreshJwt", &pair.refresh);
     let response = found.describe(turn, answer, true)?.response();
 

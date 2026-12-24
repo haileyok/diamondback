@@ -98,6 +98,9 @@ func setup([]string) error {
 		}
 	}
 	if usable && exists(theStore) {
+		if why := was.yubicoIsGone(e); why != "" {
+			log.Print("note   ", why)
+		}
 		if why := was.renamed(e); why != "" {
 			wrong(why)
 		}

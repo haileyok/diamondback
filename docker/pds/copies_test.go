@@ -223,7 +223,7 @@ func TestLastStart(t *testing.T) {
 	if l, err := readLast(path); err != nil || l != (last{}) {
 		t.Error(l, err)
 	}
-	was := last{"old.example.org", "abc", "diamondback:a-b", "/mnt/disk 2/backup"}
+	was := last{"old.example.org", "abc", "diamondback:a-b", "/mnt/disk 2/backup", true}
 	if err := was.write(path); err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +378,7 @@ func TestRestoreSays(t *testing.T) {
 		says   string
 	}{
 		{"0 3 ACCOUNTS ARE THERE", 0, ""}, {"2 all is there", 2, "A KEY ISN'T"}, {"4 THESE DATA ARE THERE, BUT NOT THE NEWEST", 4, "NOT ALL IS THERE: THESE DATA ARE THERE, BUT NOT THE NEWEST"},
+		{"4 THE POSTS ARE ALL THERE, 3 PICTURES OR VIDEOS ARE NOT. A server can be started", 4, "NOT ALL IS THERE: THE POSTS ARE ALL THERE, 3 PICTURES OR VIDEOS ARE NOT. A server can be started. docs/BACKUPS.md"},
 		{"cut off", 4, "NOBODY KNOWS"}, {"", 4, "NOBODY KNOWS"},
 	} {
 		for _, isCut := range []bool{false, true} {

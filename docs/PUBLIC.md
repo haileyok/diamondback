@@ -333,7 +333,7 @@ accounts have written since then. Then:
   - So it goes only between two programs for which `deploy/check-back` has passed. That gives an account each kind of row in that table, goes back, and asks the older program for what the table says.
     Then it writes a line with the sha256 of both programs into the older build's folder, and `back --keep` looks for that line. `--keep --untested` goes without it, and says what may break.
   - `check-back` doesn't go forward again. After a way back, look at crates/server/DESIGN.md before you go forward.
-- **`deploy/quick back --lose-it` goes back to the copy from the update, and all that was written since then is lost:** records, uploads, passwords, invite codes. It is for when the data themselves
+- **`deploy/quick back --lose-it` goes back to the copy from the update, and all that was written since then is lost:** records, uploads, passwords, invite codes. What somebody has ended since then is good again, such as a session or an app password. What began since then is over for good. It is for when the data themselves
   are damaged. Once a relay knows this server, a faulty version is best mended by another update, and not by this ("Older data", below).
 - While people may sign in by OAuth, get a DID in the directory, or use an AppView, neither goes to a build that wasn't tried with that (lines 17e, 17g, 17h): both refuse before anything is touched,
   and say what to stop first.

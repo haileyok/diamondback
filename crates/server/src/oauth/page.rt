@@ -6,12 +6,16 @@ use crate::fault::Fault;
 use crate::oauth::grants::{self, Coming};
 use crate::oauth::list;
 use crate::oauth::sets::Whole;
+use crate::oauth::touches;
+use crate::obj::text_of;
 use crate::route::Route;
-use crate::rows::Grant;
+use crate::rows::{Grant, YubiKey};
 use crate::turn::Server;
 use encoding::{base64_encode, hex_encode};
+use factor::MOST;
 use hash::sha256;
 use http::{Body, Response};
+use json::Json;
 use oauth::{Html, Names, Reach, Request, domain_of, has_spaces, powers, read_https, sets_in};
 
 const STYLE: &str = "\
@@ -28,6 +32,31 @@ button{font:inherit;padding:.5rem 1.5rem;margin:.5rem 1rem .5rem 0}\
 h2{font-size:1.1rem;overflow-wrap:anywhere}\
 section{border-top:1px solid;margin-top:1.5rem}";
 
+/// What a form asks for beside the password.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Asks {
+    /// Nothing that anybody needs. If this server knows Yubico there is a field for a touch all the same, so that whoever has a key can give all at once. It is there for everybody, and
+    /// so tells nothing.
+    Password,
+    /// A code from a mail.
+    Mailed,
+    /// A touch of a YubiKey.
+    Touch,
+}
+
+impl Asks {
+    /// What somebody has sent, and the code itself, if that isn't empty.
+    pub fn of(input: &Json) -> (Asks, Option<String>) {
+        let sent = |name: &str| text_of(input, name).map(|code| code.trim().to_string());
+        let some = |code: Option<String>| code.filter(|code| !code.is_empty());
+        match (some(sent("touch")), sent("code")) {
+            (Some(touch), _) => (Asks::Touch, Some(touch)),
+            (None, Some(code)) => (Asks::Mailed, some(Some(code))),
+            (None, None) => (Asks::Password, None),
+        }
+    }
+}
+
 /// What a person is asked.
 pub struct Form<'a> {
     pub client: &'a str,
@@ -39,7 +68,7 @@ pub struct Form<'a> {
     pub here: &'a [(String, String)],
     /// What they wrote before, or whom the app named.
     pub identifier: &'a str,
-    pub wants_code: bool,
+    pub asks: Asks,
     pub note: Option<Note>,
 }
 
@@ -73,7 +102,7 @@ pub fn ask(server: &Server, status: u16, form: &Form) -> Response {
     page = page.raw("<form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"client_id\" value=\"").text(form.client);
     page = page.raw("\"><input type=\"hidden\" name=\"request_uri\" value=\"").text(form.uri);
     // If the app has asked for this account, `decide` takes no other.
-    page = fields(page.raw("\">"), form.identifier, form.request.hint.is_some(), form.wants_code);
+    page = fields(page.raw("\">"), form.identifier, form.request.hint.is_some(), form.asks, server);
     page = page.raw("<p>The app doesn't see your password. You can end its access again at <code>").text(&server.config.hostname).raw(list::PATH);
     page = page.raw("</code>.</p><button name=\"answer\" value=\"allow\">Allow</button>");
     page = page.raw("<button name=\"answer\" value=\"deny\" formnovalidate>Deny</button></form><p>If you didn't come here from that app just now, close this page.</p>");
@@ -96,30 +125,84 @@ fn can(mut page: Html, scope: &str, names: &Names) -> Html {
 }
 
 /// Who it is, and that it is them.
-fn fields(mut page: Html, identifier: &str, is_fixed: bool, wants_code: bool) -> Html {
+fn fields(mut page: Html, identifier: &str, is_fixed: bool, asks: Asks, server: &Server) -> Html {
     page = page.raw("<label>Handle or email address<input name=\"identifier\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required");
     page = page.raw(if is_fixed { " readonly value=\"" } else { " value=\"" }).text(identifier);
     page = page.raw("\"></label><label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>");
-    if wants_code {
+    if asks == Asks::Mailed {
         page = page.raw("<label>Code from the mail<input name=\"code\" autocomplete=\"one-time-code\" autocapitalize=\"characters\" spellcheck=\"false\"></label>");
+    } else if asks == Asks::Touch || server.config.yubico.is_some() {
+        page = page.raw(if asks == Asks::Touch { "<label>YubiKey" } else { "<label>YubiKey, if you have registered one: click here and touch it" });
+        page = touch(page, asks == Asks::Touch);
     }
     page
 }
 
-/// Somebody who wants to see their apps.
+/// A YubiKey types its code and then Enter, which presses the first button of the form.
+fn touch(page: Html, is_needed: bool) -> Html {
+    let page = page.raw("<input name=\"touch\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"64\"");
+    page.raw(if is_needed { " required></label>" } else { "></label>" })
+}
+
+/// Which of the lists somebody wants to see.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Apps,
+    Keys,
+}
+
 pub struct Who<'a> {
+    pub place: Place,
     pub identifier: &'a str,
-    pub wants_code: bool,
+    pub asks: Asks,
     pub note: Option<Note>,
 }
 
 const APPS: &str = "Apps that can use your account";
+const KEYS: &str = "YubiKeys of your account";
 
 pub fn who(server: &Server, status: u16, who: &Who) -> Response {
-    let mut page = Html::new().raw("<h1>Apps that can use your account at ").text(&server.config.hostname).raw("</h1>");
-    page = noted(page, &who.note).raw("<form method=\"post\" action=\"").raw(list::PATH).raw("\">");
-    page = fields(page, who.identifier, false, who.wants_code).raw("<button>Show them</button></form>");
-    finish(server, status, APPS, page)
+    let (path, title) = if who.place == Place::Apps { (list::PATH, APPS) } else { (touches::PATH, KEYS) };
+    let mut page = Html::new().raw("<h1>").raw(title).raw(" at ").text(&server.config.hostname).raw("</h1>");
+    page = noted(page, &who.note).raw("<form method=\"post\" action=\"").raw(path).raw("\">");
+    page = fields(page, who.identifier, false, who.asks, server).raw("<button>Show them</button></form>");
+    finish(server, status, title, page)
+}
+
+/// In the place of that if nobody can have any.
+pub fn no_keys(server: &Server) -> Response {
+    let page = Html::new().raw("<h1>").raw(KEYS).raw(" at ").text(&server.config.hostname).raw("</h1><p>This server has no YubiKeys. Its operator can change that.</p>");
+    finish(server, 200, KEYS, page)
+}
+
+/// The account's keys, with a button to remove each, and a form for one more. `apps`: how many app passwords the account has.
+pub fn keys(server: &Server, status: u16, handle: &str, email: Option<&str>, ticket: &str, keys: &[YubiKey], apps: usize, note: Option<Note>) -> Response {
+    let mut page = noted(Html::new().raw("<h1>YubiKeys of <strong>").text(handle).raw("</strong></h1>"), &note);
+    page = match keys.len() {
+        0 => page.raw("<p>There are none, so the password alone lets somebody in. With the first one that you add, all apps and browsers are signed out.</p>"),
+        1 => page.raw("<p>To sign in takes the password and a touch of this key. Add a second one and keep it in another place: if you lose the only one, nobody but the operator of this server can let you in.</p>"),
+        _ => page.raw("<p>To sign in takes the password and a touch of one of these.</p>"),
+    };
+    page = match email {
+        Some(email) => page.raw("<p>The address of this account is <strong>").text(email).raw("</strong>. Whoever reads the mails there can set a new password. If it isn't yours, change it in your app.</p>"),
+        None => page.raw("<p>This account has no address.</p>"),
+    };
+    if apps > 0 {
+        page = page.raw("<p>App passwords go on without a YubiKey. This account has ").text(&apps.to_string()).raw(". Revoke in your app those that you don't need.</p>");
+    }
+    let opened = |page: Html, path: &'static str| page.raw("<form method=\"post\" action=\"").raw(path).raw("\"><input type=\"hidden\" name=\"ticket\" value=\"").text(ticket).raw("\">");
+    for key in keys {
+        page = page.raw("<section><h2>").text(&key.name).raw("</h2><p>Added on ").text(&day(key.added)).raw(". Its codes begin with <code>").text(&key.id).raw("</code>.</p>");
+        if keys.len() == 1 {
+            page = page.raw("<p class=\"note\">This is the last one. Without it <strong>your password alone is enough</strong> to sign in, and whoever reads the mails to your address can set a new one.</p>");
+        }
+        page = opened(page, touches::REMOVE).raw("<button name=\"key\" value=\"").text(&key.id).raw("\">Remove it</button></form></section>");
+    }
+    if keys.len() < MOST {
+        page = opened(page.raw("<section><h2>Add a YubiKey</h2>"), touches::ADD).raw("<label>A name for it, such as where you keep it<input name=\"name\" autocomplete=\"off\" maxlength=\"40\"></label>");
+        page = touch(page.raw("<label>Click here and touch the key"), true).raw("<button>Add it</button></form></section>");
+    }
+    finish(server, status, KEYS, page)
 }
 
 /// How much of what apps can do is on one page, in bytes of their scopes. An account may have 200 apps, and each may have been allowed 32 KB.
@@ -148,6 +231,9 @@ pub fn apps(server: &Server, handle: &str, ticket: &str, coming: &[Coming], gran
             page = page.raw(NOT_NOW);
         }
         page = ending(abilities(page, &grant.scope, &grant.did, &mut shown), ticket, id);
+    }
+    if server.config.yubico.is_some() {
+        page = page.raw("<p>The YubiKeys of your account are at <code>").text(&server.config.hostname).raw(touches::PATH).raw("</code>.</p>");
     }
     page = page.raw("<p>Apps that you gave a password aren't in this list. If one is here that you don't know, end its access and change your password.</p>");
     finish(server, 200, APPS, page)
@@ -216,9 +302,9 @@ pub fn refusal(server: &Server, route: &Route, fault: &Fault) -> Response {
     response
 }
 
-/// Whether they came to look at their apps, and not from one of those.
+/// Whether they came to look at their apps or keys, and not from one of those.
 fn is_ours(route: &Route) -> bool {
-    [list::PATH, list::END].contains(&route.nsid)
+    [list::PATH, list::END].contains(&route.nsid) || touches::is_here(route.nsid)
 }
 
 /// What somebody can do for whom this page is of no use any more.

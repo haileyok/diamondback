@@ -183,7 +183,7 @@ server's clock says now, which is the time in its last sign and what the bucket'
 
 | | |
 |---|---|
-| a blob is missing | it goes on without, and names it |
+| a blob is missing | it goes on without, names it, and ends with 4 |
 | an account's file is missing | that account is off. The restore says at which moment it was whole |
 | a larger piece of the log is damaged, and the small ones of which it was made are still there | they do it |
 | a piece of the log, a checkpoint or a file of the server's own rows is missing | an older checkpoint does it for the same point, if there is one. Otherwise it says that this point can't be restored, and takes the newest one from before the log needed that object |
@@ -191,6 +191,11 @@ server's clock says now, which is the time in its last sign and what the bucket'
 
 **What there should be and isn't.** The names, and the last sign of the server, say how far its log had come. If the point is in front of that, or a life is there without its claim and its sign, `restore` says so in its last line and ends with 4, `check-backup` ends with 1, and all sessions end, as with any older point.
 So it is if the last life goes on from none before it and has nothing yet that can be restored: what comes back then is what another server had. If the last life has only begun, the newest state is the one that it went on from, and not what the server before wrote behind that (`History::kept`): somebody may have gone back on purpose.
+A life without its claim and its sign is known by anything else that only it can have: a piece of the log, a checkpoint or a list, or a later claim that names it as the life that it goes on from. Our tag is in each of these names. And if a life has several claims, as after two servers began at once, its sign says which one is right. Without the sign it is the one from whose first
+position the log goes on (`whose`). If that fits more than one or none, nobody knows which data that life went on from, so it counts as lost, unless nobody has written in it yet. One false alarm is left: a life in the middle whose claim and sign are gone counts as lost with `--before` also if nothing was written in it.
+
+**Somebody asks for a moment, T.** Then what counts is whether anything from before T is gone, and that has no time any more. So `restore` goes by what is behind the point (`History::missing_behind`). If the piece right behind it is there, that has a later time, and so has all that follows. If it isn't, but another piece, the last sign or the claim of a life that goes on from there
+says that the log went on, something from before T may be gone, and that counts as missing: the last line says so, with status 4. The same goes for a life that had begun by T and whose first piece is gone, or that goes on from none, and for a life without a claim, unless the one before it still wrote after T. A T behind everything that there ever was is no fault, and neither is a hole further on.
 
 `tools/backup/rot.py` damages and removes one object after the other, and looks what comes back.
 
@@ -230,9 +235,36 @@ The jump is made while nobody else has the folder: a new file of the log that be
 - **A relay takes only so many events** from a server that it doesn't know well ([PUBLIC.md](../../docs/PUBLIC.md)): 2,600 in an hour and 21,000 in a day. It reads no faster than that, so what people write now would wait behind all of these. So they are 15,000 a day at most (`BACKUP_ANNOUNCE`), a sixteenth of that at once, and some 1,500 in the first hour. Accounts that wrote last go first. An account that writes before its turn needs none: its commit doesn't fit on what others have, and they
   fetch the repository. What is still to do stands in rows of the store, so a restart goes on with it.
 - **Sessions**: those from before L go on if L is the newest point and the session secret is the same. Whoever has refreshed after L signs in again. What was revoked after L is good again: an app password, a session, an old password. For the newest point that is a second of changes. For an older one it could be a password that was changed because somebody had stolen it,
-  so there `restore` ends all sessions and app passwords, unless it is told `--keep-sessions`. An old password itself can't be told from a new one, and the operator hears that.
+  so there `restore` ends all sessions and app passwords, unless it is told `--keep-sessions`. `renumber` ends all sessions and leaves the app passwords. Whatever goes on, nothing that began after L counts, now or later (`crates/server/DESIGN.md`, "No epoch comes round again"). An old password itself can't be told from a new one, and the operator hears that.
 - **Sign-ups that were under way.** The row `g/` of a DID says that it may be in the directory without an account. In a copy it can mean that the account was made right after L. `orphans.rt` doesn't end such a DID, since the row is another process's, and in a restored store the log says that such DIDs are to be left as they are.
 
 ## What the store gives
 
 `crates/store/src/ship.rt` and `jump.rt`, both in the Rust dialect and without contracts: reading groups of the log, the names of an account's files, a hook in front of the batch that names new ones, and the jump. The hook is a call in `Housekeeper::name`, which has no contract. Nothing that is proved has changed, and nothing of it calls them.
+
+## What is proved, and what isn't
+
+**If `restore` ends with 0, nothing that the bucket still says speaks of more.** Whatever is gone or spoilt there: either what comes back is the newest state, or with `--before` the one of that time, its log is there without a hole from where the store needs it, each file and each blob that the state names has come, and none of the files was damaged when it was backed up. Or
+the program doesn't say that nothing is missing. [Restoring.antt](specs/Restoring.antt) has that in full, at its end (`IsAll`), and is to be read. [Examples.antt](specs/Examples.antt) has small backups with each kind of loss, and four weaker readings that are proved wrong, the one that forgets the blobs among them. The status is 0 only if `is_all` in `src/plan.rt` is
+true and no account is off, and `is_all` promises `IsAll`. All that decides is in that file, 24 functions, and `tools/rattle/prove.py backup --final` says:
+
+    verdict: proved crate=backup functions=437 proved=24 by_trait=0 no_contract=413 refused=0 out_of_time=0 not_shown=0 derived=169 derived_open=0 other_errors=0
+
+So 24 functions have a contract and do what it says. The other 413 have none, and in modules of the Rust dialect nothing rules out that one of them stops the program with a panic.
+
+**What has to be taken for granted:**
+
+- What the bucket lists is what is there, and an object that opens with our key is one that we have written, under the name that it has. A name with a right tag is one that we have given. That is HMAC's part, and that of `seal.rt` and `names.rt`. An object that doesn't open counts as not there, but its name counts, so that a spoilt piece is missed.
+- The words that `history.rt` and `restore.rt` put into numbers for `plan.rt` are right: `History::known`, the last signs, the end of each name, which files and blobs came, and what the store found damaged in them. So is it that each piece which `is_all` hears of was opened, and has gone into the store's folder (`place`). These functions have no contracts. `fetch` says that a file came if all of its parts opened, and a blob only if its SHA-256 is its name's.
+- What the names say is true. A server gives a piece the time of its last write, begins a life behind all positions of those before, and claims no life while the one before it still writes.
+- The store makes of a checkpoint and a log what `Opens` says, and it looks itself whether it came to the point. It says which files the state names, too.
+
+**What isn't said:**
+
+- Whoever takes the end of a log away, and its names, and the last sign, and the claims, leaves nothing that speaks of it. Then nobody can tell, and the status is 0. The last sign is up to a minute old while the server runs, so of what came after it only the names speak.
+- That the right names are written. `missing` promises that each blob which didn't come is among those that the program has to name, and `last_line` in `crates/diamondback/src/backups.rt` makes the last line of how many there are. Both are tested.
+- That there is no false alarm is only tested: with 20,000 made-up histories, `tools/backup/rot.py` and `kills.py`. So is that the words name the right loss, and that the newest point is taken that can be made.
+- `check-backup` asks `is_all` too, and ends with 0 only if that is true, but it goes by the names in the bucket and opens nothing without `--all`. What the server has named and not sent yet it leaves out, and says so in words of its own (`Checked::coming`). And it hears nothing of blobs that the server itself hasn't got: nothing in the bucket says that, only the server's log does.
+- With two backups `is_all` goes by the names of the one that is restored. `Restored::compare` then looks whether the other one speaks of more, and takes the 0 back if so. That comes after the proof, and can only make a 4 of a 0. It is tested.
+
+`tools/backup/planted.py` has 29 bugs in these functions, and a goal refuses each. Of six harmless changes five passed, and in the sixth only a name was gone.

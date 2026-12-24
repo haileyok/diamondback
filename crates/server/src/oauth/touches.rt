@@ -1,0 +1,154 @@
+//! `/account/yubikeys`: somebody sees which YubiKeys their account has, adds one by touching it, and removes one. It is here because it is a page like that of the apps, with all that keeps other
+//! pages out, and is there whether apps may sign in or not.
+//!
+//! Nobody is ever signed in here either. The password, and a touch if the account has a key, are given once, and with the list comes a ticket as in list.rt.
+
+use crate::account::{self, Found};
+use crate::apps;
+use crate::clock::MINUTE;
+use crate::fault::Fault;
+use crate::oauth::authorize::{self, finish, stands_alone, was_mailed, why_not};
+use crate::oauth::page::{self, Asks, Note, Place, Who};
+use crate::oauth::ticket_for;
+use crate::obj::text_of;
+use crate::pay::Payer;
+use crate::rows::YubiKey;
+use crate::session::{self, Entry, Login};
+use crate::turn::{Done, Stop, Turn, batch};
+use crate::yubikeys::{self, New};
+use factor::MOST;
+use http::Response;
+use oauth::Ticket;
+use store::Batch;
+
+pub const PATH: &str = "/account/yubikeys";
+pub const ADD: &str = "/account/yubikeys/add";
+pub const REMOVE: &str = "/account/yubikeys/remove";
+/// How long somebody may take before they have to give their password again.
+const LIVES: u64 = 10 * MINUTE;
+
+/// Whether this is one of these pages.
+pub fn is_here(path: &str) -> bool {
+    [PATH, ADD, REMOVE].contains(&path)
+}
+
+/// `GET`: who is it?
+pub fn ask(turn: &mut Turn) -> Result<Done, Stop> {
+    stands_alone(turn.head)?;
+    if turn.server.config.yubico.is_none() {
+        return Ok(Done::read(page::no_keys(turn.server)));
+    }
+    Ok(Done::read(page::who(turn.server, 200, &Who { place: Place::Keys, identifier: "", asks: Asks::Password, note: None })))
+}
+
+/// `POST`: the list, for whoever has the password, and one of the keys if there are any.
+pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
+    if turn.server.config.yubico.is_none() {
+        return Ok(Done::read(page::no_keys(turn.server)));
+    }
+    let input = turn.input;
+    let sent = |name: &str| text_of(input, name).unwrap_or_default();
+    let (identifier, password, asked) = (sent("identifier"), sent("password"), Asks::of(input));
+    let again = |turn: &Turn, status: u16, asks: Asks, is_bad: bool, text: &str| {
+        page::who(turn.server, status, &Who { place: Place::Keys, identifier: &identifier, asks, note: Some(Note { is_bad, text: text.to_string() }) })
+    };
+    let login = Login { identifier: &identifier, password: &password, code: asked.1.as_deref(), had_code: None };
+    let (found, app, pass, batch) = match session::sign_in(turn, &login) {
+        Ok(Entry::Open { found, app, pass, batch }) => (found, app, pass, batch),
+        Ok(Entry::Code { hint, batch }) => {
+            let mut done = Done::read(again(turn, 200, Asks::Mailed, false, &was_mailed(&hint)));
+            done.batch = batch;
+            return Ok(done);
+        }
+        Ok(Entry::Touch(why)) => return Ok(Done::read(again(turn, why.status(), Asks::Touch, why.is_bad(), why.on_page()))),
+        Err(Stop::Fault(fault)) if fault.status < 500 => {
+            let (status, text) = why_not(&fault);
+            return Ok(Done::read(again(turn, status, asked.0, true, text)));
+        }
+        Err(stop) => return Err(stop),
+    };
+    if app.is_some() {
+        return Ok(Done::read(again(turn, 400, Asks::Password, true, authorize::NO_APP)));
+    }
+    if found.account.takedown.is_some() {
+        return Ok(finish(again(turn, 400, Asks::Password, true, authorize::TAKEN_DOWN), batch));
+    }
+    let ticket = ticket_for(&pass, &found.account, turn.now, &turn.server.apps.touch_key);
+    let keys = yubikeys::of(&found)?;
+    Ok(finish(list(turn, &found, &ticket, &keys, 200, None)?, batch))
+}
+
+/// The account that a ticket is good for, with its keys.
+fn open(turn: &mut Turn) -> Result<(Found, String, Vec<YubiKey>), Stop> {
+    let text = text_of(turn.input, "ticket").unwrap_or_default();
+    let over = || Stop::from(Fault::invalid("This page is too old. Open it again."));
+    if turn.server.config.yubico.is_none() {
+        return Err(Fault::invalid("This server has no YubiKeys.").into());
+    }
+    let ticket = Ticket::read(&text, &turn.server.apps.touch_key, LIVES, turn.now).ok_or_else(over)?;
+    let found = account::by_number(turn, ticket.account)?.filter(|found| found.account.still_has(ticket.epoch)).ok_or_else(over)?;
+    let keys = yubikeys::of(&found)?;
+    *turn.payer = Some(Payer::of_password(&found, None));
+    Ok((found, text, keys))
+}
+
+/// `POST`: one more key, which they have touched.
+pub fn add(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, ticket, mut keys) = open(turn)?;
+    let sent = |name: &str| text_of(turn.input, name).unwrap_or_default();
+    let (code, name) = (sent("touch"), sent("name"));
+    let bad = |turn: &Turn, status: u16, text: &str| -> Result<Done, Stop> {
+        let note = Note { is_bad: status != 200, text: text.to_string() };
+        Ok(Done::read(list(turn, &found, &ticket, &keys, status, Some(note))?))
+    };
+    let key = match yubikeys::check_new(turn, &found, &keys, &code, &name)? {
+        New::Key(key) => key,
+        New::Known => return bad(turn, 400, "This account has that YubiKey already."),
+        New::Full => return bad(turn, 400, &format!("An account can have {} YubiKeys. Remove one first.", MOST)),
+        New::Not(why) => return bad(turn, why.status(), why.of_new()),
+    };
+    let is_first = keys.is_empty();
+    keys.push(key);
+    let mut batch = batch();
+    yubikeys::put(&found, keys.clone(), &mut batch)?;
+    if !is_first {
+        let note = Note { is_bad: false, text: "That YubiKey is good from now on.".to_string() };
+        return Ok(Done::write(list(turn, &found, &ticket, &keys, 200, Some(note))?, batch));
+    }
+    // Whatever began with the password alone ends: whoever has that shouldn't go on with what they got by it. DESIGN.md, "YubiKeys", has more on this. App passwords stay, and programs sign in again
+    // with them by themselves.
+    let ticket = begin_anew(turn, &found, &mut batch)?;
+    let text = "That YubiKey is good from now on, and your password alone lets nobody in any more. All apps and browsers were signed out. Sign in there once more, with a touch.";
+    let response = list(turn, &found, &ticket, &keys, 200, Some(Note { is_bad: false, text: text.to_string() }))?;
+    Ok(Done { ended: Some(found.number), ..Done::write(response, batch) })
+}
+
+/// `POST`: without one of them.
+pub fn remove(turn: &mut Turn) -> Result<Done, Stop> {
+    let (found, ticket, mut keys) = open(turn)?;
+    let id = text_of(turn.input, "key").unwrap_or_default();
+    let before = keys.len();
+    keys.retain(|key| key.id != id);
+    // Whoever presses the button twice gets the answer of the second time.
+    if keys.len() == before {
+        let note = Note { is_bad: false, text: "This account doesn't have that YubiKey any more.".to_string() };
+        return Ok(Done::read(list(turn, &found, &ticket, &keys, 200, Some(note))?));
+    }
+    let mut batch = batch();
+    yubikeys::put(&found, keys.clone(), &mut batch)?;
+    // Somebody else may have the key that goes, and may have signed in with it. Nothing says which key a session began with.
+    let ticket = begin_anew(turn, &found, &mut batch)?;
+    let text = if keys.is_empty() { "That was the last YubiKey of this account. From now on its password alone is enough to sign in. All apps and browsers were signed out." } else { "That YubiKey lets nobody in any more. All apps and browsers were signed out. If somebody else had it, look through your app passwords too: those go on." };
+    let response = list(turn, &found, &ticket, &keys, 200, Some(Note { is_bad: false, text: text.to_string() }))?;
+    Ok(Done { ended: Some(found.number), ..Done::write(response, batch) })
+}
+
+/// Ends all that began before. The page goes on for the one who has it open: they get a ticket for the epoch that begins with this very batch.
+fn begin_anew(turn: &Turn, found: &Found, batch: &mut Batch) -> Result<String, Stop> {
+    let account = yubikeys::end_what_began(found, turn.now, batch)?;
+    Ok(Ticket { account: found.number, epoch: account.epoch, made: turn.now }.text(&turn.server.apps.touch_key))
+}
+
+fn list(turn: &Turn, found: &Found, ticket: &str, keys: &[YubiKey], status: u16, note: Option<Note>) -> Result<Response, Stop> {
+    Ok(page::keys(turn.server, status, &found.account.handle, found.account.email.as_deref(), ticket, keys, apps::count(found)?, note))
+}

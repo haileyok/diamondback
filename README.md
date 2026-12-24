@@ -60,7 +60,7 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 
 ### That the answers are right, in part
 
-14 crates have proofs of what they promise: `encoding`, `hash`, `syntax`, `cbor`, `car`, `json`, `lexicon`, `mst`, `repo`, `token`, `password`, `http_wire`, `space` and `store`, the last two in part. Three examples:
+15 crates have proofs of what they promise: `encoding`, `hash`, `syntax`, `cbor`, `car`, `json`, `lexicon`, `mst`, `repo`, `token`, `password`, `http_wire`, `space`, `store` and `backup`, the last three in part. Three examples:
 
 - Whoever follows an account through our firehose from its first commit on has exactly the account's records: none missing, none too many, each with its content.
 - After a crash, the storage engine finds every group of writes that was synced, whole and in order. How a disk behaves in a crash is an assumption there, and is written down as one.
@@ -69,8 +69,8 @@ Rattle's proof checker, its model of the processor and of Linux, and what its li
 ### What isn't proved
 
 - **Signatures.** Most of `curve` is proved. That a signature which we make passes a check of it isn't, as that takes the mathematics of the curves. Tests cover it, with vectors that others made.
-- **`server`, `http`, `oauth`, `backup`, `cipher` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
-- **Much of `store` and `space`.** 342 of 892 functions have a contract in the one, and 69 of 190 in the other.
+- **`server`, `http`, `oauth`, `cipher` and `gzip`** have the proof about memory, and tests. Next to nothing is proved about what they do.
+- **Much of `store` and `space`, and most of `backup`.** 342 of 892 functions have a contract in the first, 69 of 190 in the second, and 24 of 437 in the third: those that decide whether a restore may say that nothing is missing.
 
 [docs/STATUS.md](docs/STATUS.md) says for each crate what is proved, what is only tested, and which faults and limits are known.
 
@@ -177,7 +177,7 @@ All are environment variables that start with `DIAMONDBACK_`. A mistake in one s
 | `SESSION_SECRET` | at least 32 bytes. With another one all sessions end |
 | `ADMIN_PASSWORD` | for the admin methods |
 
-The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So can `ROTATION_KEYS_BEFORE`, `BACKUP_KEY` and `BACKUP_SECRET_KEY`.
+The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So can `ROTATION_KEYS_BEFORE`, `BACKUP_KEY`, `BACKUP_SECRET_KEY` and `YUBICO_KEY`.
 
 **Who may do what**
 
@@ -188,6 +188,7 @@ The last three can come from a file instead: `ROTATION_KEY_FILE` and so on. So c
 | `OAUTH` | `false` | `true` lets in any app. A list of `client_id`s, with spaces between them, lets in only those |
 | `OAUTH_REFUSED` | | apps that may not sign in, whatever `OAUTH` says |
 | `SPACES` | `false` | whether accounts can have spaces: places for records that only some may read. This server then asks other servers for keys and tells them of writes there. If it is turned off again, nobody can read what is in spaces here, their own accounts included, and nothing is lost: turned on once more, everything is there again. New, and nobody from outside this project has looked at it yet |
+| `YUBICO_ID`, `YUBICO_KEY` | | from [Yubico](https://upgrade.yubico.com/getapikey/), for people who want to sign in with a YubiKey. They add it at `/account/yubikeys`, and then their password alone lets nobody in. Without both there are no YubiKeys. **Once somebody has one, don't take these away**, or they can't sign in. The egress proxy has to let `GET https://api.yubico.com/wsapi/2.0/verify?` out |
 | `PULL` | `false` | whether an account that moves here can have this server fetch its records and pictures from the server that has them, instead of sending them itself. Its owner says when, and its DID says where from. The way there goes through the egress proxy, which has to let such requests out |
 | `RATE_LIMITS` | `true` | whether clients are limited |
 | `LOOKUPS_ACCOUNTS_ONLY` | `false` | whether records and handles from elsewhere are looked up only for people who are signed in. Good for a public server |

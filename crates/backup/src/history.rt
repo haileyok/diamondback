@@ -1,6 +1,7 @@
 //! What a bucket has, by the names alone: which lives there were, the log of each, and which points can be gone back to.
 
 use crate::names::{self, Checkpoint, List, Part, Piece};
+use crate::plan::{self, Known};
 use crate::seal::{Keys, MORE};
 use crate::target::{Fault, Found, Hand};
 use crate::texts::{Alive, Claim};
@@ -31,19 +32,7 @@ pub struct History {
     pub ends: BTreeMap<u32, u64>,
 }
 
-/// A piece of the log, and how far it counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cut {
-    pub piece: Piece,
-    pub until: u64,
-}
-
-/// The log of a life from a position on, as far as nothing is missing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Log {
-    pub cuts: Vec<Cut>,
-    pub end: u64,
-}
+pub use crate::plan::{Cut, Log};
 
 /// A point that somebody may want.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +49,17 @@ impl Point {
     pub fn behind(piece: &Piece) -> Point {
         Point { life: piece.life, at: piece.end, time_ms: piece.time_ms, sure_ms: piece.sure_ms }
     }
+}
+
+/// What speaks of a state from behind a point that isn't in the backup any more (`History::missing_behind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// The log of this life went on behind this position, up to the other one at least, and no piece has what comes next.
+    Log { life: u32, at: u64, to: u64 },
+    /// This life goes on from none, so what its server had isn't what the one before it had, and nothing of it can be restored.
+    Alone(u32),
+    /// This life has neither a claim nor a sign.
+    Lost(u32),
 }
 
 /// Who has written there.
@@ -136,11 +136,12 @@ pub fn claims(hand: &mut Hand, keys: &Keys) -> Result<Claims, Fault> {
             its.push((id, claim));
         }
     }
-    // One whose claim and whose sign are both gone still has its log.
+    // One whose claim and whose sign are both gone still has its log, or at least a checkpoint or a list. Only our key can have given such a name.
     let last = there.last().copied().unwrap_or(0);
-    if let Some(next) = hand.first_behind("log/", &format!("{}~", names::pieces(last).trim_end_matches('/')))?.and_then(|found| names::Piece::read(&found.name)) {
-        there.insert(next.life);
-    }
+    let behind = |folder: String| format!("{}~", folder.trim_end_matches('/'));
+    there.extend(hand.first_behind("log/", &behind(names::pieces(last)))?.and_then(|found| Piece::read(&found.name)).map(|piece| piece.life));
+    there.extend(hand.first_behind("index/", &behind(names::checkpoints(last)))?.and_then(|found| Checkpoint::read(&found.name)).map(|(checkpoint, _)| checkpoint.life));
+    there.extend(hand.first_behind("lists/", &behind(names::lists(last)))?.and_then(|found| List::read(&found.name)).map(|(list, _)| list.life));
     all.lost = there.into_iter().filter(|life| !all.by_life.contains_key(life)).collect();
     if is_strange && all.by_life.is_empty() && all.lost.is_empty() {
         return Err(Fault::Refused("nothing there opens with this key. Either DIAMONDBACK_BACKUP_KEY is another one, or they are somebody else's objects".to_string()));
@@ -160,6 +161,21 @@ pub fn alive(keys: &Keys, hand: &mut Hand, life: u32) -> Result<Option<(Alive, u
     // By their clock alone, so ours may be wrong.
     let age = hand.now_ms().saturating_sub(found.time_ms);
     Ok(keys.open(&name, object).and_then(|text| Alive::read(&text)).map(|sign| (sign, age)))
+}
+
+/// Of several claims of one life, whose sign is gone, the one of whoever wrote its log, and whether that is sure. `start`: where the first piece begins that is there. No log begins in front of its claim's, and as long as nothing
+/// was removed as too old it begins just there.
+fn whose(claims: Vec<Claim>, start: Option<u64>) -> Option<(Claim, bool)> {
+    if claims.len() < 2 {
+        return claims.into_iter().next().map(|claim| (claim, true));
+    }
+    let fits: Vec<&Claim> = claims.iter().filter(|claim| start.is_some_and(|start| claim.first <= start)).collect();
+    let begins: Vec<&Claim> = fits.iter().copied().filter(|claim| Some(claim.first) == start).collect();
+    match (begins.as_slice(), fits.as_slice()) {
+        ([one], _) | ([], [one]) => Some(((*one).clone(), true)),
+        ([one, ..], _) | ([], [one, ..]) => Some(((*one).clone(), false)),
+        ([], []) => claims.into_iter().next().map(|claim| (claim, false)),
+    }
 }
 
 /// Of objects that come in parts, those that are whole.
@@ -267,26 +283,6 @@ impl Life {
         time_ms.max(self.came.get(name).copied().unwrap_or(0))
     }
 
-    /// Goes on with the pieces of this life, as far as they reach and not beyond `until`.
-    ///
-    /// The next piece may begin inside of the one before: a larger one ends where a group does, and that is often in the middle of a small one. If the next larger one isn't there, that small one goes on. What two of them have
-    /// both is the same, so of all that begin at the end so far or in front of it the one is right that reaches furthest.
-    fn walk(&self, log: &mut Log, until: u64) {
-        let mut next = 0;
-        let mut best: Option<Piece> = None;
-        while log.end < until {
-            while let Some(piece) = self.pieces.get(next).filter(|piece| piece.start <= log.end) {
-                if best.is_none_or(|best| piece.end >= best.end) {
-                    best = Some(*piece);
-                }
-                next += 1;
-            }
-            let Some(piece) = best.filter(|piece| piece.end > log.end) else { return };
-            log.cuts.push(Cut { piece, until: piece.end.min(until) });
-            log.end = piece.end.min(until);
-        }
-    }
-
     /// The last piece in front of a time, and in its place a moment inside of a larger one that is nearer to it. Behind a moment at which the server's clock went back the times say nothing, so nothing behind a later time
     /// counts. `marks`: as for `History::last`.
     fn before<E>(&self, time_ms: u64, marks: &mut Marks<E>) -> Result<u64, E> {
@@ -334,8 +330,8 @@ impl History {
     pub fn read_without(hand: &mut Hand, keys: &Keys, avoid: &BTreeSet<String>) -> Result<History, Fault> {
         let (mut lives, mut ends) = (BTreeMap::new(), BTreeMap::new());
         let claims = claims(hand, keys)?;
+        let mut lost = claims.lost;
         for (life, claims) in claims.by_life {
-            let Some((_, claim)) = claims.into_iter().next() else { continue };
             let mut last = Last { avoid: avoid.clone(), ..Last::default() };
             hand.list_each(&names::pieces(life), "", |_, found| {
                 for one in found {
@@ -345,12 +341,33 @@ impl History {
             })?;
             let its_lists = hand.list_all(&names::lists(life))?;
             let Last { pieces, mut came, named, .. } = last;
+            let checkpoints = checkpoints(hand, life)?;
+            let claims: Vec<Claim> = claims.into_iter().map(|(_, claim)| claim).collect();
+            let Some((claim, is_sure)) = whose(claims, pieces.first().map(|piece| piece.start)) else { continue };
+            // While nobody has written anything it matters to nobody.
+            if !is_sure && !(pieces.is_empty() && checkpoints.is_empty() && its_lists.is_empty()) {
+                lost.push(life);
+            }
             ends.insert(life, named);
             came.extend(its_lists.iter().map(|found| (found.name.clone(), found.time_ms)));
-            let its = Life { claim, pieces, checkpoints: checkpoints(hand, life)?, lists: whole(&its_lists, List::read), came };
+            let its = Life { claim, pieces, checkpoints, lists: whole(&its_lists, List::read), came };
             lives.insert(life, its);
         }
-        Ok(History { lives, lost: claims.lost, ends })
+        // A claim names the life that it goes on from. And each number was given once, so one that is missing in between was a life if anything has its name. Claims are never removed by us.
+        let named = lives.values().filter_map(|life: &Life| life.claim.base).map(|base| base.life).filter(|life| *life > 0);
+        let mut between: BTreeSet<u32> = named.filter(|life| !lives.contains_key(life)).collect();
+        let numbers: Vec<u32> = lives.keys().copied().collect();
+        for two in numbers.windows(2) {
+            for life in two[0].saturating_add(1)..two[1] {
+                if !between.contains(&life) && (hand.first_behind(&names::pieces(life), "")?.is_some() || hand.first_behind(&names::checkpoints(life), "")?.is_some() || hand.first_behind(&names::lists(life), "")?.is_some()) {
+                    between.insert(life);
+                }
+            }
+        }
+        lost.extend(between);
+        lost.sort_unstable();
+        lost.dedup();
+        Ok(History { lives, lost, ends })
     }
 
     /// How far the log of the newest life reaches by the names that are there, and by what its server said last. A restore that doesn't come that far isn't the newest state that there was. If a server had only begun with that life,
@@ -366,18 +383,24 @@ impl History {
         its.claim.base.filter(|base| base.life > 0).map(|base| (base.life, base.at))
     }
 
+    /// What decides, for plan.rt. `shipped`: how far each life had sent its log by its last sign, where that counts.
+    pub fn known(&self, shipped: &BTreeMap<u32, u64>) -> Vec<Known<'_>> {
+        let each = self.lives.iter().map(|(number, its)| Known {
+            number: *number,
+            first: its.claim.first,
+            time_ms: its.claim.time_ms,
+            base: its.claim.base.map(|base| (base.life, base.at)),
+            jumps: &its.claim.jumps,
+            pieces: &its.pieces,
+            named: self.ends.get(number).copied().unwrap_or(0),
+            said: shipped.get(number).copied().unwrap_or(0),
+        });
+        each.collect()
+    }
+
     /// A life and those that it goes on from, the first one first, each with the position up to which it counts.
     pub fn line(&self, life: u32) -> Vec<(u32, u64)> {
-        let mut line = Vec::new();
-        let mut next = Some((life, u64::MAX));
-        while let Some((number, until)) = next {
-            let Some(life) = self.lives.get(&number) else { break };
-            line.push((number, until));
-            // A later one goes on from an earlier one, so this ends.
-            next = life.claim.base.filter(|base| base.life < number).map(|base| (base.life, base.at));
-        }
-        line.reverse();
-        line
+        plan::line_of(&self.known(&BTreeMap::new()), life).iter().map(|(its, until)| (its.number, *until)).collect()
     }
 
     /// Up to where the lives count that the newest one goes on from. What they have behind that was given up when it began: a moment that nobody had yet, or one that somebody has gone back behind on purpose.
@@ -410,32 +433,7 @@ impl History {
 
     /// The log that a server of this life has, from this position on. It has to be where a file of the log begins.
     pub fn log(&self, life: u32, from: u64) -> Log {
-        let mut log = Log { cuts: Vec::new(), end: from };
-        for (number, until) in self.line(life) {
-            let Some(its) = self.lives.get(&number) else { continue };
-            if log.end >= until {
-                continue;
-            }
-            // A life whose log begins ahead of where the one before it ends goes on there.
-            if log.end < its.claim.first {
-                let Some(base) = its.claim.base else { return log };
-                // If the lives before were never here, this one has their log too, as far as its store did.
-                for (from, to) in &its.claim.jumps {
-                    if log.end < *to {
-                        its.walk(&mut log, *from);
-                        if log.end == *from && *to < its.claim.first {
-                            log.end = *to;
-                        }
-                    }
-                }
-                if log.end != base.at {
-                    return log;
-                }
-                log.end = its.claim.first;
-            }
-            its.walk(&mut log, until);
-        }
-        log
+        plan::log_from(&plan::line_of(&self.known(&BTreeMap::new()), life), from)
     }
 
     /// The checkpoints that are good for this point, the newest first, with the log from the oldest position on that a store needs which begins with it. `None` stands for the beginning
@@ -464,14 +462,7 @@ impl History {
 
     /// The log from here up to a point, if all of it is there.
     pub fn up_to(&self, point: &Point, from: u64) -> Option<Vec<Cut>> {
-        let mut cuts = Vec::new();
-        for cut in self.log(point.life, from).cuts {
-            if cut.piece.start >= point.at {
-                break;
-            }
-            cuts.push(Cut { until: cut.until.min(point.at), ..cut });
-        }
-        if cuts.last().is_some_and(|last| last.until == point.at) { Some(cuts) } else { None }
+        plan::up_to(&plan::line_of(&self.known(&BTreeMap::new()), point.life), from, point.at)
     }
 
     /// When the last list in front of a point was begun that has all that each account needed.
@@ -565,6 +556,42 @@ impl History {
         Ok(None)
     }
 
+    /// How far the log of a life has come at least: by the names of its pieces, by what its server said last, and by the lives that go on from it.
+    fn reached(&self, life: u32, shipped: &BTreeMap<u32, u64>) -> u64 {
+        let bases = self.lives.values().filter_map(|its| its.claim.base).filter(|base| base.life == life).map(|base| base.at);
+        bases.chain(self.ends.get(&life).copied()).chain(shipped.get(&life).copied()).max().unwrap_or(0)
+    }
+
+    /// Whether the log of a life has gone on behind a position, and nothing that is there has what comes next. Nobody knows when that was written.
+    fn hole(&self, life: u32, at: u64, shipped: &BTreeMap<u32, u64>) -> Option<Behind> {
+        let to = self.reached(life, shipped);
+        let goes_on = self.lives.get(&life).is_some_and(|its| its.pieces.iter().any(|piece| piece.start <= at && piece.end > at));
+        if to > at && !goes_on { Some(Behind::Log { life, at, to }) } else { None }
+    }
+
+    /// Whether anything speaks of a state from before a time that is newer than this point, though no name says so. The point is the last one before that time that can be made, and `shipped` what the last sign of each life
+    /// says. If the piece right behind the point is there, its time says that it is from later, and all that follows is later still. If that piece is gone, it may have been from before that time.
+    pub fn missing_behind(&self, point: &Point, time_ms: u64, shipped: &BTreeMap<u32, u64>) -> Option<Behind> {
+        for (&number, its) in self.lives.range(point.life.saturating_add(1)..) {
+            // The life that there was then, or one before it.
+            if its.claim.time_ms > time_ms {
+                continue;
+            }
+            if its.stands_alone() {
+                return Some(Behind::Alone(number));
+            }
+            if let Some(hole) = self.hole(number, its.claim.first, shipped) {
+                return Some(hole);
+            }
+        }
+        // No server begins a life while the one before it still writes. So if that wrote after this time, one that nobody knows began later.
+        let has_later = self.lives.get(&point.life).is_some_and(|its| its.pieces.iter().any(|piece| piece.time_ms > time_ms));
+        if let Some(lost) = self.lost.iter().copied().max().filter(|lost| *lost > point.life && !has_later) {
+            return Some(Behind::Lost(lost));
+        }
+        self.hole(point.life, point.at, shipped)
+    }
+
     /// The last point within these limits: of the newest life that has one.
     pub fn last<E>(&self, limits: &Limits, marks: &mut Marks<E>) -> Result<Option<Point>, E> {
         for (&number, life) in self.lives.iter().rev() {
@@ -600,6 +627,25 @@ mod tests {
 
     fn spans(cuts: &[Cut]) -> Vec<(u32, u64, u64)> {
         cuts.iter().map(|cut| (cut.piece.life, cut.piece.start, cut.until)).collect()
+    }
+
+    /// Two servers began at once, each with a claim, and the first of the log's pieces says which one went on.
+    #[test]
+    fn whose_log_it_is() {
+        let claim = |first: u64, host: &str| Claim { host: host.to_string(), ..life(2, first, None, &[], &[]).claim };
+        let ask = |claims: &[(u64, &str)], start: Option<u64>| whose(claims.iter().map(|&(first, host)| claim(first, host)).collect(), start).map(|(its, is_sure)| (its.host, is_sure));
+        assert_eq!(ask(&[], Some(100)), None);
+        assert_eq!(ask(&[(100, "a")], None), Some(("a".to_string(), true)));
+        for claims in [[(100, "a"), (200, "b")], [(200, "b"), (100, "a")]] {
+            assert_eq!(ask(&claims, Some(100)), Some(("a".to_string(), true)));
+            assert_eq!(ask(&claims, Some(200)), Some(("b".to_string(), true)));
+            // The beginning is gone, but it can't be that of a log that begins later.
+            assert_eq!(ask(&claims, Some(150)), Some(("a".to_string(), true)));
+            for start in [None, Some(50), Some(300)] {
+                assert!(ask(&claims, start).is_some_and(|(_, is_sure)| !is_sure), "{start:?}");
+            }
+        }
+        assert!(ask(&[(100, "a"), (100, "b")], Some(100)).is_some_and(|(_, is_sure)| !is_sure));
     }
 
     #[test]
@@ -664,11 +710,13 @@ mod tests {
         ranges: BTreeMap<u32, Vec<(u64, u64)>>,
         there: BTreeMap<String, (Piece, Vec<(u64, u64, u64)>)>,
         spoilt: BTreeSet<String>,
+        /// Where the small pieces of each life ended that its server has sent, whatever has become of them. The time of each is the same number.
+        written: BTreeMap<u32, BTreeSet<u64>>,
     }
 
     impl World {
         fn new(dice: &mut Dice) -> World {
-            let mut world = World { lives: BTreeMap::new(), ranges: BTreeMap::new(), there: BTreeMap::new(), spoilt: BTreeSet::new() };
+            let mut world = World { lives: BTreeMap::new(), ranges: BTreeMap::new(), there: BTreeMap::new(), spoilt: BTreeSet::new(), written: BTreeMap::new() };
             let (gone, spoilt) = ([0, 10, 40][dice.below(3) as usize], [0, 10, 30][dice.below(3) as usize]);
             let mut at = 1000;
             for number in 1..=1 + dice.below(3) as u32 {
@@ -707,6 +755,7 @@ mod tests {
                         small.push(Piece { life: number, start: from, end: to, time_ms: to, sure_ms: to });
                         from = to;
                     }
+                    world.written.entry(number).or_default().extend(small.iter().map(|piece| piece.end));
                     let mut all: Vec<(Piece, Vec<(u64, u64, u64)>)> = small.iter().map(|piece| (*piece, Vec::new())).collect();
                     for _ in 0..dice.below(3) {
                         let mut from = first + GROUP * dice.below((end - first) / GROUP);
@@ -789,6 +838,12 @@ mod tests {
 
         /// As a restore goes about it (restore.rt): it takes a point and the first way to it, and if something of that is spoilt it looks again without.
         fn restored(&self, limits: &Limits) -> (Option<Point>, usize) {
+            let (point, avoid) = self.restored_without(limits);
+            (point, avoid.len())
+        }
+
+        /// And without which pieces.
+        fn restored_without(&self, limits: &Limits) -> (Option<Point>, BTreeSet<String>) {
             let mut avoid = BTreeSet::new();
             loop {
                 let history = self.history(&avoid);
@@ -801,7 +856,7 @@ mod tests {
                         assert!(avoid.insert(name));
                         continue;
                     }
-                    Ok(None) => return (None, avoid.len()),
+                    Ok(None) => return (None, avoid),
                     Ok(Some(point)) => point,
                 };
                 let ways = history.ways(&point);
@@ -816,7 +871,7 @@ mod tests {
                 let has: BTreeSet<(u32, u64)> = cuts.iter().flat_map(|cut| (cut.piece.start..cut.until).step_by(GROUP as usize).map(|from| (cut.piece.life, from))).collect();
                 let needs: BTreeSet<(u32, u64)> = self.groups(point.life).into_iter().skip_while(|(_, from)| *from != oldest).filter(|(number, from)| *number < point.life || *from < point.at).collect();
                 assert!(needs.is_subset(&has) && has.iter().all(|(_, from)| *from < point.at), "{point:?} {cuts:?}");
-                return (Some(point), avoid.len());
+                return (Some(point), avoid);
             }
         }
     }
@@ -862,6 +917,111 @@ mod tests {
         // Enough of each: with a point and without, spoilt pieces that were in the way, points within a limit, and logs that go on behind a larger piece where no other one begins.
         let counts = [some, none, avoided, limited, behind_large];
         assert!(counts.iter().zip([3000, 100, 1000, 2000, 200]).all(|(count, least)| *count > least), "{counts:?}");
+    }
+
+    /// What a restore of a moment says must be right whichever pieces are gone: if nothing speaks of more, it is how the server was then. And if nothing is gone behind that, nothing may speak of more.
+    #[test]
+    fn a_moment_that_is_gone_is_told() {
+        let mut counts = [0usize; 5];
+        for seed in 1..=20_000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let world = World::new(&mut dice);
+            let its_ends: BTreeMap<u32, u64> = world.ranges.iter().map(|(life, ranges)| (*life, ranges.last().unwrap().1)).collect();
+            // The end of the log is in the last sign, if somebody hasn't taken that too.
+            let shipped: BTreeMap<u32, u64> = if dice.chance(80) { its_ends.clone() } else { BTreeMap::new() };
+            let end = *its_ends.values().next_back().unwrap();
+            let time_ms = 1000 + dice.below(end - 1000 + 200);
+            let limits = Limits { time_ms: Some(time_ms), ends: BTreeMap::new() };
+            let (point, avoid) = world.restored_without(&limits);
+            let Some(point) = point else { continue };
+            // As restore.rt does it: a larger piece that is damaged says nothing of its inside.
+            let known = |avoid: &BTreeSet<String>| {
+                let its = world.history(avoid);
+                its.then(time_ms, &mut |piece: &Piece| Ok::<_, ()>(if world.spoilt.contains(&piece.name()) { Vec::new() } else { world.there[&piece.name()].1.clone() })).unwrap()
+            };
+            let history = world.history(&avoid);
+            let behind = history.missing_behind(&point, time_ms, &shipped);
+            let wanted = known(&BTreeSet::new()).max(known(&avoid));
+            let is_short = wanted > Some((point.life, point.at)) || behind.is_some();
+            // What decides is in plan.rt, and `missing_behind` has the words for it.
+            assert_eq!(plan::is_as_it_was(&history.known(&shipped), &history.lost, wanted, point.life, point.at, time_ms), !is_short, "seed {seed}");
+            // How the server was then: the last piece that it had sent of the life that there was, or what that began with.
+            let (&life, its) = world.lives.iter().rev().find(|(life, its)| **life == 1 || its.claim.time_ms <= time_ms).unwrap();
+            let written = world.written[&life].iter().filter(|end| **end <= time_ms && **end > its.claim.first).max();
+            let was = match (written, its.claim.base) {
+                (Some(at), _) => (life, *at),
+                (None, Some(base)) => (base.life, base.at),
+                (None, None) => (life, 0),
+            };
+            let found = (point.life, point.at);
+            counts[0] += (is_short && found < was) as usize;
+            if !shipped.is_empty() {
+                assert!(is_short || found >= was, "seed {seed}: {found:?} came back, it was at {was:?} at {time_ms}, and nothing says so");
+            }
+            // The piece behind it is there, and nothing in it is from before that time.
+            let next = world.written[&point.life].iter().copied().filter(|end| *end > point.at).min();
+            let is_next_there = next.is_none_or(|next| world.there.iter().any(|(name, (piece, _))| piece.life == point.life && piece.start <= point.at && piece.end >= next && !world.spoilt.contains(name)));
+            if point.life == life && found == was && is_next_there {
+                counts[1] += 1;
+                counts[2] += next.is_some() as usize;
+                assert!(!is_short, "seed {seed}: {found:?} is how it was at {time_ms}, and {behind:?}");
+            }
+            counts[3] += (is_short && found == was) as usize;
+            counts[4] += matches!(behind, Some(Behind::Log { life, .. }) if life > point.life) as usize;
+        }
+        // Losses that were told, moments that are right without a word, some of them in front of others, some where nobody can tell, and later lives without their beginning.
+        assert!(counts.iter().zip([4000, 4000, 500, 50, 100]).all(|(count, least)| *count > least), "{counts:?}");
+    }
+
+    #[test]
+    fn what_speaks_of_a_later_moment() {
+        let make = |pieces: &[(u64, u64)]| {
+            let mut history = History { lives: BTreeMap::new(), lost: Vec::new(), ends: BTreeMap::new() };
+            history.lives.insert(1, life(1, 10, None, pieces, &[]));
+            history.ends.insert(1, pieces.iter().map(|its| its.1).max().unwrap());
+            history
+        };
+        let point = Point { life: 1, at: 20, time_ms: 20, sure_ms: 20 };
+        let none = BTreeMap::new();
+        let mut history = make(&[(10, 20), (20, 30), (40, 50)]);
+        assert_eq!(history.missing_behind(&point, 25, &none), None, "a hole that is further back than the next piece");
+        assert_eq!(history.missing_behind(&Point { at: 30, ..point }, 35, &none), Some(Behind::Log { life: 1, at: 30, to: 50 }));
+        // Whatever comes later says that a life which nobody knows wasn't there yet.
+        history.lost.push(2);
+        assert_eq!(history.missing_behind(&point, 25, &none), None);
+        assert_eq!(history.missing_behind(&Point { at: 50, ..point }, 1000, &none), Some(Behind::Lost(2)));
+        // All is there, and the time is later. But a sign may say more.
+        let mut history = make(&[(10, 20)]);
+        assert_eq!(history.missing_behind(&point, 1000, &BTreeMap::from([(1, 20)])), None);
+        assert_eq!(history.missing_behind(&point, 1000, &BTreeMap::from([(1, 21)])), Some(Behind::Log { life: 1, at: 20, to: 21 }));
+        // And so may the claim of a life that goes on from there.
+        history.lives.insert(2, life(2, 100, Some((1, 30)), &[], &[]));
+        assert_eq!(history.missing_behind(&point, 1000, &none), Some(Behind::Log { life: 1, at: 20, to: 30 }));
+        history.lives.insert(2, life(2, 100, Some((1, 20)), &[(100, 110)], &[]));
+        assert_eq!(history.missing_behind(&point, 3000, &none), None);
+        // One that goes on from none had other data, once it was there.
+        history.lives.insert(2, life(2, 100, Some((0, 90)), &[], &[]));
+        assert_eq!([1999, 2000].map(|time_ms| history.missing_behind(&point, time_ms, &none)), [None, Some(Behind::Alone(2))]);
+    }
+
+    /// Whether something is missing is decided in plan.rt. This is about which of the words it gets.
+    #[test]
+    fn what_is_missing_has_its_words() {
+        let says = |lives: &[Life], life: u32, at: u64| {
+            let ends = lives.iter().map(|its| (its.claim.life, its.pieces.iter().map(|piece| piece.end).max().unwrap_or(0))).collect();
+            let history = History { lives: lives.iter().map(|its| (its.claim.life, its.clone())).collect(), lost: Vec::new(), ends };
+            crate::restore::short_of(&history, None, &Point { life, at, time_ms: at, sure_ms: at })
+        };
+        let first = life(1, 10, None, &[(10, 20), (20, 30)], &[]);
+        // The second one went on from 20, and hasn't written anything.
+        let begun = [first.clone(), life(2, 100, Some((1, 20)), &[], &[])];
+        assert_eq!(says(&begun, 1, 20), None);
+        assert!(says(&begun, 1, 30).unwrap().contains("given up then"));
+        assert!(says(&begun, 1, 15).unwrap().contains("had sent its log up to 20 in life 1"));
+        // It goes on from none, and its own log is there up to 70 only.
+        let alone = [first, life(2, 100, Some((0, 90)), &[(50, 60), (60, 70)], &[])];
+        assert!(says(&alone, 1, 30).unwrap().contains("FROM THE SERVER BEFORE"));
+        assert!(says(&alone, 2, 60).unwrap().contains("in life 2, up to 70"));
     }
 
     #[test]

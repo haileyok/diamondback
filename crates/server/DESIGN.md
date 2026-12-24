@@ -269,6 +269,7 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `k/h` | names | the names under which this server has run with these data, the present one last |
 | `c/u/<ends>/<account>` | empty | a note to look whether this account's upload is over by then ("A file that comes in pieces"). `ends` has 16 hex digits and `account` 8 |
 | `c/p/<account>` | empty | this account's data are being fetched ("An account that is fetched"). `account` has 8 hex digits |
+| `f/<account>` | empty | this account has YubiKeys: for the operator's list, and for the word at the start if the settings are gone. `account` has 8 hex digits |
 | `d/` | count | how many notes there are. Whoever adds one expects this row to be as they read it |
 | `d/t/<created>/<s or k>/<sha256>` | empty | a note for each, in the order in which they came. The oldest goes when there are 10,000. A key that was used leaves its note until then |
 
@@ -276,8 +277,9 @@ fails if somebody adds one without a word there). Two changes that each take the
 
 | Key | Value | |
 |---|---|---|
-| `a/` | handle, email, created, confirmed, deactivated, deleteAfter, takedown, noInvites, invite, epoch, factor, readdressed, before, undo, and one of due, runs, stands | the account. Times are milliseconds since 1970. `invite` is the code that it came with. It is missing if an older program has made the account, or has written the row since: then getAccountInfo has no `invitedBy`, but `uses` in getInviteCodes still has it. A takedown, its end and a new password add 1 to `epoch`, which ends all sessions. `factor`: signing in with the password takes a code from a mail too. The rest is there if the address changed without a code: when, the one from before, what its code is made from, and how far the 72 hours are |
-| `p/` | `salthex:hashhex` as text | the password |
+| `a/` | handle, email, created, confirmed, deactivated, deleteAfter, takedown, noInvites, invite, epoch, factor, readdressed, before, undo, and one of due, runs, stands | the account. Times are milliseconds since 1970. `invite` is the code that it came with. It is missing if an older program has made the account, or has written the row since: then getAccountInfo has no `invitedBy`, but `uses` in getInviteCodes still has it. A takedown, its end, a new password and a YubiKey that goes give the account another `epoch`, which ends all sessions (`rows::next_epoch`). `factor`: signing in with the password takes a code from a mail too. The rest is there if the address changed without a code: when, the one from before, what its code is made from, and how far the 72 hours are |
+| `p/` | `salthex:hashhex` as text, with `yubikey:` in front if the account has YubiKeys | the password |
+| `y/` | keys, each with id, name, added, last | the YubiKeys, 5 at most. `id` is what all codes of the key begin with. `last` is the count in the last code that was used here, and the next one has to have more ("YubiKeys"). No row: none |
 | `k/sign`, `k/kem` | curve (1 byte), secret (32 bytes) | the KEM key is only there because the genesis operation names it |
 | `k/next` | sign, kem, at | keys that take the place of those two once the DID's document has them |
 | `s/<jti>` | expires, app, mark, next, epoch, first | a refresh token. `app` is the name of the app password that the session began with, and `mark` tells that from a later one with the same name. `next` is set when it has been used. It counts only while the account has the same `epoch`. `first` is the name of the first token of this session, for what it has asked for ("What an account writes") |
@@ -313,10 +315,12 @@ tests in rows.rs have the older readers and writers, word for word. This is all 
 | `c/` | the row | It doesn't know it. The repository that a part of an import has left is a whole one for it too: it exports it, and checkAccountStatus counts it. **It activates such an account, and says nothing.** It can end the import only with a file that fits into one batch, and answers a larger one with 413. Whatever it writes there makes another commit, and then the row counts for nothing here. If it has only activated the account, then activateAccount here says with a 400 that the repository isn't whole, until something is written or a file has come. `tools/rig/halves.py` does all of this with two programs |
 | `j/` | the row | It doesn't look at it, and there are no ranks: whoever wants a password hashed waits with all others. Nor does it write it, so a sign-in there brings no network in. If the password changes there the row counts for nothing here, as it names the one that it is for |
 | `w/<name>` | `hash` begins with `hmac-sha256:` | It takes such an app password for a wrong one. It lists and revokes it, and its sessions go on. One that is made there has a slow hash, so nobody signs in with it here; it is listed and revoked too, and its sessions go on ("App passwords") |
+| `p/` | begins with `yubikey:` | **It takes each password for a wrong one, so nobody gets in by the password alone.** That is what these letters are for. App passwords and sessions go on. A new password there writes the row without them, and is enough there by itself. Here the row `y/` still wants the touch, and the next start puts the letters back and ends what began there ("YubiKeys") |
+| `y/`, `f/<account>` | the rows | It doesn't know them, and leaves them. They go with an account that is deleted there, but for `f/<account>`. The operator's list here leaves that out if there is no such account |
 | `o/` | the rows | No method takes an app's token there, whatever they say. It leaves them, and they go with their account if that is deleted. A new password there raises the `epoch`, which ends the grants here too. With `DIAMONDBACK_OAUTH`, which is off if nobody sets it, it writes the same rows in the same way: an app can refresh there, and goes on here (OAUTH.md). It doesn't know `signer`, so it asks an app that signs for no signature, and ends it after two weeks. If it has refreshed such a grant the row lacks that here too, and the app isn't asked again until those weeks are over. The same for `asked`: after a refresh there an app keeps what its permission sets had, and hears of no change in them |
 | `s/<jti>` | `first` | It leaves that out, so the session has a new count of its refreshes here |
 | `m/<purpose>` | `seed`, `first` | It leaves them out, so the next mail has another code |
-| `a/` | `epoch` begins with a time if the owner brought the DID | It is a number there too |
+| `a/` | `epoch` is the time at which the last one ended. It begins with 0, or with a time if the owner brought the DID or the data were restored once | It is a number there too, and that one adds 1 to it |
 | `a/` | `invite` | It leaves that out when it writes the row. Then getAccountInfo has no `invitedBy` here, but `uses` in getInviteCodes still has it |
 | `s/j/`, `s/a/`, `s/f/`, `s/u/` | the rows | It doesn't know them. The accounts of `s/u/` stay taken down there, and nobody is told of them. A cursor from the range that was lost is one from the future there, or gets events and no word. It tells nobody of the accounts, and this one goes on with that when it's back |
 | `k/a`, `k/h`, `k/i/`, `k/r/`, `k/next` | the rows | It doesn't know them, and leaves them. An operation that the directory has got and our rows know nothing of stays so until this program is back: `finish` takes it up at its start. Until then such an account has the old key or handle there, as it always had with that program |
@@ -408,7 +412,7 @@ One for each program that somebody lets into their account (apps.rt). It has 80 
 
 ### Access tokens from before
 
-A new password by mail, a takedown and its end add 1 to the account's `epoch`, and that ends all sessions. An access token is good for two hours, and it may be the one that somebody stole. So it carries the epoch, unless that
+A new password by mail, a takedown and its end give the account another `epoch`, and that ends all sessions. An access token is good for two hours, and it may be the one that somebody stole. So it carries the epoch, unless that
 is 0, and **no method takes a token with another one** (`auth::access`, which every token of a session goes through).
 
 - At first only the methods for the owner looked at it. With a token from before, a thief could still write records, change the handle, remove the owner's new app passwords, and get tokens for chat and for other servers, which work for an hour themselves. One
@@ -496,6 +500,48 @@ send a code.
 - There is room for 10,000 pauses. When that is full nobody gets a mail until some have ended. To forget one instead would be the way around it. After a restart there are none, but the row of a code that still works says when its last mail went out, and for two minutes from then nobody gets another (`Known::UnderWay`).
 - It goes by the address as it is written, in small letters. `x+1@` and `x+2@` are two addresses, though most mail servers put them into one mailbox. If they were one here, somebody could give an account of theirs `x+1@`, keep asking,
   and so keep the owner of `x@` from a new password.
+
+### YubiKeys
+
+What an owner sees is in docs/SURFACE.md, "YubiKeys". `yubikeys.rt` has what is common to all ways in, `oauth/touches.rt` the page, and `crates/factor` the decision, which is proved ([its DESIGN.md](../factor/DESIGN.md) says where the proof ends).
+
+**One function.** `yubikeys::decide` gathers what is known: which password was right, the account's keys, whether the settings are there, whether there were too many wrong codes, and what was sent. `factor::decide` says what comes of it. If it wants Yubico's word, that is fetched and the same function decides again.
+What lets somebody in is a `Pass`, which has no public constructor. A new session, a grant and the ticket of a list can't be made without one, so whoever writes another way in can't forget to ask. These are all the ways in, and all other uses of the account's password:
+
+| | |
+|---|---|
+| createSession, OAuth's page, its list of apps, the page for the keys | `session::sign_in` or the same steps, and so `yubikeys::decide` |
+| createAccount | the pass of an account that isn't there yet (`of_new_account`) |
+| refreshSession | needs a refresh token of a session that began with a pass, in this `epoch` |
+| resetPassword, and the administrator's updateAccountPassword | write another password, and keep the keys. They let nobody in |
+| deleteAccount | the password and the mailed code, and that is only sent to somebody with a full session. No touch |
+| updateEmail, requestPlcOperationSignature, createAppPassword and all that "owner" stands at | a full session, which has taken a touch |
+| an app password | goes on without a touch, and gets what it always got. It opens neither of the pages |
+
+**Used once.** A code has a count in it that only Yubico can read, and that grows with each touch. The pass has the count, and `yubikeys::spend` writes it in the batch that makes the session. That batch expects the row as it was read. So of two sign-ins with one code at the same moment the second finds another row, decides again, and hears that the code was used, even if Yubico had called it new for both.
+
+**The question to Yubico** goes through the egress proxy like all others, by `Turn::fetch`, so no thread and no lock waits. It has 6 seconds, and 64 places of its own, 8 for a client: only somebody with the right password gets that far, and strangers who keep the other places busy can't keep an owner out. An answer counts only with Yubico's signature, for this code and this question's nonce.
+All else is a 503, and the log says why at most once in a while, never with the code or the URL.
+
+**Wrong codes.** 10 in 15 minutes for the account, its `epoch` and the client's address. There is nothing to guess, as a code has 128 bits that only the key can make. So the limit is only there to keep somebody who has the password from having us ask Yubico all day. It goes by the address so that such a person can't lock the owner out. It is in memory.
+
+**Why the first key ends all sessions and grants.** Somebody adds a key because the password alone isn't enough for them any more, perhaps because somebody else has it. A session or an app that began with the password alone would go on for months otherwise, and could make app passwords and ask for the code that moves the account away. So the account gets another `epoch`, as with a new password.
+**App passwords stay**, as they are there for programs that can't ask for a touch, and each was made by somebody with a full session. Their sessions end, and the programs sign in again by themselves. The page says how many there are, and to revoke those that nobody needs. Another key ends nothing: what is there began with a touch.
+
+**Why a key that goes ends them too.** It may have been stolen, and whoever has it and the password may have a session, an app, or the page for the keys open. No session says which key it began with, so all of them end (`end_what_began`), whoever removes the key and whether it is the last or not. The page that removed it gets another ticket for itself. A thief with a full session may have made an app password too, and those stay, so the page and `pds yubikey` say to look through them.
+What was mailed goes as well, but for the way back to an address from before, which is in the account's own row.
+
+**After an older program.** One from before there were YubiKeys writes a new password without the mark, and there that password is enough by itself. Whoever got it by a mail that they had no business reading has a session then, app passwords, and apps, which would all go on here for good. So `mend` looks at the start, before the server listens, at each account that has keys (`f/`), and if its password has no mark, one batch ends its sessions, apps, app passwords and mailed codes, and puts the mark back. Nothing says what of it is the owner's own, so nothing is spared.
+The batch is on the disk before the next account's turn, and before anybody is served. A kill in the middle leaves the others without the mark, and the next start finds them by that. The log names an account before the batch, since nothing would say it after one: a kill in between has it said twice. It goes by what is there and not by what happened, so it is the same after two new passwords, after a restore of such data, and each time that somebody goes back and forth. If it can't be written, the server doesn't start.
+If something of the account can't be read, nobody knows whether anything has to end. That is no reason to keep all others out, so the server starts, and that account is **shut** (`Server::shut`): whatever finds an account by a name, a number, a token or a ticket gets a 503 (`account::is_open`). The files may be back a moment later, or a disk may read once more what it couldn't, and nothing has looked at the password by then. So it stays shut until the next start. listRepos has it all the same.
+**It can't take back what was done there**: an address that was changed, a handle, posts, or an operation that the PLC directory has. An address that was changed without a code is held as always, and the one from before still has its way back. The log says to look.
+
+**Yubico's host is for these questions alone.** Strangers have us ask at hosts that they name: an app's `client_id`, a handle, a did:web, a service, an old server. With `api.yubico.com` they would ask in this server's name there, and take the places that are kept for touches. So `Question::is_touch` says whose a question is, and only `yubikeys::ask` sets it. The places go by that and not by the address, and without it no question goes to that host (`is_theirs`: `Turn::fetch`, `proxy::origin_of`, `did::question`).
+The egress proxy can't tell who asks. It lets out one path there, only with a query, and no redirect leads to it.
+
+**A row that can't be read** is never taken for none: the sign-in is a 500, and the log names the account. The same goes for a password with `yubikey:` in front and no row `y/`. The operator can remove the keys, and nobody else can.
+
+**What stays, and has to be known.** Whoever knows only the password of an account that has no key can add one of their own, and then the owner's own password lets nobody in until the operator removes it: a new password by mail doesn't help, as it does with a password that was stolen. No mail tells the owner. Such a person has a full session anyway, but what they can do for good with that takes a mailed code. And Yubico decides: whoever has its signing key for this server, or Yubico itself, can confirm a code that was never touched, but only together with the password.
 
 ### An address that changes without a code
 
@@ -816,7 +862,12 @@ documents and waits for the disk like `orphans`:
 
 `Pace` holds that to `BACKUP_ANNOUNCE` events a day, a sixteenth of them at once. The batch that tells of an account removes its row, so each is told of once, whenever the process ends. Mind that a deactivated account may be on again with `activateAccount`, which looks at the document itself.
 
-`mark` runs in the program of the restore, when no server has the store. It also ends sessions, if that is wanted: the `epoch` becomes the time, and a thousand more than before at the least, since the lost server may have given out tokens with one or two more.
+`mark` runs in the program of the restore, when no server has the store. It also ends sessions, if that is wanted: the `epoch` becomes the time, and a thousand more than before at the least, since the lost server may have given out tokens with one or two more. Codes from mails go then too, as one that was used since is there again. `renumber` always wants it, and leaves the app passwords.
+
+**No epoch comes round again.** An access token, a service token for here and a ticket of the two lists (YubiKeys, apps) are known by the account and its `epoch` alone. Say an account has 3 in a copy, and the server that goes on without that copy gives it 4. If somebody goes back to the copy, a token with 4 is refused, until something ends the account's sessions here: with 4 as the next one it would be good again, and with it the thief's session that was the reason for all this. So the next one is the time, or one more if that is
+later (`rows::next_epoch`), and a new account in data that were restored once begins with the time too, as its number may have been another one's. That holds however the data came back, also by a copy that somebody made by hand, by `deploy/quick back --lose-it`, or with sessions that go on. An older program adds one, so for it `renumber` changes the rows of all accounts, before any server has them. If that is cut off, the file `RESTORED` says what is still to do, and no server starts before it is done.
+
+Everything else that may come back has a random name, and its row is here or it isn't: sessions with their refresh tokens, grants and the codes for them, app passwords, codes from mails, invite codes. These are as they were in the copy. The last use of a YubiKey goes back as well, and then only Yubico knows that a code was used, which it does.
 
 **What is from before.** All that is there when `mark` runs is from before the restore, and all else is from after it. A time in a row doesn't say which, as the old server's clock may have been ahead by days when it wrote it, and right again at the end. So where it matters something else says it:
 

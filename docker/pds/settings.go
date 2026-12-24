@@ -23,7 +23,7 @@ var ours = []string{"IMAGE", "CLOUDFLARED", "TUNNEL_TOKEN", "TUNNEL_PROTOCOL", "
 
 // Then the server's own, without DIAMONDBACK_. The README's section "Settings" has them all, and the server says itself what a value has to look like.
 var theServers = []string{"HOSTNAME", "HOSTNAMES_BEFORE", "DID", "HANDLE_DOMAINS", "CONTACT_EMAIL", "PRIVACY_URL", "TERMS_URL", "PLC_URL", "PLC_WRITES", "RECOVERY_KEY", "END_DIDS", "INVITE_REQUIRED", "MAIL_FROM",
-	"OAUTH", "OAUTH_REFUSED", "SPACES", "PULL", "RATE_LIMITS", "LOOKUPS_ACCOUNTS_ONLY", "ANY_SERVICE", "APPVIEW", "APPVIEW_URL", "APPVIEW_IMAGES", "CRAWLERS", "MODERATION", "MODERATION_URL", "REPORTS", "REPORTS_URL",
+	"OAUTH", "OAUTH_REFUSED", "SPACES", "PULL", "RATE_LIMITS", "LOOKUPS_ACCOUNTS_ONLY", "ANY_SERVICE", "YUBICO_ID", "YUBICO_KEY", "APPVIEW", "APPVIEW_URL", "APPVIEW_IMAGES", "CRAWLERS", "MODERATION", "MODERATION_URL", "REPORTS", "REPORTS_URL",
 	"BLOB_LIMIT", "ACCOUNT_BLOBS", "ACCOUNT_DATA", "FILES_MEMORY", "KEEP_FREE", "PASS_LIMIT", "CONNECTIONS", "CLIENT_CONNECTIONS", "LOOPS", "DID_DOC_IN_SESSIONS",
 	"BACKUP_BUCKET", "BACKUP_PREFIX", "BACKUP_REGION", "BACKUP_ACCESS_KEY", "BACKUP_SECRET_KEY", "BACKUP_EVERY", "BACKUP_KEEP", "BACKUP_DELETES", "BACKUP_RATE", "BACKUP_ANNOUNCE", "BACKUP_LET_GO"}
 
@@ -32,7 +32,7 @@ var notHere = map[string]string{
 	"LISTEN": "the port is always 2583, on loopback, so that the address in the tunnel's settings stays right", "DATA": "that is DATA_FOLDER here", "EGRESS": "the egress proxy has its place already",
 	"CLIENT_HEADER": "it is always CF-Connecting-IP, as visitors come by Cloudflare's tunnel", "PLC_OPERATIONS_AN_HOUR": "that is PLC_WRITES_AN_HOUR here", "BACKUP_FOLDER": "that is BACKUP_FOLDER here, without DIAMONDBACK_",
 	"ROTATION_KEY": aKey, "ROTATION_KEY_FILE": aKey, "SESSION_SECRET": aKey, "SESSION_SECRET_FILE": aKey, "ADMIN_PASSWORD": aKey, "ADMIN_PASSWORD_FILE": aKey, "BACKUP_KEY": aKey, "BACKUP_KEY_FILE": aKey,
-	"ROTATION_KEYS_BEFORE": "write those into the file rotation-keys-before in KEYS_FOLDER", "ROTATION_KEYS_BEFORE_FILE": "it is the file rotation-keys-before in KEYS_FOLDER", "BACKUP_SECRET_KEY_FILE": "that is DIAMONDBACK_BACKUP_SECRET_KEY here",
+	"ROTATION_KEYS_BEFORE": "write those into the file rotation-keys-before in KEYS_FOLDER", "ROTATION_KEYS_BEFORE_FILE": "it is the file rotation-keys-before in KEYS_FOLDER", "YUBICO_KEY_FILE": "that is DIAMONDBACK_YUBICO_KEY here", "BACKUP_SECRET_KEY_FILE": "that is DIAMONDBACK_BACKUP_SECRET_KEY here",
 }
 
 const aKey = "it is a file in KEYS_FOLDER, which setup makes"
@@ -42,6 +42,7 @@ var notAsked = []string{"PATH", "HOME", "HOSTNAME", "TERM", "PWD", "SHLVL", "SSL
 
 func (e env) server(name string) string { return e[prefix+name] }
 func (e env) is(name string) bool       { return e.server(name) == "true" }
+func (e env) hasYubico() bool           { return e.server("YUBICO_ID") != "" && e.server("YUBICO_KEY") != "" }
 func (e env) hasBackup() bool           { return e.server("BACKUP_BUCKET") != "" || e["BACKUP_FOLDER"] != "" }
 
 // problem is a mistake in the settings: which one, and what to do about it. No text has a secret in it.
@@ -94,6 +95,10 @@ func (e env) problems() (all []problem) {
 		if (e["SMTP_USER"] == "") != (e["SMTP_PASSWORD"] == "") {
 			add("SMTP_PASSWORD", "and SMTP_USER belong together, and only one of them is set. If the password has a $ in it, write it in single quotes")
 		}
+	}
+
+	if (e.server("YUBICO_ID") == "") != (e.server("YUBICO_KEY") == "") {
+		add(prefix+"YUBICO_KEY", "and %sYUBICO_ID belong together, and only one of them is set. Yubico gives you both at once: https://upgrade.yubico.com/getapikey/", prefix)
 	}
 
 	if _, err := e.also(); err != nil {
@@ -347,6 +352,11 @@ func (e env) rules() (all []rule) {
 	if e.is("ANY_SERVICE") || e.is("SPACES") {
 		add("ANY_SERVICE", "GET,POST https://*/xrpc/")
 	}
+	// The code of a YubiKey stands behind the ?. The proxy can't tell who has the server ask: that no stranger does is the server's own part (yubikeys.rt, is_theirs). What the proxy keeps to is that nothing else there is asked, and
+	// that no other rule and no redirect leads to this host, whether this is set or not. It isn't told the key.
+	if e.server("YUBICO_ID") != "" {
+		add("YUBICO_ID", "GET https://api.yubico.com/wsapi/2.0/verify?")
+	}
 	return all
 }
 
@@ -387,6 +397,9 @@ func (e env) talks() (all []string) {
 	}
 	if e.is("PULL") {
 		add("the old server of whoever moves here", "is asked for their posts and files", prefix+"PULL=false")
+	}
+	if e.hasYubico() {
+		add("api.yubico.com", "says whether a YubiKey's code is right, and hears no names", prefix+"YUBICO_ID= and "+prefix+"YUBICO_KEY=, and then nobody who has a YubiKey can sign in")
 	}
 	if e["SMTP_HOST"] != "" {
 		add(e["SMTP_HOST"], "gets the mails, from "+e.server("MAIL_FROM"), "SMTP_HOST= and "+prefix+"MAIL_FROM=")

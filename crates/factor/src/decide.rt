@@ -1,0 +1,239 @@
+//! What comes of a sign-in.
+
+use crate::answer::{Answer, Verdict};
+use crate::same::is_same;
+use std::marker::Model;
+
+/// Whose password it was that somebody gave.
+#[derive(Clone, Copy)]
+pub enum Password {
+    /// Nobody's here, or that of another account.
+    Wrong,
+    /// One of the account's app passwords. Those are for programs, which can't touch a key.
+    App,
+    /// The account's own.
+    Main,
+}
+
+impl Model for Password {
+    ghost Value = { specs.Password };
+    ghost Wrong = { specs.no_password };
+    ghost App = { specs.app_password };
+    ghost Main = { specs.main_password };
+}
+
+/// A key that the account's owner has registered.
+#[derive(Clone, Copy)]
+pub struct Key {
+    /// The letters that all of its OTPs begin with.
+    pub id: [u8; 12],
+    /// The count of the last OTP that was used here.
+    pub last: u64,
+}
+
+impl Model for Key {
+    ghost Value = { specs.Key };
+    ghost Key = { λ id last. record { id = id; last = last } };
+}
+
+/// What came in the field for the code.
+#[derive(Clone, Copy)]
+pub enum Sent {
+    Nothing,
+    /// Something that no YubiKey types.
+    Unreadable,
+    Otp([u8; 44]),
+}
+
+impl Model for Sent {
+    ghost Value = { specs.Sent };
+    ghost Nothing = { specs.nothing };
+    ghost Unreadable = { specs.unreadable };
+    ghost Otp = { λ otp. specs.otp otp };
+}
+
+/// All that is known of a sign-in.
+#[derive(Clone, Copy)]
+pub struct Facts<'a> {
+    pub account: u64,
+    pub password: Password,
+    /// The account's keys, all of them. Whoever couldn't read them has to stop, and not to give none.
+    pub keys: &'a [Key],
+    /// Whether this server can ask Yubico.
+    pub is_set: bool,
+    /// Whether there were too many wrong codes.
+    pub is_locked: bool,
+    pub sent: Sent,
+    /// What Yubico said of what was sent, once it was asked.
+    pub answer: Option<Answer>,
+}
+
+impl<'a> Model for Facts<'a> {
+    ghost Value = { specs.Facts };
+    ghost Facts = {
+        λ account password keys is_set is_locked sent answer. record {
+            account = account; password = password; keys = keys.now; is_set = is_set; is_locked = is_locked; sent = sent; answer = answer }
+    };
+}
+
+/// The use of a key that let somebody in. `spend` notes it.
+#[derive(Clone, Copy)]
+pub struct Spent {
+    pub id: [u8; 12],
+    pub count: u64,
+}
+
+impl Model for Spent {
+    ghost Value = { specs.Key };
+    ghost Spent = { λ id count. record { id = id; last = count } };
+}
+
+/// That somebody may in, to this account. It can't be copied, and only `decide` makes one.
+#[derive(Drop)]
+pub struct Pass {
+    account: u64,
+    is_main: bool,
+    spent: Option<Spent>,
+}
+
+impl Model for Pass {
+    ghost Value = { specs.Pass };
+    ghost Pass = { λ account is_main spent. record { account = account; is_main = is_main; spent = spent } };
+}
+
+impl Pass {
+    pub fn account(&self) -> u64
+        ensures { result ≡ self.now.account }
+    {
+        self.account
+    }
+
+    /// Whether it was the account's own password, and not one for an app.
+    pub fn is_main(&self) -> bool
+        ensures { result ≡ self.now.is_main }
+    {
+        self.is_main
+    }
+
+    /// The key that was touched, if the account has any and it was its own password. Whoever starts the session has to `spend` it in the same step.
+    pub fn spent(&self) -> Option<Spent>
+        ensures { result ≡ self.now.spent }
+    {
+        self.spent
+    }
+}
+
+#[derive(Drop)]
+pub enum Outcome {
+    In(Pass),
+    /// The password was wrong.
+    Refused,
+    /// A key has to be touched, and nothing came.
+    Touch,
+    /// It takes a key, and this server can't check one.
+    Unset,
+    /// There were too many wrong codes.
+    Locked,
+    /// Yubico has to be asked about what was sent. Then ask again, with its answer.
+    Ask,
+    /// This was no code of one of the account's keys.
+    Wrong,
+    /// It was one, and was used before.
+    Used,
+    /// Yubico gave no answer that counts.
+    Silent,
+}
+
+impl Model for Outcome {
+    ghost Value = { specs.Outcome };
+    ghost In = { λ pass. specs.enter pass };
+    ghost Refused = { specs.refused };
+    ghost Touch = { specs.touch };
+    ghost Unset = { specs.unset };
+    ghost Locked = { specs.locked };
+    ghost Ask = { specs.ask };
+    ghost Wrong = { specs.wrong };
+    ghost Used = { specs.used };
+    ghost Silent = { specs.unanswered };
+}
+
+/// Decides. This is the only way to a `Pass`.
+pub fn decide(facts: &Facts<'_>) -> Outcome
+    ensures { result ≡ specs.decide facts.now }
+{
+    match facts.password {
+        Password::Wrong => Outcome::Refused,
+        Password::App => Outcome::In(Pass { account: facts.account, is_main: false, spent: None }),
+        Password::Main => {
+            if facts.keys.len() == 0 {
+                return Outcome::In(Pass { account: facts.account, is_main: true, spent: None });
+            }
+            with_keys(facts)
+        }
+    }
+}
+
+/// The same for the right password of an account that has keys.
+fn with_keys(facts: &Facts<'_>) -> Outcome
+    ensures { result ≡ specs.with_keys facts.now }
+{
+    if !facts.is_set {
+        return Outcome::Unset;
+    }
+    if let Sent::Nothing = facts.sent {
+        return Outcome::Touch;
+    }
+    if facts.is_locked {
+        return Outcome::Locked;
+    }
+    match facts.sent {
+        Sent::Nothing => Outcome::Touch,
+        Sent::Unreadable => Outcome::Wrong,
+        Sent::Otp(otp) => match key_of(&otp[..12], facts.keys) {
+            Some(key) => touched(facts.account, &otp, key, facts.answer),
+            None => Outcome::Wrong,
+        },
+    }
+}
+
+/// The same once it is known which key it was.
+fn touched(account: u64, otp: &[u8; 44], key: Key, answer: Option<Answer>) -> Outcome
+    ensures { result ≡ specs.touched account otp.now key answer }
+{
+    let Some(answer) = answer else { return Outcome::Ask };
+    match answer.said() {
+        Verdict::Nothing => Outcome::Silent,
+        Verdict::Wrong => Outcome::Wrong,
+        Verdict::Used => Outcome::Used,
+        Verdict::Right(about, count) => {
+            if !is_same(&about, otp) {
+                return Outcome::Silent;
+            }
+            if count <= key.last {
+                return Outcome::Used;
+            }
+            Outcome::In(Pass { account, is_main: true, spent: Some(Spent { id: key.id, count }) })
+        }
+    }
+}
+
+/// The account's key with this name.
+pub(crate) fn key_of(id: &[u8], keys: &[Key]) -> Option<Key>
+    ensures { result ≡ specs.key_of id.now keys.now }
+{
+    let mut i = 0;
+    while i < keys.len() {
+        if is_same(&keys[i].id, id) {
+            return Some(keys[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What the key's `last` is after that use. For the account's other keys it is what it was.
+pub fn spend(key: Key, spent: Spent) -> Key
+    ensures { result ≡ specs.spend spent key }
+{
+    if is_same(&key.id, &spent.id) { Key { id: key.id, last: spent.count } } else { key }
+}

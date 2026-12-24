@@ -95,6 +95,9 @@ A wrong password gives the same page with one line more, and the identifier kept
 the batch that uses the code up and expects that neither the account nor its password changed meanwhile. If a code is wanted, one is mailed (every two minutes at most for an account), and the same form comes back with a field for it and with the password empty. The person gives both, so nothing
 between the two requests has to say that the password was right already. An app password is refused, and no code is mailed for one. We trust no device, so every authorization of such an account takes a code.
 
+**A YubiKey.** An account that has one needs a touch of it, and gets no mail. The page has a field for that whenever the server is set up for YubiKeys, whoever is signing in, so it tells nobody who has one, and one form is enough. The same `session::sign_in` decides, by `yubikeys::decide` (DESIGN.md, "YubiKeys"). A touch is good once: whoever presses "Allow" twice hears the second
+time that the code was used. A new touch then gives the same answer to the app as the first.
+
 No script, no image, no font, nothing from any other server. The style is inline, and named by its hash. Headers:
 
 `Content-Security-Policy: default-src 'none'; style-src 'sha256-..'; base-uri 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` (and `no-referrer` with the redirect to the app),
@@ -119,7 +122,7 @@ used. If the app comes while the list is on the screen, or at the same moment, t
 **No session here either.** With the list comes a ticket, `own-` with the account's number, its `epoch`, the time, and a MAC with a key of its own. It stands in the form of each button, and nowhere else: no cookie, no URL. It is good for 10 minutes, and only to see this list and to end what is
 in it: not to let an app in, not to sign in, and for no method. A new password ends it. And the form has to come from our own page, as that of the other one.
 
-Not in the list are the sessions of createSession, whether by the password or by an app password, and the page says so. An account may have 200 grants, each with 32 KB of what it may do, so beyond 128 KB of those the page has only the names and the buttons.
+Not in the list are the sessions of createSession, whether by the password or by an app password, and the page says so. It leads to the page for the YubiKeys, `/account/yubikeys` (`touches.rt`), which looks the same and has its own tickets. An account may have 200 grants, each with 32 KB of what it may do, so beyond 128 KB of those the page has only the names and the buttons.
 
 ### Left out of the reference's pages
 
@@ -450,6 +453,8 @@ For each the answer, and the test that is to fail if it is taken out. The tests 
 | **The page as an oracle for accounts** | one text, one slow hash and 350 ms for every failure, as createSession. A `login_hint` that isn't an account here changes nothing. "Account was taken down", "App passwords are not allowed" and the question for a code need the right password | `failures_look_alike` (bytes, and the hashes counted) |
 | **Guessing passwords here to go around createSession's limits** | the same counters, not others of the same size: `Limit::SignIn` counts by client and identifier for all routes together, once for each request. And the same scrypt lane, with the same places for networks where somebody has signed in before (DESIGN.md). The account that is counted is the one whose password is looked at | `guesses_count_with_create_session`, `another_account_than_the_app_asked_for` |
 | **OAuth as a way around the second factor**, or 10 more guesses at a code | one function for both, one purpose, and the tries belong to the code. It is used up in the batch that uses it, so it is good for one sign-in of either kind. An app password can't let an app in | `who_cannot_let_an_app_in`, `the_page_wants_the_code_too`, `wrong_codes_count_with_create_session`, `a_code_is_spent_for_both` |
+| **OAuth as a way around a YubiKey** | the same function, and what makes a grant takes the pass that only `factor::decide` gives out. The first key ends all grants, and all requests that wait for their app | `an_app_needs_a_touch_too`, `the_first_key_ends_what_the_password_began` |
+| **Somebody who gets at the page for the keys** | the password and a touch, or a ticket from the page of whoever had both, for 10 minutes. The two lists don't take each other's tickets | `only_our_own_page_and_only_its_owner`, `an_app_password_opens_no_page` |
 | **An app that changes after consent** | what was allowed is in the grant, never read again from the metadata. A redirect URI that is taken out is refused at the next PAR. A key that is taken out refreshes nothing | `a_code_needs_its_redirect`, `more_scopes_in_the_metadata_add_none`, `a_removed_key_refreshes_nothing`, `an_app_that_signs_no_more_or_only_now` |
 | **A permission set that changes after consent** | only within its own group, never to another domain's collections, `*`, an account or an identity. The page says that before anybody allows it. It counts from the refresh on that finds it, a day and an hour later as a rule | `what_a_set_lists_as_the_reference_sees_it`, `an_app_gets_what_its_set_lists`, `a_set_that_changes`, `a_set_that_changes_after_the_consent`, `what_a_refresh_keeps`, `an_app_keeps_nothing_by_a_set_of_its_own` |
 | **Somebody's slow server ends an app's grant**, as the app doesn't wait so long for its refresh | a refresh has 3 seconds for all of its sets | `a_refresh_has_little_time_for_sets`, `a_refresh_waits_for_nobody`, `a_refresh_that_is_short_of_time`, `a_refresh_that_finds_out_nothing` |
@@ -468,7 +473,10 @@ For each the answer, and the test that is to fail if it is taken out. The tests 
 **Not answered**, and a difference for docs/SURFACE.md: somebody who sees the authorize URL within 5 minutes can open it in another browser and sign in **to an account of their own**; if they then get the person to open the app's callback, the person uses the app as them. The reference binds a request to the
 first browser with a cookie, which stops that if the person was first. `state` doesn't help if the URL was seen, since ours can be read in it. Only one of the two gets a code, since a request can be allowed once.
 
-`tools/oauth/mutants.py` plants mistakes into these checks, one at a time, and a test has noticed each. It works on copies
+`tools/oauth/touches.py` does with the checks for YubiKeys what `mutants.py` does with the others: 64 mistakes, one at a time, and a test has noticed each.
+
+`tools/oauth/mutants.py` plants mistakes into these checks, one at a time, and a test had noticed each when all of them ran last. Since then the code has changed at 41 of the 969, so that those no longer find their place. The program says which,
+and they have to be written anew before anybody can say the same of the code as it is now. It works on copies
 only. Some of them go into the import's code (`job.rt` and `pay.rt` serve all requests, imports too) or are about an import, and a server with one of those could write half of a repository: such a build may never see real data.
 
 ## Limits
@@ -617,6 +625,6 @@ On the build that is to be served, and with the setting on:
 ## Decisions
 
 1. The request stands in the `request_uri`, readable, under our MAC.
-2. A password at each authorization, and no cookie. An account with the second factor takes a mailed code each time, too.
+2. A password at each authorization, and no cookie. An account with the second factor takes a mailed code each time, too, or a touch of its YubiKey.
 3. A PAR without a proof is refused.
 4. ES256 only. An app that signs with RS256 doesn't work here.

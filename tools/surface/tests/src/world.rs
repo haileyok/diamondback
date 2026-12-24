@@ -1,5 +1,6 @@
 //! A server without sockets: jobs are driven by hand, and other servers are functions.
 
+use crate::yubikeys::cloud::Cloud;
 use curve::{Curve, SecretKey};
 use http::{Body, ClientLimits, ClientRequest, Head, Headers, Method, Next, Response, Waker};
 use json::Json;
@@ -43,6 +44,8 @@ pub struct Net {
     pub mails: Vec<Json>,
     /// Those who want to hear of writes in spaces, by where they are: `https://syncer.zz`. They confirm whatever they are asked.
     pub syncers: Vec<String>,
+    /// Who says what the codes of YubiKeys are worth.
+    pub yubico: Cloud,
     /// What they heard, by URL, and who said it if there was a token.
     pub told: Vec<(String, Json, Option<String>)>,
 }
@@ -272,6 +275,7 @@ impl World {
             terms_url: None,
             has_rate_limits: false,
             has_oauth: false,
+            yubico: None,
             has_spaces: true,
             has_pulls: true,
             oauth_apps: None,
@@ -559,6 +563,10 @@ impl Net {
         }
         if let Some(page) = self.pages.get(&question.url) {
             let (status, body) = page.clone()?;
+            return answer(status, body);
+        }
+        if let Some(answered) = self.yubico.answer(&question.url) {
+            let (status, body) = answered?;
             return answer(status, body);
         }
         if let Some((status, body)) = self.aside(question) {

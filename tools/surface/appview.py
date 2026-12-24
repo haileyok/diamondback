@@ -95,8 +95,18 @@ class Side:
     def did(self, name):
         return self.accounts[name]["did"]
 
+    def epoch_of(self, name):
+        """What a session that begins now has. The reference's tokens have none."""
+        login = {"identifier": self.did(name), "password": f"password-{name}", "allowTakendown": True}
+        status, _, text = self.call("com.atproto.server.createSession", "", login)
+        assert status == 200, text
+        claims = json.loads(text)["accessJwt"].split(".")[1]
+        epoch = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4))).get("epoch", 0)
+        assert (epoch > 0) == (self.slot == "b"), epoch
+        return epoch
+
     def session(self, name, scope, epoch=0):
-        """A token of this scope, as if somebody had signed in with a password of that kind. `epoch`: after so many new passwords, takedowns and ends of one, which only we look at."""
+        """A token of this scope, as if somebody had signed in with a password of that kind. `epoch`: which only we look at. It is another one after a new password, a takedown and the end of one (`epoch_of`)."""
         now = int(time.time())
         claims = {"scope": scope, "sub": self.did(name), "aud": f"did:web:{self.host}", "iat": now, "exp": now + 3600} | ({"epoch": epoch} if epoch else {}) | self.marks.get((name, scope), {})
         text = f"{part({'typ': 'at+jwt', 'alg': 'HS256'})}.{part(claims)}"
@@ -188,8 +198,8 @@ def preferences(sides):
     tags, adult = kind("interestsPref", tags=["b", "a"]), kind("adultContentPref", enabled=True)
     scopes = {"own": "com.atproto.access", "app": "com.atproto.appPass", "privileged": "com.atproto.appPassPrivileged", "takendown": "com.atproto.takendown"}
 
-    def see(name, who="own", query="", account="alice", headers=None, epoch=0):
-        compare(name, sides, lambda side: side.call(GET, query, None, bearer(side.session(account, scopes[who], epoch)) | (headers or {})))
+    def see(name, who="own", query="", account="alice", headers=None, epochs=None):
+        compare(name, sides, lambda side: side.call(GET, query, None, bearer(side.session(account, scopes[who], (epochs or {}).get(side.slot, 0))) | (headers or {})))
 
     def put(name, prefs, who="own", account="alice", headers=None):
         body = prefs if isinstance(prefs, bytes) else {"preferences": prefs}
@@ -257,10 +267,11 @@ def preferences(sides):
 
     compare("the takedown", sides, lambda side: side.call("com.atproto.admin.updateSubjectStatus", "", order(side), admin))
     see("taken down, a session from before", account="down")
+    epochs = {side.slot: side.epoch_of("down") for side in sides}
     for who in scopes:
-        see(f"taken down, {who}", who, account="down", epoch=1)
-        compare(f"taken down, {who} puts", sides, lambda side, who=who: side.call(PUT, "", {"preferences": []}, bearer(side.session("down", scopes[who], 1))))
-    see("taken down, after that", account="down", epoch=1)
+        see(f"taken down, {who}", who, account="down", epochs=epochs)
+        compare(f"taken down, {who} puts", sides, lambda side, who=who: side.call(PUT, "", {"preferences": []}, bearer(side.session("down", scopes[who], epochs[side.slot]))))
+    see("taken down, after that", account="down", epochs=epochs)
 
     # The moderation service
     mods = Moderator()

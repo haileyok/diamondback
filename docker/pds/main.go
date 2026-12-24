@@ -11,6 +11,7 @@
 //	pds invite [USES]                makes an invite code
 //	pds account HANDLE EMAIL         makes an account, and says its password
 //	pds password HANDLE|DID          gives somebody a new password
+//	pds yubikey [HANDLE|DID [--remove [KEY]]]  who has a YubiKey, or takes those away that somebody has lost
 //	pds mail ADDRESS                 sends a mail, to see whether that works
 //	pds state                        how all of it is, as far as it can be seen from here. The status is 1 if something needs somebody
 //	pds check-backup ..              whether the backup could be restored now
@@ -56,11 +57,11 @@ func main() {
 	log.SetPrefix(name + ": ")
 	commands := map[string]func([]string) error{
 		"setup": setup, "network": network, "server": server, "egress": egress, "do": byHand,
-		"invite": invite, "account": account, "password": password, "mail": mail, "state": state, "check-backup": checkBackup, "keys": keys, "health": health, "ask": askByHand, "new-key": newKey,
+		"invite": invite, "account": account, "password": password, "yubikey": yubikey, "mail": mail, "state": state, "check-backup": checkBackup, "keys": keys, "health": health, "ask": askByHand, "new-key": newKey,
 	}
 	command, ok := commands[name]
 	if !ok {
-		fmt.Fprintln(os.Stderr, "pds invite [USES] | account HANDLE EMAIL | password HANDLE | mail ADDRESS | state | check-backup [--within MINUTES] [--all] | keys | ask [METHOD] PATH [JSON]")
+		fmt.Fprintln(os.Stderr, "pds invite [USES] | account HANDLE EMAIL | password HANDLE | yubikey [HANDLE [--remove [KEY]]] | mail ADDRESS | state | check-backup [--within MINUTES] [--all] | keys | ask [METHOD] PATH [JSON]")
 		os.Exit(2)
 	}
 	if err := command(rest); err != nil {

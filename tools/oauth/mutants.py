@@ -196,7 +196,7 @@ MUTANTS = [
     ("a request may be kept", "crates/server/src/oauth.rt", '    response.headers.set("Cache-Control", "no-store");\n', ""),
     ("an answer with a charset", "crates/server/src/oauth.rt", '    response.headers.set("Content-Type", "application/json");\n    response.headers.set("Cache-Control", "no-store");', '    response.headers.set("Cache-Control", "no-store");'),
     ("an answer has a tag", "crates/server/src/answer.rt", 'let is_kept = !response.headers.get("cache-control").unwrap_or("").starts_with("no-store");', "let is_kept = true;"),
-    ("the endpoint is always there", "crates/server/src/oauth.rt", "server.config.has_oauth && OAUTH.iter()", "OAUTH.iter()"),
+    ("the endpoint is always there", "crates/server/src/oauth.rt", "(has_oauth || touches::is_here(path)) && OAUTH.iter()", "OAUTH.iter()"),
     ("XRPC's errors", "crates/server/src/job.rt", '            None if self.asked.route.kind.is_oauths() => oauth::refusal(server, self.asked.route, &fault),\n', ''),
     # The page, and what somebody answers there
     ("& is not escaped", "crates/oauth/src/html.rt", '                \'&\' => self.0.push_str("&amp;"),\n', ""),
@@ -252,10 +252,10 @@ MUTANTS = [
     ("the app's account can be changed", "crates/server/src/oauth/page.rt", '" readonly value=\\""', '" value=\\""'),
     ("an app password lets an app in", "crates/server/src/oauth/authorize.rt", "    if app.is_some() {", "    if false {"),
     ("an account that is taken down lets an app in", "crates/server/src/oauth/authorize.rt", "    if found.account.takedown.is_some() {", "    if false {"),
-    ("no field for the code", "crates/server/src/oauth/page.rt", "    if wants_code {", "    if false {"),
-    ("the field for the code goes away", "crates/server/src/oauth/authorize.rt", "again(turn, status, field.is_some(), true, text)", "again(turn, status, false, true, text)"),
+    ("no field for the code", "crates/server/src/oauth/page.rt", "    if asks == Asks::Mailed {", "    if false {"),
+    ("the field for the code goes away", "crates/server/src/oauth/authorize.rt", "again(turn, status, asked.0, true, text)", "again(turn, status, Asks::Password, true, text)"),
     ("the code isn't looked at", "crates/server/src/oauth/authorize.rt", "password: &password, code, had_code }", "password: &password, code: None, had_code }"),
-    ("the code is good again", "crates/server/src/oauth/authorize.rt", 'let (found, app, mut batch) = match session::sign_in(turn, &login) {\n        Ok(Entry::Open { found, app, batch }) => (found, app, batch),', 'let (found, app, mut batch) = match session::sign_in(turn, &login) {\n        Ok(Entry::Open { found, app, mut batch }) => {\n            batch.meta.clear();\n            (found, app, batch)\n        }'),
+    ("the code is good again", "crates/server/src/oauth/authorize.rt", 'let (found, app, pass, mut batch) = match session::sign_in(turn, &login) {\n        Ok(Entry::Open { found, app, pass, batch }) => (found, app, pass, batch),', 'let (found, app, pass, mut batch) = match session::sign_in(turn, &login) {\n        Ok(Entry::Open { found, app, pass, mut batch }) => {\n            batch.meta.clear();\n            (found, app, pass, batch)\n        }'),
     ("the code that was mailed isn't kept", "crates/server/src/oauth/authorize.rt", '            done.batch = batch;\n', ""),
     ("a browser asks by itself", "crates/server/src/oauth/authorize.rt", "if fault.status == 401 { 400 }", "if fault.status == 401 { 401 }"),
     ("whatever isn't a no is a yes", "crates/server/src/oauth/authorize.rt", 'if answer != "allow" ||', "if"),
@@ -268,7 +268,7 @@ MUTANTS = [
     ("the next account has it too", "crates/server/src/oauth/authorize.rt", "Some(before) if before.account == found.number && ", "Some(before) if "),
     ("a yes outlives a new password", "crates/server/src/oauth/authorize.rt", " && found.account.still_has(before.epoch)", ""),
     ("a yes stays for ever", "crates/server/src/oauth/authorize.rt", ".filter(|row| turn.now < row.at + CODE_LIVES)", ""),
-    ("of two at once both get it", "crates/server/src/oauth/authorize.rt", '            batch.expect.push((0, key.clone(), turn.root.version()));\n', ""),
+    ("of two at once both get it", "crates/server/src/oauth/authorize.rt", '            batch.expect.push((0, key.clone(), turn.root.version()));\n            batch.meta', "            batch.meta"),
     ("a code that anybody can work out", "crates/oauth/src/grant.rt", "half(&key.mac(&bytes)) }", "half(&sha256(&bytes)) }"),
     ("a code for the request, whoever allowed it", "crates/oauth/src/grant.rt", '        bytes.extend_from_slice(did.as_bytes());\n', ""),
     ("a code of any app's", "crates/server/src/oauth/authorize.rt", "client: hex_encode(&request.client)", "client: String::new()"),
@@ -337,7 +337,7 @@ MUTANTS = [
     ("another key gives back a token", "crates/server/src/oauth/exchange.rt", " && held.grant.key == key", ""),
     ("nothing is given back", "crates/server/src/oauth/exchange.rt", "            held.end(done)\n", "            Done::read(done)\n"),
     ("an access token can't be given back", "crates/server/src/oauth/exchange.rt", "None => Access::read(&token, &apps.access_key).and_then(|token| Some((turn.server.store.account(&token.did)?, token.grant))),", "None => None,"),
-    ("a grant outlives a new password", "crates/server/src/oauth/grants.rt", "account.still_has(grant.epoch) && ", ""),
+    ("a grant outlives a new password", "crates/server/src/oauth/grants.rt", "account.still_has(grant.epoch) && !is_over(", "!is_over("),
     ("a grant for ever", "crates/server/src/oauth/grants.rt", "    now >= ends_unused(grant)\n", "    now == u64::MAX\n"),
     ("an access token for the whole grant", "crates/server/src/oauth/grants.rt", "(now + ACCESS_LIVES).min(ends(created, now, signs))", "ends(created, now, signs)"),
     ("of two refreshes at once both count", "crates/server/src/oauth/grants.rt", "        batch.expect.push((self.account, key.clone(), self.version));\n", ""),
@@ -387,7 +387,7 @@ MUTANTS = [
     ("an app goes at the moment when it is allowed", "crates/server/src/oauth/grants.rt", "                batch.expect.push((0, key.clone(), root.version()));\n", ""),
     ("a row of an app that nobody can read stays", "crates/server/src/oauth/grants.rt", "InUse::read(&row).is_none_or(", "InUse::read(&row).is_some_and("),
     ("rows of apps are written for nothing", "crates/server/src/oauth/grants.rt", "if !batch.meta.is_empty() && !write(server, batch) {", "if !write(server, batch) {"),
-    ('a second press counts', 'crates/server/src/oauth/authorize.rt', 'found.account.still_has(before.epoch) => {}', 'found.account.still_has(before.epoch) && turn.server.limits.let_in(found.number, found.account.epoch, turn.now).0 => {}'),
+    ('a second press counts', 'crates/server/src/oauth/authorize.rt', 'found.account.still_has(before.epoch) => {', 'found.account.still_has(before.epoch) && turn.server.limits.let_in(found.number, found.account.epoch, turn.now).0 => {'),
     # Apps at the methods
     ("what is from before still counts", "crates/server/src/rows.rt", "        epoch == self.epoch\n", "        epoch <= self.epoch\n"),
     ("a stolen password uses up what the new one may", "crates/server/src/limits.rt", 'format!("apps for {}", pay::by_password(account, epoch))', 'format!("apps for {}", account)'),
@@ -768,14 +768,14 @@ MUTANTS = [
     ('a ticket for five minutes', 'crates/server/src/oauth/list.rt', 'const LIVES: u64 = 10 * MINUTE;', 'const LIVES: u64 = 5 * MINUTE;'),
     ('the key of codes signs tickets', 'crates/server/src/oauth.rt', 'HmacKey::new(&secret("oauth list"))', 'HmacKey::new(&secret("oauth code"))'),
     ('a ticket outlives the password', 'crates/server/src/oauth/list.rt', '.filter(|account| account.still_has(ticket.epoch))', ''),
-    ('a ticket is made for no password', 'crates/server/src/oauth/list.rt', 'epoch: found.account.epoch, made', 'epoch: 0, made'),
+    ('a ticket is made for no password', 'crates/server/src/oauth.rt', 'epoch: account.epoch, made', 'epoch: 0, made'),
     ('an app password sees the list', 'crates/server/src/oauth/list.rt', '    if app.is_some() {', '    if false {'),
     ('who is taken down sees the list', 'crates/server/src/oauth/list.rt', '    if found.account.takedown.is_some() {', '    if false {'),
     ('the list inside another page', 'crates/server/src/oauth/list.rt', '    stands_alone(turn.head)?;\n', ''),
     ("the code from the mail isn't used up", 'crates/server/src/oauth/list.rt', '    Ok(finish(list(turn, &found.view, found.number, &found.account, &ticket, None)?, batch))', '    drop(batch);\n    Ok(Done::read(list(turn, &found.view, found.number, &found.account, &ticket, None)?))'),
     ('no code is mailed', 'crates/server/src/oauth/list.rt', '            done.batch = batch;\n', '            drop(batch);\n'),
-    ('the list has no field for the code', 'crates/server/src/oauth/list.rt', 'again(turn, 200, true, false, &was_mailed(&hint))', 'again(turn, 200, false, false, &was_mailed(&hint))'),
-    ('a wrong code takes the field away', 'crates/server/src/oauth/list.rt', 'again(turn, status, field.is_some(), true, text)', 'again(turn, status, false, true, text)'),
+    ('the list has no field for the code', 'crates/server/src/oauth/list.rt', 'again(turn, 200, Asks::Mailed, false, &was_mailed(&hint))', 'again(turn, 200, Asks::Password, false, &was_mailed(&hint))'),
+    ('a wrong code takes the field away', 'crates/server/src/oauth/list.rt', 'again(turn, status, asked.0, true, text)', 'again(turn, status, Asks::Password, true, text)'),
     ('an app that is ended on the page leaves its uploads', 'crates/server/src/oauth/list.rt', 'return Ok(held.end(see(turn, ended)?));', 'return Ok(Done { ended: None, ..held.end(see(turn, ended)?) });'),
     ('nothing is ended', 'crates/server/src/oauth/list.rt', 'return Ok(held.end(see(turn, ended)?));', 'return Ok(Done::read(see(turn, ended)?));'),
     ('the list still has what was ended', 'crates/server/src/oauth/list.rt', '        living.retain(|(id, _)| Some(*id) != ended.grant);\n', ''),
@@ -790,7 +790,7 @@ MUTANTS = [
     ('what waited goes on after a new password', 'crates/server/src/oauth/grants.rt', ' && account.still_has(allowed.epoch) && turn.now < allowed.at + CODE_LIVES;', ' && turn.now < allowed.at + CODE_LIVES;'),
     ('what waited too long is there', 'crates/server/src/oauth/grants.rt', ' && account.still_has(allowed.epoch) && turn.now < allowed.at + CODE_LIVES;', ' && account.still_has(allowed.epoch);'),
     ('an app that was turned away may come again', 'crates/server/src/oauth/grants.rt', '    batch.meta.push((0, asked, Some(spent.write())));\n    batch.meta.push((0, challenge, Some(Vec::new())));\n    batch.meta.push((account', '    batch.meta.push((0, asked, Some(spent.write())));\n    batch.meta.push((account'),
-    ("what waits isn't noted", 'crates/server/src/oauth/authorize.rt', '            grants::expect(&found, &request.id, &client, now, &mut batch)?;\n', '            let _ = now;\n'),
+    ("what waits isn't noted", 'crates/server/src/oauth/authorize.rt', '            grants::expect(&pass, &found, &request.id, &client, now, &mut batch)?;\n', '            let _ = now;\n'),
     ('what nobody came for stays for ever', 'crates/server/src/oauth/grants.rt', '        if is_past(&key, now) {\n            batch.meta.push((found.number, key, None));\n        }\n', '        let _ = (key, now);\n'),
     ('what may still come goes with the next', 'crates/server/src/oauth/grants.rt', '        if is_past(&key, now) {\n', '        if is_past(&key, now) || now > 0 {\n'),
     ('what waited goes after half an hour', 'crates/server/src/oauth/grants.rt', 'now >= at.saturating_add(ANSWERED_WITHIN + CODE_LIVES)', 'now >= at.saturating_add(ANSWERED_WITHIN)'),
@@ -814,7 +814,7 @@ MUTANTS = [
     ('nothing about what apps can do', 'crates/server/src/oauth/page.rt', 'const MOST_SHOWN: usize = 128 * 1024;', 'const MOST_SHOWN: usize = 0;'),
     ("a program that says it's an app", 'crates/server/src/oauth/page.rt', 'None => page.raw("A program on a computer"),', 'None => page.text(client),'),
     ('the wrong day', 'crates/server/src/oauth/page.rt', 'text(&day(grants::ends_unused(grant)))', 'text(&day(grant.ends))'),
-    ('each page sends people back to an app', 'crates/server/src/oauth/page.rt', '    [list::PATH, list::END].contains(&route.nsid)\n', '    route.nsid.is_empty()\n'),
+    ('each page sends people back to an app', 'crates/server/src/oauth/page.rt', '    [list::PATH, list::END].contains(&route.nsid) || touches::is_here(route.nsid)\n', '    route.nsid.is_empty()\n'),
     ('the address is markup', 'crates/server/src/oauth/page.rt', '    page.raw("</h2><p><code>").text(client)', '    page.raw("</h2><p><code>").part(Html::new().raw(Box::leak(client.to_string().into_boxed_str())))'),
     ('the directory with a port is another one', 'crates/server/src/oauth/clients.rt', "rest.find([':', '/', '?'])", "rest.find(['/', '?'])"),
     ('the directory by http is another one', 'crates/server/src/oauth/clients.rt', 'url.split_once("://").map_or(url, |(_, rest)| rest)', 'url.strip_prefix("https://").unwrap_or(url)'),
@@ -1024,9 +1024,9 @@ MUTANTS = [
 ]
 
 
-def test(tree):
+def test(tree, tests=TESTS):
     ran = subprocess.run(
-        [ROOT / "tools/limited", tree / "tools/surface/check.sh", "test", "--no-fail-fast", "-p", "tests", "-p", "server", "-p", "diamondback", "--", TESTS, *BESIDE], env=os.environ | {"SCRATCH": str(WORK / "check")},
+        [ROOT / "tools/limited", tree / "tools/surface/check.sh", "test", "--no-fail-fast", "-p", "tests", "-p", "server", "-p", "diamondback", "--", tests, *BESIDE], env=os.environ | {"SCRATCH": str(WORK / "check")},
         capture_output=True, text=True)
     if ran.returncode in (124, 137):
         return [], 0, f"tools/limited ended it with {ran.returncode}: no test caught this\n{ran.stdout[-1000:]}"
@@ -1036,13 +1036,13 @@ def test(tree):
     return failed, sum(int(count) for count in passed) if len(passed) == 3 else 0, ran.stdout + ran.stderr
 
 
-def main():
+def main(mutants=MUTANTS, tests=TESTS):
     wanted = sys.argv[1:]
     tree = WORK / "tree"
     shutil.rmtree(tree, ignore_errors=True)
     for folder in ("crates", "tools", "vectors"):
         shutil.copytree(ROOT / folder, tree / folder)
-    failed, passed, said = test(tree)
+    failed, passed, said = test(tree, tests)
     if failed or not passed:
         print(said[-3000:])
         print("The copy without a mistake doesn't pass, so nothing can be said.")
@@ -1050,7 +1050,7 @@ def main():
     print(f"as it is: {passed} tests pass")
 
     bad = count = 0
-    for name, file, *changes in MUTANTS:
+    for name, file, *changes in mutants:
         if wanted and not any(it in name or it in file for it in wanted):
             continue
         count += 1
@@ -1064,10 +1064,10 @@ def main():
         for before, after in zip(changes[::2], changes[1::2]):
             changed = changed.replace(before, after)
         path.write_text(changed)
-        failed, passed, said = test(tree)
+        failed, passed, said = test(tree, tests)
         path.write_text(text)
         if failed:
-            print(f"noticed  {name}: {', '.join(it.removeprefix(TESTS + '::') for it in failed)}", flush=True)
+            print(f"noticed  {name}: {', '.join(it.removeprefix(tests + '::') for it in failed)}", flush=True)
         else:
             print(f"MISSED   {name}" if passed else f"BROKEN   {name}\n{said[-1500:]}", flush=True)
             bad += 1
@@ -1075,4 +1075,5 @@ def main():
     return 1 if bad else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

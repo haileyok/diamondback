@@ -2,7 +2,7 @@
 
 use crate::settings::{self, SECRETS};
 use backup::first::{self, Begun, Origin};
-use backup::restore::{Source, Wish, best, restore, wait_for_end};
+use backup::restore::{Source, Wish, newest_of, restore, wait_for_end};
 use backup::seal::Keys;
 use backup::when::{MINUTE, iso, now_ms, precise, read_iso, span};
 use backup::common::shown;
@@ -50,14 +50,23 @@ pub fn begin_restored(backup: &Option<backup::Settings>, data: &Path) -> Result<
         return Err("THE OLD SERVER GOES ON WITH ITS BACKUP while this one begins with the data that were restored from it. Stop it for good, and then restore the backup again, into a new folder".to_string());
     }
     begun.finish()?;
-    tell(&format!("others will hear of its {} accounts{}", count, if begun.origin.ends_sessions { ", and all sessions and app passwords have ended" } else { "" }));
+    tell(&format!("others will hear of its {} accounts{}", count, ended(&begun.origin)));
     Ok(())
+}
+
+/// What of those who were signed in has ended.
+fn ended(origin: &Origin) -> &'static str {
+    match (origin.ends_sessions, origin.ends_apps) {
+        (_, true) => ", and all sessions and app passwords have ended",
+        (true, false) => ", and all sessions and the access of all apps have ended. App passwords are as these data have them",
+        (false, false) => "",
+    }
 }
 
 /// Writes into the store what the server has to know of the restore.
 fn mark(begun: &Begun) -> Result<u64, String> {
     let row = Restore { life: begun.jump.life, from: begun.jump.from, to: begun.jump.to, of_ms: begun.origin.of_ms, at_ms: begun.now_ms, accounts: None };
-    mark_restore(&begun.store, &row, (begun.spoken, begun.silent_ms), &begun.origin.broken, begun.origin.ends_sessions, || settle(&begun.store))
+    mark_restore(&begun.store, &row, (begun.spoken, begun.silent_ms), &begun.origin.broken, begun.origin.ends_sessions, begun.origin.ends_apps, || settle(&begun.store))
 }
 
 /// Begins the backups, if there are to be any. An error says why no server may run on these data.
@@ -243,8 +252,9 @@ fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, St
     let wish = Wish { folder: folder.clone(), time_ms };
     // First, so that whatever comes after it is seen when a server starts with these data.
     let (seen, _) = first::traces(&sources, None).map_err(|why| if sources.len() > 1 { format!("{}. To go on without that backup, leave it out of the settings", why) } else { why })?;
-    let source = newest_of(&sources, &wish)?;
-    let restored = restore(source, &wish)?;
+    let (source, others) = newest_of(&sources, &wish)?;
+    let mut restored = restore(source, &wish)?;
+    restored.compare(&others);
 
     let ends = ends.unwrap_or(!restored.is_newest);
     let origin = Origin {
@@ -259,6 +269,7 @@ fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, St
         seen_ms: seen.seen_ms,
         seq,
         ends_sessions: ends,
+        ends_apps: ends,
         broken: restored.broken.iter().map(|its| (its.account, its.whole_ms.unwrap_or(0))).collect(),
         to: 0,
     };
@@ -300,7 +311,7 @@ fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, St
     if ends {
         tell("ALL SESSIONS AND APP PASSWORDS END WITH THAT, so everybody has to sign in again. A password that somebody has changed since then is the old one again: tell whoever did");
     } else {
-        tell("sessions go on. What was revoked or changed after that moment is as it was before");
+        tell("sessions go on. What was revoked or changed after that moment is as it was before: A SESSION THAT SOMEBODY HAS ENDED SINCE, AN APP PASSWORD, A YUBIKEY THAT WAS ADDED. If that was because of a thief, use --end-sessions");
     }
     let mut is_right = true;
     for (what, mark) in &restored.secrets {
@@ -325,12 +336,10 @@ fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, St
             tell(&format!("  To keep what all others have written since, start the server with {}, and carry over what is off from the moments above", folder.display()));
             tell(&format!("  To have everybody whole, and lose those {} of everybody, start it with another folder: diamondback restore --before {} ANOTHER_FOLDER", lost, moment));
         }
-        if let Some(short) = &restored.short {
-            tell(&format!("THESE DATA ARE THERE, BUT NOT THE NEWEST THAT THE BACKUP HAD: {}. If the bucket keeps versions, look for what is gone there before a server starts with these", short));
-        } else if !are_short.is_empty() {
-            tell(&format!("ALL IS THERE BUT FOR {} ACCOUNTS, and docs/BACKUPS.md, \"An account that isn't whole\", says how to go on with those", are_short.len()));
+        if let Some(words) = last_line(restored.short.as_deref(), are_short.len(), restored.lacking.len(), restored.faults.len()) {
+            tell(&words);
         }
-        is_whole = are_short.is_empty() && restored.short.is_none();
+        is_whole = restored.is_all;
     };
     // Each of them has its signs, and the restored server looks at all of these.
     let mut has_ended = true;
@@ -347,28 +356,6 @@ fn run_restore<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, St
         return Ok(ExitCode::from(4));
     }
     Ok(if is_right { ExitCode::SUCCESS } else { ExitCode::from(2) })
-}
-
-/// Of several backups the one that knows more, as one of them may be hours behind. If one can't be asked, nobody knows that.
-fn newest_of<'a, 'b>(sources: &'a [Source<'b>], wish: &Wish) -> Result<&'a Source<'b>, String> {
-    let mut newest: Option<(&Source, backup::history::Point)> = None;
-    if sources.len() > 1 {
-        for source in sources {
-            let point = best(source, wish).map_err(|why| format!("{}: {}. To take the other backup all the same, leave this one out of the settings", source.target.text(), why))?;
-            let Some(point) = point else {
-                (source.say)(&format!("{} has nothing to restore", source.target.text()));
-                continue;
-            };
-            (source.say)(&format!("{} has all that was done before {}", source.target.text(), precise(point.sure_ms)));
-            if newest.as_ref().is_none_or(|(_, before)| before.at < point.at) {
-                newest = Some((source, point));
-            }
-        }
-    }
-    if let Some((source, _)) = &newest {
-        (source.say)(&format!("so it comes from {}", source.target.text()));
-    }
-    newest.map(|(source, _)| source).or(sources.first()).ok_or_else(|| "there is no backup".to_string())
 }
 
 /// Brings to the disk what was written, by hand, as the store has no threads here.
@@ -423,6 +410,11 @@ fn run_renumber<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, S
     let begun = first::renumber(&folder, &sources, seq, of_ms, ends, !sources.is_empty(), has_ended)?;
     let count = mark(&begun)?;
     begun.finish()?;
+    tell(if begun.origin.ends_apps {
+        "ALL SESSIONS AND APP PASSWORDS HAVE ENDED, so everybody has to sign in again. A password or a YubiKey that somebody has changed since this copy is the old one again: tell whoever did"
+    } else {
+        "ALL SESSIONS HAVE ENDED, AND THE ACCESS OF ALL APPS, so everybody has to sign in again. App passwords are as they were in this copy, also those that somebody has revoked since. So are passwords and YubiKeys: tell whoever changed one"
+    });
     tell(&format!(
         "a server can go on with {}. The firehose goes on at {}, and others will hear of its {} accounts, as after a restore. The server that has gone on since this copy must never start again",
         folder.display(),
@@ -430,6 +422,34 @@ fn run_renumber<'a, I: Iterator<Item = &'a str>>(words: I) -> Result<ExitCode, S
         count
     ));
     Ok(ExitCode::SUCCESS)
+}
+
+/// What a restore says last if something is missing: of what kind, and how many. `short`: `Restored::short`. The other three are how many accounts are off, how many blobs aren't there, and how many files were damaged
+/// before they were backed up. deploy/quick reads how it begins.
+fn last_line(short: Option<&str>, accounts: usize, blobs: usize, faults: usize) -> Option<String> {
+    let start = "The lines above name them. A server can be started with these data as they are";
+    let pictures = if blobs == 1 { "PICTURE OR VIDEO" } else { "PICTURES OR VIDEOS" };
+    let mut kinds: Vec<String> = Vec::new();
+    if accounts > 0 {
+        kinds.push(format!("{} ACCOUNTS", accounts));
+    }
+    if blobs > 0 {
+        kinds.push(format!("{} {}", blobs, pictures));
+    }
+    if faults > 0 {
+        kinds.push(format!("WHAT IS IN {} FILES OF ACCOUNTS THAT WERE DAMAGED ALREADY WHEN THEY WERE BACKED UP", faults));
+    }
+    let all = kinds.join(" AND ");
+    Some(match short {
+        Some(short) => {
+            let besides = if kinds.is_empty() { String::new() } else { format!(" BESIDES, THEY LACK {}.", all) };
+            format!("THESE DATA ARE THERE, BUT NOT THE NEWEST THAT THE BACKUP HAD: {}.{} If the bucket keeps versions, look for what is gone there before a server starts with these", short, besides)
+        }
+        None if accounts > 0 => format!("ALL IS THERE BUT FOR {}, and docs/BACKUPS.md, \"An account that isn't whole\", says how to go on with those", all),
+        None if faults > 0 => format!("NOT ALL IS AS IT WAS WRITTEN: THESE DATA LACK {}. {}", all, start),
+        None if blobs > 0 => format!("THE POSTS ARE ALL THERE, {} {} {} NOT. {}, and whoever uploads one of them again brings it back", blobs, pictures, if blobs == 1 { "IS" } else { "ARE" }, start),
+        None => return None,
+    })
 }
 
 /// What becomes of a server that hasn't this secret.
@@ -466,7 +486,8 @@ fn check_one(target: &Target, keys: &Keys, keep_ms: u64, within: Option<u64>, re
     let checked = backup::checking::check(target, keys, &rows(PathBuf::new()), keep_ms, reads)?;
     // All times in it are by the server's clock, so what that says now is what counts, and not ours.
     let now = checked.sign.as_ref().map_or(now_ms(), |(sign, ago)| sign.time_ms.saturating_add(*ago));
-    let mut is_well = checked.missing_files.is_empty();
+    // As a restore goes by it, too: nothing is missing, but for what is still on its way.
+    let mut is_well = checked.is_all;
     tell(&format!("the backup of {} in {}, life {} of {}", checked.host, target.text(), checked.point.life, checked.lives));
     // With nothing to write there is nothing new, and only a sign says that all is there, as long as what it says is there.
     let sure_ms = match &checked.sign {
@@ -487,9 +508,16 @@ fn check_one(target: &Target, keys: &Keys, keep_ms: u64, within: Option<u64>, re
         is_well = false;
         tell(&format!("DAMAGED, OR GONE: {}. A restore does without it", what));
     }
-    for what in checked.coming.iter().take(20) {
-        tell(&format!("{} is still on its way, as when somebody brings a large repository. Until it is there a restore has that account back off", what));
+    // As long as the server runs that is no loss. Whoever says how old a backup may be means these too.
+    let is_late = |time_ms: u64| within.is_some_and(|within| now.saturating_sub(time_ms) > within);
+    for (time_ms, what) in checked.coming.iter().take(20) {
+        let late = if is_late(*time_ms) { ". THAT IS TOO LONG AGO" } else { "" };
+        tell(&format!("{} is still on its way since {}, as when somebody brings a large repository. Until it is there a restore lacks it, and has an account back off if it is one of its files{}", what, iso(*time_ms), late));
     }
+    if checked.coming.len() > 20 {
+        tell(&format!("and {} more are on their way", checked.coming.len() - 20));
+    }
+    is_well &= !checked.coming.iter().any(|(time_ms, _)| is_late(*time_ms));
     for what in checked.missing_files.iter().take(20) {
         tell(&format!("THIS IS MISSING: {}. A restore has the account that needs it back off, or goes back to an earlier moment if it is of the server itself", what));
     }
@@ -497,7 +525,10 @@ fn check_one(target: &Target, keys: &Keys, keep_ms: u64, within: Option<u64>, re
         tell(&format!("and {} more", checked.missing_files.len() - 20));
     }
     for what in checked.missing_blobs.iter().take(20) {
-        tell(&format!("{} is missing. It may still be on its way", what));
+        tell(&format!("THIS IS MISSING: {}. A restore brings all else, and ends with 4. Whoever uploads it again brings it back", what));
+    }
+    if checked.missing_blobs.len() > 20 {
+        tell(&format!("and {} more", checked.missing_blobs.len() - 20));
     }
     if checked.lacking > 0 {
         is_well = false;
@@ -538,7 +569,15 @@ fn check_one(target: &Target, keys: &Keys, keep_ms: u64, within: Option<u64>, re
         is_well = false;
         tell("THAT IS TOO LONG AGO");
     }
-    tell(if is_well { "all that is needed is there" } else { "THIS BACKUP NEEDS SOMEBODY TO LOOK AT IT" });
+    let missing = [(checked.missing_files.len(), "FILES"), (checked.missing_blobs.len(), "PICTURES OR VIDEOS")];
+    let missing: Vec<String> = missing.into_iter().filter(|(count, _)| *count > 0).map(|(count, what)| format!("{} {}", count, what)).collect();
+    tell(&match (is_well, checked.coming.len()) {
+        // A server that was restored without some pictures says in its log that it hasn't got them, and nothing in a backup does.
+        (true, 0) => "all that is needed is there, as far as the server has it itself".to_string(),
+        (true, coming) => format!("nothing is lost, but {} files and blobs are still on their way", coming),
+        (false, _) if missing.is_empty() => "THIS BACKUP NEEDS SOMEBODY TO LOOK AT IT".to_string(),
+        (false, _) => format!("THIS BACKUP NEEDS SOMEBODY TO LOOK AT IT: IT LACKS {}", missing.join(" AND ")),
+    });
     Ok(is_well)
 }
 
@@ -607,4 +646,23 @@ fn run_clean() -> Result<ExitCode, String> {
         say::tell(&format!("clean-backup: {} old objects are gone from {}, with {} MB", freed.objects, target.text(), freed.bytes >> 20));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_line_says_what_is_missing() {
+        assert_eq!(last_line(None, 0, 0, 0), None);
+        let says = |short, accounts, blobs, faults| last_line(short, accounts, blobs, faults).unwrap();
+        assert!(says(None, 0, 3, 0).starts_with("THE POSTS ARE ALL THERE, 3 PICTURES OR VIDEOS ARE NOT. The lines above name them. A server can be started with these data as they are"));
+        assert!(says(None, 0, 1, 0).starts_with("THE POSTS ARE ALL THERE, 1 PICTURE OR VIDEO IS NOT."));
+        assert!(says(None, 0, 0, 2).starts_with("NOT ALL IS AS IT WAS WRITTEN: THESE DATA LACK WHAT IS IN 2 FILES OF ACCOUNTS THAT WERE DAMAGED ALREADY WHEN THEY WERE BACKED UP. The lines above name them."));
+        assert!(says(None, 0, 3, 2).starts_with("NOT ALL IS AS IT WAS WRITTEN: THESE DATA LACK 3 PICTURES OR VIDEOS AND WHAT IS IN 2 FILES OF ACCOUNTS THAT WERE DAMAGED"));
+        assert!(says(None, 2, 0, 0).starts_with("ALL IS THERE BUT FOR 2 ACCOUNTS, and docs/BACKUPS.md"));
+        assert!(says(None, 2, 1, 0).starts_with("ALL IS THERE BUT FOR 2 ACCOUNTS AND 1 PICTURE OR VIDEO, and docs/BACKUPS.md"));
+        assert!(says(Some("why"), 0, 0, 0).starts_with("THESE DATA ARE THERE, BUT NOT THE NEWEST THAT THE BACKUP HAD: why. If the bucket"));
+        assert!(says(Some("why"), 1, 2, 0).starts_with("THESE DATA ARE THERE, BUT NOT THE NEWEST THAT THE BACKUP HAD: why. BESIDES, THEY LACK 1 ACCOUNTS AND 2 PICTURES OR VIDEOS. If the bucket"));
+    }
 }

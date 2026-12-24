@@ -192,6 +192,7 @@ func TestAnybody(t *testing.T) {
 	for _, c := range [][3]string{
 		{"POST", "https://example.com/client.json", ErrTarget}, {"DELETE", "https://example.com/x", ErrTarget}, {"GET", "http://example.com/", ErrTarget},
 		{"GET", "https://two.zz/xrpc/one", ErrTarget}, {"GET", "https://TWO.zz./", ErrTarget}, {"GET", "https://plc.directory/did:plc:a", ErrTarget}, {"GET", "https://a.plc.directory/", ErrTarget},
+		{"GET", "https://api.yubico.com/wsapi/2.0/verify?otp=x", ErrTarget}, {"GET", "https://API.yubico.com./", ErrTarget},
 		{"GET", "https://1.2.3.4/", ErrTarget}, {"GET", "https://[2606:4700::1111]/", ErrTarget}, {"GET", "https://0x7f.1/", ErrTarget}, {"GET", "https://localhost/", ErrTarget}, {"GET", "https://a.test/", ErrTarget},
 		{"GET", "https://example.com:8443/", ErrTarget}, {"GET", "https://a@example.com/", ErrTarget}, {"GET", "https://example.com../", ErrTarget},
 		{"GET", "https://example.com/xrpc/com.atproto.sync.requestCrawl", ErrTarget}, {"GET", "https://example.com/xrpc/com.atproto.sync.requestCrawl?hostname=a.zz", ErrTarget}, {"GET", "https://example.com/a//com.atproto.sync.request%43rawl/", ErrTarget},
@@ -235,6 +236,51 @@ func TestAnybody(t *testing.T) {
 		t.Errorf("without rules: dialed %v", f.dialed()[before:])
 	}
 	says("GET", "https://example.com/", "")
+}
+
+// One path that takes a query, as that is where the question is, and any host besides. Nobody gets from there to this host by a redirect.
+func TestOnePathWithItsQuery(t *testing.T) {
+	where := ""
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "example.com" {
+			http.Redirect(w, r, where, http.StatusFound)
+			return
+		}
+		io.WriteString(w, "reached")
+	})
+	f.names["api.yubico.com"] = f.names["example.com"]
+	old := f.proxy.Config.Handler.(*Proxy).cfg
+	f.proxy = httptest.NewServer(New(Config{Resolver: f.internet, Roots: old.Roots, Connect: f.connect,
+		Only: rules(t, "GET https://api.yubico.com/wsapi/2.0/verify?", "GET https://*/", "GET,POST https://*/xrpc/")}))
+	defer f.proxy.Close()
+	const right = "https://api.yubico.com/wsapi/2.0/verify"
+	says := func(method, url, want string) {
+		t.Helper()
+		if resp, _, err := f.do(t, method, url, map[string]string{"Egress-Redirects": "3"}, ""); err != nil || resp.Header.Get("Egress-Error") != want {
+			t.Errorf("%s %s: %q %v", method, url, resp.Header.Get("Egress-Error"), err)
+		}
+	}
+	for _, c := range [][2]string{{"GET", right}, {"GET", right + "?"}, {"POST", right + "?a=b"}, {"GET", right + "/?a=b"}, {"GET", right + "2?a=b"}, {"GET", right + "/x?a=b"}, {"GET", right + "%3Fa=b"}, {"GET", "https://api.yubico.com/wsapi/2.0/?a=b"},
+		{"GET", "https://api.yubico.com/wsapi/2.0/x/../verify?a=b"}, {"GET", "https://api.yubico.com/"}, {"GET", "https://api.yubico.com/.well-known/did.json"}, {"GET", "https://api.yubico.com/xrpc/a"}, {"POST", "https://api.yubico.com/xrpc/a"}, {"GET", "https://a.api.yubico.com/"}} {
+		says(c[0], c[1], ErrTarget)
+	}
+	if n := len(f.dialed()); n != 0 {
+		t.Errorf("%d connections", n)
+	}
+	for _, where = range []string{right + "?a=b", "https://api.yubico.com/"} {
+		says("GET", "https://example.com/", ErrRedirect)
+	}
+	// The stand-in has no certificate for this name, so it goes as far as that.
+	before := len(f.dialed())
+	says("GET", right+"?a=b&c=%2B", ErrTLS)
+	if n := len(f.dialed()); n != before+1 {
+		t.Errorf("%d connections", n-before)
+	}
+	for _, text := range []string{"GET https://a.zz/b??", "GET https://a.zz/b?c", "GET https://*/?", "GET,POST https://*/xrpc/?", "TXT a.zz?"} {
+		if r, err := ParseRule(text); err == nil {
+			t.Errorf("%q is taken as %v", text, r)
+		}
+	}
 }
 
 // What somebody who is signed in may have passed on to a service of their own choice: the methods of any public host, and nothing else there.

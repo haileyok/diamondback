@@ -4,7 +4,7 @@ Rattle's compiler gives a program a verdict if its proof checker has accepted a 
 time. **For a server that runs any other file, nothing here applies.** That goes for rustc's build and for `compile.py --checked` too: they check bounds and overflow at run time, and no proof speaks of them.
 
 These programs got the verdict, `proved` and without any axiom, each made from nothing. "In one run" is what `tools/rattle/try-proved` said of the file, which has some 40 tests of the whole server.
-Commits named here are from before this repository's history begins, but for the last six rows. The last one is of the sources in `crates/*/src` as they are here. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
+Commits named here are from before this repository's history begins, but for the last seven rows. The last one is of the sources in `crates/*/src` as they are here. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
 
 | Commit | SHA-256 | Verdict | In one run |
 |---|---|---|---|
@@ -22,7 +22,8 @@ Commits named here are from before this repository's history begins, but for the
 | the sources of 2026-12-23, 01:10 UTC, "Many clients use all cores, .." | d2b57b1047b24237b5eb0d79e897207a06d41eaf0fd8b9f1a391c08a3c40c7c8 | once | `life.py`, `move.py`, `dids.py`, `large_blobs.py`, `pieces.py` and `pull.py` passed |
 | the sources of 2026-12-23, 02:35 UTC, "Backups that go on, .." | 2cbca3d472eb2fb70713ba8bb9d520831d1a8d616d3db5916f8cd4ea4c721016 | once | all passed, and so did all of `deploy/check-all`, some lines of it only after two of its scripts were mended |
 | the sources of 2026-12-23, 09:44 UTC, "Backups that always fit .." | 2e958249f07da971ee3ddf6d447c187a81643495ca188c9b1ea9e6f9cb82202b | once | all passed |
-| this one | e0008c140565d13dab882aff7c5131fe2aa13cdaf3d5e7068269bf8491d72207 | once | not run yet as a whole. `life.py`, `move.py`, `dids.py`, `large_blobs.py`, `pieces.py` and `pull.py` passed on this very file, and `deploy/`'s checks haven't been run with it |
+| the sources of 2026-12-23, 12:56 UTC, "Docker Compose behind a Cloudflare tunnel, .." | e0008c140565d13dab882aff7c5131fe2aa13cdaf3d5e7068269bf8491d72207 | once | all passed. `deploy/`'s checks haven't been run with it |
+| this one | 75829008ebc7c3904d5b6ded85d5951b23e7a64993b7b9415c815153c90173d4 | twice, with the same file to the last byte | all passed, `appview.py` in a second run: in the first it signed a token of its own with an epoch as they were before, which the server is right to refuse, and that is mended in the script. `deploy/`'s checks haven't been run with it as a whole |
 
 The sentence below may be used of a server only when the file that it runs is one of those, and when it runs in the container of `deploy/`, or in another place that keeps to the table under "What it assumes of the machine and of the start".
 [DOCKER.md](DOCKER.md#what-of-the-proof-is-true-here) says how the compose project stands to that table.

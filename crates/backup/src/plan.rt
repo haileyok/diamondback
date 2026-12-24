@@ -1,0 +1,383 @@
+//! What a restore decides, without asking anybody: which of the pieces that are there make the log up to a point, and whether anything speaks of more than what came back. specs/Restoring.antt says what each of these
+//! promises, and what follows for whoever reads that all is there.
+
+#![dialect(Rattle)]
+
+use crate::names::Piece;
+
+ghost { from Rattle.backup.specs.Restoring use All, Any, In, IsAll, IsAsItWas, IsLine, IsNewest, Leapt, Named, NoneNamed, NotBehind, OnlyWhatIsThere, Reaches, StandsAlone, Unbroken };
+ghost { from Rattle.backup.specs.Steps use Its, LeaptIn, OfLine, Went };
+ghost { from Rattle.backup.specs.Types use cut_data, cuts_data, life_data, line_data, lives_data, piece_data };
+ghost { from std.List use map };
+
+/// A piece of the log, and how far it counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    pub piece: Piece,
+    pub until: u64,
+}
+
+/// The log of a life from a position on, as far as nothing is missing.
+#[derive(Clone, Debug, Drop)]
+pub struct Log {
+    pub cuts: Vec<Cut>,
+    pub end: u64,
+}
+
+/// What is known of a life: by the names that are there, by its claim, and by the last sign of its server.
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    pub number: u32,
+    /// Where its own log begins, and when it was claimed.
+    pub first: u64,
+    pub time_ms: u64,
+    /// The life that it goes on from, and up to where that counts. 0: one that isn't here.
+    pub base: Option<(u32, u64)>,
+    /// Where its log goes on further ahead, from and to.
+    pub jumps: &'a [(u64, u64)],
+    /// The pieces that are there by their names, by their start, but for those that didn't open.
+    pub pieces: &'a [Piece],
+    /// The largest end in any name, also of a piece that is damaged, and how far the last sign says that the log had been sent. 0: nothing says anything.
+    pub named: u64,
+    pub said: u64,
+}
+
+// ---- The log up to a point
+
+/// Goes on with the best piece so far, if that reaches further.
+fn take(best: &Option<Piece>, until: u64, log: &mut Log) -> bool
+    requires { (piece : _) → best.now ≡ Some piece → piece.start ≤ log.old.end }
+    ensures went {
+        (pieces : List _) → ((piece : _) → best.now ≡ Some piece → In (piece_data piece) pieces)
+        → Went (Its pieces until) (λ _. ⊥) log.old.end log.new.end (cuts_data log.old.cuts) (cuts_data log.new.cuts)
+    }
+    ensures on { log.old.end ≤ log.new.end }
+{
+    let Some(piece) = best else { return false };
+    if piece.end <= log.end || until <= log.end {
+        return false;
+    }
+    let end = if piece.end < until { piece.end } else { until };
+    log.cuts.push(Cut { piece: *piece, until: end });
+    log.end = end;
+    true
+}
+
+/// Goes on with the pieces of one life, as far as they reach and not beyond `until`.
+///
+/// The next piece may begin inside of the one before: a larger one ends where a group does, and that is often in the middle of a small one. If the next larger one isn't there, that small one goes on. What two of them have
+/// both is the same, so of all that begin at the end so far or in front of it the one is right that reaches furthest.
+fn walk(pieces: &[Piece], until: u64, log: &mut Log)
+    ensures went { Went (Its (map piece_data pieces.now) until) (λ _. ⊥) log.old.end log.new.end (cuts_data log.old.cuts) (cuts_data log.new.cuts) }
+{
+    let mut best: Option<Piece> = None;
+    'pieces: for piece in pieces {
+        if piece.start > log.end && (!take(&best, until, log) || piece.start > log.end) {
+            return;
+        }
+        let is_better = match &best {
+            Some(best) => piece.end >= best.end,
+            None => true,
+        };
+        if is_better {
+            best = Some(*piece);
+        }
+    }
+    take(&best, until, log);
+}
+
+/// If the lives before were never here, this one has their log too, as far as its store did.
+fn leap(pieces: &[Piece], first: u64, until: u64, jumps: &[(u64, u64)], log: &mut Log)
+    ensures went {
+        Went (Its (map piece_data pieces.now) until) (λ at. Any (λ jump. (jump.0 ≤ at) × (at < jump.1)) jumps.now)
+            log.old.end log.new.end (cuts_data log.old.cuts) (cuts_data log.new.cuts)
+    }
+{
+    let [(from, to), rest @ ..] = jumps else { return };
+    if log.end < *to && *from <= until {
+        walk(pieces, *from, log);
+        if log.end == *from && *to < first {
+            log.end = *to;
+        }
+    }
+    leap(pieces, first, until, rest, log);
+}
+
+/// Goes over to the log of a life that begins ahead of where the one before it ends. Whether that is where it goes on from.
+fn enter(its: &Known, until: u64, log: &mut Log) -> bool
+    ensures went { Went (Its (life_data its.now).pieces until) (λ at. Leapt at (life_data its.now)) log.old.end log.new.end (cuts_data log.old.cuts) (cuts_data log.new.cuts) }
+{
+    if its.first <= log.end {
+        return true;
+    }
+    let Some((_, at)) = its.base else { return false };
+    leap(its.pieces, its.first, until, its.jumps, log);
+    if log.end != at {
+        return false;
+    }
+    log.end = its.first;
+    true
+}
+
+/// The log of these lives, one after the other, each up to where it counts.
+fn follow(line: &[(Known, u64)], log: &mut Log)
+    ensures went { Went (OfLine (line_data line.now)) (LeaptIn (line_data line.now)) log.old.end log.new.end (cuts_data log.old.cuts) (cuts_data log.new.cuts) }
+{
+    let [(its, until), rest @ ..] = line else { return };
+    if log.end < *until {
+        if !enter(its, *until, log) {
+            return;
+        }
+        walk(its.pieces, *until, log);
+    }
+    follow(rest, log);
+}
+
+/// The life of this number.
+pub fn find<'a>(all: &[Known<'a>], number: u32) -> Option<Known<'a>>
+    ensures there { (it : _) → result ≡ Some it → In (life_data it) (lives_data all.now) × (it.number ≡ number) }
+{
+    let [its, rest @ ..] = all else { return None };
+    if its.number == number { Some(*its) } else { find(rest, number) }
+}
+
+/// A life and those that it goes on from, the first one first, each with the position up to which it counts.
+fn add_line<'a>(all: &[Known<'a>], number: u32, until: u64, line: &mut Vec<(Known<'a>, u64)>)
+    ensures adds { (more : List _) × (line_data line.new ≡ line_data line.old ++ more) × IsLine (lives_data all.now) number until more }
+{
+    let Some(its) = find(all, number) else { return };
+    // A later one goes on from an earlier one, so this ends.
+    if let Some((base, at)) = its.base
+        && base < number
+    {
+        add_line(all, base, at, line);
+    }
+    line.push((its, until));
+}
+
+pub fn line_of<'a>(all: &[Known<'a>], number: u32) -> Vec<(Known<'a>, u64)>
+    ensures { IsLine (lives_data all.now) number (2 ^ 64 - 1) (line_data result) }
+{
+    let mut line = Vec::new();
+    add_line(all, number, u64::MAX, &mut line);
+    line
+}
+
+/// The log that a server has of these lives, from this position on. It has to be where a file of the log begins.
+pub fn log_from(line: &[(Known, u64)], from: u64) -> Log
+    ensures went { Went (OfLine (line_data line.now)) (LeaptIn (line_data line.now)) from result.end [] (cuts_data result.cuts) }
+{
+    let mut log = Log { cuts: Vec::new(), end: from };
+    follow(line, &mut log);
+    log
+}
+
+/// The log of these lives from here up to a point, if all of it is there.
+pub fn up_to(line: &[(Known, u64)], from: u64, at: u64) -> Option<Vec<Cut>>
+    ensures whole {
+        (cuts : _) → result ≡ Some cuts
+        → Reaches (line_data line.now) from at (cuts_data cuts) × OnlyWhatIsThere (line_data line.now) (cuts_data cuts) × NotBehind at (cuts_data cuts)
+    }
+{
+    let log = log_from(line, from);
+    if log.end < at {
+        return None;
+    }
+    let mut cuts: Vec<Cut> = Vec::new();
+    let mut last = 0;
+    'cuts: for cut in &log.cuts {
+        if cut.piece.start < at {
+            last = if cut.until < at { cut.until } else { at };
+            cuts.push(Cut { piece: cut.piece, until: last });
+        }
+    }
+    if last == at && !cuts.is_empty() { Some(cuts) } else { None }
+}
+
+// ---- What speaks of more
+
+/// The newest life that is known.
+fn newest_of<'a>(all: &[Known<'a>]) -> Option<Known<'a>>
+    ensures there { (it : _) → result ≡ Some it → In (life_data it) (lives_data all.now) × All (λ other. other.number ≤ it.number) (lives_data all.now) }
+    ensures none { result ≡ None → all.now ≡ [] }
+{
+    let [its, rest @ ..] = all else { return None };
+    match newest_of(rest) {
+        Some(other) if other.number >= its.number => Some(other),
+        _ => Some(*its),
+    }
+}
+
+/// Whether none of these numbers is larger than this one.
+fn none_behind(numbers: &[u32], last: u32) -> bool
+    ensures { result ≡ true ↔ All (λ number. number ≤ last) numbers.now }
+{
+    let [number, rest @ ..] = numbers else { return true };
+    *number <= last && none_behind(rest, last)
+}
+
+/// Whether nothing speaks of a state that is newer than the one at `at` in the life `life`. `lost` are the lives without a claim.
+pub fn is_newest(all: &[Known], lost: &[u32], life: u32, at: u64) -> bool
+    ensures { result ≡ true → IsNewest (lives_data all.now) lost.now life at }
+{
+    let Some(last) = newest_of(all) else { return false };
+    if !none_behind(lost, life) {
+        return false;
+    }
+    if last.number == life {
+        return last.named <= at && last.said <= at;
+    }
+    // If a server had only begun with the last life, the newest state is the one that it went on from.
+    let Some((base, its_at)) = last.base else { return false };
+    base == life && its_at == at && life > 0 && last.named <= last.first && last.said <= last.first
+}
+
+/// Whether a life that goes on from this one had more of it than up to `at`.
+fn has_later_base(all: &[Known], number: u32, at: u64) -> bool
+    ensures { result ≡ false → All (λ other. (its_at : ℕ) → other.base ≡ Some (number, its_at) → its_at ≤ at) (lives_data all.now) }
+{
+    let [its, rest @ ..] = all else { return false };
+    if let Some((base, its_at)) = its.base
+        && base == number
+        && its_at > at
+    {
+        return true;
+    }
+    has_later_base(rest, number, at)
+}
+
+/// Whether one of these has what comes right behind this position.
+fn goes_on(pieces: &[Piece], at: u64) -> bool
+    ensures { result ≡ true → Any (λ piece. (piece.start ≤ at) × (at < piece.end)) (map piece_data pieces.now) }
+{
+    'pieces: for piece in pieces {
+        if piece.start <= at && at < piece.end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether one of these is from behind this time.
+fn is_later(pieces: &[Piece], time_ms: u64) -> bool
+    ensures { result ≡ true → Any (λ piece. time_ms < piece.time) (map piece_data pieces.now) }
+{
+    'pieces: for piece in pieces {
+        if piece.time_ms > time_ms {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether nothing of a life is missing right behind a position: nothing says that its log went on, or the piece is there that has what comes next.
+pub fn is_unbroken(all: &[Known], its: &Known, at: u64) -> bool
+    ensures { result ≡ true → Unbroken (lives_data all.now) at (life_data its.now) }
+{
+    (its.named <= at && its.said <= at && !has_later_base(all, its.number, at)) || goes_on(its.pieces, at)
+}
+
+/// Whether nothing of the lives behind this one is missing that may be from before a time. `all`: all lives, also those that aren't asked about.
+fn are_later(all: &[Known], some: &[Known], life: u32, time_ms: u64) -> bool
+    ensures {
+        result ≡ true
+        → All (λ it. life < it.number → it.time ≤ time_ms → Unbroken (lives_data all.now) it.first it × (StandsAlone it → ⊥)) (lives_data some.now)
+    }
+{
+    let [its, rest @ ..] = some else { return true };
+    let is_fine = its.number <= life || its.time_ms > time_ms || (its.base_is_here() && is_unbroken(all, its, its.first));
+    is_fine && are_later(all, rest, life, time_ms)
+}
+
+impl Known<'_> {
+    /// Whether it goes on from another one that was here, or is the first of all.
+    pub fn base_is_here(&self) -> bool
+        ensures { result ≡ true → StandsAlone (life_data self.now) → ⊥ }
+    {
+        self.number <= 1 || !matches!(self.base, Some((0, _)))
+    }
+}
+
+/// Whether nothing speaks of a state from before a time that is newer than the one at `at` in the life `life`. `wanted`: the newest moment from before that time that a name says.
+pub fn is_as_it_was(all: &[Known], lost: &[u32], wanted: Option<(u32, u64)>, life: u32, at: u64, time_ms: u64) -> bool
+    ensures { result ≡ true → IsAsItWas (lives_data all.now) lost.now life at time_ms × NoneNamed wanted life at }
+{
+    if let Some((its, its_at)) = wanted
+        && (its > life || (its == life && its_at > at))
+    {
+        return false;
+    }
+    let Some(its) = find(all, life) else { return false };
+    // No server begins a life while the one before it still writes. So if that wrote after this time, one that nobody knows began later.
+    (none_behind(lost, life) || is_later(its.pieces, time_ms)) && is_unbroken(all, &its, at) && are_later(all, all, life, time_ms)
+}
+
+// ---- What came
+
+/// Of so many things those that didn't come, by their numbers, if these did.
+pub fn missing(count: usize, came: &[usize]) -> Vec<usize>
+    ensures { (number : ℕ) → number < count → In number came.now ⊎ In number result }
+{
+    let mut has_come = vec![false; count];
+    'came: for number in came {
+        if *number < count {
+            has_come[*number] = true;
+        }
+    }
+    let mut missing = Vec::new();
+    let mut number = 0;
+    'all: while number < count {
+        if !has_come[number] {
+            missing.push(number);
+        }
+        number += 1;
+    }
+    missing
+}
+
+// ---- What a restore may say
+
+/// What came back.
+#[derive(Clone, Copy)]
+pub struct Given<'a> {
+    pub life: u32,
+    pub at: u64,
+    /// From where on the store needs its log, and the pieces that were fetched for that.
+    pub from: u64,
+    pub cuts: &'a [Cut],
+    /// So many files of accounts does the state name, and these came as they were, by their numbers.
+    pub files: usize,
+    pub came: &'a [usize],
+    /// The same of the blobs that the accounts' rows name.
+    pub blobs: usize,
+    pub brought: &'a [usize],
+    /// How much of what came was damaged already when it was backed up.
+    pub faults: usize,
+}
+
+fn is_same(one: &Cut, other: &Cut) -> bool
+    ensures { result ≡ true → cut_data one.now ≡ cut_data other.now }
+{
+    one.piece.life == other.piece.life && one.piece.start == other.piece.start && one.piece.end == other.piece.end && one.piece.time_ms == other.piece.time_ms && one.until == other.until
+}
+
+fn are_same(cuts: &[Cut], others: &[Cut]) -> bool
+    ensures { result ≡ true → cuts_data cuts.now ≡ cuts_data others.now }
+{
+    let [cut, rest @ ..] = cuts else { return others.is_empty() };
+    let [other, more @ ..] = others else { return false };
+    is_same(cut, other) && are_same(rest, more)
+}
+
+/// Whether nothing is missing in what came back. Only then may a restore end without a word about that. `before`: the moment that somebody asked for, if it isn't the newest one, and `wanted` as for `is_as_it_was`.
+pub fn is_all(all: &[Known], lost: &[u32], before: Option<u64>, wanted: Option<(u32, u64)>, given: &Given) -> bool
+    ensures { result ≡ true → IsAll (lives_data all.now) lost.now before wanted given.now.life given.now.at given.now.from (cuts_data given.now.cuts.now) given.now.files given.now.came.now given.now.blobs given.now.brought.now given.now.faults }
+{
+    let line = line_of(all, given.life);
+    let Some(cuts) = up_to(&line, given.from, given.at) else { return false };
+    let is_there = match before {
+        None => is_newest(all, lost, given.life, given.at),
+        Some(time_ms) => is_as_it_was(all, lost, wanted, given.life, given.at, time_ms),
+    };
+    is_there && are_same(&cuts, given.cuts) && missing(given.files, given.came).is_empty() && missing(given.blobs, given.brought).is_empty() && given.faults == 0
+}

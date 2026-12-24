@@ -12,6 +12,7 @@ use crate::oauth::tokens::Caller;
 use crate::points::Meter;
 use crate::records::{NOTE, create, delete};
 use crate::world::{Ask, Reply, World, reply};
+use crate::yubikeys;
 use server::{Auth, OAUTH, ROUTES, Route, Step, Verb, route_for};
 use std::collections::BTreeSet;
 use store::Reads;
@@ -580,6 +581,7 @@ fn whatever_writes_has_somebody_who_pays() {
     let world = World::with(|config| {
         services(config);
         (config.has_oauth, config.has_rate_limits, config.has_pulls) = (true, true, true);
+        config.yubico = yubikeys::yubico();
     });
     publish(&world, APP);
     let nonce = nonce(&world);
@@ -696,6 +698,15 @@ fn whatever_writes_has_somebody_who_pays() {
     writer.asks(refresh(&made.at("refreshJwt")));
     let known = Ask::post("com.atproto.identity.refreshIdentity", &format!(r#"{{"identifier":"{did}"}}"#));
     writer.asks(known.bearer(&made.at("accessJwt")));
+    // A key, another one that needs a touch of the first, and its end
+    let (mut first, mut second) = (yubikeys::new_key(&writer.world, 1), yubikeys::new_key(&writer.world, 2));
+    let page = yubikeys::shown_to(&writer.world, &did, "alice-pass", "");
+    writer.sees(yubikeys::ADD, 200, |world| yubikeys::add(world, &yubikeys::ticket(&page), &first.touch(), ""));
+    let page = writer.sees(yubikeys::PATH, 200, |world| yubikeys::shown_to(world, &did, "alice-pass", &first.touch()));
+    let mut page = writer.sees(yubikeys::ADD, 200, |world| yubikeys::add(world, &yubikeys::ticket(&page), &second.touch(), ""));
+    for key in [&first, &second] {
+        page = writer.sees(yubikeys::REMOVE, 200, |world| yubikeys::remove(world, &yubikeys::ticket(&page), key));
+    }
     writer.asks(request_reset("alice@example.org"));
     let code = mailed(&writer.world, "password reset");
     writer.asks(reset(&code, "another-pass"));

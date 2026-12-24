@@ -24,7 +24,7 @@ Each depends only on those above it.
 |---|---|---|
 | `say` | lines on standard error, for whoever runs the server | never panics and never waits, whatever becomes of the log |
 | `encoding` | varint, base32 (lower, no pad), base32-sortable, base58btc, base64url, hex | `decode (encode x) = Some x`; `decode` accepts only what `encode` writes |
-| `hash` | SHA-256, HMAC, HKDF, PBKDF2, SHA-1 (WebSocket handshake only) | equals a direct transcription of FIPS 180-4 |
+| `hash` | SHA-256, HMAC, HKDF, PBKDF2, and SHA-1 for the WebSocket handshake and for the HMAC that YubiCloud signs with | equals a direct transcription of FIPS 180-4 |
 | `cipher` | ChaCha20-Poly1305, for backups alone | tested: equals RFC 8439, by vectors that OpenSSL made |
 | `cbor` | DAG-CBOR values, canonical encoder, strict decoder, CIDs | round trip; only the canonical form is accepted; total on all input |
 | `syntax` | DID, handle, NSID, record key, TID, at-uri, datetime | a value of the type satisfies the grammar (type invariant); TIDs strictly increase |
@@ -33,6 +33,7 @@ Each depends only on those above it.
 | `car` | CAR v1 writer and reader | round trip |
 | `curve` | secp256k1 and P-256: field and scalar arithmetic, ECDSA sign (RFC 6979, low-S) and verify, did:key | arithmetic equals that of the integers mod p; verify accepts what sign makes |
 | `password` | scrypt, in the reference's stored format | equals RFC 7914 |
+| `factor` | what a sign-in needs if the account has YubiKeys, and what an answer from Yubico is worth | nobody gets in by the password alone (specs/Promises.antt) |
 | `token` | JWTs: HS256 sessions, ES256K/ES256 service auth | a token that verifies was signed with that key, for that audience and time |
 | `space` | what permissioned spaces need below the server: set hashes and commits of repos, MACs under a shared secret, delegation tokens and credentials, signed requests, STAR archives | the set hash doesn't depend on the order; an archive that is taken as whole has exactly its commit's records |
 | `gzip` | gzip for answers; gunzip and inflate with a limit for bodies | gunzip of gzip gives the bytes back, and the limit holds |

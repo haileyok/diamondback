@@ -3,12 +3,14 @@
 //! Nobody is ever signed in here either. The password is given once for the list. With that comes a ticket, in the page and nowhere else, that is good for some
 //! minutes and for nothing but this list, so that each button needn't ask for the password again.
 
+use crate::account;
 use crate::clock::MINUTE;
 use crate::fault::Fault;
 use crate::limits;
 use crate::oauth::authorize::{self, finish, stands_alone, was_mailed, why_not};
 use crate::oauth::grants::{self, Fate};
-use crate::oauth::page::{self, Note, Who};
+use crate::oauth::page::{self, Asks, Note, Place, Who};
+use crate::oauth::ticket_for;
 use crate::obj::text_of;
 use crate::pay::Payer;
 use crate::rows::{self, Account};
@@ -27,39 +29,39 @@ const LIVES: u64 = 10 * MINUTE;
 /// `GET`: who is it?
 pub fn ask(turn: &mut Turn) -> Result<Done, Stop> {
     stands_alone(turn.head)?;
-    Ok(Done::read(page::who(turn.server, 200, &Who { identifier: "", wants_code: false, note: None })))
+    Ok(Done::read(page::who(turn.server, 200, &Who { place: Place::Apps, identifier: "", asks: Asks::Password, note: None })))
 }
 
 /// `POST`: the list, for whoever has the password.
 pub fn show(turn: &mut Turn) -> Result<Done, Stop> {
     let input = turn.input;
     let sent = |name: &str| text_of(input, name).unwrap_or_default();
-    let (identifier, password, field) = (sent("identifier"), sent("password"), text_of(input, "code"));
-    let again = |turn: &Turn, status: u16, wants_code: bool, is_bad: bool, text: &str| {
-        page::who(turn.server, status, &Who { identifier: &identifier, wants_code, note: Some(Note { is_bad, text: text.to_string() }) })
+    let (identifier, password, asked) = (sent("identifier"), sent("password"), Asks::of(input));
+    let again = |turn: &Turn, status: u16, asks: Asks, is_bad: bool, text: &str| {
+        page::who(turn.server, status, &Who { place: Place::Apps, identifier: &identifier, asks, note: Some(Note { is_bad, text: text.to_string() }) })
     };
-    let code = field.as_deref().map(|code| code.trim()).filter(|code| !code.is_empty());
-    let login = Login { identifier: &identifier, password: &password, code, had_code: None };
-    let (found, app, batch) = match session::sign_in(turn, &login) {
-        Ok(Entry::Open { found, app, batch }) => (found, app, batch),
+    let login = Login { identifier: &identifier, password: &password, code: asked.1.as_deref(), had_code: None };
+    let (found, app, pass, batch) = match session::sign_in(turn, &login) {
+        Ok(Entry::Open { found, app, pass, batch }) => (found, app, pass, batch),
         Ok(Entry::Code { hint, batch }) => {
-            let mut done = Done::read(again(turn, 200, true, false, &was_mailed(&hint)));
+            let mut done = Done::read(again(turn, 200, Asks::Mailed, false, &was_mailed(&hint)));
             done.batch = batch;
             return Ok(done);
         }
+        Ok(Entry::Touch(why)) => return Ok(Done::read(again(turn, why.status(), Asks::Touch, why.is_bad(), why.on_page()))),
         Err(Stop::Fault(fault)) if fault.status < 500 => {
             let (status, text) = why_not(&fault);
-            return Ok(Done::read(again(turn, status, field.is_some(), true, text)));
+            return Ok(Done::read(again(turn, status, asked.0, true, text)));
         }
         Err(stop) => return Err(stop),
     };
     if app.is_some() {
-        return Ok(Done::read(again(turn, 400, false, true, authorize::NO_APP)));
+        return Ok(Done::read(again(turn, 400, Asks::Password, true, authorize::NO_APP)));
     }
     if found.account.takedown.is_some() {
-        return Ok(finish(again(turn, 400, false, true, authorize::TAKEN_DOWN), batch));
+        return Ok(finish(again(turn, 400, Asks::Password, true, authorize::TAKEN_DOWN), batch));
     }
-    let ticket = Ticket { account: found.number, epoch: found.account.epoch, made: turn.now }.text(&turn.server.apps.list_key);
+    let ticket = ticket_for(&pass, &found.account, turn.now, &turn.server.apps.list_key);
     Ok(finish(list(turn, &found.view, found.number, &found.account, &ticket, None)?, batch))
 }
 
@@ -69,6 +71,7 @@ pub fn end(turn: &mut Turn) -> Result<Done, Stop> {
     let text = sent("ticket");
     let over = || Stop::from(Fault::invalid("This list is too old. Open the page again."));
     let ticket = Ticket::read(&text, &turn.server.apps.list_key, LIVES, turn.now).ok_or_else(over)?;
+    account::is_open(turn, ticket.account)?;
     let view = turn.view(ticket.account).ok_or_else(over)?;
     let account = view.meta(rows::ACCOUNT)?.and_then(|row| Account::read(&row)).filter(|account| account.still_has(ticket.epoch)).ok_or_else(over)?;
     let name = hex_decode(&sent("grant")).unwrap_or_default();

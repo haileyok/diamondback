@@ -203,6 +203,29 @@ pub const NAME: &[u8] = b"k/h";
 
 pub const ACCOUNT: &[u8] = b"a/";
 pub const PASSWORD: &[u8] = b"p/";
+/// What the value of that begins with while the account has YubiKeys (yubikeys.rt), before what the password is compared with.
+pub const TOUCHED: &[u8] = b"yubikey:";
+
+/// What a password is compared with, of its row.
+pub fn bare_password(row: &[u8]) -> &[u8] {
+    row.strip_prefix(TOUCHED).unwrap_or(row)
+}
+
+/// The account's YubiKeys.
+pub const YUBIKEYS: &[u8] = b"y/";
+
+/// Of owner 0: the accounts that have any.
+pub const WITH_YUBIKEYS: &[u8] = b"f/";
+
+pub fn with_yubikeys_key(account: u32) -> Vec<u8> {
+    format!("f/{:08x}", account).into_bytes()
+}
+
+/// The account in such a key.
+pub fn with_yubikeys_of(key: &[u8]) -> Option<u32> {
+    u32::from_str_radix(str::from_utf8(key.strip_prefix(WITH_YUBIKEYS)?).ok()?, 16).ok()
+}
+
 /// From where somebody has signed in (networks.rt).
 pub const NETWORKS: &[u8] = b"j/";
 pub const SIGNING_KEY: &[u8] = b"k/sign";
@@ -600,12 +623,14 @@ impl Members {
         self
     }
 
+    fn value(self) -> Value {
+        let Some(map) = cbor::map(self.0) else { unreachable!() };
+        map
+    }
+
     pub(crate) fn done(self) -> Vec<u8> {
         let mut out = Vec::new();
-        match cbor::map(self.0) {
-            Some(map) => cbor::encode(&map, &mut out),
-            None => unreachable!(),
-        }
+        cbor::encode(&self.value(), &mut out);
         out
     }
 }
@@ -702,13 +727,19 @@ pub struct Account {
     pub no_invites: bool,
     /// The invite code that it came with.
     pub invite: Option<String>,
-    /// How often all sessions were ended. If its owner brought the DID it began with the time when that was.
+    /// Another number each time that all sessions were ended (`next_epoch`). An older program added one to it, and began with 0.
     pub epoch: u64,
     /// Whoever signs in with its password has to give a code from a mail too.
     pub wants_code: bool,
     /// It got another address without a code from the one before, so whoever reads its mails may not be its owner. Only time ends that, or
     /// the code that puts the old address back: neither a code from the new address nor a new password says who the owner is.
     pub readdressed: Option<Readdressed>,
+}
+
+/// The epoch of an account all of whose sessions end now, or that begins now (0). It is a time. If the data go back to a copy, the server that went on without them has given out tokens with epochs of its own, and had
+/// it counted them, the next one here would be one of those. As it is no later moment here has a number that was used there.
+pub fn next_epoch(epoch: u64, now: u64) -> u64 {
+    now.max(epoch.saturating_add(1))
 }
 
 impl Account {
@@ -902,6 +933,50 @@ fn eight_of(bytes: &[u8]) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&sha256(bytes)[..8]);
     u64::from_be_bytes(first)
+}
+
+/// One of an account's YubiKeys.
+#[derive(Clone, PartialEq, Debug)]
+pub struct YubiKey {
+    /// The 12 letters with which all of its codes begin. They are no secret.
+    pub id: String,
+    /// As its owner calls it.
+    pub name: String,
+    pub added: u64,
+    /// The count in the last code that was used here (`factor::Key`). The next one has to have more.
+    pub last: u64,
+}
+
+impl YubiKey {
+    /// What it takes to decide about a code.
+    pub fn known(&self) -> factor::Key {
+        let mut id = [0; 12];
+        // `YubiKeys::read` takes no other length.
+        id.copy_from_slice(self.id.as_bytes());
+        factor::Key { id, last: self.last }
+    }
+}
+
+/// `y/`: all of them, one at least.
+#[derive(Clone, PartialEq, Debug)]
+pub struct YubiKeys(pub Vec<YubiKey>);
+
+impl YubiKeys {
+    pub fn write(&self) -> Vec<u8> {
+        let one = |key: &YubiKey| Members::new().text("id", &key.id).text("name", &key.name).number("added", key.added).number("last", key.last).value();
+        Members::new().list("keys", self.0.iter().map(one).collect()).done()
+    }
+
+    /// `None` also if only one of them can't be read.
+    pub fn read(bytes: &[u8]) -> Option<YubiKeys> {
+        let map = read_map(bytes)?;
+        let Some(Value::Array(all)) = map.get("keys") else { return None };
+        let mut keys = Vec::new();
+        for one in all {
+            keys.push(YubiKey { id: text(one, "id").filter(|id: &String| id.len() == 12)?, name: text(one, "name")?, added: number(one, "added")?, last: number(one, "last")? });
+        }
+        Some(YubiKeys(keys))
+    }
 }
 
 /// `s/<jti>`: a refresh token that may still be used, if the account's epoch is still the same.
@@ -2095,6 +2170,8 @@ mod tests {
             (PIECES.to_vec(), "i/u".to_string()),
             (pieces_note(0x1f, 7), "c/u/000000000000001f/00000007".to_string()),
             (NETWORKS.to_vec(), "j/".to_string()),
+            (YUBIKEYS.to_vec(), "y/".to_string()),
+            (with_yubikeys_key(0x1f), "f/0000001f".to_string()),
             (blob_key(&cid), format!("f/{}", name)),
             (blob_use_key(&cid, b"com.example.note/a"), format!("x/{}\0com.example.note/a", name)),
             (staged_key(0x1f, 7, &cid), format!("b/000000000000001f/7/{}", name)),
@@ -2147,6 +2224,7 @@ mod tests {
         assert_eq!((untold_rev(&untold_key(8, 1)), untold_rev(&untold_key(0, 1)), untold_rev(b"s/a/7")), (Some(8), Some(0), None));
         assert_eq!((code_of(&invite_key("a-code")), code_of(b"u/a-code")), (Some("a-code"), None));
         assert_eq!((warned(&warning_key(u32::MAX)), warned(b"y/x"), warned(b"g/0000001f")), (Some(u32::MAX), None, None));
+        assert_eq!((with_yubikeys_of(&with_yubikeys_key(u32::MAX)), with_yubikeys_of(b"f/x"), with_yubikeys_of(b"g/0000001f")), (Some(u32::MAX), None, None));
         assert_eq!((again_of(&again_key(u32::MAX)), again_of(b"w/x"), again_of(b"y/0000001f")), (Some(u32::MAX), None, None));
         assert_eq!((reset_of(&mailed_reset_key("00ff")), reset_of(&mailed_key("delete"))), (Some("00ff"), None));
         assert_eq!(blob_of_use(&blob_use_key(&cid, b"com.example.note/a")), Some(name));
@@ -2162,13 +2240,14 @@ mod tests {
     }
 
     /// With what the keys of the server's own rows start, and what in this file writes or reads them.
-    const OF_THE_SERVER: [(&str, &str); 26] = [
+    const OF_THE_SERVER: [(&str, &str); 27] = [
         ("b/", "STAGED_NOTES staged_key staged_of"),
         ("c/p/", "PULLED pulled_key"),
         ("c/u/", "PIECES_NOTES pieces_note"),
         ("d/", "RESERVED reserved_key"),
         ("d/t/", "RESERVED_NOTES reserved_note"),
         ("e/", "email_key"),
+        ("f/", "WITH_YUBIKEYS with_yubikeys_key"),
         ("g/", "ORPHANS orphan_key"),
         ("h/", "handle_key"),
         ("i/", "INVITES invite_key"),
@@ -2192,7 +2271,7 @@ mod tests {
     ];
 
     /// The same of an account's.
-    const OF_AN_ACCOUNT: [(&str, &str); 41] = [
+    const OF_AN_ACCOUNT: [(&str, &str); 42] = [
         ("a/", "ACCOUNT"),
         ("b/", "STAGED"),
         ("c/", "COMING"),
@@ -2218,6 +2297,7 @@ mod tests {
         ("t/", "TAKEN"),
         ("w/", "APP_PASSWORDS"),
         ("x/", "BLOB_USES blob_uses"),
+        ("y/", "YUBIKEYS"),
         ("z/a/", "space_authority_key"),
         ("z/all", "SPACES_ALL"),
         ("z/b/", "space_blob_use_key"),
@@ -2282,6 +2362,20 @@ mod tests {
         }
         let lacking = |all: &[(String, String)], others: &[(String, String)]| all.iter().filter(|one| !others.contains(one)).cloned().collect::<Vec<_>>();
         assert_eq!((lacking(&found, &named), lacking(&named, &found)), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn yubikeys_stay_as_they_are() {
+        assert_eq!((bare_password(b"yubikey:salt:hash"), bare_password(b"salt:hash")), (b"salt:hash" as &[u8], b"salt:hash" as &[u8]));
+        let one = |id: &str| YubiKey { id: id.to_string(), name: "at home".to_string(), added: 7, last: 19_000_000_003 };
+        let row = YubiKeys(vec![one("cccccccccccb"), one("cccccccccccd")]);
+        assert_eq!(YubiKeys::read(&row.write()).as_ref(), Some(&row));
+        let text = YubiKeys(vec![one("cccccccccccb")]).write();
+        assert_eq!(text, b"\xa1dkeys\x81\xa4bidlcccccccccccbdlast\x1b\x00\x00\x00\x04\x6c\x7c\xfe\x03dnamegat homeeadded\x07");
+        // One that can't be read is never left out.
+        for wrong in [YubiKeys(vec![one("cccccccccccb"), one("short")]).write(), Members::new().done(), b"x".to_vec(), Vec::new()] {
+            assert_eq!(YubiKeys::read(&wrong), None);
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ PLANTED = {
     # The files of a deleted account stay.
     "keeps-files": ("server/src/files.rs", {"    pub fn forget(&self, account: u32) {\n": "    pub fn forget(&self, account: u32) {\n        if account > 0 {\n            return;\n        }\n"}),
     # A takedown leaves the sessions as they are.
-    "keeps-sessions": ("server/src/subject.rs", {"        account.epoch += 1;\n": ""}),
+    "keeps-sessions": ("server/src/subject.rs", {"        account.epoch = rows::next_epoch(account.epoch, turn.now);\n": ""}),
     # For orphans.py. The first ends a DID before the claim is on disk, and the second takes those of accounts for orphans too.
     "ends-early": ("server/src/orphans.rs", {"Ok(ticket) => sync(ticket),": "Ok(_) => {}"}),
     "ends-accounts": ("server/src/orphans.rs", {

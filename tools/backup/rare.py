@@ -33,7 +33,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "rig"), str(HERE.parent / "rig/cras
 
 import ends  # noqa: E402
 import kills  # noqa: E402
-from accounts import NOTE  # noqa: E402
+from accounts import NOTE, Session  # noqa: E402
 from server import free_port  # noqa: E402
 
 FOLDER = pathlib.Path(os.environ.get("TMPDIR", ends.RIG.parent / "tmp")) / "backup-rare"
@@ -336,6 +336,10 @@ async def apart(binary):
     text = (await process.communicate())[0].decode()
     check(process.returncode == 0, f"renumber{'' if process.returncode == 0 else ': ' + text}")
     await its.start()
+    # All sessions have ended with that.
+    client, account = its.client(), its.accounts[0]
+    account.sessions = [Session((await client.post("com.atproto.server.createSession", {"identifier": account.did, "password": account.password})).json())]
+    client.close()
     await write(its, 5, 100)
     begun = datetime.datetime.now(datetime.timezone.utc)
     await until(its, "it is well again", lambda it: it["state"] == "well" and it["safeAt"] > f"{begun + datetime.timedelta(seconds=1):%Y-%m-%dT%H:%M:%S}")

@@ -22,3 +22,4 @@ mod sync;
 mod trees;
 mod waiting;
 mod world;
+mod yubikeys;

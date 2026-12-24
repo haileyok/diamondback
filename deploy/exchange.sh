@@ -603,7 +603,7 @@ back() {
 	check_plc
 	older_lets_in "$(dirname "$context")" "$from"
 	docker volume inspect "$copy" >/dev/null || die "the copy isn't there any more"
-	say "back to $from, with the data as they were at $when. ALL THAT WAS WRITTEN SINCE THEN IS LOST: records, uploads, passwords, invite codes"
+	say "back to $from, with the data as they were at $when. ALL THAT WAS WRITTEN SINCE THEN IS LOST: records, uploads, passwords, invite codes. And what somebody has ended since then is good again: sessions, app passwords, an app's access"
 	losing 0
 	if [[ -n $certain ]]; then
 		LC_ALL=C awk 'FILENAME == ARGV[1] { was[$1] = $2; next } !($1 in was) { print "  a new account: " $1 } $1 in was && was[$1] != $2 { print "  has written since then: " $1 }' \

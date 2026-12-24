@@ -18,6 +18,7 @@ type last struct {
 	program      string // its SHA-256
 	image        string
 	backupFolder string
+	hasYubico    bool // now, or at some time before
 }
 
 const (
@@ -51,6 +52,8 @@ func readLast(path string) (l last, err error) {
 			l.image = value
 		case "backup-folder":
 			l.backupFolder = value
+		case "yubico":
+			l.hasYubico = value == "true"
 		}
 	}
 	return l, nil
@@ -73,7 +76,7 @@ func printable(text string) string {
 }
 
 func (l last) write(path string) error {
-	text := fmt.Sprintf("hostname %s\nprogram %s\nimage %s\nbackup-folder %s\n", l.hostname, l.program, l.image, l.backupFolder)
+	text := fmt.Sprintf("hostname %s\nprogram %s\nimage %s\nbackup-folder %s\nyubico %t\n", l.hostname, l.program, l.image, l.backupFolder, l.hasYubico)
 	return writeWhole(path, []byte(text), 0o600)
 }
 
@@ -106,13 +109,14 @@ func writeWhole(path string, text []byte, mode os.FileMode) error {
 
 // now is what a server that starts here is with.
 func (e env) now() last {
-	return last{hostname: e.server("HOSTNAME"), program: ownProgram(), image: e["IMAGE"], backupFolder: asRead(e["BACKUP_FOLDER"])}
+	return last{hostname: e.server("HOSTNAME"), program: ownProgram(), image: e["IMAGE"], backupFolder: asRead(e["BACKUP_FOLDER"]), hasYubico: e.hasYubico()}
 }
 
-// next is what comes after this one. A backup's folder that somebody has taken out of .env stays known, as they may go on without it only until its disk is there again.
+// next is what comes after this one. A backup's folder that somebody has taken out of .env stays known, as they may go on without it only until its disk is there again. So does it that this server has asked Yubico.
 func (l last) next(e env) last {
 	now := e.now()
 	now.backupFolder = orElse(now.backupFolder, l.backupFolder)
+	now.hasYubico = now.hasYubico || l.hasYubico
 	return now
 }
 
@@ -136,6 +140,14 @@ func (l last) renamed(e env) string {
 	}
 	return fmt.Sprintf("%sHOSTNAME is %s, and until now this server was %s. The directory has the old name for each account here, and so have the relays: with another one nobody finds these accounts any more, until each DID was changed. "+
 		"If that is a mistake, write the old one. If you mean it, write %sHOSTNAMES_BEFORE=%s as well, and go on with \"Another address\" in docs/DOCKER.md", prefix, name, l.hostname, prefix, l.hostname)
+}
+
+// yubicoIsGone: accounts may have YubiKeys that this server can't check any more. They don't fall back to the password.
+func (l last) yubicoIsGone(e env) string {
+	if !l.hasYubico || e.hasYubico() {
+		return ""
+	}
+	return fmt.Sprintf("%sYUBICO_ID and %sYUBICO_KEY aren't set, and they were. WHOEVER HAS A YUBIKEY CAN'T SIGN IN until they are again. Who that is: docker exec diamondback pds yubikey", prefix, prefix)
 }
 
 // backupIsGone: the last server had its backups in this folder, and now that is empty and belongs to nobody of ours: Docker has made it, as the disk isn't there.

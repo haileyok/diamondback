@@ -5,7 +5,8 @@ use crate::cleaning::{self, Entries, Freed};
 use crate::common::Rows;
 use crate::history::{History, Point, alive, claims};
 use crate::names::{self, List, Name, PART, Part, parts_of};
-use crate::restore::{SPOILT, each, read_with_sign, short_of};
+use crate::plan::{self, Cut, Given};
+use crate::restore::{SPOILT, each, read_with_sign, said_last, short_of};
 use crate::seal::{Keys, MORE};
 use crate::standing::PIECE;
 use crate::target::{Fault, Hand, Target};
@@ -43,9 +44,11 @@ pub struct Checked {
     /// How many things the point needs, and what of them isn't there or has another length, in words. With any of the first kind the point can't be restored.
     pub things: u64,
     pub missing_files: Vec<String>,
-    /// Accounts' files that the log names and that are still on their way, as far as anybody knows.
-    pub coming: Vec<String>,
     pub missing_blobs: Vec<String>,
+    /// Accounts' files and blobs that the log names and that are still on their way, as far as anybody knows, each with the time of the piece that names it.
+    pub coming: Vec<(u64, String)>,
+    /// `plan::is_all`, as for a restore: nothing that the server has is missing, but for what is on its way. What the server can't read itself is for `lacking`.
+    pub is_all: bool,
     pub bytes: u64,
     /// How many of its objects were read, and which of them don't open or are gone, up to 1000. `None`: nobody has asked for that.
     pub read: Option<(u64, Vec<String>)>,
@@ -57,6 +60,23 @@ fn note(damaged: &mut Vec<String>, name: &str) {
     if !damaged.iter().any(|known| known == name) {
         damaged.push(name.to_string());
     }
+}
+
+/// Numbers what the log names, for `plan::is_all`: how many things there are without those that may still be on their way, and which of these are there. What isn't gets into one of the two lists.
+fn number<'a>(all: impl Iterator<Item = &'a Mention>, settled: u64, coming: &mut Vec<(u64, String)>, gone: &mut Vec<String>) -> (usize, Vec<usize>) {
+    let (mut count, mut came) = (0, Vec::new());
+    for (start, time_ms, lacks) in all {
+        match lacks {
+            Some(what) if *start >= settled => {
+                coming.push((*time_ms, what.clone()));
+                continue;
+            }
+            Some(what) => gone.push(what.clone()),
+            None => came.push(count),
+        }
+        count += 1;
+    }
+    (count, came)
 }
 
 /// The parts of all things that are there: how many, of how many, and how long they are together.
@@ -81,13 +101,16 @@ fn things(hand: &mut Hand) -> Result<BTreeMap<Name, (u32, u32, u64)>, Fault> {
     }
 }
 
+/// Where the piece begins that names something, when that was, and what it is in words if it isn't there.
+type Mention = (u64, u64, Option<String>);
+
 /// What the log says that comes after a list.
 #[derive(Default)]
 struct Named {
     things: BTreeSet<Name>,
-    /// An account's file that isn't there, and where the piece begins that names it.
-    missing_files: BTreeMap<u32, (u64, String)>,
-    missing_blobs: BTreeMap<Name, String>,
+    /// The files that each account has by now, and the blobs, each by its account and its row.
+    files: BTreeMap<u32, Vec<Mention>>,
+    blobs: BTreeMap<(u32, Vec<u8>), Mention>,
     /// Up to where all is there that the log names, as its end says. What it names behind that may still be on its way.
     settled: u64,
 }
@@ -127,7 +150,7 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
     let is_whole = |name: &Name| there.get(name).is_some_and(|(found, count, _)| found == count);
 
     // As a restore does it: what is damaged is as if it weren't there, and then another way leads to the same point, or an earlier one is the newest.
-    let (point, sign, listed, needs, ways, its) = loop {
+    let (point, sign, listed, needs, begin, cuts, its) = loop {
         let Some(point) = history.newest_kept().map(|point| history.dated(&point)) else {
             return Err(match damaged.first() {
                 None => "no point has its log and a checkpoint, so nothing can be restored. If this server has just begun with its backups, wait until it says that the first one is done".to_string(),
@@ -171,6 +194,7 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
         let Some((checkpoint, cuts)) = way else { return Err(format!("{} is damaged, and no other checkpoint is there. So nothing can be restored", damaged.last().map_or("", String::as_str))) };
         // What the log says from here on counts. What is in front of that is only looked at, as a restore brings each of its files from the beginning.
         let from = checkpoint.map_or(0, |(checkpoint, _)| checkpoint.from).min(listed.start);
+        let begin = checkpoint.map(|(checkpoint, _)| checkpoint.oldest).or(history.beginning(point.life)).unwrap_or(0);
         let unread: BTreeSet<&str> = sign.iter().flat_map(|(sign, _)| &sign.unread).map(|one| one.what.as_str()).collect();
         let mut its = Named::default();
         let mut spoilt = None;
@@ -184,40 +208,44 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
                 continue;
             }
             its.settled = piece.whole;
-            let start = piece.start;
+            let (start, time_ms) = (piece.start, cut.piece.time_ms);
             each_part(&piece, |part, batch| match part {
                 Says::Files(files) => {
                     let mut wanted = vec![paths::top(files.account, files.top)];
                     if files.base != 0 {
                         wanted.push(paths::base(files.account, files.base));
                     }
-                    its.missing_files.remove(&files.account);
-                    for path in wanted {
+                    let mentions = wanted.into_iter().map(|path| {
                         let name = keys.of_file(&path);
                         its.things.insert(name);
-                        if !is_whole(&name) && !unread.contains(path.as_str()) {
-                            its.missing_files.insert(files.account, (start, path));
-                        }
-                    }
+                        let is_fine = is_whole(&name) || unread.contains(path.as_str());
+                        (start, time_ms, if is_fine { None } else { Some(path) })
+                    }).collect();
+                    its.files.insert(files.account, mentions);
                 }
                 Says::Deletion { account } => {
-                    its.missing_files.remove(&account);
+                    its.files.remove(&account);
+                    its.blobs.retain(|(owner, _), _| *owner != account);
                 }
-                Says::Row { owner, key, at, length, .. } if at != 0 && owner != 0 => {
-                    let value = batch.get(at as usize..at as usize + length as usize).unwrap_or(&[]);
-                    if let Some((cid, _)) = (rows.blob_of)(&key, value) {
+                Says::Row { owner, key, at, length, .. } if owner != 0 => {
+                    let value = if at == 0 { &[][..] } else { batch.get(at as usize..at as usize + length as usize).unwrap_or(&[]) };
+                    if let Some((cid, _)) = (rows.blob_of)(&key, value).filter(|_| at != 0) {
                         let name = keys.of_blob(&cid);
                         its.things.insert(name);
-                        if !is_whole(&name) && !unread.contains(cid.to_text().as_str()) {
-                            its.missing_blobs.insert(name, format!("the blob {}", cid.to_text()));
-                        }
+                        let is_fine = is_whole(&name) || unread.contains(cid.to_text().as_str());
+                        // Where it was named first counts: a post that names it once more, or its owner's next one, is no reason why it should still be on its way.
+                        let mention = its.blobs.entry((owner, key)).or_insert((start, time_ms, None));
+                        mention.2 = if is_fine { None } else { Some(format!("the blob {}", cid.to_text())) };
+                    } else {
+                        // It has been deleted, or its file has gone. For nearly all rows there is nothing here.
+                        its.blobs.remove(&(owner, key));
                     }
                 }
                 _ => {}
             });
         }
         match spoilt {
-            None => break (point, sign, listed, needs, cuts, its),
+            None => break (point, sign, listed, needs, begin, cuts, its),
             Some(name) => {
                 note(&mut damaged, &name);
                 if avoid.len() >= SPOILT || !avoid.insert(name) {
@@ -242,14 +270,17 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
     // The list, less what the log has replaced since, and with what it has named since.
     let mut is_missing: BTreeMap<Name, String> = BTreeMap::new();
     let (things, bytes) = (needs.len() as u64, needs.iter().fold(0, |sum: u64, (_, length)| sum.saturating_add(*length)));
-    for (name, length) in &needs {
-        if !is_there(name, *length) {
+    let mut there_by_list: Vec<usize> = Vec::new();
+    for (number, (name, length)) in needs.iter().enumerate() {
+        if is_there(name, *length) {
+            there_by_list.push(number);
+        } else {
             is_missing.insert(*name, format!("something that the list of {} has, {} bytes", crate::when::iso(listed.time_ms), length));
         }
     }
     let mut all: Vec<Name> = if reads { needs.iter().map(|(name, _)| *name).collect() } else { Vec::new() };
     drop(needs);
-    let Named { things: named, missing_files, missing_blobs, settled } = its;
+    let Named { things: named, files, blobs, settled } = its;
     // The last sign may have been given after the last piece, and then it knows more. It has to be the one from before all these names were read, as a file may have come since.
     let its_sign = last_sign.as_ref().filter(|_| history.lives.last_key_value().is_some_and(|(life, _)| *life == point.life));
     let settled = settled.max(its_sign.map_or(0, |sign| sign.whole));
@@ -260,7 +291,7 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
         all.sort_unstable();
         all.dedup();
         let objects: Vec<String> = all.iter().filter_map(|name| there.get(name).filter(|its| its.0 == its.1).map(|its| (name, its.1))).flat_map(|(name, count)| (0..count).map(move |number| names::thing(name, Part { number, count }))).collect();
-        let objects: Vec<String> = objects.into_iter().chain(ways.iter().map(|cut| cut.piece.name())).collect();
+        let objects: Vec<String> = objects.into_iter().chain(cuts.iter().map(|cut: &Cut| cut.piece.name())).collect();
         let damaged: Mutex<Vec<String>> = Mutex::new(Vec::new());
         each(target, keys, &objects, |hand, name| {
             let is_good = match hand.get(name, PIECE) {
@@ -290,10 +321,15 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
             note(&mut damaged, &names::alive(*life));
         }
     }
-    let mut all: Vec<String> = is_missing.into_values().collect();
+    let mut missing_files: Vec<String> = is_missing.into_values().collect();
+    let (mut coming, mut missing_blobs) = (Vec::new(), Vec::new());
     // Somebody who brings a large repository keeps nobody else waiting. A restore has such an account back off.
-    let (coming, gone): (Vec<(u64, String)>, Vec<(u64, String)>) = missing_files.into_values().partition(|(start, _)| *start >= settled);
-    all.extend(gone.into_iter().map(|(_, path)| path));
+    let (count, came) = number(files.values().flatten(), settled, &mut coming, &mut missing_files);
+    let (blobs, brought) = number(blobs.values(), settled, &mut coming, &mut missing_blobs);
+    there_by_list.extend(came.iter().map(|number| number + things as usize));
+    let faults = read.as_ref().map_or(0, |(_, damaged)| damaged.len());
+    let given = Given { life: point.life, at: point.at, from: begin, cuts: &cuts, files: things as usize + count, came: &there_by_list, blobs, brought: &brought, faults };
+    let is_all = plan::is_all(&history.known(&said_last(&history, last_sign.as_ref())), &history.lost, None, None, &given);
     let (unread, lacking) = sign.as_ref().map_or((Vec::new(), 0), |(sign, _)| (sign.unread.iter().map(Unread::text).collect(), sign.lacking));
     let (held, unread_here) = sign.as_ref().map_or((Vec::new(), 0), |(sign, _)| (sign.held.clone(), sign.damaged));
     Ok(Checked {
@@ -312,9 +348,10 @@ pub fn check(target: &Target, keys: &Keys, rows: &Rows, keep_ms: u64, reads: boo
         sign,
         lives: history.lives.len(),
         things: things + named.len() as u64,
-        missing_files: all,
-        coming: coming.into_iter().map(|(_, path)| path).collect(),
-        missing_blobs: missing_blobs.into_values().collect(),
+        missing_files,
+        missing_blobs,
+        coming,
+        is_all,
         bytes,
         read,
         freed,

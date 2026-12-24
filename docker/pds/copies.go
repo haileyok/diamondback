@@ -346,7 +346,7 @@ func back(e env, words []string) error {
 		func() error { return syncFolder(copies) }); err != nil {
 		return err
 	}
-	log.Printf("ready. Now: docker compose up -d. An account that was made since the copy is in before/%s and nowhere else, with the keys that sign for it. No server may ever start with those data, and once you need nothing of them, remove that folder", way.aside)
+	log.Printf("ready. Now: docker compose up -d. Everybody has to sign in again, and app passwords, passwords and YubiKeys are those that the copy has. An account that was made since the copy is in before/%s and nowhere else, with the keys that sign for it. No server may ever start with those data, and once you need nothing of them, remove that folder", way.aside)
 	return nil
 }
 

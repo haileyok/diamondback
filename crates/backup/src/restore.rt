@@ -2,8 +2,9 @@
 
 use crate::common::Rows;
 use crate::first::Origin;
-use crate::history::{Cut, History, Limits, Point, alive, claims, thing_of};
+use crate::history::{Behind, Cut, History, Limits, Point, alive, claims, thing_of};
 use crate::names::{self, Checkpoint, Name, PART, Part, parts_of};
+use crate::plan::{self, Given};
 use crate::seal::{Keys, MORE};
 use crate::standing::{PIECE, SILENT};
 use crate::target::{Fault, Hand, Target};
@@ -46,6 +47,11 @@ pub struct Restored {
     /// Where the log of its life begins.
     pub first: u64,
     pub is_newest: bool,
+    /// `plan::is_all`, and no account is off. Whoever says that all is there goes by this.
+    pub is_all: bool,
+    /// The time that was asked for, if one was, and whether this backup has something of the log from after that. Then nobody can know of anything in between.
+    time_ms: Option<u64>,
+    is_followed: bool,
     /// What the backup had, or should have, and these data lack as a whole, in words.
     pub short: Option<String>,
     pub accounts: u64,
@@ -237,6 +243,15 @@ fn marks(source: &Source, piece: &names::Piece) -> Result<Vec<(u64, u64, u64)>, 
     }
 }
 
+/// The newest moment before a time, by all names that there are. Of a larger piece that is damaged only the end is known.
+fn then(source: &Source, history: &History, time_ms: u64) -> Result<Option<(u32, u64)>, String> {
+    let known = history.then(time_ms, &mut |piece: &names::Piece| match marks(source, piece) {
+        Err(Lack::Bad(_)) => Ok(Vec::new()),
+        other => other,
+    });
+    known.map_err(Lack::text)
+}
+
 /// Behind a moment at which the server's clock went back the times say nothing, and whoever asked for one should know.
 fn say_clocks(source: &Source, history: &History) {
     for (number, life) in &history.lives {
@@ -359,6 +374,24 @@ struct Made {
     lacking: Vec<String>,
     broken: Vec<Broken>,
     faults: Vec<String>,
+    /// From where on the store needs its log, the pieces of that, and which of the files and of the blobs came, for `plan::is_all`.
+    from: u64,
+    cuts: Vec<Cut>,
+    came: Vec<usize>,
+    brought: Vec<usize>,
+}
+
+/// Fetches all of these. Gives the numbers of those that are here now as they were.
+fn fetch_all<'a>(source: &Source, all: impl Iterator<Item = &'a Wanted>, bytes: &AtomicU64) -> Result<Vec<usize>, Lack> {
+    let came: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let all: Vec<(usize, &Wanted)> = all.enumerate().collect();
+    each::<_, Lack, _>(source.target, source.keys, &all, |hand, (number, wanted)| {
+        if fetch(source, hand, wanted, bytes)? {
+            came.lock().unwrap().push(*number);
+        }
+        Ok(())
+    })?;
+    Ok(std::mem::take(&mut *came.lock().unwrap()))
 }
 
 /// Which files of accounts a point may lack.
@@ -371,7 +404,7 @@ enum Without {
 }
 
 /// Brings the log up to a point and a checkpoint into this folder, and opens the store. None of the accounts' files are there.
-fn open_store(source: &Source, history: &History, point: &Point, folder: &Path, bytes: &AtomicU64) -> Result<Store, Lack> {
+fn open_store(source: &Source, history: &History, point: &Point, folder: &Path, bytes: &AtomicU64) -> Result<(Store, u64, Vec<Cut>), Lack> {
     let say = source.say;
     // Another point has to be older than this one.
     let before = point.at.saturating_sub(1);
@@ -405,7 +438,10 @@ fn open_store(source: &Source, history: &History, point: &Point, folder: &Path, 
             return Err(Lack::Bad(name));
         }
         lack = match opened {
-            Ok(it) if it.shipping().durable() == point.at => return Ok(it),
+            Ok(it) if it.shipping().durable() == point.at => {
+                let from = checkpoint.map(|(checkpoint, _)| checkpoint.oldest).or(history.beginning(point.life)).unwrap_or(0);
+                return Ok((it, from, cuts));
+            }
             Ok(it) => (before, format!("the log ends at {}, and not at {}", it.shipping().durable(), point.at)),
             Err(Lack::Before(position, why)) => (position, why),
             Err(stop) => return Err(stop),
@@ -429,7 +465,7 @@ fn make(source: &Source, history: &History, point: &Point, unfinished: &Path, wi
     let bytes = AtomicU64::new(0);
     let folder = unfinished.join("store");
     let before = point.at.saturating_sub(1);
-    let store = open_store(source, history, point, &folder, &bytes)?;
+    let (store, from, cuts) = open_store(source, history, point, &folder, &bytes)?;
 
     // What the index names.
     let all = accounts(&store);
@@ -450,26 +486,22 @@ fn make(source: &Source, history: &History, point: &Point, unfinished: &Path, wi
     for number in 0..paths::FOLDERS {
         remove_others(&folder.join(paths::folder_at(number)), &wanted)?;
     }
-    let gone: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
-    let unread: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    each::<_, Lack, _>(source.target, source.keys, &files, |hand, (wanted, position, path)| {
-        if !fetch(source, hand, wanted, &bytes)? {
-            let is_allowed = match without {
-                Without::These(paths) => paths.contains(path),
-                Without::Any => true,
-            };
-            if is_allowed {
-                unread.lock().unwrap().push(path.clone());
-            } else {
-                gone.lock().unwrap().push((*position, path.clone()));
-            }
+    // What isn't among those that came is missing, whatever became of it.
+    let came = fetch_all(source, files.iter().map(|(wanted, _, _)| wanted), &bytes)?;
+    let (mut gone, mut unread): (Vec<(u64, String)>, Vec<String>) = (Vec::new(), Vec::new());
+    for number in plan::missing(files.len(), &came) {
+        let (_, position, path) = &files[number];
+        let is_allowed = match without {
+            Without::These(paths) => paths.contains(path),
+            Without::Any => true,
+        };
+        if is_allowed {
+            unread.push(path.clone());
+        } else {
+            gone.push((*position, path.clone()));
         }
-        Ok(())
-    })?;
-    let mut unread = std::mem::take(&mut *unread.lock().unwrap());
-    unread.sort_unstable();
+    }
     let account_of = |path: &str| path.rsplit_once('/').and_then(|(_, name)| paths::parse_file(name)).map_or(0, |(account, _, _)| account);
-    let gone = std::mem::take(&mut *gone.lock().unwrap());
     // The server's own rows belong together with all accounts, so then an older point is right for all.
     if let Some((position, path)) = gone.iter().filter(|(_, path)| account_of(path) == 0).min() {
         // The log names a file only behind the position that is in its name.
@@ -516,14 +548,11 @@ fn make(source: &Source, history: &History, point: &Point, unfinished: &Path, wi
             remove_others(&entry.path(), &wanted)?;
         }
     }
-    let lacking: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    each::<_, Lack, _>(source.target, source.keys, &blobs, |hand, (wanted, account)| {
-        if !fetch(source, hand, wanted, &bytes)? {
-            let did = store.shipping().did(*account).unwrap_or_default();
-            lacking.lock().unwrap().push(format!("{} of {}", wanted.cid.map_or(String::new(), |cid| cid.to_text()), did));
-        }
-        Ok(())
-    })?;
+    let brought = fetch_all(source, blobs.iter().map(|(wanted, _)| wanted), &bytes)?;
+    let lacking: Vec<String> = plan::missing(blobs.len(), &brought).into_iter().map(|number| {
+        let (wanted, account) = &blobs[number];
+        format!("{} of {}", wanted.cid.map_or(String::new(), |cid| cid.to_text()), store.shipping().did(*account).unwrap_or_default())
+    }).collect();
 
     say("all is here, and now each sum is compared");
     let whole: Vec<u32> = all.iter().filter(|account| !without_file.contains(*account)).copied().collect();
@@ -560,7 +589,11 @@ fn make(source: &Source, history: &History, point: &Point, unfinished: &Path, wi
         blobs: blobs.len() as u64,
         bytes: bytes.load(Ordering::Relaxed),
         keys,
-        lacking: std::mem::take(&mut *lacking.lock().unwrap()),
+        lacking,
+        from,
+        cuts,
+        came,
+        brought,
         broken,
         faults,
     })
@@ -653,20 +686,43 @@ pub fn read_with_sign(target: &Target, keys: &Keys) -> Result<(History, Option<A
     Ok((history, sign))
 }
 
+/// How far the last sign says that the newest life had sent its log.
+pub fn said_last(history: &History, sign: Option<&Alive>) -> BTreeMap<u32, u64> {
+    history.lives.keys().next_back().copied().zip(sign.map(|sign| sign.shipped)).into_iter().collect()
+}
+
+/// The same of each life from this one on.
+fn said_since(source: &Source, history: &History, last_sign: Option<&Alive>, first: u32) -> Result<BTreeMap<u32, u64>, String> {
+    // Of a server that still runs the sign from before the names were read counts.
+    let mut shipped = said_last(history, last_sign);
+    for life in history.lives.range(first..).map(|(life, _)| *life) {
+        if !shipped.contains_key(&life)
+            && let Some((sign, _)) = alive(source.keys, &mut source.target.patient_hand(source.keys), life).map_err(|fault| fault.text())?
+        {
+            shipped.insert(life, sign.shipped);
+        }
+    }
+    Ok(shipped)
+}
+
+fn why_lost(history: &History, life: u32) -> &'static str {
+    if history.lives.contains_key(&life) { "its last sign is gone, and of its claims nobody knows which one is the right one" } else { "neither its claim nor its last sign is there any more" }
+}
+
 /// What there was, by the names that are there and by what the server said last, and this point hasn't, in words. `None`: this is the newest.
 pub fn short_of(history: &History, sign: Option<&Alive>, point: &Point) -> Option<String> {
     if let Some(lost) = history.lost.iter().max().filter(|lost| **lost > point.life) {
-        return Some(format!("a server went on with this backup in life {}, and neither its claim nor its last sign is there any more, so nobody can restore that", lost));
+        return Some(format!("a server went on with this backup in life {}, and {}, so nobody can restore that", lost, why_lost(history, *lost)));
     }
     if history.kept().get(&point.life).is_some_and(|until| point.at > *until) {
         let last = history.lives.last_key_value().map_or(0, |(life, _)| *life);
         return Some(format!("the server that wrote here last, in life {}, went on from an earlier moment, and what was written behind that was given up then. This is from there: life {}, about {}", last, point.life, iso(point.time_ms)));
     }
-    let (life, at) = history.most(sign)?;
-    // The positions of two servers that have parted say nothing of each other.
-    if point.at >= at && !(point.life < life && history.lives.get(&life).is_some_and(|life| life.stands_alone())) {
+    let (last, _) = history.lives.last_key_value()?;
+    if plan::is_newest(&history.known(&said_last(history, sign)), &history.lost, point.life, point.at) {
         return None;
     }
+    let (life, at) = history.most(sign).unwrap_or((*last, 0));
     let time_ms = history.lives.get(&life).map_or(0, |life| life.pieces.iter().map(|piece| piece.time_ms).max().unwrap_or(0)).max(sign.map_or(0, |sign| sign.time_ms));
     if history.lives.get(&life).is_some_and(|its| point.life < life && its.stands_alone()) {
         return Some(format!(
@@ -682,6 +738,21 @@ pub fn short_of(history: &History, sign: Option<&Alive>, point: &Point) -> Optio
         ));
     }
     Some(format!("the old server had sent its log up to {} in life {}, about {}, and a part of that is gone or damaged, or it never got there, and then the old server's log says THE LOG HAS LOST. This ends at {}, about {}", at, life, iso(time_ms), point.at, iso(point.time_ms)))
+}
+
+/// What there was before a time, or may have been, and this point hasn't, in words. `wanted`: the newest moment before it that a name says, whether or not it could be made. `None`: this is how it was at that time.
+fn short_before(history: &History, shipped: &BTreeMap<u32, u64>, time_ms: u64, wanted: Option<(u32, u64)>, point: &Point) -> Option<String> {
+    if plan::is_as_it_was(&history.known(shipped), &history.lost, wanted, point.life, point.at, time_ms) {
+        return None;
+    }
+    let this = format!("So the state at {} was wanted, and this ends at {} in life {}, about {}", iso(time_ms), point.at, point.life, iso(point.time_ms));
+    let behind = if wanted > Some((point.life, point.at)) { None } else { history.missing_behind(point, time_ms, shipped) };
+    Some(match behind {
+        None => format!("the state at {} was wanted, and that can't be made. This is an earlier one, from {}", iso(time_ms), iso(point.time_ms)),
+        Some(Behind::Log { life, at, to }) => format!("the old server had sent its log up to {} in life {}, and what comes right behind {} is gone or damaged, or it never got there, and then the old server's log says THE LOG HAS LOST. Some of that may be from before the time that was wanted, and nobody can tell. {}", to, life, at, this),
+        Some(Behind::Alone(life)) => format!("the server that wrote here then had begun the backup anew in life {}, as its data weren't those of the server before it, and nothing that it had at that time can be restored. WHAT COMES BACK IS FROM THE SERVER BEFORE. {}", life, this),
+        Some(Behind::Lost(life)) => format!("a server went on with this backup in life {}, and {}, so nobody can restore that, or say whether it was before the time that was wanted. {}", life, why_lost(history, life), this),
+    })
 }
 
 /// Makes the folder, all but its name.
@@ -700,11 +771,7 @@ pub fn restore(source: &Source, wish: &Wish) -> Result<Restored, String> {
     let mut wanted: Option<(u32, u64)> = None;
     if let Some(time_ms) = wish.time_ms {
         say_clocks(source, &history);
-        // Of a larger piece that is damaged only the end is known.
-        wanted = history.then(time_ms, &mut |piece: &names::Piece| match marks(source, piece) {
-            Err(Lack::Bad(_)) => Ok(Vec::new()),
-            other => other,
-        }).map_err(Lack::text)?;
+        wanted = then(source, &history, time_ms)?;
         if wanted.is_none() {
             return Err(format!("the backup has nothing from before {}", iso(time_ms)));
         }
@@ -776,10 +843,23 @@ pub fn restore(source: &Source, wish: &Wish) -> Result<Restored, String> {
     let claim = &history.lives[&point.life].claim;
     let behind = short_of(&history, last_sign.as_ref(), &point);
     let is_newest = behind.is_none();
-    let short = match wish.time_ms {
+    let mut shipped = said_last(&history, last_sign.as_ref());
+    let mut short = match wish.time_ms {
         None => behind,
-        Some(time_ms) => wanted.filter(|wanted| *wanted > (point.life, point.at)).map(|_| format!("the state at {} was wanted, and that can't be made. This is an earlier one, from {}", iso(time_ms), iso(point.time_ms))),
+        Some(time_ms) => {
+            // Without a larger piece that is damaged the names of the small ones count that it had as well.
+            if !avoid.is_empty() {
+                wanted = wanted.max(then(source, &history, time_ms)?);
+            }
+            shipped = said_since(source, &history, last_sign.as_ref(), point.life)?;
+            short_before(&history, &shipped, time_ms, wanted, &point)
+        }
     };
+    let given = Given { life: point.life, at: point.at, from: got.from, cuts: &got.cuts, files: got.files as usize, came: &got.came, blobs: got.blobs as usize, brought: &got.brought, faults: got.faults.len() };
+    let is_all = plan::is_all(&history.known(&shipped), &history.lost, wish.time_ms, wanted, &given);
+    if !is_all && short.is_none() && got.broken.is_empty() && got.lacking.is_empty() && got.faults.is_empty() {
+        short = Some("what came back isn't what the names in the backup say that there is, and this program can't tell why".to_string());
+    }
     Ok(Restored {
         unfinished,
         folder: wish.folder.clone(),
@@ -787,6 +867,9 @@ pub fn restore(source: &Source, wish: &Wish) -> Result<Restored, String> {
         first: claim.first,
         point,
         is_newest,
+        is_all: is_all && got.broken.is_empty() && short.is_none(),
+        time_ms: wish.time_ms,
+        is_followed: wish.time_ms.is_some_and(|time_ms| history.lives.values().flat_map(|life| &life.pieces).any(|piece| piece.time_ms > time_ms)),
         short,
         accounts: got.accounts,
         files: got.files,
@@ -801,15 +884,89 @@ pub fn restore(source: &Source, wish: &Wish) -> Result<Restored, String> {
     })
 }
 
-/// The point that a restore from there would begin with, if there is any. For somebody who has more than one backup of a server.
-pub fn best(source: &Source, wish: &Wish) -> Result<Option<Point>, String> {
-    let history = History::read(&mut source.target.patient_hand(source.keys), source.keys).map_err(|fault| fault.text())?;
+/// Another backup of the same server, and what it speaks of.
+pub struct Other {
+    to: String,
+    history: History,
+    sign: Option<Alive>,
+    then: Option<(u32, u64)>,
+}
+
+/// Which one of several backups of a server a restore takes: the one whose point is the newest. With what the others speak of, for `Restored::compare`, as that one may have more than can be made of it.
+pub fn newest_of<'a, 'b>(sources: &'a [Source<'b>], wish: &Wish) -> Result<(&'a Source<'b>, Vec<Other>), String> {
+    let first = sources.first().ok_or("there is no backup")?;
+    if sources.len() == 1 {
+        return Ok((first, Vec::new()));
+    }
+    let mut all: Vec<(&Source, Other)> = Vec::new();
+    let mut newest: Option<(usize, u64)> = None;
+    for source in sources {
+        let (point, other) = best(source, wish).map_err(|why| format!("{}: {}. To take the other backup all the same, leave this one out of the settings", source.target.text(), why))?;
+        match point {
+            None => (source.say)(&format!("{} has nothing to restore", source.target.text())),
+            Some(point) => {
+                (source.say)(&format!("{} has all that was done before {}", source.target.text(), precise(point.sure_ms)));
+                if newest.is_none_or(|(_, before)| before < point.at) {
+                    newest = Some((all.len(), point.at));
+                }
+            }
+        }
+        all.push((source, other));
+    }
+    let (source, _) = all.remove(newest.map_or(0, |(number, _)| number));
+    if newest.is_some() {
+        (source.say)(&format!("so it comes from {}", source.target.text()));
+    }
+    Ok((source, all.into_iter().map(|(_, other)| other).collect()))
+}
+
+impl Other {
+    /// How far it speaks of more than what is up to `at`, and of when that is, about.
+    fn has_more(&self, at: u64, time_ms: Option<u64>) -> Option<(u64, u64)> {
+        // The positions are the server's own, so they are the same in all of its backups, whatever the lives are called there.
+        let (life, to) = self.history.most(self.sign.as_ref()).filter(|(_, to)| *to > at)?;
+        let its_pieces = || self.history.lives.values().flat_map(|life| &life.pieces);
+        if time_ms.is_some() && self.then.is_none_or(|(_, then)| then <= at) && its_pieces().any(|piece| piece.start <= at && at < piece.end) {
+            // What comes next is there, and is from later.
+            return None;
+        }
+        let to = if time_ms.is_some() { self.then.map(|(_, then)| then).filter(|then| *then > at).unwrap_or(to) } else { to };
+        let last = self.history.lives.get(&life).and_then(|life| life.pieces.iter().filter(|piece| piece.end <= to).map(|piece| piece.time_ms).max()).unwrap_or(0);
+        Some((to, if time_ms.is_some() { last } else { last.max(self.sign.as_ref().map_or(0, |sign| sign.time_ms)) }))
+    }
+}
+
+impl Restored {
+    /// What came is only as whole as this backup says. Another one may speak of more, and then this isn't the newest state, nor surely that of the time that was asked for.
+    pub fn compare(&mut self, others: &[Other]) {
+        if self.short.is_some() || self.is_followed {
+            return;
+        }
+        for other in others {
+            if let Some((to, about_ms)) = other.has_more(self.point.at, self.time_ms) {
+                let about = if about_ms > 0 { format!(", about {}", iso(about_ms)) } else { String::new() };
+                self.short = Some(format!("the other backup of this server, {}, speaks of a log up to {}{}, and can't be restored up to there. This ends at {}, about {}. To see what that one still has, leave this one out of the settings", other.to, to, about, self.point.at, iso(self.point.time_ms)));
+                (self.is_all, self.is_newest) = (false, false);
+                return;
+            }
+        }
+    }
+}
+
+/// The point that a restore from there would begin with, if there is any, and what the backup speaks of.
+fn best(source: &Source, wish: &Wish) -> Result<(Option<Point>, Other), String> {
+    let (history, sign) = read_with_sign(source.target, source.keys)?;
     let limits = Limits { time_ms: wish.time_ms, ends: BTreeMap::new() };
     let last = history.last(&limits, &mut |piece: &names::Piece| match marks(source, piece) {
         Err(Lack::Bad(_)) => Ok(Vec::new()),
         other => other,
     });
-    Ok(last.map_err(Lack::text)?.map(|point| history.dated(&point)))
+    let point = last.map_err(Lack::text)?.map(|point| history.dated(&point));
+    let then = match wish.time_ms {
+        Some(time_ms) => then(source, &history, time_ms)?,
+        None => None,
+    };
+    Ok((point, Other { to: source.target.text(), history, sign, then }))
 }
 
 /// Waits until the server that the newest life is from has surely ended, as the restored one doesn't start before. A server that is there gives a sign each minute, so its time goes on. The same one says nothing, however often

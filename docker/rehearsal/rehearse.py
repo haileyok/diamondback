@@ -26,11 +26,14 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import traceback
+import urllib.parse
 import uuid
 
 sys.dont_write_bytecode = True
@@ -656,7 +659,9 @@ def update(this):
     there = lambda words: docker("run", "--rm", "--network", "none", "-v", f"{project.folder}/data/before:/there", "redis:7.0-alpine", "sh", "-c", f"cd /there && {words}")  # noqa: E731
     older = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - 86400)) + f"-{first[:10]}"
     there(f"cp -a *-{first[:10]} {older}")
+    token = world.alice.token
     said = project.compose("run", "--rm", "do", "back")
+    this.is_so("it says that everybody has to sign in again", "ALL SESSIONS HAVE ENDED" in said.stdout + said.stderr and "Everybody has to sign in again" in said.stdout + said.stderr or said.stdout + said.stderr)
     this.is_so("it says where the newer data are", re.search(r"is in before/aside-\w+ and nowhere else", said.stdout + said.stderr) is not None or said.stdout + said.stderr)
     ran = project.compose("run", "--rm", "do", "back", fine=False)
     this.is_so("once more, as nobody is sure whether it was done, changes nothing", (ran.returncode, "So this is done" in ran.stdout + ran.stderr, there("ls").split().count(older)), (1, True, 1))
@@ -664,10 +669,12 @@ def update(this):
     this.is_so("and with --further it takes the older one", there("ls").split().count(older), 0)
     project.compose("up", "--detach")
     world.is_up()
+    # A token of the server that went on without these data, which may name a number that comes again here
+    this.is_so("nobody is signed in any more", world.ours.xrpc(S + "getSession", token=token, fine=False).status in (400, 401))
+    world.alice.sign_in()
     this.is_so("all is as it was before the update", world.everything([world.alice]) == before)
     this.is_so("and who came since isn't there", world.ours.xrpc(Y + "getRepoStatus", did=late.did, fine=False).status, 400)
     this.is_so("their data are put aside", there("ls -d aside-*/store").count("/store"), 2)
-    world.alice.sign_in()
     post("and this goes on")
     world.is_known(world.alice)
     this.is_so("whoever follows the relay goes on with it", network.seen(world.alice.did)["rev"], world.ours.xrpc(Y + "getLatestCommit", did=world.alice.did)["rev"])
@@ -686,7 +693,7 @@ def backups(this):
         project.set(**keys, **settings)
         project.compose("up", "--detach")
         world.is_up()
-        said = network.wait(lambda: (ran := project.pds("state", fine=False)).returncode == 0 and "ok     backup" in ran.stdout and ran.stdout, "a backup that is whole", 120)
+        said = network.wait(lambda: (ran := project.pds("state", fine=False)).returncode == 0 and ran.stdout.count("ok     backup") > number and ran.stdout, "backups that are whole", 120)
         this.is_so(f"{words}: so many are well", said.count("ok     backup"), 1 + number)
         world.alice.sign_in()
         world.ours.xrpc(R + "createRecord", {"repo": world.alice.did, "collection": POST, "record": {"$type": POST, "text": f"before the disk goes, {number}", "createdAt": NOW}}, world.alice.token)
@@ -1020,6 +1027,125 @@ def less(this):
     (project.folder / "compose.override.yaml").write_text(world.override())
     project.compose("up", "--detach")
     world.is_up()
+
+
+class YubiKey:
+    """What yubico.py knows of it, and what it types."""
+
+    def __init__(self, file):
+        self.public, self.private, self.aes, self.touches = secrets.token_hex(6), secrets.token_hex(6), secrets.token_hex(16), 0
+        with open(file, "a") as known:
+            known.write(f"{self.public} {self.private} {self.aes}\n")
+
+    def __call__(self):
+        self.touches += 1
+        block = bytes.fromhex(self.private) + struct.pack("<HHBB", 1, 0, 0, self.touches) + secrets.token_bytes(2)
+        crc = 0xFFFF
+        for byte in block:
+            crc ^= byte
+            for _ in range(8):
+                crc = crc >> 1 ^ (0x8408 if crc & 1 else 0)
+        block += struct.pack("<H", ~crc & 0xFFFF)
+        typed = subprocess.run(["openssl", "enc", "-aes-128-ecb", "-nopad", "-K", self.aes], input=block, stdout=subprocess.PIPE, check=True).stdout
+        return (self.public + typed.hex()).translate(str.maketrans("0123456789abcdef", "cbdefghijklnrtuv"))
+
+
+@part("YubiKeys")
+def yubikeys(this):
+    """The page's section of this name, and what the egress proxy lets out. Yubico is yubico.py."""
+    world, network, project = this.world, this.world.network, this.world.project
+    port, id_, secret, known = 3992, "4711", base64.b64encode(secrets.token_bytes(20)).decode(), network.folder / "yubikeys"
+    key, codes = YubiKey(known), []
+    network.run("yubico", [sys.executable, "-B", HERE / "yubico.py", port, id_, secret, known])
+    network.set_places({"api.yubico.com": port})
+    asked = lambda: network.log("yubico").count("\n")  # noqa: E731
+
+    def touch():
+        codes.append(key())
+        return codes[-1]
+
+    one = world.sign_up(world.ours, "yuki")
+    form = lambda path, **fields: world.ours.ask("POST", path, urllib.parse.urlencode(fields).encode(), {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"https://{HOST}"})  # noqa: E731
+    enter = lambda code="", name=one.did, password=one.password: world.ours.xrpc(S + "createSession", {"identifier": name, "password": password, "authFactorToken": code}, fine=False)  # noqa: E731
+    page = "/account/yubikeys"
+    this.is_so("without the settings there are none", b"This server has no YubiKeys" in world.ours.ask("GET", page).body)
+
+    project.set(DIAMONDBACK_YUBICO_ID=id_)
+    status, said = project.setup()
+    this.is_so("one setting alone is a mistake", status != 0 and "belong together" in said or said)
+    project.set(DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
+    status, said = project.setup()
+    this.is_so("both are right, and the key isn't shown", (status, secret in said), (0, False))
+    project.compose("up", "--detach")
+    world.is_up()
+
+    ticket = lambda answer: (re.search(rb'name="ticket" value="([^"]+)"', answer.body) or [None, b""])[1].decode()  # noqa: E731
+    shown = form(page, identifier=one.did, password=one.password, touch="")
+    added = form(page + "/add", ticket=ticket(shown), name="on my keys", touch=touch())
+    this.is_so("a key is added, by way of the proxy", (added.status, b"on my keys" in added.body, asked()), (200, True, 1))
+    this.is_so("the password alone, then with a touch, then with that one again", [enter().status, enter(touch()).status, enter(codes[-1]).status], [401, 200, 400])
+    # What strangers can have the server ask for by names of their own
+    before = asked()
+    for name in ("did:web:api.yubico.com", "did:web:api.yubico.com:wsapi:2.0:verify"):
+        world.ours.xrpc("com.atproto.repo.describeRepo", repo=name, fine=False)
+        world.ours.xrpc("com.atproto.identity.resolveDid", did=name, fine=False)
+    this.is_so("no stranger has it ask there", asked() - before, 0)
+
+    listed = project.pds("yubikey").stdout
+    this.is_so("`pds yubikey` has them", one.did in listed and "on my keys" in listed or listed)
+    this.is_so("`pds state` too", "1 account with one" in project.pds("state", fine=False).stdout)
+
+    # The settings are gone
+    project.set(DIAMONDBACK_YUBICO_ID="", DIAMONDBACK_YUBICO_KEY="")
+    status, said = project.setup()
+    this.is_so("setup says what that means", (status, "CAN'T SIGN IN" in said), (0, True))
+    project.compose("up", "--detach")
+    world.is_up()
+    this.is_so("and then nobody gets in", [enter().status, enter(touch()).status], [503, 503])
+    this.is_so("which `pds state` says", "WITH A YUBIKEY CAN'T SIGN IN" in project.pds("state", fine=False).stdout)
+
+    other, now = os.environ.get("OTHER_IMAGE"), os.environ["IMAGE"]
+    if not other:
+        this.notes.append("NOT TRIED: an older program, as there is no OTHER_IMAGE")
+    else:
+        project.set(IMAGE=other)
+        project.compose("up", "--detach")
+        world.is_up()
+        this.is_so("a program from before there were any lets nobody in", [enter().status, enter(touch()).status], [401, 401])
+        new = re.search(r"password +(\S+)", project.pds("password", one.did).stdout)[1]
+        there = enter(password=new)
+        this.is_so("but for a new password", there.status, 200)
+        project.set(IMAGE=now, DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
+        project.setup()
+        project.compose("up", "--detach")
+        world.is_up()
+        this.is_so("back again it needs the touch", [enter(password=new).status, enter(touch(), password=new).status], [401, 200])
+        old = json.loads(there.body)["refreshJwt"]
+        this.is_so("and what began with the password alone is over", world.ours.xrpc(S + "refreshSession", b"", old, fine=False).status != 200)
+        one.password = new
+    project.set(DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
+    project.compose("up", "--detach")
+    world.is_up()
+
+    # Yubico isn't there
+    network.set_places({"api.yubico.com": 3993})
+    this.is_so("without Yubico nobody gets in", enter(touch(), password=one.password).status, 503)
+    network.set_places({"api.yubico.com": port})
+    said = project.pds("yubikey", one.did, "--remove").stdout
+    this.is_so("the operator removes it", "PASSWORD ALONE IS ENOUGH" in said or said)
+    this.is_so("and the password is enough", enter(password=one.password).status, 200)
+
+    logs = "".join(ran.stdout + ran.stderr for ran in [project.compose("logs")]) + "".join(docker("exec", f"{NAME}{end}", "cat", "/proc/1/cmdline", fine=False).stdout for end in ("", "-egress"))
+    # Nobody but root may look into the folder, and the search there takes many minutes.
+    found, letters = set(), [one.encode() for one in [*codes, secret]]
+    with subprocess.Popen(["docker", "run", "--rm", "--network", "none", "-v", f"{project.folder}:/there:ro", "redis:7.0-alpine", "tar", "-cf", "-", "-C", "/there", "."], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as ran:
+        with tarfile.open(fileobj=ran.stdout, mode="r|") as files:
+            for one in files:
+                if one.isfile():
+                    content = files.extractfile(one).read()
+                    found |= {pathlib.Path(one.name).name for its in letters if its in content}
+    this.is_so("no code, and not the secret, is in a log or a command line", [secret in logs, "&h=" in logs, *(code in logs for code in codes)].count(True), 0)
+    this.is_so("and the secret is in .env alone, and no code in any file", found, {".env"})
 
 
 @part("another address")

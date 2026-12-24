@@ -82,7 +82,7 @@ PLANTED = {
              "server/src/rows.rs", {"view.scan_meta(BLOBS, after, 1000)?": "view.scan_meta(BLOBS, after, 3)?", "if found.len() == 1000 {": "if found.len() == 3 {"},
              "store/src/ship.rs", {"const AT_ONCE: usize = 1 << 20;": "const AT_ONCE: usize = 4096;"}),
     # Where a larger piece ends inside of a small one, and the next larger one isn't there, the log is over.
-    "strict-line": ("backup/src/history.rs", {"best.filter(|piece| piece.end > log.end)": "best.filter(|piece| piece.end > log.end && piece.start == log.end)"}),
+    "strict-line": ("backup/src/plan.rs", {"if piece.end <= log.end || until": "if piece.end <= log.end || piece.start != log.end || until"}),
     # Nor is this one: a file of the log lasts a minute, so that enough small pieces of it go into a larger one. For many.py.
     "aged": ("store/src/options.rs", {"segment_age_ms: 5_000": "segment_age_ms: 60_000"}),
     # A list doesn't say that it was made without an account that can't be read,
@@ -126,7 +126,7 @@ PLANTED = {
     # A 404 from something in front of the bucket is taken for a word of the bucket, and a thread ends at it. For rare.py.
     "gives-up": ("backup/src/bucket.rs", {"404 if code != \"NoSuchBucket\" => Fault::Away(why),": "404 if code != \"NoSuchBucket\" => Fault::Missing,"}),
     # What a restore finds wrong isn't said: a blob that is missing.
-    "silent": (RESTORE, {"            lacking.lock().unwrap().push(format!": "            let _ = (format!"}),
+    "silent": (RESTORE, {"plan::missing(blobs.len(), &brought)": "plan::missing(0, &brought)"}),
 }  # fmt: skip
 
 plants.PLANTED |= PLANTED

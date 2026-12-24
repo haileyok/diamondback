@@ -451,6 +451,12 @@ class Run:
         # 4: it is there, and the last line says that something isn't as the old server had it.
         if process.returncode not in (0, 4) or not points:
             return None, said
+        # Nobody may read that all is there while something isn't, nor the other way round.
+        last = said.strip().splitlines()[-1]
+        is_short = [words in said for words in ("LACKS THE BLOB", "ISN'T WHOLE", "BUT NOT THE NEWEST", "DAMAGED ALREADY")]
+        if (process.returncode == 4) != any(is_short) or any(is_short) and not any(words in last for words in ("BUT FOR", "ARE NOT.", "IS NOT.", "BUT NOT THE NEWEST", "NOT ALL IS AS")):
+            self.bad(f"a restore ended with {process.returncode}, and what it lacks is {is_short}: {last}")
+        self.counts["restores that said that something is missing"] += any(is_short)
         # An account whose new files were still on their way is off, and nobody else waits for that. What the server said to be safe has to be in front of it.
         self.off = {did: datetime.datetime.fromisoformat(time_ + "+00:00").timestamp() for did, time_ in re.findall(r"ACCOUNT \d+ \((\S+)\) ISN'T WHOLE: .* isn't in the backup.*--before (\S+?)Z ANOTHER", said)}
         for did in re.findall(r"ACCOUNT \d+ \((\S+)\) ISN'T WHOLE", said):

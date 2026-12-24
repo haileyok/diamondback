@@ -1,0 +1,675 @@
+//! YubiKeys as the second factor. Somebody who has registered one gives a touch of it beside their password, wherever that is asked for. A key types a code, an OTP, that is good once. Only Yubico
+//! can read it, as the secret in a key that comes from the factory is known to nobody else: so each code goes to YubiCloud, through the egress proxy. DESIGN.md, "YubiKeys", has the rules and the reasons.
+//!
+//! What a code and an answer are worth is decided in `crates/factor`, which is proved. Here the facts for that are gathered, and what came of it is written down.
+//!
+//! https://developers.yubico.com/OTP/Specifications/OTP_validation_protocol.html
+
+use crate::account::{self, Found};
+use crate::apps;
+use crate::clock::{self, MINUTE};
+use crate::fault::Fault;
+use crate::mail;
+use crate::obj::{Obj, text_of, text_param};
+use crate::operator::only;
+use crate::pay::{self, Free, by_password};
+use crate::rows::{self, Account, YubiKey, YubiKeys};
+use crate::status;
+use crate::turn::{Done, Question, Server, Stop, Turn, batch};
+use encoding::{base64_decode, base64_encode, hex_encode};
+use factor::{Answer, Enrolment, Facts, Field, Key, Outcome, Pass, Password, Sent, enrol, judge};
+use hash::hmac_sha1;
+use json::Json;
+use say::say;
+use std::collections::BTreeMap;
+use std::thread;
+use std::time::Duration;
+use store::{Batch, Reads, SubmitError, Ticket};
+
+/// What Yubico gives to whoever wants to ask it (https://upgrade.yubico.com/getapikey/).
+pub struct Yubico {
+    pub id: String,
+    /// Signs our questions and its answers.
+    pub key: Vec<u8>,
+}
+
+/// 16 letters that are at the same place on nearly all keyboards.
+const MODHEX: &[u8] = b"cbdefghijklnrtuv";
+
+/// Ten wrong ones, and then nobody at that address may try for so long.
+const WINDOW: u64 = 15 * MINUTE;
+/// Somebody waits in front of a form.
+const PATIENCE: u64 = 6000;
+/// Where the egress proxy asks for us. No redirect is followed.
+const PLACE: &str = "https://api.yubico.com/wsapi/2.0/verify";
+
+/// Their host. Strangers may name any host that we ask then: an app's, a handle's, a DID's. This one is only for our own questions, which have a key and places of their own.
+const HOST: &str = "api.yubico.com";
+
+/// Whether a URL leads to that host, or below it, however its name is written.
+pub fn is_theirs(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host).trim_end_matches('.').to_ascii_lowercase();
+    host.strip_suffix(HOST).is_some_and(|before| before.is_empty() || before.ends_with('.'))
+}
+
+/// Why somebody isn't let in who has the right password.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// They gave no code.
+    Missing,
+    Wrong,
+    Used,
+    TooOften,
+    /// Nobody could say whether it is right: that is no fault of theirs, and doesn't count as a try.
+    Silent,
+    /// The operator has taken the setting away.
+    Unset,
+}
+
+impl Why {
+    /// For createSession. Bluesky's app asks for a code if it reads `AuthFactorTokenRequired`, and marks its field if the message has "Token is invalid".
+    pub fn fault(self) -> Fault {
+        let (status, name) = match self {
+            Why::Missing => (401, "AuthFactorTokenRequired"),
+            Why::Wrong | Why::Used => (400, "InvalidToken"),
+            Why::TooOften => (429, "RateLimitExceeded"),
+            Why::Silent | Why::Unset => (503, "SecondFactorUnavailable"),
+        };
+        let message = if status == 400 { format!("Token is invalid. {}", self.text()) } else { self.text().to_string() };
+        Fault::new(status, name, &message)
+    }
+
+    /// The status of a page. A 401 would be a browser's cue to ask by itself.
+    pub fn status(self) -> u16 {
+        match self {
+            Why::Missing => 200,
+            _ => self.fault().status,
+        }
+    }
+
+    pub fn is_bad(self) -> bool {
+        self != Why::Missing
+    }
+
+    /// On a page that asks for the password once more too.
+    pub fn on_page(self) -> &'static str {
+        match self {
+            Why::Missing => "This account needs its YubiKey too. Enter your password once more, click into the field for the YubiKey, and touch the key.",
+            Why::Wrong => "That wasn't a code of a YubiKey that this account has. Enter your password once more, and touch the key again.",
+            Why::Used => "That code was used before, and each is good once. Enter your password once more, and touch the key again.",
+            _ => self.text(),
+        }
+    }
+
+    /// On the page for the keys, about one that is to be added.
+    pub fn of_new(self) -> &'static str {
+        match self {
+            Why::Missing => "Click into the field for the YubiKey, and touch the key that you want to add.",
+            Why::Wrong => "That wasn't a code that Yubico knows. Touch the key once more. If this happens again, the key may have been set up anew, and then it doesn't work here.",
+            _ => self.text(),
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Why::Missing => "This account needs its YubiKey too. Click into the field for the code, and touch the key.",
+            Why::Wrong => "That wasn't a code of a YubiKey that this account has. Empty the field, and touch the key once more.",
+            Why::Used => "That code was used before, and each is good once. Empty the field, and touch the key once more.",
+            Why::TooOften => "There were too many wrong codes. Wait 15 minutes, and then touch your YubiKey again.",
+            Why::Silent => "Your YubiKey couldn't be checked just now, as Yubico gave no answer that counts. Try again in a moment, with a new touch.",
+            Why::Unset => "This account needs its YubiKey, and this server can't check one at the moment. Only its operator can change that.",
+        }
+    }
+}
+
+// ---- What an account has
+
+/// Its keys. A row that can't be read must never look like none at all, nor may a password that says there are some without a row for them.
+pub fn of(found: &Found) -> Result<Vec<YubiKey>, Stop> {
+    let lost = || Stop::from(Fault::internal(&format!("the YubiKeys of account {} can't be read, so nobody can sign in there with its password. The operator can remove them", found.number)));
+    match found.view.meta(rows::YUBIKEYS)? {
+        Some(row) => match YubiKeys::read(&row) {
+            Some(keys) if !keys.0.is_empty() => Ok(keys.0),
+            _ => Err(lost()),
+        },
+        None if is_marked(found)? => Err(lost()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn is_marked(found: &Found) -> Result<bool, Stop> {
+    Ok(found.view.meta(rows::PASSWORD)?.is_some_and(|row| row.starts_with(rows::TOUCHED)))
+}
+
+/// Whether it has any, whatever can be read of them.
+pub fn are_there(found: &Found) -> Result<bool, Stop> {
+    Ok(found.view.meta(rows::YUBIKEYS)?.is_some() || is_marked(found)?)
+}
+
+/// The row of a password, which says so if the account has keys. A program from before there were any can't take such a password for a right one, so it lets nobody in by the password alone.
+pub fn password_row(stored: &[u8], has_keys: bool) -> Vec<u8> {
+    let bare = rows::bare_password(stored);
+    if has_keys { [rows::TOUCHED, bare].concat() } else { bare.to_vec() }
+}
+
+/// Puts these in the place of what the account has. Of two changes at once only one counts, and a sign-in or a new password in between has to look again.
+pub fn put(found: &Found, keys: Vec<YubiKey>, batch: &mut Batch) -> Result<(), Stop> {
+    let has_keys = !keys.is_empty();
+    for key in [rows::YUBIKEYS, rows::PASSWORD, rows::ACCOUNT] {
+        batch.expect.push((found.number, key.to_vec(), found.version()));
+    }
+    if let Some(stored) = found.view.meta(rows::PASSWORD)? {
+        batch.meta.push((found.number, rows::PASSWORD.to_vec(), Some(password_row(&stored, has_keys))));
+    }
+    batch.meta.push((found.number, rows::YUBIKEYS.to_vec(), if has_keys { Some(YubiKeys(keys).write()) } else { None }));
+    batch.meta.push((0, rows::with_yubikeys_key(found.number), if has_keys { Some(Vec::new()) } else { None }));
+    Ok(())
+}
+
+/// Writes down the use of the key that this pass came by, so that its code is good for nothing more. Without that `Pass` would let somebody in twice: so whoever makes a session of one calls this for the same batch.
+pub fn spend(found: &Found, pass: &Pass, batch: &mut Batch) -> Result<(), Stop> {
+    let Some(spent) = pass.spent() else { return Ok(()) };
+    let mut keys = of(found)?;
+    for key in &mut keys {
+        key.last = factor::spend(key.known(), spent).last;
+    }
+    put(found, keys, batch)
+}
+
+/// Ends what somebody began before the keys were others: all sessions, grants, tickets of both lists, apps that haven't come yet, and codes from mails. App passwords stay. What the account's row is then.
+pub fn end_what_began(found: &Found, now: u64, batch: &mut Batch) -> Result<Account, Stop> {
+    mail::forget_all(found, batch)?;
+    let account = Account { epoch: rows::next_epoch(found.account.epoch, now), ..found.account.clone() };
+    status::put(found, &account, batch);
+    Ok(account)
+}
+
+/// For a batch that deletes the account, which takes its own rows along.
+pub fn forget(account: u32, batch: &mut Batch) {
+    batch.meta.push((0, rows::with_yubikeys_key(account), None));
+}
+
+/// What the log says at the start if accounts have keys that this server can't check.
+pub fn warn(server: &Server) {
+    if server.config.yubico.is_none()
+        && let Some(root) = server.store.view(0, Reads::Wait)
+        && let Ok(some) = root.scan_meta(rows::WITH_YUBIKEYS, None, 1)
+        && !some.is_empty()
+    {
+        say!("ACCOUNTS HERE HAVE YUBIKEYS, AND DIAMONDBACK_YUBICO_ID AND DIAMONDBACK_YUBICO_KEY AREN'T SET. Nobody can sign in to those with their password until they are");
+    }
+}
+
+/// Why an account couldn't be looked at.
+enum Unmended {
+    /// Something of it can't be read. That is about this account alone.
+    Unread,
+    /// What has to be written can't be. That is about all of them.
+    Unwritten(String),
+}
+
+/// At the start, before anybody is let in. A program from before there were YubiKeys writes a new password without the mark, and there that lets somebody in by itself. What they have got by it must not go on
+/// here, and nothing says which session or app password that is: so all of them end, and the mark comes back in the same batch, which is on the disk before this returns. Whoever kills us in the middle finds the rest
+/// of the accounts as they were. Only accounts with keys are looked at. One of which something can't be read is shut (`Server::shut`), as nobody can say who got in there, and the others go on.
+/// `Err`: what was found can't be written, and then nobody may be let in.
+pub fn mend(server: &Server) -> Result<(), String> {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let root = server.store.view(0, Reads::Wait).ok_or("the store has no rows of its own")?;
+        let some = root.scan_meta(rows::WITH_YUBIKEYS, last.as_deref(), MOST_LISTED).map_err(|_| "the list of accounts with YubiKeys can't be read")?;
+        for number in some.iter().filter_map(|(key, _)| rows::with_yubikeys_of(key)) {
+            // An older program doesn't know the list, so an account may be gone.
+            let Some((_, did)) = server.store.accounts_after(number.checked_sub(1), 1).pop().filter(|(found, _)| *found == number) else { continue };
+            match mend_one(server, number, &did) {
+                Ok(()) => {}
+                Err(Unmended::Unread) => {
+                    server.shut.lock().unwrap().insert(number);
+                    say!(
+                        "ACCOUNT {} ({}) HAS A YUBIKEY, AND SOMETHING OF IT CAN'T BE READ. So nobody can say whether an older program has given it a password that lets somebody in without the key, and NOBODY GETS IN THERE \
+                         until a start of this server can read it. docs/BACKUPS.md, \"When the server can't read its own files\", says how to get it back",
+                        number, did
+                    );
+                }
+                Err(Unmended::Unwritten(why)) => return Err(format!("account {} ({}) got a new password from an older program, and what began with that can't be ended: {}", number, did, why)),
+            }
+        }
+        match some.into_iter().last() {
+            Some((key, _)) => last = Some(key),
+            None => return Ok(()),
+        }
+    }
+}
+
+fn mend_one(server: &Server, number: u32, did: &str) -> Result<(), Unmended> {
+    let unread = |_| Unmended::Unread;
+    let Some(view) = server.store.view(number, Reads::Wait) else { return Ok(()) };
+    let Some(stored) = view.meta(rows::PASSWORD).map_err(unread)? else { return Ok(()) };
+    if stored.starts_with(rows::TOUCHED) || view.meta(rows::YUBIKEYS).map_err(unread)?.is_none() {
+        return Ok(());
+    }
+    let Some(row) = view.meta(rows::ACCOUNT).map_err(unread)? else { return Ok(()) };
+    let account = Account::read(&row).ok_or(Unmended::Unread)?;
+    let found = Found { number, did: did.to_string(), account, view };
+    let mut batch = batch();
+    for key in [rows::PASSWORD, rows::YUBIKEYS] {
+        batch.expect.push((number, key.to_vec(), found.version()));
+    }
+    batch.meta.push((number, rows::PASSWORD.to_vec(), Some(password_row(&stored, true))));
+    apps::clear(&found, &mut batch).and_then(|_| end_what_began(&found, clock::now_ms(), &mut batch)).map_err(|_| Unmended::Unread)?;
+    // Before it is so: nothing would say it any more if the process ended right after. If it ends right before, the next one says it once more.
+    say!(
+        "{} ({}) has a YubiKey, and got a new password from an older program, which knows nothing of keys. So its sessions, apps and app passwords end now. Look whether its address is still its owner's: \
+         whoever had that password could change it there. GET /operator/yubikeys names it",
+        found.did, found.account.handle
+    );
+    // That ends the process if the disk fails.
+    server.wait_for_disk(submit(server, &batch).map_err(Unmended::Unwritten)?);
+    Ok(())
+}
+
+/// The store may still be making room at the start.
+fn submit(server: &Server, batch: &Batch) -> Result<Ticket, String> {
+    for _ in 0..600 {
+        match pay::submit_free(server, Free::Sweep, batch.clone()) {
+            Ok(ticket) => return Ok(ticket),
+            Err(SubmitError::NotYet | SubmitError::Full) => thread::sleep(Duration::from_millis(50)),
+            Err(why) => return Err(format!("the store doesn't take it ({:?})", why)),
+        }
+    }
+    Err("the store has no room for it yet".to_string())
+}
+
+// ---- Deciding
+
+/// What comes of a sign-in to this account with such a password, and with this in the field for the code. All ways in go through here, and so through `factor::decide`. It never says `Ask`.
+///
+/// Whoever hasn't the right password gets the same whatever the account has, and nothing is looked up for them. Nobody else may hear that there are keys, nor use up the tries. The tries are those of one
+/// address: else whoever knows the password could keep the owner out for good. And there is nothing to guess, as a code has 128 bits that only the key can make.
+pub fn decide(turn: &mut Turn, found: &Found, password: Password, code: &str) -> Result<Outcome, Stop> {
+    let keys = match password {
+        Password::Main => of(found)?,
+        Password::App | Password::Wrong => Vec::new(),
+    };
+    let keys: Vec<Key> = keys.iter().map(YubiKey::known).collect();
+    let sent = read_code(code);
+    let facts = Facts {
+        account: found.number as u64,
+        password,
+        keys: &keys,
+        is_set: turn.server.config.yubico.is_some(),
+        is_locked: !keys.is_empty() && is_locked(turn, found),
+        sent,
+        answer: None,
+    };
+    let outcome = match (factor::decide(&facts), sent) {
+        (Outcome::Ask, Sent::Otp(otp)) => factor::decide(&Facts { answer: Some(ask(turn, &otp)?), ..facts }),
+        (outcome, _) => outcome,
+    };
+    if let Outcome::Wrong | Outcome::Used = outcome {
+        count_wrong(turn, found);
+    }
+    Ok(outcome)
+}
+
+/// The pass of somebody who has just made the account, with this number. It can't have keys yet. There is none for an account that is there already.
+pub fn of_new_account(turn: &Turn, number: u32) -> Result<Pass, Stop> {
+    if turn.view(number).is_some_and(|view| !matches!(view.meta(rows::ACCOUNT), Ok(None))) {
+        return Err(Fault::internal("a new account with the number of another one").into());
+    }
+    let facts = Facts { account: number as u64, password: Password::Main, keys: &[], is_set: false, is_locked: false, sent: Sent::Nothing, answer: None };
+    match factor::decide(&facts) {
+        Outcome::In(pass) => Ok(pass),
+        _ => Err(Fault::internal("a new account that can't be signed in to").into()),
+    }
+}
+
+/// What somebody hears for this. `None`: they are in, or the password was wrong.
+pub fn why(outcome: &Outcome) -> Option<Why> {
+    match outcome {
+        Outcome::In(_) | Outcome::Refused => None,
+        Outcome::Touch => Some(Why::Missing),
+        Outcome::Unset => Some(Why::Unset),
+        Outcome::Locked => Some(Why::TooOften),
+        Outcome::Wrong => Some(Why::Wrong),
+        Outcome::Used => Some(Why::Used),
+        Outcome::Ask | Outcome::Silent => Some(Why::Silent),
+    }
+}
+
+/// What came of somebody's touch of a new key.
+pub enum New {
+    Key(YubiKey),
+    Known,
+    Full,
+    Not(Why),
+}
+
+/// Looks at the code of a key that is to be registered beside these.
+pub fn check_new(turn: &mut Turn, found: &Found, keys: &[YubiKey], code: &str, name: &str) -> Result<New, Stop> {
+    if turn.server.config.yubico.is_none() {
+        return Ok(New::Not(Why::Unset));
+    }
+    let known: Vec<Key> = keys.iter().map(YubiKey::known).collect();
+    let sent = read_code(code);
+    if !matches!(sent, Sent::Nothing) && is_locked(turn, found) {
+        return Ok(New::Not(Why::TooOften));
+    }
+    let came = match (enrol(&known, sent, None), sent) {
+        (Enrolment::Ask, Sent::Otp(otp)) => enrol(&known, sent, Some(ask(turn, &otp)?)),
+        (came, _) => came,
+    };
+    if let Enrolment::Wrong | Enrolment::Used = came {
+        count_wrong(turn, found);
+    }
+    Ok(match came {
+        Enrolment::New(key) => New::Key(YubiKey { id: String::from_utf8_lossy(&key.id).into_owned(), name: name_of(name), added: turn.now, last: key.last }),
+        Enrolment::Known => New::Known,
+        Enrolment::Full => New::Full,
+        Enrolment::Touch => New::Not(Why::Missing),
+        Enrolment::Wrong => New::Not(Why::Wrong),
+        Enrolment::Used => New::Not(Why::Used),
+        Enrolment::Ask | Enrolment::Silent => New::Not(Why::Silent),
+    })
+}
+
+fn tries(turn: &Turn, found: &Found) -> String {
+    format!("a touch for {} from {}", by_password(found.number, found.account.epoch), turn.client)
+}
+
+fn is_locked(turn: &Turn, found: &Found) -> bool {
+    !turn.server.limits.may_learn(&tries(turn, found), true, WINDOW, turn.steady)
+}
+
+fn count_wrong(turn: &mut Turn, found: &Found) {
+    let (server, name, now) = (turn.server, tries(turn, found), turn.steady);
+    // Once for each request, however often it runs.
+    turn.drawn("a wrong touch", || vec![server.limits.may_learn(&name, false, WINDOW, now) as u8]);
+}
+
+/// The code in what somebody has sent. Apps write codes from mails with a dash and in capitals, and may do so with this one. Yubico takes other letters too, of keys that somebody has set up anew. Those that come from the factory have these.
+fn read_code(text: &str) -> Sent {
+    let code: Vec<u8> = text.bytes().filter(|letter: &u8| !letter.is_ascii_whitespace() && *letter != b'-').map(|letter: u8| letter.to_ascii_lowercase()).collect();
+    if code.is_empty() {
+        return Sent::Nothing;
+    }
+    match <[u8; 44]>::try_from(code.as_slice()) {
+        Ok(otp) if otp.iter().all(|letter| MODHEX.contains(letter)) => Sent::Otp(otp),
+        _ => Sent::Unreadable,
+    }
+}
+
+/// What somebody calls their key.
+fn name_of(text: &str) -> String {
+    let name: String = text.chars().map(|letter: char| if letter.is_control() { ' ' } else { letter }).collect();
+    let name: String = name.trim().chars().take(40).collect();
+    if name.is_empty() { "YubiKey".to_string() } else { name }
+}
+
+// ---- The operator
+
+/// How many accounts are in one answer.
+const MOST_LISTED: usize = 500;
+
+/// GET /operator/yubikeys: whether this server can ask Yubico, and the accounts that have keys, or only `account`, a handle or a DID.
+pub fn list(turn: &mut Turn) -> Result<Done, Stop> {
+    only(turn.params, &["account", "cursor"])?;
+    let answer = Obj::new().flag("set", turn.server.config.yubico.is_some());
+    if let Some(name) = text_param(turn.params, "account") {
+        let found = account::find(turn, name)?.ok_or_else(not_found)?;
+        return Ok(Done::read(answer.put("accounts", Json::Array(vec![describe(&found)?])).response()));
+    }
+    let last = match text_param(turn.params, "cursor") {
+        None => None,
+        Some(cursor) => Some(rows::with_yubikeys_key(cursor.parse::<u32>().map_err(|_| Fault::invalid("That cursor isn't one of ours"))?)),
+    };
+    let some = turn.root.scan_meta(rows::WITH_YUBIKEYS, last.as_deref(), MOST_LISTED)?;
+    let numbers: Vec<u32> = some.iter().filter_map(|(key, _)| rows::with_yubikeys_of(key)).collect();
+    let mut all = Vec::new();
+    for number in &numbers {
+        if turn.server.is_shut(*number) {
+            let did = turn.server.store.accounts_after(number.checked_sub(1), 1).pop().filter(|(found, _)| found == number).map_or(String::new(), |(_, did)| did);
+            all.push(Obj::new().text("did", &did).text("handle", "").flag("shut", true).put("keys", Json::Array(Vec::new())).done());
+        } else if let Some(found) = account::by_number(turn, *number)? {
+            all.push(describe(&found)?);
+        }
+    }
+    let cursor = numbers.last().filter(|_| some.len() == MOST_LISTED).map(|number| number.to_string());
+    Ok(Done::read(answer.put("accounts", Json::Array(all)).maybe("cursor", cursor.as_deref()).response()))
+}
+
+fn describe(found: &Found) -> Result<Json, Stop> {
+    let one = |key: &YubiKey| Obj::new().text("id", &key.id).text("name", &key.name).text("added", &clock::iso(key.added)).done();
+    let about = Obj::new().text("did", &found.did).text("handle", &found.account.handle).maybe("email", found.account.email.as_deref());
+    let row = found.view.meta(rows::YUBIKEYS)?.and_then(|row| YubiKeys::read(&row)).filter(|keys| !keys.0.is_empty());
+    // The operator has to see that there is something wrong, and has to be able to mend it.
+    let is_lost = row.is_none() && are_there(found)?;
+    let keys = Json::Array(row.map_or(Vec::new(), |keys| keys.0.iter().map(one).collect()));
+    Ok(if is_lost { about.flag("unreadable", true) } else { about }.put("keys", keys).done())
+}
+
+/// POST /operator/yubikeys/remove: `account` has lost its keys, or the one with this `key`. It does this for a row that can't be read too.
+pub fn remove(turn: &mut Turn) -> Result<Done, Stop> {
+    if let Json::Object(members) = turn.input {
+        only(members, &["account", "key"])?;
+    }
+    let name = text_of(turn.input, "account").ok_or_else(|| Fault::invalid("`account` has to be a handle or a DID"))?;
+    let id = match turn.input.get("key") {
+        None => None,
+        Some(key) => Some(key.text().ok_or_else(|| Fault::invalid("`key` has to be the first 12 letters of a key's codes"))?),
+    };
+    let found = account::find(turn, &name)?.ok_or_else(not_found)?;
+    *turn.about = found.did.clone();
+    if !are_there(&found)? {
+        return Err(Fault::invalid("This account has no YubiKey").into());
+    }
+    let mut left = Vec::new();
+    if let Some(id) = id {
+        left = of(&found)?;
+        let before = left.len();
+        left.retain(|key| key.id != id);
+        if left.len() == before {
+            return Err(Fault::invalid("This account doesn't have that YubiKey").into());
+        }
+    }
+    let mut batch = batch();
+    let count = left.len();
+    put(&found, left, &mut batch)?;
+    end_what_began(&found, turn.now, &mut batch)?;
+    turn.drawn("a line for the log", || {
+        let which = id.map_or("all YubiKeys".to_string(), |id| format!("the YubiKey {:?}", id));
+        say!("the operator removes {} of {} ({}), which has {} left{}", which, found.did, found.account.handle, count, if count == 0 { ", so its password alone lets somebody in" } else { "" });
+        Vec::new()
+    });
+    Ok(Done { ended: Some(found.number), ..Done::write(Obj::new().text("did", &found.did).number("left", count as u64).response(), batch) })
+}
+
+fn not_found() -> Fault {
+    Fault::invalid("Account not found")
+}
+
+// ---- YubiCloud
+
+/// What Yubico says of this code, as far as that is worth anything.
+fn ask(turn: &mut Turn, otp: &[u8; 44]) -> Result<Answer, Stop> {
+    let server = turn.server;
+    let Some(yubico) = &server.config.yubico else { return Ok(Answer::none()) };
+    // Others may ask about the same code at the same moment. If Yubico calls it new for more than one, the first to write wins: `put` expects the row as it was, and whoever finds another one decides again.
+    let nonce = hex_encode(&turn.draw("a nonce for Yubico", 16));
+    let question = Question { most: 4096, timeout_ms: PATIENCE, is_touch: true, ..Question::get(url_of(yubico, otp, &nonce)) };
+    let (answer, why) = match turn.fetch(question)? {
+        Ok(came) if came.status == 200 => read_answer(yubico, otp, &nonce, &came.body),
+        Ok(came) => (Answer::none(), format!("it answered with a {}", came.status)),
+        Err(_) => (Answer::none(), "it couldn't be reached, or not in time. The log of the egress proxy may say why".to_string()),
+    };
+    // Never the code, nor the URL, which has it.
+    if answer.fault().is_some() && server.limits.is_first(&format!("Yubico: {}", why), turn.steady) {
+        say!("a YubiKey couldn't be checked by YubiCloud: {}", why);
+    }
+    Ok(answer)
+}
+
+fn url_of(yubico: &Yubico, otp: &[u8; 44], nonce: &str) -> String {
+    // In the order of the names, as the signature is over them in that order.
+    let asked = format!("id={}&nonce={}&otp={}&timestamp=1", yubico.id, nonce, String::from_utf8_lossy(otp));
+    let h = base64_encode(&hmac_sha1(&yubico.key, asked.as_bytes())).replace('+', "%2B").replace('/', "%2F");
+    // 20 bytes always end with one `=`.
+    format!("{}?{}&h={}%3D", PLACE, asked, h)
+}
+
+/// What an answer is worth, and for the log why it is worth nothing. This only cuts it up: `judge` computes the signature over the very fields that it looks at, so what is cut wrongly here has none that is right.
+fn read_answer(yubico: &Yubico, otp: &[u8; 44], nonce: &str, body: &[u8]) -> (Answer, String) {
+    let Some((signature, fields)) = cut(body) else { return (Answer::none(), "its answer can't be read".to_string()) };
+    let answer = judge(factor::Question { secret: &yubico.key, otp, nonce: nonce.as_bytes() }, &signature, &fields);
+    let status = fields.iter().find(|field| field.name == b"status").map_or("", |field| str::from_utf8(&field.value).unwrap_or(""));
+    let status: String = status.chars().filter(|letter: &char| letter.is_ascii_uppercase() || *letter == '_').take(40).collect();
+    let why = match (answer.fault(), status.as_str()) {
+        (None, _) => String::new(),
+        // An answer about an id that it doesn't know can't be signed. Anybody can have written this, and it is only for the log.
+        (Some(factor::Fault::Unsigned), "NO_SUCH_CLIENT" | "BAD_SIGNATURE" | "OPERATION_NOT_ALLOWED") => format!("it says {}, so DIAMONDBACK_YUBICO_ID or DIAMONDBACK_YUBICO_KEY is wrong", status),
+        (Some(factor::Fault::Unsigned), _) => "its answer isn't signed with DIAMONDBACK_YUBICO_KEY".to_string(),
+        (Some(factor::Fault::Other), _) => "it answers another question".to_string(),
+        (Some(_), _) => format!("it says {}, and nothing of the code", status),
+    };
+    (answer, why)
+}
+
+/// The signature, and all other fields in the order of their names. None may be there twice, nor have a `&` in it, or other fields could have the same signed text.
+fn cut(body: &[u8]) -> Option<(Vec<u8>, Vec<Field>)> {
+    let mut said: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in str::from_utf8(body).ok()?.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once('=')?;
+        if line.contains('&') || said.insert(name, value).is_some() {
+            return None;
+        }
+    }
+    let signature = said.remove("h").and_then(base64_decode).unwrap_or_default();
+    Some((signature, said.iter().map(|(name, value)| Field { name: name.as_bytes().to_vec(), value: value.as_bytes().to_vec() }).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factor::Fault as Bad;
+
+    const OTP: &[u8; 44] = b"cccccccccccbdvgtiblfkbgturecfllberrvkinnctnn";
+
+    fn yubico() -> Yubico {
+        Yubico { id: "87".to_string(), key: b"a key of the tests".to_vec() }
+    }
+
+    #[test]
+    fn codes_as_apps_send_them() {
+        let otp = str::from_utf8(OTP).unwrap();
+        for text in [otp.to_string(), format!(" {otp}\n"), otp.to_uppercase(), format!("{}-{}", &otp[..5], &otp[5..])] {
+            assert!(matches!(read_code(&text), Sent::Otp(read) if read == *OTP), "{text}");
+        }
+        for text in ["123456", &otp[1..], &format!("c{otp}"), &otp.replace('b', "a"), &otp.replace('b', "\u{e9}")] {
+            assert!(matches!(read_code(text), Sent::Unreadable), "{text}");
+        }
+        for text in ["", " \t", "-"] {
+            assert!(matches!(read_code(text), Sent::Nothing), "{text}");
+        }
+    }
+
+    #[test]
+    fn names_of_keys() {
+        for (text, name) in [("", "YubiKey"), (" \n ", "YubiKey"), (" On my\nkeys ", "On my keys"), (&"\u{e9}".repeat(50), &"\u{e9}".repeat(40))] {
+            assert_eq!(name_of(text), name);
+        }
+    }
+
+    fn answer(pairs: &[(&str, &str)]) -> String {
+        let mut sorted = pairs.to_vec();
+        sorted.sort();
+        let text: Vec<String> = sorted.iter().map(|(name, value)| format!("{name}={value}")).collect();
+        let h = base64_encode(&hmac_sha1(&yubico().key, text.join("&").as_bytes()));
+        let lines: Vec<String> = pairs.iter().map(|(name, value)| format!("{name}={value}\r\n")).collect();
+        format!("h={h}=\r\n{}\r\n", lines.concat())
+    }
+
+    /// What `factor::decide` makes of it, for an account that has this key.
+    fn comes_of(body: &[u8]) -> Outcome {
+        let answer = read_answer(&yubico(), OTP, "n", body).0;
+        let keys = [Key { id: *b"cccccccccccb", last: 19_000_000_002 }];
+        factor::decide(&Facts { account: 1, password: Password::Main, keys: &keys, is_set: true, is_locked: false, sent: Sent::Otp(*OTP), answer: Some(answer) })
+    }
+
+    #[test]
+    fn only_an_answer_to_this_question_counts() {
+        let right = [("t", "2026-12-23T10:00:00Z0123"), ("otp", str::from_utf8(OTP).unwrap()), ("nonce", "n"), ("sl", "25"), ("timestamp", "7"), ("sessioncounter", "19"), ("sessionuse", "3"), ("status", "OK")];
+        let hears = |pairs: &[(&str, &str)]| comes_of(answer(pairs).as_bytes());
+        let with = |name: &str, value: Option<&'static str>| -> Vec<(&str, &str)> {
+            right.iter().filter_map(|pair| if pair.0 != name { Some(*pair) } else { value.map(|value| (pair.0, value)) }).collect()
+        };
+        assert!(matches!(hears(&right), Outcome::In(pass) if pass.account() == 1 && pass.spent().unwrap().count == 19_000_000_003));
+        assert!(matches!(hears(&with("sessionuse", Some("2"))), Outcome::Used));
+        for (name, value) in [("otp", Some("other")), ("otp", None), ("nonce", Some("other")), ("nonce", None), ("sessioncounter", None), ("sessionuse", Some("x")), ("sessionuse", Some("4294967296"))] {
+            assert!(matches!(hears(&with(name, value)), Outcome::Silent), "{name} {value:?}");
+        }
+        for status in ["BACKEND_ERROR", "NOT_ENOUGH_ANSWERS", "NO_SUCH_CLIENT", "BAD_SIGNATURE", "MISSING_PARAMETER", "OPERATION_NOT_ALLOWED", "ok", ""] {
+            assert!(matches!(hears(&with("status", Some(status))), Outcome::Silent), "{status}");
+        }
+        assert!(matches!(hears(&with("status", None)), Outcome::Silent));
+        assert!(matches!(hears(&with("status", Some("BAD_OTP"))), Outcome::Wrong));
+        for status in ["REPLAYED_OTP", "REPLAYED_REQUEST"] {
+            assert!(matches!(hears(&with("status", Some(status))), Outcome::Used), "{status}");
+        }
+        // As Yubico answers that. If it does name a code, it has to be this one.
+        assert!(matches!(hears(&[("t", "x"), ("status", "BAD_OTP")]), Outcome::Wrong));
+        assert!(matches!(hears(&[("otp", "other"), ("status", "BAD_OTP")]), Outcome::Silent) && matches!(hears(&[("t", "x"), ("status", "REPLAYED_OTP")]), Outcome::Silent));
+
+        // Each letter of it counts, and so does all of the signature.
+        let whole = answer(&right);
+        for at in 0..whole.len() {
+            let mut other = whole.clone().into_bytes();
+            other[at] ^= 1;
+            assert!(matches!(comes_of(&other), Outcome::Silent) || whole.as_bytes()[at].is_ascii_whitespace(), "{at}");
+        }
+        let unsigned = whole.split_once("\r\n").unwrap().1;
+        for text in [unsigned.to_string(), format!("h=\r\n{unsigned}"), format!("h=AAAA\r\n{unsigned}"), format!("{whole}status=OK\r\n"), String::new()] {
+            assert!(matches!(comes_of(text.as_bytes()), Outcome::Silent), "{text}");
+        }
+        // Two lists of fields with one signed text
+        let hidden = answer(&[("nonce", "n&otp=x"), ("status", "OK")]);
+        assert!(cut(hidden.as_bytes()).is_none() && cut(b"a=1\r\na=2\r\n").is_none() && cut(b"a\r\n").is_none());
+    }
+
+    #[test]
+    fn what_the_log_says() {
+        let says = |body: &str| read_answer(&yubico(), OTP, "n", body.as_bytes());
+        assert!(matches!(says("status=NO_SUCH_CLIENT\r\n"), (answer, why) if matches!(answer.fault(), Some(Bad::Unsigned)) && why.contains("DIAMONDBACK_YUBICO_ID or")));
+        assert!(says("status=OK\r\n").1.contains("isn't signed"));
+        // What a stranger writes there doesn't come into the log.
+        assert!(!says("status=X\u{1b}[31mccc\r\n").1.contains("ccc"));
+    }
+
+    #[test]
+    fn whose_host_it_is() {
+        for theirs in ["https://api.yubico.com", "https://api.yubico.com/x", "https://API.Yubico.com./x", "https://api.yubico.com:443/", "https://api.yubico.com?x", "https://a@api.yubico.com/", "http://api.yubico.com:80", "https://a.api.yubico.com/"] {
+            assert!(is_theirs(theirs), "{}", theirs);
+        }
+        for other in ["https://api.yubico.com.zz/", "https://xapi.yubico.com/", "https://yubico.com/", "https://a.zz/api.yubico.com", "https://a.zz?u=https://api.yubico.com/", "http://egress/dns/txt?name=_atproto.api.yubico.com", ""] {
+            assert!(!is_theirs(other), "{}", other);
+        }
+    }
+
+    #[test]
+    fn the_question() {
+        let yubico = yubico();
+        let url = url_of(&yubico, OTP, "0123456789abcdef");
+        assert!(is_theirs(&url));
+        let (_, query) = url.split_once('?').unwrap();
+        let (asked, h) = query.split_once("&h=").unwrap();
+        assert_eq!(asked, format!("id=87&nonce=0123456789abcdef&otp={}&timestamp=1", str::from_utf8(OTP).unwrap()));
+        assert!(h.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'%'));
+        let h = base64_decode(&h.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=")).unwrap();
+        assert_eq!(h, hmac_sha1(&yubico.key, asked.as_bytes()));
+    }
+}

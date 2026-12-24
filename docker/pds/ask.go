@@ -191,6 +191,111 @@ func password(words []string) error {
 	return nil
 }
 
+// theirYubiKeys are the keys of one account, as the server lists them.
+type theirYubiKeys struct {
+	DID, Handle, Email string
+	Unreadable, Shut   bool
+	Keys               []struct{ ID, Name, Added string }
+}
+
+func (its theirYubiKeys) say() {
+	if its.Shut {
+		fmt.Printf("%s\n  IT COULDN'T BE READ WHEN THE SERVER BEGAN, so nobody gets in there until the server is started again and can read it. Its log says more\n", its.DID)
+		return
+	}
+	fmt.Printf("%s  %s\n", printable(its.Handle), its.DID)
+	if its.Email != "" {
+		// Its owner has chosen it too.
+		fmt.Printf("  its address is %s\n", printable(its.Email))
+	} else {
+		fmt.Println("  it has no address")
+	}
+	if its.Unreadable {
+		fmt.Println("  THEY CAN'T BE READ, so nobody can sign in there with the password. --remove takes them away")
+	}
+	for _, one := range its.Keys {
+		// Its owner has chosen the name.
+		fmt.Printf("  %s  added %s  %s\n", one.ID, one.Added, printable(one.Name))
+	}
+}
+
+// without says what protects the account once this key is gone, or all if there is none, and nothing as long as another one is left.
+func (its theirYubiKeys) without(key string) string {
+	if len(its.Keys) == 0 && !its.Unreadable || key != "" && (len(its.Keys) != 1 || its.Keys[0].ID != key) {
+		return ""
+	}
+	if its.Email == "" {
+		return "no YubiKey will be left. Its password alone is enough then"
+	}
+	return "no YubiKey will be left. Its password alone is enough then, and whoever reads the mails to " + printable(its.Email) + " can set a new one. If that address isn't its owner's any more, put it right first"
+}
+
+func yubikey(words []string) error {
+	if len(words) > 3 || len(words) > 1 && words[1] != "--remove" || len(words) > 0 && strings.HasPrefix(words[0], "-") {
+		return errors.New("pds yubikey                         all accounts that have a YubiKey\n  pds yubikey HANDLE                  those of one, by its handle or DID\n  pds yubikey HANDLE --remove [KEY]   takes all of them away, or the one whose codes begin with KEY")
+	}
+	const path = "/operator/yubikeys"
+	if len(words) < 2 {
+		query, cursor := "", ""
+		if len(words) == 1 {
+			query = "account=" + url.QueryEscape(strings.TrimPrefix(words[0], "@"))
+		}
+		for {
+			var all struct {
+				Set      bool
+				Accounts []theirYubiKeys
+				Cursor   string
+			}
+			if _, err := atServer("GET", path+"?"+query+cursor, nil, &all); err != nil {
+				return err
+			}
+			for _, one := range all.Accounts {
+				if one.say(); len(one.Keys) == 0 && !one.Unreadable && !one.Shut {
+					fmt.Println("  no YubiKey, so the password alone is enough")
+				}
+			}
+			if all.Cursor == "" {
+				if cursor == "" && len(all.Accounts) == 0 {
+					fmt.Println("nobody has a YubiKey")
+				}
+				if !all.Set {
+					fmt.Printf("%sYUBICO_ID and %sYUBICO_KEY aren't set: nobody can register a YubiKey, and nobody who has one can sign in with their password\n", prefix, prefix)
+				}
+				return nil
+			}
+			cursor = "cursor=" + url.QueryEscape(all.Cursor)
+		}
+	}
+	asked := map[string]string{"account": strings.TrimPrefix(words[0], "@")}
+	if len(words) == 3 {
+		asked["key"] = words[2]
+	}
+	// What its owner is left with, before it is so.
+	var before struct{ Accounts []theirYubiKeys }
+	if _, err := atServer("GET", path+"?account="+url.QueryEscape(asked["account"]), nil, &before); err != nil {
+		return err
+	}
+	for _, one := range before.Accounts {
+		if warning := one.without(asked["key"]); warning != "" {
+			fmt.Println(warning)
+		}
+	}
+	var done struct {
+		DID  string
+		Left int
+	}
+	if _, err := atServer("POST", path+"/remove", asked, &done); err != nil {
+		return err
+	}
+	defer fmt.Println("All their apps and browsers were signed out. App passwords go on: if a key was stolen, they should look through those in their app. A new password removes all of them")
+	if done.Left > 0 {
+		fmt.Printf("done. %s has %d left\n", done.DID, done.Left)
+		return nil
+	}
+	fmt.Printf("done. %s has no YubiKey any more, and ITS PASSWORD ALONE IS ENOUGH NOW. If somebody else may know that: docker exec diamondback pds password %s\n", done.DID, done.DID)
+	return nil
+}
+
 func keys([]string) error {
 	fmt.Println("# Whoever has these can do everything here. Each is a file of this name in KEYS_FOLDER. Keep .env with them.")
 	entries, err := os.ReadDir(keysFolder)
@@ -404,6 +509,7 @@ func state([]string) error {
 		r.say(false, "backup", "BACKUP_FOLDER (%s) doesn't belong to the server's user. IS THE DISK THERE? Once it is: docker compose restart server", e["BACKUP_FOLDER"])
 	}
 	if isUp {
+		yubikeys(r)
 		backups(r)
 	}
 	if r.bad > 0 {
@@ -417,6 +523,30 @@ func ifElse(is bool, yes, no string) string {
 		return yes
 	}
 	return no
+}
+
+// yubikeys is about accounts that have one while the server can't ask Yubico.
+func yubikeys(r *report) {
+	var its struct {
+		Set      bool
+		Accounts []theirYubiKeys
+		Cursor   string
+	}
+	if _, err := atServer("GET", "/operator/yubikeys", nil, &its); err != nil {
+		r.say(false, "yubikeys", "%v", err)
+		return
+	}
+	r.yubikeys(its.Set, len(its.Accounts), its.Cursor != "")
+}
+
+func (r *report) yubikeys(isSet bool, count int, more bool) {
+	many := fmt.Sprint(count, ifElse(more, " accounts or more", ifElse(count == 1, " account", " accounts")))
+	switch {
+	case !isSet && count > 0:
+		r.say(false, "yubikeys", "%s WITH A YUBIKEY CAN'T SIGN IN, as %sYUBICO_ID and %sYUBICO_KEY aren't set. Who that is: docker exec diamondback pds yubikey", many, prefix, prefix)
+	case isSet:
+		r.note("yubikeys", "%s with one", many)
+	}
 }
 
 func landlock() int {

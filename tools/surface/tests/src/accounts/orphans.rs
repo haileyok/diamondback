@@ -312,7 +312,7 @@ fn a_restore_says_of_each_row_that_it_is_from_before() {
         all.push((0, name(700), Some(Orphan { is_claimed: true, operation: mine.operation.clone(), by: mine.by.clone(), ..mine }.write())));
         store.submit(batch(all)).ok().unwrap();
         let restore = Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: None };
-        server::mark_restore(&store, &restore, (1 << 30, 0), &[], false, || ()).unwrap();
+        server::mark_restore(&store, &restore, (1 << 30, 0), &[], false, false, || ()).unwrap();
         // The claimed one is as it was, and would be ended.
         assert!(orphans(&world_of(&store)).iter().any(|(_, row)| row.is_claimed && row.by == mine.by));
         store.submit(batch(vec![(0, name(700), None)])).ok().unwrap();
@@ -347,7 +347,7 @@ fn a_did_whose_owner_has_come_back() {
     let meta = [format!("g/{did}"), left.clone()].map(|key| (0, key.into_bytes(), Some(row(&world, false, false).write()))).to_vec();
     store.submit(store::Batch { expect: vec![], accounts: vec![], commits: vec![], meta, deletions: vec![], events: vec![] }).ok().unwrap();
     let restore = Restore { life: 1, from: 1 << 30, to: 1 << 41, of_ms: now_ms(), at_ms: now_ms(), accounts: None };
-    server::mark_restore(&store, &restore, (1 << 30, 0), &[], false, || ()).unwrap();
+    server::mark_restore(&store, &restore, (1 << 30, 0), &[], false, false, || ()).unwrap();
     let restored = World::over(store, |_| ());
     let line = unclear_orphans(&restored.server).unwrap();
     assert!(line.starts_with("1 DIDs may be ") && !line.contains(&did), "{line}");

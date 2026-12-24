@@ -55,6 +55,10 @@ use store::{Reads, Ticket};
 const MAILS: usize = 64;
 const MAILS_EACH: usize = 8;
 
+/// How many YubiKeys may be with Yubico to be checked, for everybody and for one client. The same goes for these: nobody gets that far without the right password, and strangers must not keep an owner from signing in.
+const TOUCHES: usize = 64;
+const TOUCHES_EACH: usize = 8;
+
 /// A run gives its place back when it ends. This is far longer than any takes, and for one that was lost.
 const LONGEST: Duration = Duration::from_secs(600);
 /// Whoever has waited so long for a thread that hashes has given up.
@@ -75,6 +79,26 @@ const LOOK: Duration = Duration::from_secs(10);
 /// If the clock is set by more milliseconds than this, whoever runs the server reads it in the log.
 const NOTED: u64 = 60_000;
 
+/// Among which of the places a question goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Any,
+    Mail,
+    Touch,
+}
+
+impl Way {
+    fn of(question: &Question) -> Way {
+        if question.url == mail::OUT {
+            Way::Mail
+        } else if question.is_touch {
+            Way::Touch
+        } else {
+            Way::Any
+        }
+    }
+}
+
 /// The handler that `http::serve` gets.
 pub struct Pds(Arc<Shared>);
 
@@ -85,6 +109,7 @@ struct Shared {
     questions: Outgoing,
     /// It has no threads, only places.
     mails: Lane,
+    touches: Lane,
     hose: Hose,
     later: Later,
     sweeper: Sweeper,
@@ -104,6 +129,7 @@ impl Pds {
             client,
             questions: Outgoing::questions(),
             mails: Lane::start("mail", 0, MAILS, MAILS_EACH, 0),
+            touches: Lane::start("yubikey", 0, TOUCHES, TOUCHES_EACH, 0),
             hose,
             later: Later::start(),
             runs: Runs::new(),
@@ -378,7 +404,7 @@ struct Run {
     client: IpAddr,
     /// When its answer may go out at the soonest.
     due: Option<Instant>,
-    /// Its place among the requests to other servers or among the mails, while `Job::keeps_its_place` says so.
+    /// Its place among the requests to other servers, or among the mails or the YubiKeys, while `Job::keeps_its_place` says so.
     room: Option<Passing>,
     mail: Option<lanes::Place>,
     /// Its place in the lane for imports, from the first of its parts to its end.
@@ -490,7 +516,7 @@ impl Run {
                 Step::Answer(response) => return run.answer(response),
                 Step::Commit(ticket, response) => return run.answer_after(ticket, response),
                 // The handler has said that a mail is on its way, so it has to hear that none is.
-                Step::Fetch(question) if question.url == mail::OUT && !run.has_room(true) => {
+                Step::Fetch(question) if question.url == mail::OUT && !run.has_room(Way::Mail) => {
                     run.job.fetched(question, Err(Failure::NoRoom));
                     step = run.job.run(&run.shared.server, place.reads());
                     continue;
@@ -761,7 +787,7 @@ impl Run {
     /// Asks another server, and goes on when it has answered. Gives the run back if there is no room.
     fn ask(self, question: Question) -> Option<Run> {
         let mut run = self;
-        if !run.has_room(question.url == mail::OUT) {
+        if !run.has_room(Way::of(&question)) {
             return Some(run);
         }
         let (request, limits) = request_of(&question);
@@ -869,18 +895,25 @@ impl Run {
         body.gather(proxy::MOST, Box::new(done));
     }
 
-    /// Takes a place among the requests to other servers, or among the mails, unless it has one. `false`: there is none.
-    fn has_room(&mut self, is_mail: bool) -> bool {
+    /// Takes a place among the requests to other servers, or among the mails or the YubiKeys, unless it has one. `false`: there is none.
+    fn has_room(&mut self, way: Way) -> bool {
         if self.room.is_some() || self.mail.is_some() {
             return true;
         }
-        let why = if is_mail {
-            self.mail = self.shared.mails.place(self.client, None);
-            Why::Mails
-        } else {
-            let now = Instant::now();
-            self.room = self.shared.questions.take(self.job.holder(), self.client, now, now + LONGEST);
-            Why::Fetches
+        let why = match way {
+            Way::Mail => {
+                self.mail = self.shared.mails.place(self.client, None);
+                Why::Mails
+            }
+            Way::Touch => {
+                self.mail = self.shared.touches.place(self.client, None);
+                Why::Touches
+            }
+            Way::Any => {
+                let now = Instant::now();
+                self.room = self.shared.questions.take(self.job.holder(), self.client, now, now + LONGEST);
+                Why::Fetches
+            }
         };
         let has_room = self.room.is_some() || self.mail.is_some();
         if !has_room {
@@ -892,7 +925,7 @@ impl Run {
     /// The same as `ask`, once the ticket is on disk. The sync thread only hands the question on.
     fn publish(self, ticket: Ticket, question: Question) -> Option<Run> {
         let mut run = self;
-        if !run.has_room(false) {
+        if !run.has_room(Way::Any) {
             return Some(run);
         }
         let server = run.shared.server.clone();

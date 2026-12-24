@@ -199,6 +199,10 @@ pub fn answer(world: &World, question: &Question) -> Result<Fetched, Failure> {
         let (status, body) = page.clone()?;
         return fetched(status, &body);
     }
+    if let Some(answered) = net.yubico.answer(&question.url) {
+        let (status, body) = answered?;
+        return fetched(status, &body);
+    }
     if let Some((status, body)) = net.aside(question) {
         let mut answer = fetched(status, &body);
         // Like the real one, which names the last operation by its CID.

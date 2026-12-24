@@ -11,6 +11,7 @@ if all went as expected.
 import argparse
 import asyncio
 import collections
+import datetime
 import pathlib
 import random
 import re
@@ -89,6 +90,38 @@ async def main():
     newest = point[0]
     lives = target / "log/00000001"
     pieces = sorted(path.name for path in lives.iterdir())
+
+    # Somebody asks for a moment. Each piece says of when its last write is, and two that have the same time are from both sides of a file's end.
+    names, ends, times = [], [], []
+    for name in pieces:
+        end, time_ms = (int(number, 16) for number in name.split("-")[1:3])
+        if not times or time_ms > times[-1]:
+            names, ends, times = [*names, name], [*ends, end], [*times, time_ms]
+    middle = len(names) * 3 // 4
+
+    async def asked(what, gone, time_ms, status, end):
+        """Without these pieces, how it was at that time, by the command as an operator says it."""
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(good, target)
+        for name in gone:
+            (lives / name).unlink()
+        shutil.rmtree(run.folder / "back", ignore_errors=True)
+        moment = datetime.datetime.fromtimestamp(time_ms // 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{time_ms % 1000:03}Z"
+        code, said = await command(run, "restore", "--no-wait", "--before", moment, str(run.folder / "back"))
+        last = said.strip().splitlines()[-1]
+        is_told = "BUT NOT THE NEWEST" in last and "was wanted" in last
+        # A picture that somebody took away again within a second or two never got there, and a moment from in between lacks it. That is said, and nobody has it any more.
+        brief = set(re.findall(r"LACKS THE BLOB (\w+)", said))
+        is_brief = bool(brief) and "THE POSTS ARE ALL THERE" in last and not brief & {path.name for path in (run.folder / "life-1/data/blobs").rglob("*")}
+        check((code == status or status == 0 and code == 4 and is_brief) and is_told == (status == 4) and f"the state at {end} of life 1" in said, f"{what}: {code}, {last[:200]}")
+
+    hole = names[middle : middle + 2]
+    await asked("a moment whose piece is there", [], times[middle], 0, ends[middle])
+    await asked("tomorrow, and nothing is missing", [], times[-1] + 86_400_000, 0, ends[-1])
+    await asked("a moment inside of a hole", hole, times[middle + 1], 4, ends[middle - 1])
+    await asked("a moment in front of a hole", hole, times[middle - 2], 0, ends[middle - 2])
+    await asked("tomorrow, and the end of the log is gone", names[-3:], times[-1] + 86_400_000, 4, ends[-4])
+
     # By their names below things/ nobody can tell what they are, but by trying. Those that are as long as a file of an account here, and what the encryption adds, are most likely that.
     lengths = {path.stat().st_size + MORE for path in (run.folder / "life-1/data/store/accounts").rglob("*") if path.is_file()}
     things = sorted(str(path.relative_to(good)) for path in (good / "things").rglob("*") if path.is_file())
@@ -113,7 +146,7 @@ async def main():
                 is_right = moment < newest and code == 1
             elif lacking:
                 kinds[f"blob {word}"] += 1
-                is_right = len(lacking) == 1 and moment == newest and code == (1 if word == "damaged" else 0)
+                is_right = len(lacking) == 1 and moment == newest and code == 1
             else:
                 # Nobody needs it any more.
                 kinds[f"old thing {word}"] += 1

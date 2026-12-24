@@ -1,6 +1,6 @@
 //! SHA-256, SHA-1, HMAC and PBKDF2 against vectors/crypto/hash.txt, whose lines come from the standards and from Go.
 
-use hash::{HmacKey, Sha256, hmac_sha256, pbkdf2_sha256, sha1, sha256};
+use hash::{HmacKey, Sha256, hmac_sha1, hmac_sha256, pbkdf2_sha256, sha1, sha256};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -72,4 +72,20 @@ fn a_million_letters() {
         hash.update(&[b'a'; 1000]);
     }
     assert_eq!(hex(&hash.finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+/// RFC 2202, section 3: cases 1, 2, 3, 6 and 7. And one whose key is just as long as a block, from Python's hmac.
+#[test]
+fn hmac_with_sha1() {
+    let long = "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data";
+    for (key, message, right) in [
+        (vec![0x0b; 20], b"Hi There".to_vec(), "b617318655057264e28bc0b6fb378c8ef146be00"),
+        (b"Jefe".to_vec(), b"what do ya want for nothing?".to_vec(), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"),
+        (vec![0xaa; 20], vec![0xdd; 50], "125d7342b9ac11cd91a39af48aa17b4f63f175d3"),
+        (vec![0xaa; 80], b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(), "aa4ae5e15272d00e95705637ce8a3b55ed402112"),
+        (vec![0xaa; 80], long.as_bytes().to_vec(), "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"),
+        (vec![0x61; 64], Vec::new(), "2101b7f6e29345bd1b40a49a95b8419731be7c8c"),
+    ] {
+        assert_eq!(hex(&hmac_sha1(&key, &message)), right);
+    }
 }

@@ -35,6 +35,7 @@ use crate::spaces::After;
 use crate::spaces::courier::Courier;
 use crate::spaces::moving::Star;
 use crate::weight::Weight;
+use crate::yubikeys;
 use cbor::Cid;
 use encoding::base32_encode;
 use hash::{HmacKey, hmac_sha256};
@@ -45,7 +46,7 @@ use mst::{BlockError, MstError};
 use oauth::Set;
 use repo::RepoError;
 use say::say;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
@@ -115,6 +116,8 @@ pub struct Server {
     pub process: String,
     /// Each time that these data were restored from a backup, oldest first.
     pub(crate) restores: Vec<Restore>,
+    /// Accounts with YubiKeys that nobody could look at when this process began (`yubikeys::mend`). Nobody gets into those, also if they can be read again, until a start has looked at them.
+    pub(crate) shut: Mutex<BTreeSet<u32>>,
     /// What this process has given out lately, if these data were restored.
     given: Mutex<Given>,
     /// What the backups say of themselves. None are set up if it is `None`.
@@ -161,6 +164,7 @@ impl Server {
         Server {
             files,
             restores,
+            shut: Mutex::new(BTreeSet::new()),
             given: Mutex::new(Given(BTreeMap::new())),
             backups: Mutex::new(None),
             crowds: Crowds::new(disk.clone()),
@@ -200,6 +204,10 @@ impl Server {
             process: base32_encode(&clock::random(15)),
             tids: Mutex::new(tids),
         }
+    }
+
+    pub(crate) fn is_shut(&self, account: u32) -> bool {
+        self.shut.lock().unwrap().contains(&account)
     }
 
     /// Only for a thread that may wait.
@@ -423,11 +431,13 @@ pub struct Question {
     /// How many redirects may be followed.
     pub redirects: u32,
     pub timeout_ms: u64,
+    /// Our own question to Yubico about a touch. Only `yubikeys::ask` makes one, and no other may go to that host (`yubikeys::is_theirs`).
+    pub is_touch: bool,
 }
 
 impl Question {
     pub fn get(url: String) -> Question {
-        Question { is_post: false, url, headers: Vec::new(), body: Vec::new(), most: 256 * 1024, redirects: 0, timeout_ms: 3000 }
+        Question { is_post: false, url, headers: Vec::new(), body: Vec::new(), most: 256 * 1024, redirects: 0, timeout_ms: 3000, is_touch: false }
     }
 }
 
@@ -696,10 +706,11 @@ impl Turn<'_> {
     }
 
     /// The answer of another server. If the settings say so, no question for a stranger starts at the AppView, whatever made us ask, and that looks as if it couldn't be reached.
-    /// Where a redirect leads is for the egress proxy alone to see.
+    /// Where a redirect leads is for the egress proxy alone to see. Nor does a question for anybody lead to Yubico, but for the one about a touch: whoever names a host has us ask that with their own words.
     pub fn fetch(&self, question: Question) -> Result<Result<Fetched, Failure>, Stop> {
         match self.known(&question) {
             Some(answer) => Ok(answer),
+            None if !question.is_touch && yubikeys::is_theirs(&question.url) => Ok(Err(Failure::Unreachable)),
             None if self.session.is_none() && proxy::is_for_accounts(&self.server.config, &question.url) => Ok(Err(Failure::Unreachable)),
             None => Err(Stop::Need(Need::Fetch(question))),
         }
