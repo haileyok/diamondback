@@ -84,7 +84,8 @@ for name in "$@"; do
 		echo "ok      $name: $(grep -h '^test result' "$work/$name.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}')"
 	else
 		failed+=("$name")
-		echo "FAILED  $name: $work/$name.log"
+		# Above 128 it was a signal, and then the log may say nothing.
+		echo "FAILED  $name: status $status, $work/$name.log"
 		grep -E '^error|^test .*FAILED|panicked|^mismatch' "$work/$name.log" | head -8 | sed 's/^/        /'
 	fi
 done

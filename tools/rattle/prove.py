@@ -53,7 +53,8 @@ import source  # noqa: E402
 SCRATCH = paths.WORK
 SHARED = pathlib.Path(os.environ.get("PROVING", SCRATCH / "proving"))
 # antt gives one task up to 8 GB. All slots together are 40 GB, and a whole crate's theorem takes two.
-SLOTS, SLOT_GB, LEAST_FREE_GB = 6, 6.6, 25
+# On a machine that does nothing else less may stay free: PROVE_LEAST_FREE_GB.
+SLOTS, SLOT_GB, LEAST_FREE_GB = 6, 6.6, float(os.environ.get("PROVE_LEAST_FREE_GB", 25))
 THREADS = 4
 # The compiler prints no more errors than this, and then only counts.
 MOST_ERRORS = 100
