@@ -127,6 +127,8 @@ class Project:
         folder.mkdir(parents=True, exist_ok=True)
         shutil.copy(DOCKER / "compose.yaml", folder)
         self.settings = {}
+        # Settings that the present image doesn't know (`use`)
+        self.aside = {}
         text = (DOCKER / ".env.example").read_text()
         (folder / ".env").write_text(text)
         self.set(**settings)
@@ -165,6 +167,20 @@ class Project:
     def setup(self, fine=False):
         ran = self.compose("run", "--rm", "setup", fine=fine)
         return ran.returncode, "\n".join(line for line in (ran.stdout + ran.stderr).splitlines() if line.startswith("setup: "))
+
+    def use(self, image):
+        """The server and its tools are this image's from here on. An older one refuses settings that it doesn't know, so what .env has only for newer ones goes, as the page says, and is back with an image
+        that knows it. Gives those names, and what setup says then."""
+        self.set(IMAGE=image, **self.aside)
+        self.aside = {}
+        status, said = self.setup()
+        unknown = re.findall(r"^setup: WRONG +(\w+) is no setting", said, re.MULTILINE)
+        if unknown:
+            lines = dict(line.split("=", 1) for line in (self.folder / ".env").read_text().splitlines() if line.partition("=")[0] in unknown)
+            self.set(**dict.fromkeys(unknown))
+            self.aside = {name: value.strip("'") for name, value in lines.items()}
+            status, said = self.setup()
+        return unknown, status, said
 
     def keys(self):
         """Each key's sum, rights and owner, seen by a container, as nobody else may look."""
@@ -274,6 +290,11 @@ class World(moves.World):
 
     def server(self, name):
         return {"theirs": self.theirs, "ours": self.ours}.get(name) or super().server(name)
+
+    def ask_relay(self, server=None):
+        """As docs/DOCKER.md has the operator do it. The server is away for minutes more than once in here, and by then the relay has given it up. The server asks it again by itself, but no more than some six
+        times in an hour, and the many starts of this one have used those up. **Only where that is so**: "an outage, until the relay gives up" comes before that, and goes without this."""
+        self.network.crawl(server or self.ours)
 
     def is_up(self, seconds=120):
         self.network.wait(lambda: self.ours.ask("GET", "/xrpc/_health").status == 200, "our server", seconds)
@@ -615,6 +636,26 @@ def down_and_up(this):
     this.is_so("another `up` changes nothing", project.keys(), sums)
 
 
+@part("an outage, until the relay gives up")
+def outage(this):
+    """The server alone brings it back, and nobody writes meanwhile. This wants to come early: see `ask_relay`."""
+    world, network, project = this.world, this.world.network, this.world.project
+    status = lambda: network.site("relay").xrpc(Y + "getHostStatus", hostname=HOST)["status"]  # noqa: E731
+    this.is_so("the relay reads", status(), "active")
+    project.compose("stop", "server")
+    # It tries for some three minutes.
+    network.wait(lambda: status() == "offline", "the relay's last try", 300)
+    project.compose("up", "--detach")
+    world.is_up()
+    began = time.monotonic()
+    # The server asks it after 1 to 1 1/2 minutes, or at once if it finds at its start that an account has gone elsewhere, as that is an event.
+    network.wait(lambda: status() == "active", "the relay", 120)
+    this.notes.append(f"the relay is back {time.monotonic() - began:.0f} s after the start")
+    world.ours.xrpc(R + "createRecord", {"repo": world.alice.did, "collection": POST, "record": {"$type": POST, "text": "after the outage", "createdAt": NOW}}, world.alice.sign_in())
+    world.is_known(world.alice)
+    this.is_so("and hands on what comes then", network.seen(world.alice.did)["rev"], world.ours.xrpc(Y + "getLatestCommit", did=world.alice.did)["rev"])
+
+
 @part("an update, and back")
 def update(this):
     world, network, project = this.world, this.world.network, this.world.project
@@ -624,8 +665,9 @@ def update(this):
         return
     program = lambda: docker("inspect", "-f", '{{index .Config.Labels "program"}}', NAME)  # noqa: E731
     before, first, now = world.everything([world.alice]), program(), os.environ["IMAGE"]
-    project.set(IMAGE=other)
-    status, said = project.setup()
+    unknown, status, said = project.use(other)
+    if unknown:
+        this.notes.append(f"the other image is an older one, and .env goes without {', '.join(unknown)}")
     this.is_so("setup says what will come, while the server goes on", (status, "The server first makes a copy of them" in said, "no copy was made" in said), (0, True, False))
     began = time.monotonic()
     project.compose("up", "--detach")
@@ -644,7 +686,7 @@ def update(this):
     this.is_so("another start makes no other copy", project.compose("logs", "server").stdout.count("the copy is whole"), 1)
 
     # Back, and nothing is lost
-    project.set(IMAGE=now)
+    project.use(now)
     project.compose("up", "--detach")
     world.is_up()
     this.is_so("the first program is back", program(), first)
@@ -940,6 +982,7 @@ def after_a_break_in(this):
     # Each commit is signed anew, so only the records are the same.
     now = world.everything([world.alice])
     this.is_so("all that people have is as it was", now[world.alice.did][:2] == before[world.alice.did][:2] and now[world.alice.did][3] == before[world.alice.did][3])
+    world.ask_relay()
     world.ours.xrpc(R + "createRecord", {"repo": world.alice.did, "collection": POST, "record": {"$type": POST, "text": "with another key", "createdAt": NOW}}, world.alice.sign_in())
     world.is_known(world.alice)
     seen = network.seen(world.alice.did)
@@ -979,9 +1022,8 @@ def wrong_ones(this):
     network.end("edge")
     world.cloudflare()
     world.is_up()
-    # Nobody has got to the server for some minutes, and by then a relay has given it up. A new process asks it to come back, by the page.
-    project.compose("restart", "server")
-    world.is_up()
+    # Nobody has got to the server for some minutes.
+    world.ask_relay()
 
 
 @part("handles without a certificate")
@@ -1108,20 +1150,30 @@ def yubikeys(this):
     if not other:
         this.notes.append("NOT TRIED: an older program, as there is no OTHER_IMAGE")
     else:
-        project.set(IMAGE=other)
+        # Its setup says whether it knows them, and then it runs without.
+        project.set(DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
+        unknown, _, _ = project.use(other)
+        is_from_before = "DIAMONDBACK_YUBICO_ID" in unknown
+        if not is_from_before:
+            project.set(DIAMONDBACK_YUBICO_ID="", DIAMONDBACK_YUBICO_KEY="")
         project.compose("up", "--detach")
         world.is_up()
-        this.is_so("a program from before there were any lets nobody in", [enter().status, enter(touch()).status], [401, 401])
+        if is_from_before:
+            this.is_so("a program from before there were any lets nobody in", [enter().status, enter(touch()).status], [401, 401])
+        else:
+            this.is_so("another program that has them lets nobody in either", [enter().status, enter(touch()).status], [503, 503])
         new = re.search(r"password +(\S+)", project.pds("password", one.did).stdout)[1]
         there = enter(password=new)
-        this.is_so("but for a new password", there.status, 200)
-        project.set(IMAGE=now, DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
+        this.is_so("but for a new password" if is_from_before else "not even with a new password", there.status, 200 if is_from_before else 503)
+        project.use(now)
+        project.set(DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
         project.setup()
         project.compose("up", "--detach")
         world.is_up()
         this.is_so("back again it needs the touch", [enter(password=new).status, enter(touch(), password=new).status], [401, 200])
-        old = json.loads(there.body)["refreshJwt"]
-        this.is_so("and what began with the password alone is over", world.ours.xrpc(S + "refreshSession", b"", old, fine=False).status != 200)
+        if is_from_before:
+            old = json.loads(there.body)["refreshJwt"]
+            this.is_so("and what began with the password alone is over", world.ours.xrpc(S + "refreshSession", b"", old, fine=False).status != 200)
         one.password = new
     project.set(DIAMONDBACK_YUBICO_ID=id_, DIAMONDBACK_YUBICO_KEY=secret)
     project.compose("up", "--detach")
@@ -1168,6 +1220,8 @@ def moved(this):
     world.is_up()
     there = Composed(network, project, new)
     network.wait(lambda: there.ask("GET", "/xrpc/_health").status == 200, "the new name", 60)
+    # By the page. What went out under the old name counts too, and the relay has to be there when the accounts change.
+    world.ask_relay(there)
     this.is_so("until each DID was changed they name the old address", world.home(world.alice.did), f"https://{HOST}")
     began, _, _ = round_of(this, {})
     this.is_so("nobody else is at the old address", [one["answers"] for one in began["addressesBefore"]], ["this server"])

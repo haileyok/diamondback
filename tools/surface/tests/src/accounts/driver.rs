@@ -1110,7 +1110,7 @@ fn nobody_is_asked_to_crawl_us_without_the_setting() {
 #[test]
 fn relays_are_asked_to_crawl_us() {
     let (site, write) = crawled(&["https://one.test", "https://two.test", "https://three.test"]);
-    // The events from before the start are no reason, and neither is a request that writes nothing.
+    // Neither a start nor a request that writes nothing is a reason soon.
     answer_of(site.begin(Method::Get, "/xrpc/com.atproto.sync.listRepos", "")).ok();
     site.proxy.nobody_asks();
 
@@ -1143,4 +1143,29 @@ fn relays_are_asked_to_crawl_us() {
     site.pds.close(Duration::from_secs(5)).unwrap();
     assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
     drop(silent);
+}
+
+/// The thread that asks ends like the others, though it would have to ask again in a minute.
+#[test]
+fn after_the_end_nobody_is_asked_to_crawl_us() {
+    let (site, write) = crawled(&["https://one.test"]);
+    answer_of(write(&site)).ok();
+    site.proxy.next().answer(200, "");
+    let Site { world, pds, .. } = site;
+    pds.close(Duration::from_secs(5)).unwrap();
+    drop(pds);
+    until("nobody has the server any more", || Arc::strong_count(&world.server) == 1);
+}
+
+/// The next process knows when the last one has asked, and waits until a minute is over.
+#[test]
+fn a_restart_has_nobody_asked_to_crawl_again() {
+    let (site, write) = crawled(&["https://one.test"]);
+    answer_of(write(&site)).ok();
+    site.proxy.next().answer(200, "");
+    until("the row is there", || row(&site.world, 0, b"l/").is_some());
+    let next = Pds::new(site.world.server.clone());
+    answer_of(write(&site)).ok();
+    site.proxy.nobody_asks();
+    next.close(Duration::from_secs(1)).ok();
 }

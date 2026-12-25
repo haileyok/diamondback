@@ -22,6 +22,10 @@ const ALICE: &str = "alice@example.com";
 const MALLORY: &str = "mallory@elsewhere.example";
 const WRONG: &str = "AAAAA-AAAAA";
 
+/// When the pause between two warnings to one address is over, which takes 2 minutes. It goes by another clock than what is passed to `sweep_with`, and with a thread that has to wait for the processor
+/// between a look at the one and at the other they are some milliseconds or more apart.
+const OVER: u64 = 3 * MINUTE;
+
 /// Runs the job so many milliseconds from now. `each` is the mail server. Says to whom something was sent.
 fn sweep_with(world: &World, after: u64, each: impl Fn(&Question) -> Result<Fetched, Failure>) -> Vec<String> {
     let sent = RefCell::new(Vec::new());
@@ -667,7 +671,7 @@ fn a_store_that_is_full() {
     world.server.store.standin_full(false);
     rest(&world);
     assert!(sweep(&world).is_empty());
-    assert_eq!(sweep_with(&world, 2 * MINUTE, |question| answer(&world, question)), [ALICE]);
+    assert_eq!(sweep_with(&world, OVER, |question| answer(&world, question)), [ALICE]);
     assert!(warning(&world, &did).is_none());
 }
 
@@ -769,7 +773,7 @@ fn a_pause_does_not_swallow_a_warning() {
     assert_eq!(sweep(&world), [MALLORY]);
     go(&world, &update(&stolen, MALLORY, "")).ok();
     assert!(sweep(&world).is_empty() && warning(&world, &did) == Some(Warning::new(&did, "alice.pds.test")));
-    assert_eq!(sweep_with(&world, 2 * MINUTE, |question| answer(&world, question)), [ALICE]);
+    assert_eq!(sweep_with(&world, OVER, |question| answer(&world, question)), [ALICE]);
     // A code for something else has its own.
     go(&world, &request_reset("nobody@example.com")).is(400, "InvalidRequest", "account does not have an email address");
     go(&world, &Ask::poke(REQUEST_CONFIRMATION).bearer(&stolen)).ok();
@@ -798,7 +802,7 @@ fn many_warnings() {
     let sent = sweep(&world);
     assert_eq!((sent.len(), sent[0].as_str(), sent[228].as_str()), (229, "a1@example.com", "a229@example.com"));
     rest(&world);
-    assert_eq!(sweep_with(&world, 2 * MINUTE, |question| answer(&world, question)), [ALICE, "a0@example.com"]);
+    assert_eq!(sweep_with(&world, OVER, |question| answer(&world, question)), [ALICE, "a0@example.com"]);
     assert_eq!(rows(&world, 0, "y/").len(), 2);
 }
 

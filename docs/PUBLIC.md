@@ -410,8 +410,8 @@ anywhere.
 - **Relays.** The server asks none unless it is told to. Otherwise a relay hears of it only if somebody else asks it to crawl, which anybody can do for any hostname. From then on it keeps what it has
   seen: accounts, records, their order. A server that later starts afresh under the same name has other accounts there, and one that goes back to older data gives numbers a second time (section 5,
   "Older data"). So use another hostname for tests that will be wiped.
-  - With relays in the settings each one gets a `requestCrawl` with our hostname after the first event since each start, and after that at most once in 20 minutes, when there is an event. A failure is
-    a line in the log. If the log says nothing within a minute after such an event, they took it. Each start counts anew.
+  - With relays in the settings each one gets a `requestCrawl` with our hostname after the first event, and after that at most once in 20 minutes, when there is an event. After each start, and
+    when somebody leaves who had the firehose open for 20 minutes, all are asked about 1, 5, 10, 20 and 40 minutes later too, without an event. A failure is a line in the log. If the log says nothing within a minute after such an event, they took it.
   - A relay that doesn't know the host yet connects without a cursor, so it never gets the event that had it asked, nor any from before. So first have the tunnel up, write once, wait until the relay
     is connected, and only then write what is to be seen elsewhere.
   - Don't ask often. Whoever runs a relay can block an address, and then everybody behind it is without that network.
@@ -528,8 +528,8 @@ Take a **did:web** first. That is a file at an address of the account's own: whe
 
 ### The steps
 
-A relay that hears of a server for the first time gets only what happens from then on: not the event that had it asked, and nothing from before. And it is asked at the first event after the server's
-start, and then not again for 20 minutes, whatever it said. So the tunnel is up first, the account's own beginning is the event that has the relay asked, and **profile and post come only once the
+A relay that hears of a server for the first time gets only what happens from then on: not the event that had it asked, and nothing from before. And it is asked at the server's first
+event, and again some minutes later. So the tunnel is up first, the account's own beginning is the event that has the relay asked, and **profile and post come only once the
 relay reads**.
 
     export NAME=diamondback-quick-trial DIAMONDBACK_STATE=THE_BUILD
@@ -575,19 +575,18 @@ What the account says goes into two lines before that. The scripts put the accou
   "https://bsky.network/xrpc/com.atproto.sync.getRepoStatus?did=THE_DID"` says whether it has the account, and `https://bsky.app/profile/THE_HANDLE`, in a browser where nobody is signed in, whether
   the AppView has it. Once is enough for each.
 
-**If the log says that it wasn't taken** because of something here (the egress proxy, no answer), have the server ask once more: it does after its next start, at the next event. That is a profile
-without a word, which step 5 replaces:
+**If the log says that it wasn't taken** because of something here (the egress proxy, no answer), wait: the server asks again by itself, about 1, 5, 10, 20 and 40 minutes after the
+first time. After that it takes an event, such as a profile without a word, which step 5 replaces:
 
-    docker restart $NAME-server
     deploy/first-account --ask POST /xrpc/com.atproto.repo.putRecord '{"repo":"DID","collection":"app.bsky.actor.profile","rkey":"self","record":{"$type":"app.bsky.actor.profile","createdAt":"NOW"}}'
 
 `createdAt` has to be in it: the same profile once more changes nothing, so there is no event, and nobody is asked. An answer with a `commit` in it is one that changed something.
 
 **If the relay itself said no**, stop: `deploy/first-account --gone --unheard`, as nobody knows of the account, then `deploy/quick end` and `deploy/quick forget`. It can refuse all names below a
-domain, and more new servers on a day than it wants. Each event after 20 minutes would ask again.
+domain, and more new servers on a day than it wants. The server would ask again, five times within the hour or so, and then with an event each 20 minutes.
 
-**If the relay has read and has gone away**, `state` says `0 requests under way`, and it doesn't come back by itself after more than some three minutes. The server asks it only after an account's
-event. So ask it yourself, once, and look again a minute later:
+**If the relay has read and has gone away**, `state` says `0 requests under way`, and it doesn't come back by itself after more than some three minutes. If it had
+read for 20 minutes, the server asks it about 1, 5, 10, 20 and 40 minutes after it has left. If you don't want to wait for that, ask it yourself, once, and look again a minute later:
 
     curl -X POST -H 'Content-Type: application/json' -d "{\"hostname\":\"$(cat $DIAMONDBACK_STATE/$NAME/name)\"}" https://bsky.network/xrpc/com.atproto.sync.requestCrawl
 
@@ -597,7 +596,7 @@ event. So ask it yourself, once, and look again a minute later:
 |---|---|---|
 | AppView | **nothing.** What isn't here is looked up for nobody who isn't signed in (`DIAMONDBACK_LOOKUPS_ACCOUNTS_ONLY`, which `--connected` insists on) | everything that Bluesky's app shows: one question for most requests, and up to six for some while a new post is on its way |
 | Directory | for a did:web nothing. For a did:plc the account's own entry, and no other: once an hour if they ask who has the account, and up to 10 times a minute if they send uploads in the account's name with a wrong signature. If the directory doesn't answer, once a minute | the same |
-| Relay | nothing | the request to come, after an event, once in 20 minutes at most |
+| Relay | whoever reads the firehose for 20 minutes and leaves has it asked to come, 6 times in an hour at most | the request to come, after an event, once in 20 minutes at most, and some more after a start or when somebody has left who read the firehose for long. Never more than 8 in an hour |
 | The account's own two files, through Cloudflare | for a did:web, once an hour if they ask who has the account. If the file can't be had, once a minute | the same |
 | Anybody else | **nothing**, whatever they send. With OAuth on that isn't so: section 10 | nothing |
 
@@ -893,7 +892,7 @@ relay and the AppView then hear of the DID. An AppView may still show the profil
 | Asked | By strangers | By whoever is signed in, with a password, an app password or an app |
 |---|---|---|
 | AppView | **nothing at the host that APPVIEW names.** What isn't here is looked up for nobody who isn't signed in, and no app's document, keys or permission set is read there. **At any other host they still can, with OAuth on** (section 10): 100 times in five minutes for each host, and 600 in all | everything that the app shows: one question for most requests, and up to six for some while a new post is on its way. **At most 600 in five minutes for an account, from however many addresses, and 1,500 for all together, of which the last 300 are for accounts that have asked less than 60 times.** Handles and records that aren't here are asked for without an account's name: at most 200 of those for all, and one account can use them up |
-| Relay | nothing | the request to come, after an event, once in 20 minutes at most, and once more after each start of the server. 10 in an hour, whatever the server does |
+| Relay | whoever reads the firehose for 20 minutes and leaves has it asked to come, 6 times in an hour at most | the request to come, after an event, once in 20 minutes at most, and some more after a start or when somebody has left who read the firehose for long. Never more than 8 in an hour, however often either happens. The egress proxy lets 10 through, whatever the server does |
 | Directory, and any other host | as in sections 10 and 11 | the same |
 
 **All of it comes from your address.** If Bluesky thought it too much and blocked the address, everybody behind it would be without Bluesky, and not only this server. **Bluesky publishes no number for

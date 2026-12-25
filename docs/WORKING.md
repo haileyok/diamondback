@@ -363,6 +363,9 @@ tools/surface/life.py                    # one account's whole life, with kills 
 tools/surface/pieces.py                  # a repository that comes in pieces past a proxy that takes no large ones, with kills, and lines that break off. 1 minute
 tools/surface/large_blobs.py              # videos of up to 300 MB that go into files as they come: 32 kills, what they take of memory, a backup and a restore with one, more at once than there are places, and eight slow ones. 3 minutes
 tools/surface/packed.py                   # what is small on its way and becomes 300 MB: uploads, repositories, spaces, JSON, blobs that are fetched, answers and what is passed on, from several accounts at once, with the memory for each. 1 minute
+tools/surface/crawl.py                   # whom the server asks to read its firehose, and that nobody waits for the answers. 1 minute
+tools/surface/relays.py [--other PROGRAM] [--minutes 45]   # how long a relay stays away that has lost us, with strangers at the firehose and without, beside another program. 75 minutes for all scenes
+tools/surface/relays_attacks.py PROGRAM --older OLD   # what strangers, kills, restarts and an older program do to that. 12 minutes
 tools/surface/pull.py                    # an account that one server of ours fetches from another, with kills, breaks and a stop. 1 minute
 tools/surface/older.py OLD NEW           # what a program from before there were spaces leaves of them, and the newer one after it
 tools/surface/yubikeys_attacks.py PROGRAM [--older OLD]   # what somebody tries who has only the password, a stolen key, or a way back to an older program. Exits with 1 if anything of it works
@@ -383,6 +386,7 @@ tools/oauth/library.py                   # apps that sign people in, by the refe
 tools/oauth/browser.py                   # the sign-in page in Chromium, and other sites that try to use it. 20 s
 tools/oauth/library.py --slow 230        # files that take longer than an app's proof is good. 4 minutes, and nearly nothing for the processor
 tools/oauth/makers.py [NAME..]           # the same for accounts of automated agents
+tools/oauth/crawls.py [NAME..]           # the same for what relays are asked, and when
 tools/oauth/touches.py [NAME..]          # mistakes planted into the checks for YubiKeys, which the tests have to notice
 tools/surface/races.py BINARY            # what the operator does to an account against what others do at the same moment, for the two builds of tools/rig/races.sh
 ```

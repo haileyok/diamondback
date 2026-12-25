@@ -1,44 +1,263 @@
-//! Asks relays to read our firehose, with com.atproto.sync.requestCrawl, as the reference does (crawlers.ts).
+//! Asks relays to read our firehose, with com.atproto.sync.requestCrawl. The reference does so after an event, once in 20 minutes at most (crawlers.ts), and so do we.
 //!
-//! A relay that has been asked stays connected, and has each event from the firehose. But one that couldn't reach us for a while gives us up, and we don't
-//! hear of that. So all are asked again when something happens, but not often.
+//! That is enough for a relay that is reading. But one that couldn't reach us for some minutes gives us up, and says nothing. Bluesky's has given up after 3 to 3 1/4 minutes, and while it is still
+//! trying it answers a request with 200 and does nothing. Nobody who opens the firehose says who it is, so we don't try to know whether a relay is there. **Whenever one may have lost us, all are
+//! asked several times** (`WAITS`): after each start, and when somebody leaves who had the firehose open for long. A request that wasn't needed costs a relay next to nothing. DESIGN.md, "Asking
+//! relays to come", has the rest.
 
+use crate::clock::{self, HOUR, MINUTE};
 use crate::config::Config;
 use crate::obj::Obj;
-use crate::turn::Question;
+use crate::pay::{self, Free};
+use crate::rows::{self, Asked};
+use crate::turn::{Question, Server, batch};
 use http::{Body, ClientError, Response};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use say::say;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+use store::Reads;
 
-/// The shortest time between two rounds of requests.
-const PAUSE: Duration = Duration::from_secs(20 * 60);
+/// An event has a relay asked, if it wasn't within this time.
+const PAUSE: u64 = 20 * MINUTE;
 
-/// A relay may look at us before it answers. This is far less than `PAUSE`, so nobody has two requests at once.
+/// When a relay is asked after it may have lost us. Bluesky's comes back by itself within 35 s of our return as long as it is trying, and has given up before the second of these.
+const WAITS: [u64; 5] = [MINUTE, 5 * MINUTE, 10 * MINUTE, 20 * MINUTE, 40 * MINUTE];
+/// Up to so many thousandths are added to each, or a relay that has been away would hear of all servers at once. With less than 1,000 each still comes before the next.
+const CHANCE: u64 = 500;
+
+/// Whoever had the firehose open for so long may have been a relay.
+const STAYS: u64 = 20 * MINUTE;
+
+/// So many requests in an hour at most for each relay, whatever happens here, and however often the program is started. 10 are what the egress proxies in deploy/ let through.
+const MOST: usize = 8;
+/// Only if there were fewer than this is it asked for another reason than an event after `PAUSE`. As two of those at most come after it within the hour, no such event ever has to wait for `MOST`.
+const MOST_ELSE: usize = 6;
+/// And never two within this time.
+const APART: u64 = MINUTE;
+
+/// A relay may look at us before it answers. This is less than `APART`, so nobody has two requests at once.
 const PATIENCE: u64 = 30_000;
 
+/// One relay. All times here are those of `clock::steady_ms`.
+struct Relay {
+    url: String,
+    /// When it was asked, the last time last. No more than `MOST`.
+    asked: Vec<u64>,
+    /// When it may have lost us, and how many of `WAITS` are over since then.
+    row: Option<(u64, usize)>,
+    /// In thousandths, for the next of them.
+    chance: u64,
+    /// It may have lost us once more since the row began. That changes nothing about this row, but another one follows.
+    is_again: bool,
+    /// There is an event for which it is to be asked.
+    is_called: bool,
+}
+
+/// All that there is to decide, with a clock and a chance from outside.
+struct State {
+    relays: Vec<Relay>,
+    /// Whether there was an event since the start.
+    was_told: bool,
+    is_over: bool,
+    draw: fn() -> u64,
+}
+
+impl Relay {
+    /// The next time of the row.
+    fn planned(&self) -> Option<u64> {
+        let (since, step) = self.row?;
+        let wait = WAITS.get(step)?;
+        Some(since + wait + wait / 1000 * self.chance)
+    }
+
+    /// The first moment in which there are no more than `most` within an hour, and `APART` is over.
+    fn free(&self, most: usize) -> u64 {
+        let hour = if self.asked.len() >= most { self.asked[self.asked.len() - most] + HOUR } else { 0 };
+        hour.max(self.asked.last().map_or(0, |last| last + APART))
+    }
+
+    /// When it is to be asked.
+    fn due(&self) -> Option<u64> {
+        let planned = self.planned().map(|planned| planned.max(self.free(MOST_ELSE)));
+        if !self.is_called {
+            return planned;
+        }
+        // The first event after a start doesn't wait for `PAUSE`, if that is among the other requests.
+        let pause = self.asked.last().map_or(0, |last| last + PAUSE);
+        let called = self.free(MOST_ELSE).min(pause.max(self.free(MOST)));
+        Some(planned.map_or(called, |planned| planned.min(called)))
+    }
+
+    /// It is asked now, and that does for all that was due.
+    fn ask(&mut self, now: u64, draw: fn() -> u64) {
+        if self.asked.len() >= MOST {
+            self.asked.remove(0);
+        }
+        self.asked.push(now);
+        self.is_called = false;
+        while self.planned().is_some_and(|planned| planned <= now) {
+            self.row = self.row.map(|(since, step)| (since, step + 1));
+            self.chance = draw();
+        }
+        if self.row.is_some_and(|(_, step)| step == WAITS.len()) {
+            self.row = None;
+            if std::mem::replace(&mut self.is_again, false) {
+                self.row = Some((now, 0));
+            }
+        }
+    }
+}
+
+impl State {
+    fn new(urls: &[String], draw: fn() -> u64) -> State {
+        let relays = urls.iter().map(|url| Relay { url: url.clone(), asked: Vec::new(), row: None, chance: draw(), is_again: false, is_called: false }).collect();
+        State { relays, was_told: false, is_over: false, draw }
+    }
+
+    /// What the last process has left. `ago` has nothing for a time that hasn't come yet: the clock was wrong then, or is wrong now, and it mustn't keep us from asking.
+    fn load(&mut self, row: &[Asked], ago: impl Fn(u64) -> Option<u64>) {
+        for relay in &mut self.relays {
+            if let Some(old) = row.iter().find(|old| old.relay == relay.url) {
+                relay.asked = old.asked.iter().filter_map(|at| ago(*at)).collect();
+                relay.asked.sort_unstable();
+            }
+        }
+    }
+
+    fn row(&self, when: impl Fn(u64) -> u64) -> Vec<Asked> {
+        let one = |relay: &Relay| Asked { relay: relay.url.clone(), asked: relay.asked.iter().map(|at| when(*at)).collect() };
+        self.relays.iter().filter(|relay| !relay.asked.is_empty()).map(one).collect()
+    }
+
+    /// Any relay may have lost us just now.
+    fn lost(&mut self, now: u64) {
+        for relay in &mut self.relays {
+            if relay.row.is_some() {
+                relay.is_again = true;
+            } else {
+                relay.row = Some((now, 0));
+                relay.chance = (self.draw)();
+            }
+        }
+    }
+
+    /// There is an event that relays may have. Whether that changes anything.
+    fn told(&mut self, now: u64) -> bool {
+        let is_first = !std::mem::replace(&mut self.was_told, true);
+        // The first of a new server, which had nothing to read at its start.
+        if is_first && self.relays.iter().all(|relay| relay.row.is_none()) {
+            self.lost(now);
+        }
+        let mut has_changed = false;
+        for relay in &mut self.relays {
+            if !relay.is_called && (is_first || relay.asked.last().is_none_or(|last| now.saturating_sub(*last) > PAUSE)) {
+                relay.is_called = true;
+                has_changed = true;
+            }
+        }
+        has_changed
+    }
+
+    /// Who is to be asked now, and when to look again if nothing happens before that.
+    fn next(&mut self, now: u64) -> (Vec<usize>, Option<u64>) {
+        let (mut asks, mut next) = (Vec::new(), None);
+        for (at, relay) in self.relays.iter_mut().enumerate() {
+            if relay.due().is_some_and(|due| due <= now) {
+                relay.ask(now, self.draw);
+                asks.push(at);
+            }
+            if let Some(due) = relay.due() {
+                next = Some(next.map_or(due, |next: u64| next.min(due)));
+            }
+        }
+        (asks, next)
+    }
+}
+
 pub struct Crawlers {
-    relays: Vec<String>,
     body: Vec<u8>,
-    /// When they were asked last. A new process has asked nobody.
-    last: Mutex<Option<Instant>>,
+    state: Mutex<State>,
+    has_changed: Condvar,
+}
+
+/// Up to `CHANCE`.
+fn draw() -> u64 {
+    let bytes = clock::random(2);
+    (u64::from(bytes[0]) << 8 | u64::from(bytes[1])) % (CHANCE + 1)
 }
 
 impl Crawlers {
-    pub fn new(config: &Config) -> Crawlers {
-        let mut body = Vec::new();
-        json::write(&Obj::new().text("hostname", &config.hostname).done(), &mut body);
-        Crawlers { relays: config.crawlers.clone(), body, last: Mutex::new(None) }
+    /// After a start each relay may have lost us, unless there is nothing yet that it could read.
+    pub fn new(server: &Server) -> Crawlers {
+        let mut state = State::new(&server.config.crawlers, draw);
+        let (now, clock) = (clock::steady_ms(), clock::now_ms());
+        match server.store.view(0, Reads::Wait).map(|root| root.meta(rows::RELAYS)) {
+            Some(Ok(Some(row))) => match rows::read_relays(&row) {
+                Some(row) => state.load(&row, |at| Some(now.saturating_sub(clock.checked_sub(at)?))),
+                None => say!("can't read when the relays were asked last"),
+            },
+            Some(Ok(None)) | None => {}
+            Some(Err(_)) => say!("can't read when the relays were asked last"),
+        }
+        if server.store.last_event().is_some() {
+            state.lost(now);
+        }
+        Crawlers { body: body(&server.config), state: Mutex::new(state), has_changed: Condvar::new() }
     }
 
-    /// There is an event that relays may have. Gives what goes out now, all at once, and to whom each goes. That is nothing if they were asked lately, and nobody
-    /// comes back to this event then: the next one that comes late enough has them asked.
-    pub fn told(&self, now: Instant) -> Vec<(String, Question)> {
-        let mut last = self.last.lock().unwrap();
-        if last.is_some_and(|last: Instant| now.saturating_duration_since(last) <= PAUSE) {
-            return Vec::new();
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Somebody has left who had the firehose open since then.
+    pub fn left(&self, since: u64) {
+        let now = clock::steady_ms();
+        if now.saturating_sub(since) >= STAYS {
+            self.state().lost(now);
+            self.has_changed.notify_one();
         }
-        *last = Some(now);
-        self.relays.iter().map(|relay| (relay.clone(), self.question(relay))).collect()
+    }
+
+    /// There is an event that relays may have. For the store's thread, which only leaves word.
+    pub fn told(&self) {
+        if self.state().told(clock::steady_ms()) {
+            self.has_changed.notify_one();
+        }
+    }
+
+    /// Nobody is asked any more, and `run` returns.
+    pub fn stop(&self) {
+        self.state().is_over = true;
+        self.has_changed.notify_one();
+    }
+
+    /// Has relays asked when it is time, until `stop`. `ask` only hands on what goes out: the relay's URL, and the question.
+    pub fn run(&self, server: &Server, ask: &dyn Fn(String, Question)) {
+        let mut state = self.state();
+        while !state.is_over {
+            let now = clock::steady_ms();
+            let (asks, next) = state.next(now);
+            if !asks.is_empty() {
+                let row = state.row(|at| clock::now_ms().saturating_sub(now.saturating_sub(at)));
+                let urls: Vec<String> = asks.iter().map(|at| state.relays[*at].url.clone()).collect();
+                drop(state);
+                // First the row, so that a server that ends just then doesn't ask at once when it is back. If there is no room for it, they are asked all the same.
+                let mut batch = batch();
+                batch.meta.push((0, rows::RELAYS.to_vec(), Some(rows::write_relays(&row))));
+                let _ = pay::submit_free(server, Free::Sweep, batch);
+                for relay in urls {
+                    let question = self.question(&relay);
+                    ask(relay, question);
+                }
+                state = self.state();
+                // Something may have happened meanwhile.
+                continue;
+            }
+            state = match next {
+                Some(at) => self.has_changed.wait_timeout(state, Duration::from_millis(at.saturating_sub(now).max(1))).unwrap().0,
+                None => self.has_changed.wait(state).unwrap(),
+            };
+        }
     }
 
     fn question(&self, relay: &str) -> Question {
@@ -53,6 +272,12 @@ impl Crawlers {
             is_touch: false,
         }
     }
+}
+
+fn body(config: &Config) -> Vec<u8> {
+    let mut body = Vec::new();
+    json::write(&Obj::new().text("hostname", &config.hostname).done(), &mut body);
+    body
 }
 
 /// Why a relay won't come, for whoever reads the log. `None`: it has taken the request.
@@ -79,32 +304,311 @@ pub fn refusal(result: Result<Response, ClientError>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::SECOND;
     use http::Headers;
 
-    fn relays(names: &[&str]) -> Crawlers {
-        Crawlers { relays: names.iter().map(|name| name.to_string()).collect(), body: b"{}".to_vec(), last: Mutex::new(None) }
+    const DAY: u64 = 24 * HOUR;
+    /// None, some, the most, and as it is outside of tests.
+    const CHANCES: [fn() -> u64; 4] = [|| 0, || 100, || CHANCE, draw];
+
+    /// A server with one relay, in seconds from its beginning. Nothing here waits. The relay does as indigo's (cmd/relay/relay/slurper.go): it comes at once when it is asked. When the connection has
+    /// ended it tries for some minutes, and while it does it takes a request and does nothing. Then it gives up.
+    struct World {
+        state: State,
+        now: u64,
+        /// Until when it tries. `None`: it reads, or has given up.
+        tries: Option<u64>,
+        reads: bool,
+        asked: Vec<u64>,
+    }
+
+    impl World {
+        fn new(draw: fn() -> u64) -> World {
+            World { state: State::new(&["https://a.test".to_string()], draw), now: 0, tries: None, reads: false, asked: Vec::new() }
+        }
+
+        fn ms(&self) -> u64 {
+            DAY + self.now * SECOND
+        }
+
+        /// Another process on the same data, with the row of this one.
+        fn restarts(&mut self) {
+            let row = self.state.row(|at| at);
+            self.state = State::new(&["https://a.test".to_string()], self.state.draw);
+            self.state.load(&row, Some);
+            self.somebody_leaves();
+        }
+
+        fn somebody_leaves(&mut self) {
+            let now = self.ms();
+            self.state.lost(now);
+            self.step();
+        }
+
+        fn event(&mut self) {
+            let now = self.ms();
+            self.state.told(now);
+            self.step();
+        }
+
+        fn step(&mut self) {
+            let now = self.ms();
+            let (asks, next) = self.state.next(now);
+            assert!(next.is_none_or(|next| next > now), "it would never sleep");
+            if !asks.is_empty() {
+                self.asked.push(self.now);
+                self.reads |= self.tries.is_none();
+            }
+        }
+
+        /// Second by second
+        fn runs(&mut self, seconds: u64) {
+            for _ in 0..seconds {
+                self.now += 1;
+                if self.tries.is_some_and(|until| self.now > until) {
+                    self.tries = None;
+                }
+                self.step();
+            }
+        }
+
+        /// The most requests within so many seconds, and the shortest time between two.
+        fn most(&self, within: u64) -> usize {
+            self.asked.iter().enumerate().map(|(at, from)| self.asked[at..].iter().take_while(|when| **when < from + within).count()).max().unwrap_or(0)
+        }
+
+        fn is_within_limits(&self) -> bool {
+            self.most(3600) <= 8 && self.most(86_400) <= 192 && self.asked.windows(2).all(|two| two[1] - two[0] >= 60)
+        }
+    }
+
+    /// The seconds since `began`.
+    fn since(began: u64, asked: &[u64]) -> Vec<u64> {
+        asked.iter().map(|at| at - began).collect()
     }
 
     #[test]
-    fn nobody_is_asked_twice_in_20_minutes() {
-        let relays = relays(&["https://relay.test", "https://two.test:8443"]);
-        let start = Instant::now();
-        let count = |seconds: u64, more: u64| relays.told(start + Duration::from_secs(seconds) + Duration::from_millis(more)).len();
-        assert_eq!([count(0, 0), count(0, 0), count(600, 0), count(1199, 999), count(1200, 0)], [2, 0, 0, 0, 0]);
-        // What came in between puts nothing off.
-        assert_eq!([count(1200, 1), count(1200, 1), count(2400, 0), count(2400, 2)], [2, 0, 0, 2]);
-        // Hours without an event, and then many
-        assert_eq!([count(90_000, 0), count(90_000, 1), count(91_200, 0), count(91_201, 0)], [2, 0, 0, 2]);
-        // Two threads may have looked at the clock in another order than they come here.
-        assert_eq!(count(80_000, 0), 0);
+    fn a_new_server() {
+        let mut world = World::new(|| 0);
+        world.runs(1000);
+        assert_eq!(world.asked, [], "there is nothing to read");
+        world.event();
+        world.runs(DAY / SECOND);
+        assert_eq!(world.asked, [1000, 1060, 1300, 1600, 2200, 3400], "at once, and if it was lost once more, some times");
+        // With as much chance as there is
+        let mut world = World::new(|| CHANCE);
+        world.event();
+        world.runs(DAY / SECOND);
+        assert_eq!(world.asked, [0, 90, 450, 900, 1800, 3600]);
+    }
+
+    #[test]
+    fn an_event_has_it_asked_once_in_20_minutes() {
+        let mut world = World::new(draw);
+        world.event();
+        world.runs(6000);
+        world.asked.clear();
+        let began = world.now;
+        world.event();
+        world.event();
+        world.runs(1200);
+        world.event();
+        world.runs(3600);
+        assert_eq!(since(began, &world.asked), [0], "nobody comes back to an event that was too early");
+        world.event();
+        world.runs(1201);
+        world.event();
+        assert_eq!(since(began, &world.asked), [0, 4800, 6001]);
+    }
+
+    /// Without an event, as it may lack something from before. The first event doesn't wait for 20 minutes, as every start had it asked at that before.
+    #[test]
+    fn a_start() {
+        let mut world = World::new(|| 0);
+        world.event();
+        world.runs(90_000);
+        world.asked.clear();
+        world.restarts();
+        world.runs(DAY / SECOND);
+        assert_eq!(since(90_000, &world.asked), [60, 300, 600, 1200, 2400]);
+
+        world.asked.clear();
+        let began = world.now;
+        world.restarts();
+        world.runs(10);
+        world.event();
+        world.event();
+        world.runs(80);
+        // Too early again, but the process is a new one.
+        world.restarts();
+        world.event();
+        world.runs(15);
+        world.restarts();
+        world.runs(5);
+        world.event();
+        world.event();
+        world.runs(100);
+        assert_eq!(since(began, &world.asked), [10, 70, 130, 190], "never two within a minute");
+    }
+
+    /// Whatever happens while a row runs, it goes on as it would have, and another one follows.
+    #[test]
+    fn it_is_lost_again_meanwhile() {
+        let mut world = World::new(|| 0);
+        world.somebody_leaves();
+        for _ in 0..80 {
+            world.runs(30);
+            world.somebody_leaves();
+        }
+        assert_eq!(world.asked, [60, 300, 600, 1200, 2400]);
+        world.runs(DAY / SECOND);
+        // The one of 2400 comes with the last request, so a third row follows. There are never more than six in an hour, as nobody writes.
+        assert_eq!(world.asked[5..], [2460, 3660, 4800, 4860, 5100, 6000, 7200]);
+    }
+
+    /// The first request is lost as the relay still tries, or it comes while we are away.
+    #[test]
+    fn a_relay_that_was_lost_is_back_soon() {
+        for draw in CHANCES {
+            for (tries, most) in [(0, 91), (50, 91), (100, 451), (200, 451)] {
+                for is_busy in [false, true] {
+                    let mut world = World::new(draw);
+                    world.event();
+                    world.runs(5000);
+                    assert!(world.reads);
+                    (world.reads, world.tries) = (false, Some(world.now + tries));
+                    world.somebody_leaves();
+                    let began = world.now;
+                    while !world.reads {
+                        world.runs(1);
+                        if is_busy {
+                            world.event();
+                        }
+                        assert!(world.now - began <= most, "{tries}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// People leave all the time who had the firehose open for long enough, with events and without.
+    #[test]
+    fn strangers_have_nobody_asked_faster() {
+        for draw in CHANCES {
+            for is_busy in [false, true] {
+                let mut world = World::new(draw);
+                world.event();
+                for _ in 0..4 * DAY / MINUTE {
+                    world.runs(60);
+                    world.somebody_leaves();
+                    if is_busy {
+                        world.event();
+                    }
+                }
+                let day = world.most(86_400);
+                assert!(world.is_within_limits() && day <= if is_busy { 192 } else { 145 }, "{day}");
+            }
+        }
+    }
+
+    /// Everything that can happen, in any order. An event 20 minutes after the last request never waits.
+    #[test]
+    fn there_is_an_end_for_each_hour_and_day() {
+        let mut seed = 7u64;
+        let mut chance = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let (mut hour, mut day) = (0, 0);
+        for round in 0..80 {
+            let mut world = World::new(CHANCES[round % 4]);
+            world.event();
+            // How much of each there is
+            let (restarts, leaves, long) = ([0, 1, 5][round % 3], [0, 3][round / 3 % 2], [2, 70, 400, 1300, 2500][round % 5]);
+            while world.now < 3 * DAY / SECOND {
+                let what = chance(10);
+                if what < restarts {
+                    world.restarts();
+                } else if what < restarts + leaves {
+                    world.somebody_leaves();
+                } else {
+                    let is_time = world.asked.last().is_none_or(|last| world.now - last > 1200);
+                    world.event();
+                    assert!(!is_time || world.asked.last() == Some(&world.now), "it waits");
+                }
+                world.runs(1 + chance(long));
+            }
+            assert!(world.is_within_limits(), "{:?}", world.asked);
+            (hour, day) = (hour.max(world.most(3600)), day.max(world.most(86_400)));
+        }
+        assert!(hour == 8 && day > 140, "{hour} in an hour, {day} in a day: this doesn't try hard enough");
+    }
+
+    /// It ends just after its start, again and again, and each time there is an event.
+    #[test]
+    fn a_server_that_restarts_over_and_over() {
+        for draw in CHANCES {
+            for pause in [1, 30, 100, 600] {
+                let mut world = World::new(draw);
+                for _ in 0..DAY / SECOND / pause {
+                    world.event();
+                    world.runs(pause);
+                    world.restarts();
+                }
+                assert!(world.is_within_limits() && world.most(3600) >= 6);
+            }
+        }
+    }
+
+    #[test]
+    fn times_that_have_not_come_yet() {
+        let mut world = World::new(|| 0);
+        let row = [Asked { relay: "https://a.test".to_string(), asked: (0..8).map(|at| world.ms() + at * DAY).chain([5, 3]).collect() }];
+        let now = world.ms();
+        world.state.load(&row, |at| if at < now { Some(at) } else { None });
+        assert_eq!(world.state.relays[0].asked, [3, 5]);
+        world.event();
+        assert_eq!((world.asked.clone(), world.state.row(|at| at)[0].asked.clone()), (vec![0], vec![3, 5, now]));
+    }
+
+    /// Each has its own times, and one that was asked lately keeps nobody else waiting.
+    #[test]
+    fn two_relays() {
+        let urls = ["https://a.test".to_string(), "https://b.test".to_string()];
+        let mut state = State::new(&urls, || 0);
+        state.load(&[Asked { relay: urls[1].clone(), asked: (0..6).map(|at| DAY + at * MINUTE).collect() }, Asked { relay: "https://gone.test".to_string(), asked: vec![1] }], Some);
+        let now = DAY + 8 * MINUTE;
+        state.told(now);
+        assert_eq!(state.next(now), (vec![0], Some(now + MINUTE)));
+        // Of a's row one is over. b has to wait until there are fewer than six in an hour, or for 20 minutes.
+        assert_eq!(state.next(now + 17 * MINUTE), (vec![0, 1], Some(now + 20 * MINUTE)));
+        assert_eq!(state.row(|at| at).iter().map(|one| one.asked.len()).collect::<Vec<_>>(), [2, 7]);
+    }
+
+    /// Each wait is that long at least, and half as long again at most.
+    #[test]
+    fn some_chance_is_in_the_times() {
+        let drawn: Vec<u64> = (0..2000).map(|_| draw()).collect();
+        assert!(drawn.iter().all(|one| *one <= CHANCE) && drawn.iter().any(|one| *one < 50) && drawn.iter().any(|one| *one > 450));
+        assert!(WAITS.windows(2).all(|two| two[0] + two[0] / 1000 * CHANCE < two[1]));
+    }
+
+    /// Only somebody who had the firehose open for long may have been a relay.
+    #[test]
+    fn somebody_leaves() {
+        let crawlers = Crawlers { body: Vec::new(), state: Mutex::new(State::new(&["https://a.test".to_string()], draw)), has_changed: Condvar::new() };
+        crawlers.left(clock::steady_ms() - STAYS + MINUTE);
+        assert!(crawlers.state().relays[0].row.is_none());
+        crawlers.left(clock::steady_ms() - STAYS);
+        assert!(crawlers.state().relays[0].row.is_some());
     }
 
     #[test]
     fn what_a_relay_is_asked() {
-        let asked = relays(&["https://relay.test", "https://two.test:8443"]).told(Instant::now());
-        let question = |url: &str| Question {
+        let crawlers = Crawlers { body: b"{}".to_vec(), state: Mutex::new(State::new(&[], draw)), has_changed: Condvar::new() };
+        let question = Question {
             is_post: true,
-            url: url.to_string(),
+            url: "https://two.test:8443/xrpc/com.atproto.sync.requestCrawl".to_string(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body: b"{}".to_vec(),
             most: 65_536,
@@ -112,11 +616,7 @@ mod tests {
             timeout_ms: 30_000,
             is_touch: false,
         };
-        let expected = [
-            ("https://relay.test".to_string(), question("https://relay.test/xrpc/com.atproto.sync.requestCrawl")),
-            ("https://two.test:8443".to_string(), question("https://two.test:8443/xrpc/com.atproto.sync.requestCrawl")),
-        ];
-        assert_eq!(asked, expected);
+        assert_eq!(crawlers.question("https://two.test:8443"), question);
     }
 
     #[test]

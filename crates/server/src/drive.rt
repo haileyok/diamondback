@@ -111,6 +111,7 @@ struct Shared {
     mails: Lane,
     touches: Lane,
     hose: Hose,
+    crawlers: Option<Arc<Crawlers>>,
     later: Later,
     sweeper: Sweeper,
     runs: Runs,
@@ -122,8 +123,11 @@ impl Pds {
     pub fn new(server: Arc<Server>) -> Pds {
         let client = Client::new(server.config.egress, &ClientOptions::new());
         // Before the relays, so that whoever is connected hears of an event first.
-        let hose = Hose::start(server.clone());
-        ask_relays(&server, &client);
+        let mut hose = Hose::start(server.clone());
+        let crawlers = ask_relays(&server, &client);
+        if let Some(crawlers) = &crawlers {
+            hose.tell(crawlers.clone());
+        }
         let shared = Arc::new(Shared {
             sweeper: Sweeper::start(server.clone(), client.clone()),
             client,
@@ -131,6 +135,7 @@ impl Pds {
             mails: Lane::start("mail", 0, MAILS, MAILS_EACH, 0),
             touches: Lane::start("yubikey", 0, TOUCHES, TOUCHES_EACH, 0),
             hose,
+            crawlers,
             later: Later::start(),
             runs: Runs::new(),
             packer: Arc::new(Packer::new()),
@@ -152,6 +157,9 @@ impl Pds {
     /// the store. When it returns `Ok`, all that anybody was told is on disk.
     pub fn close(&self, most: Duration) -> io::Result<()> {
         self.0.sweeper.stop();
+        if let Some(crawlers) = &self.0.crawlers {
+            crawlers.stop();
+        }
         let left = self.0.runs.wait(most);
         self.0.server.refusals.log(true);
         if left > 0 {
@@ -1094,15 +1102,18 @@ fn read_answer(server: &Server, result: Result<Response, ClientError>) -> Result
 
 // ---- What nobody asks for
 
-/// From here on relays are asked to come, from time to time, after an event is on disk. The store's sync thread only hands the requests to an event loop. Nobody waits
+/// From here on relays are asked to come (crawlers.rt), if the settings name some, by a thread that waits until it is time. The store's sync thread only leaves word that there is an event. Nobody waits
 /// for the answers: no write, no thread, and not the end of the process.
-fn ask_relays(server: &Server, client: &Client) {
+fn ask_relays(server: &Arc<Server>, client: &Client) -> Option<Arc<Crawlers>> {
     if server.config.crawlers.is_empty() {
-        return;
+        return None;
     }
-    let (relays, client) = (Crawlers::new(&server.config), client.clone());
-    server.store.on_events(Box::new(move || {
-        for (relay, question) in relays.told(Instant::now()) {
+    let crawlers = Arc::new(Crawlers::new(server));
+    let told = crawlers.clone();
+    server.store.on_events(Box::new(move || told.told()));
+    let (all, server, client) = (crawlers.clone(), server.clone(), client.clone());
+    let work = move || {
+        let ask = |relay: String, question: Question| {
             let (request, limits) = request_of(&question);
             let done = move |result| {
                 if let Some(why) = crawlers::refusal(result) {
@@ -1110,8 +1121,13 @@ fn ask_relays(server: &Server, client: &Client) {
                 }
             };
             client.send(request, limits, Box::new(done));
-        }
-    }));
+        };
+        all.run(&server, &ask);
+    };
+    if let Err(error) = thread::Builder::new().name("relays".to_string()).spawn(work) {
+        panic!("can't start a thread: {}", error);
+    }
+    Some(crawlers)
 }
 
 /// One more thread, which says what is fetched next of the accounts that move here (pull.rt).

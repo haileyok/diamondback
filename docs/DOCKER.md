@@ -351,7 +351,12 @@ The name of the server is in the directory for each account, and the relays know
    DIAMONDBACK_HOSTNAME=new.example.com
    DIAMONDBACK_HOSTNAMES_BEFORE=pds.example.com
    ```
-3. Until each DID was changed, all of them name the old address. **Each gets an entry in the PLC directory, which stays there for good.** The first two lines only look, and the third does it:
+3. Once it runs, ask the relay to read the new name, so that it is there when the accounts change. The server asks it too, but maybe late: what has gone out under the old name within the hour counts for its limit as well.
+
+   ```bash
+   curl -X POST -H 'Content-Type: application/json' -d '{"hostname":"new.example.com"}' https://bsky.network/xrpc/com.atproto.sync.requestCrawl
+   ```
+4. Until each DID was changed, all of them name the old address. **Each gets an entry in the PLC directory, which stays there for good.** The first two lines only look, and the third does it:
 
    ```bash
    docker exec diamondback pds ask POST /operator/identities '{}'
@@ -495,7 +500,7 @@ If `docker compose up -d` says `service "setup" didn't complete successfully`, t
 | `.. has a YubiKey, and .. of its app passwords were made after an older program had restored or renumbered these data` | the same, but its sessions had ended before. Its owner makes new app passwords |
 | `account .. has a YubiKey, and what an older program has let in there can't be ended: ..` | the server doesn't start, as somebody might be let in who mustn't be. What stands behind it says why, mostly that the disk is full |
 | `a YubiKey couldn't be checked by YubiCloud: ..` | what stands behind it says why: Yubico isn't there, or the ID and the key don't belong together |
-| Posts don't show in Bluesky's app | the relay reads the server only after it was asked, and that is at the first event after a start. Post something, and look into `docker logs diamondback` for lines about crawling. A new server can take some minutes. And a relay that couldn't reach the server for two or three minutes gives it up. The server asks all of them again, but not within 20 minutes of the last time: `docker compose restart server`, and then post something |
+| Posts don't show in Bluesky's app | the relay reads the server only after it was asked, and that is when something happens here for the first time. Post something, and look into `docker logs diamondback` for lines about crawling. A new server can take some minutes. And a relay that couldn't reach the server for some three minutes gives it up. The server asks it again by itself about 1, 5, 10, 20 and 40 minutes after its start, and after a long connection has ended. So wait ten minutes first. After that a post has it asked, if the last time was 20 minutes ago. **After some six starts within an hour it takes longer**: up to 20 minutes since the last time if somebody posts, and up to an hour if nobody does, as no relay gets more than a few requests in an hour. `curl "https://bsky.network/xrpc/com.atproto.sync.getHostStatus?hostname=pds.example.com"`, with your server's name, says `offline` if Bluesky's relay has given it up. Then ask it yourself, once: `curl -X POST -H 'Content-Type: application/json' -d '{"hostname":"pds.example.com"}' https://bsky.network/xrpc/com.atproto.sync.requestCrawl` |
 | `up` waits for minutes | the server doesn't get ready. `docker logs diamondback` says what it waits for, or why it ends again and again |
 | The app says that the handle is invalid | [Handles](#handles) |
 | `THIS SERVER'S DATA ARE OLDER THAN ITS BACKUP` | somebody has put back a copy of the data: [BACKUPS.md](BACKUPS.md#going-back-on-purpose) |

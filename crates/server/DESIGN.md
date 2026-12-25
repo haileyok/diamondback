@@ -267,6 +267,7 @@ fails if somebody adds one without a word there). Two changes that each take the
 | `k/r/<account>` | did, is, answer, round, next, tries | what that round has found at an account that isn't as it should be, or has changed. `account` has 8 hex digits, here and in the next |
 | `k/i/<account>` | did, at, operation, handle, epoch, moves | an operation for this account's DID went out, or was about to, and its own rows don't say so yet. `operation` is its CID |
 | `k/h` | names | the names under which this server has run with these data, the present one last |
+| `l/` | relays, each with relay and asked | when each relay was asked to read our firehose, the last 8 times ("Asking relays to come") |
 | `c/u/<ends>/<account>` | empty | a note to look whether this account's upload is over by then ("A file that comes in pieces"). `ends` has 16 hex digits and `account` 8 |
 | `c/p/<account>` | empty | this account's data are being fetched ("An account that is fetched"). `account` has 8 hex digits |
 | `f/<account>` | `looked` and the account's epoch, or empty | this account has YubiKeys: for the operator's list, for the word at the start if the settings are gone, and for `yubikeys::mend`. It is empty if the program that wrote it doesn't know the `looked` of `a/`. Another epoch than the account's is no fault: a takedown and a new password don't write it here, and the next start does. `account` has 8 hex digits |
@@ -319,6 +320,7 @@ tests in rows.rs have the older readers and writers, word for word. This is all 
 | `p/` | begins with `yubikey:` | **It takes each password for a wrong one, so nobody gets in by the password alone.** That is what these letters are for. App passwords and sessions go on. A new password there writes the row without them, and is enough there by itself. Here the row `y/` still wants the touch, and the next start puts the letters back and ends what began there ("YubiKeys") |
 | `g/of` | the row | It doesn't know it, and leaves it. **So there an agent is an account like any other**: "Agent accounts" says what it can do meanwhile. It goes with an account that is deleted there |
 | `y/`, `f/<account>` | the rows | It doesn't know them, and leaves them. They go with an account that is deleted there, but for `f/<account>`. The operator's list here leaves that out if there is no such account |
+| `l/` | the row | It doesn't look at it. It asks all relays with its first event, as it always did, and that isn't in the row. So this one may ask them once more than it otherwise would |
 | `o/` | the rows | No method takes an app's token there, whatever they say. It leaves them, and they go with their account if that is deleted. A new password there raises the `epoch`, which ends the grants here too. With `DIAMONDBACK_OAUTH`, which is off if nobody sets it, it writes the same rows in the same way: an app can refresh there, and goes on here (OAUTH.md). It doesn't know `signer`, so it asks an app that signs for no signature, and ends it after two weeks. If it has refreshed such a grant the row lacks that here too, and the app isn't asked again until those weeks are over. The same for `asked`: after a refresh there an app keeps what its permission sets had, and hears of no change in them |
 | `s/<jti>` | `first` | It leaves that out, so the session has a new count of its refreshes here |
 | `m/<purpose>` | `seed`, `first` | It leaves them out, so the next mail has another code |
@@ -355,6 +357,7 @@ No row gets another time because of a doubt. It would be the time of a clock tha
 | what another server has to hear (`z/t/`, `z/y/`) | tried until the process has seen a day go by, or three, and four times at least | the same |
 | a sign-up's DID that has no account (`g/`) | its end goes out ten minutes after that was noticed | nothing, for ten minutes: the sign-up may be under way. One of an earlier process isn't, and goes on at once |
 | an operation that was sent (`k/i/`) | asked at once what became of it | the same. Whoever is still at it holds the DID, and that keeps others away |
+| when a relay was asked (`l/`) | it is left out at the start, so the relay may get up to 8 requests more in that hour | it is longer ago, so the relay may be asked at the first event |
 | an upload that no record names (`b/`) | stays until the process has seen six hours go by | stays. Its post can still come |
 | a repository that comes in pieces (`i/u`, `c/u/`) | goes on, and stays until the process has seen a day go by | the same |
 | a credential that was revoked (`z/x/`) | the same, for an hour | stays. And as long as there is a row the credential is refused, whatever time the row says |
@@ -958,12 +961,41 @@ And these go by a time all the same, as with any server whose clock was wrong ("
 
 ### Asking relays to come
 
-A relay reads the firehose of whom it knows, and it knows whom somebody has asked it to crawl. crawlers.rt does that for the relays in `Config::crawlers`, after an event is durable and at most once in 20 minutes. `on_events` calls it on the sync thread, after
-the consumers of the firehose have been woken. There it looks at a clock, and once in 20 minutes it hands each relay's request to an event loop, which is all that anybody who writes ever waits for. The answers come to that loop, up to 30 s later, and a failure is a line in the log. Such a request takes no place from anybody and is no
-part of `Runs`, so the end of the process doesn't wait for it: http ends it with the loops, and the log says so.
+A relay reads the firehose of whom it knows, and it knows whom somebody has asked it to crawl. crawlers.rt does that for the relays in `Config::crawlers`. As in the reference, an event has them asked once it is durable, and at most once in 20 minutes. **More than
+the reference does, they are asked several times whenever one may have lost us**: about 1, 5, 10, 20 and 40 minutes after each start, and after somebody has left who had the firehose open for 20 minutes or more. Up to half of each time is added by chance, and no event is needed. A
+thread of its own waits for that, and only if there are relays. `on_events` leaves word on the sync thread, which is all that anybody who writes ever waits for. The answers come to an event loop, up to 30 s later, and a failure is a line in the log. Such a request takes no place from anybody and is
+no part of `Runs`, so the end of the process doesn't wait for it.
 
-- Whoever is asked once and stays connected needs no second request. The next ones are for a relay that gave us up while we were away, and we don't hear of that. An event within the 20 minutes has nobody asked later, as in the reference: only the next event after them does.
-- When they were asked last is in memory alone, as in the reference. So each start asks once, with its first event. That is wanted after an update: the relays' connections ended with the process. A server that dies again and again asks as often.
+**Why one request isn't enough.** This is what Bluesky's relay does (`cmd/relay` in indigo, September 2026):
+
+| What happens | What it does |
+|---|---|
+| its connection to us ends | it tries nine times within some seconds, and then each 30 s. After 15 tries, 3 to 3 1/4 minutes in all, it takes us for gone, and never tries again by itself (`relay/slurper.go`) |
+| requestCrawl | it looks at our describeServer for 5 s at most, and answers 400 if it can't reach us (`handlers.go`) |
+| and it can, while it reads or still tries | 200, and nothing else (`relay/crawl.go`). **So a request in those minutes is lost** if none of the tries that are left gets through |
+| and it can, after that | 200, and it connects at once |
+| how often | there is no limit for a host that it knows. Of new ones it takes 50 a day |
+
+So while it is still trying it is back within 35 s of our return. Whoever isn't there after a minute has given up, or is about to, and the second request comes after its last try. The others are for a relay that is away for longer itself.
+
+**Nobody is taken for a relay.** Who opens the firehose doesn't say who it is, and anybody may. So we don't look whether a relay is there, and ask one that is there too. That costs it one look at describeServer.
+
+- **If one may have been lost while such a row of requests runs, that row goes on as it would have**, and another one begins with its last request. However often that happens meanwhile, it is one. So a relay that is lost late in a row, when nobody writes, may wait 40 minutes for the next request.
+- A start begins its row if there is an event in the log, and a new server with its first one.
+- The first event after a start has all of them asked at once, even if the last time was less than 20 minutes ago, as every start did before. A minute has to be over. And if 6 requests went out within the hour, which takes several starts, it waits for the limit below, but never past the 20 minutes. The program before this rule asked at the first event after every start, however many there were, and this is the case in which we are later than it was.
+- Any other event within the 20 minutes is no reason, not even later, as in the reference.
+
+**The most that a relay can get** is 8 requests in any hour (`MOST`), so 192 in a day, and never two within a minute (`APART`), whatever happens here, unless the clock is set back and the server starts again: times that lie in the future are dropped then. The times are in the row `l/`, so a server that starts again and again gets no more. Only 6 of the 8 are for the requests that need no event, and for the
+first event after a start. An event that comes 20 minutes after the last request has two of its own, and there can't be more of those within the hour. So it never waits.
+
+**What strangers can do.** Whoever holds the firehose open for 20 minutes and leaves, again and again, has a new row begin whenever one ends. As long as nobody writes that is at most 6 in an hour and 144 in a day for each relay, and with events at most the 8 and 192. They can't have a request left out or put off, as nothing here goes by who
+is connected.
+
+What isn't noticed: a relay that is connected and doesn't read, until http drops it, after 30 s if something waits for it, and after 90 s without a word. And one that leaves before its 20 minutes are over, after the last row has ended: the next event has it asked.
+
+- The row is written before the requests go out, but nobody waits until it is on disk. A machine that loses its power just then may ask once more than it should.
+- After a restore the row is that of the backup, and that is a start like any other.
+- Times in the row that haven't come yet are dropped at the start: the clock was wrong then, or is wrong now. So for the hour after that the limit may not count all requests.
 - The requests go through the egress proxy like all others, so a relay's name that leads to a private address is refused there.
 
 ## Blobs

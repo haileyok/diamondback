@@ -5,7 +5,8 @@
     tools/surface/crawl.py [--binary PROGRAM]
 
 Runs the whole program on loopback, with a way out that ends here: this plays the egress proxy, and behind it the PLC directory and the relays, whose names can't exist.
-One takes the request, one refuses it, one can't be found, and one never says a word, neither while people write nor at the end of the program.
+One refuses the request, one can't be found, one never says a word, neither while people write nor at the end of the program, and one takes it. How long a relay stays away that we have lost says
+relays.py.
 """
 
 import argparse
@@ -28,7 +29,7 @@ from wire import Client, World  # noqa: E402
 
 RIG = pathlib.Path(os.environ.get("RIG", paths.WORK / "rig/build"))
 SCRATCH = pathlib.Path(os.environ.get("TMPDIR", RIG.parent / "tmp")) / "crawl"
-RELAYS = [f"https://{name}.test" for name in ("takes", "refuses", "missing", "silent")]
+RELAYS = [f"https://{name}.test" for name in ("refuses", "missing", "silent", "takes")]
 PATH = "/xrpc/com.atproto.sync.requestCrawl"
 # How long the server waits for a relay, in seconds.
 PATIENCE = 30
@@ -174,13 +175,13 @@ async def main(binary):
         await until("a write has the relays asked", lambda: len(proxy.asked) == 4)
         check("a write waits for nobody", took < 5, True)
         times = [when for when, *_ in proxy.asked]
-        check("all are asked at once", max(times) - min(times) < 2, True)
+        check("all are asked at once", times[3] - times[0] < 2, True)
         fields = {"content-type": "application/json", "egress-timeout-ms": str(PATIENCE * 1000), "egress-max-body": "65536", "egress-redirects": "0"}
         for _, method, target, headers, body in proxy.asked:
             found = method, {name: headers.get(name) for name in fields}, "authorization" in headers, body
             check(f"what {target} gets", found, ("POST", fields, False, b'{"hostname":"pds.test"}'))
         check("who is asked", proxy.relays(), sorted(relay + PATH for relay in RELAYS))
-        answered = min(times)
+        answered = times[3]
 
         # Many events while one of them is silent, and after the others have said no
         took = [one for some in await asyncio.gather(*(person.writes(3) for person in people)) for one in some]
@@ -199,10 +200,19 @@ async def main(binary):
         check("nobody is asked again soon", (proxy.relays(), len(said())), ([], 3))
         check("it ends well", (await end())[0], 0)
 
-        # A new process doesn't know when the last one asked. This one ends while a relay is silent.
+        # The next process knows when they were asked.
         await start()
-        await people[0].write()
-        await until("after a start the first event has them asked", lambda: len(proxy.asked) == 4)
+        await asyncio.gather(*(person.writes(1) for person in people))
+        check("the first event after a start has nobody asked who was asked just before", (proxy.relays(), len(said())), ([], 1))
+        check("it ends well", (await end())[0], 0)
+
+        # Another server with these relays. It ends while one of them is silent.
+        server.folder = SCRATCH / "another"
+        server.folder.mkdir()
+        server.environment["DIAMONDBACK_DATA"] = str(server.folder / "data")
+        await start()
+        await Person(server.port, 9).sign_up()
+        await until("a new server has them asked", lambda: len(proxy.asked) == 4)
         await until("and two say no", lambda: len(said()) == 3)
         code, seconds = await end()
         check("the end waits for no relay", (code, seconds < 3), (0, True))
@@ -211,12 +221,13 @@ async def main(binary):
         proxy.relays()
 
         # Nobody at all behind the way out
-        server.environment["DIAMONDBACK_EGRESS"] = f"127.0.0.1:{free_port()}"
+        server.folder, others = SCRATCH, [f"https://{name}.test" for name in ("one", "two", "three", "four")]
+        server.environment |= {"DIAMONDBACK_DATA": str(SCRATCH / "data"), "DIAMONDBACK_EGRESS": f"127.0.0.1:{free_port()}", "DIAMONDBACK_CRAWLERS": ",".join(others)}
         await start()
-        took = await asyncio.gather(*(person.write() for person in people))
+        took = await asyncio.gather(*(person.write() for person in people[1:]))
         check("writes go on without an egress proxy", max(took) < 5, True)
         await until("and the log says that there is none", lambda: len(said()) == 5)
-        check("once for each relay", dict(map(why, log[1:])), dict.fromkeys(RELAYS, "the egress proxy can't be reached"))
+        check("once for each relay", dict(map(why, log[1:])), dict.fromkeys(others, "the egress proxy can't be reached"))
         check("nobody was asked", proxy.relays(), [])
         check("it ends well once more", (await end())[0], 0)
     finally:
