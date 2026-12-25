@@ -556,17 +556,17 @@ fn a_set_with_spaces() {
 /// We ask up to three servers for each, so sets and types count together, also those types that a set names.
 #[test]
 fn how_many_types_an_app_may_name() {
-    const TOO_MANY: &str = "An app may name 10 permission sets and types of spaces at most that have to be looked up";
-    let names: Vec<String> = (0..11).map(|number| format!("com.example.type{number}")).collect();
+    const TOO_MANY: &str = "An app may name 16 permission sets and types of spaces at most that have to be looked up";
+    let names: Vec<String> = (0..17).map(|number| format!("com.example.type{number}")).collect();
     let direct = |count: usize| names[..count].iter().map(|name| format!("space:{name} space:{name}?authority=*")).collect::<Vec<_>>().join(" ");
-    let world = self::world(&format!("include:{SET} {}", direct(11)));
+    let world = self::world(&format!("include:{SET} {}", direct(17)));
     names.iter().for_each(|name| publish_type(&world, name, &[THREAD]));
-    push_for(&world, &format!("atproto {}", direct(11))).is_refused(400, "invalid_scope", TOO_MANY);
-    push_for(&world, &format!("atproto include:{SET} {}", direct(10))).is_refused(400, "invalid_scope", TOO_MANY);
+    push_for(&world, &format!("atproto {}", direct(17))).is_refused(400, "invalid_scope", TOO_MANY);
+    push_for(&world, &format!("atproto include:{SET} {}", direct(16))).is_refused(400, "invalid_scope", TOO_MANY);
     assert_eq!(questions(&world), [APP]);
-    push_for(&world, &format!("atproto {}", direct(10))).ok_as(201);
+    push_for(&world, &format!("atproto {}", direct(16))).ok_as(201);
     let listed = |count: usize| names[..count].iter().map(|name| format!(r#"{{"type":"permission","resource":"space","spaceType":"{name}"}}"#)).collect::<Vec<_>>().join(",");
-    for (count, is_fine) in [(9, true), (10, false)] {
+    for (count, is_fine) in [(15, true), (16, false)] {
         let world = self::world(&format!("include:{SET}"));
         names.iter().for_each(|name| publish_type(&world, name, &[THREAD]));
         publish_set(&world, SET, &listed(count));

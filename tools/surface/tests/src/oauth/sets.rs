@@ -874,17 +874,17 @@ fn a_flood_takes_no_set_away() {
 fn how_many_sets_an_app_may_name() {
     let world = World::with(|config| (config.has_oauth, config.has_rate_limits) = (true, true));
     let include = |count: usize| (0..count).map(|number| format!("include:{}", name(number))).collect::<Vec<_>>().join(" ");
-    publish_app(&world, &include(11));
-    for number in 0..11 {
+    publish_app(&world, &include(17));
+    for number in 0..17 {
         publish_of(&world, number, "");
     }
-    push_for(&world, &format!("atproto {}", include(11))).is_refused(400, "invalid_scope", "An app may name 10 permission sets at most");
+    push_for(&world, &format!("atproto {}", include(17))).is_refused(400, "invalid_scope", "An app may name 16 permission sets at most");
     assert_eq!(questions(&world).len(), 1);
     // Three questions for each, which is more than any other request may have. It begins again after each of them, and is one request all the same: of 50
     // that one address may send for an app in five minutes.
     for number in 1..51 {
-        let answer = push_for(&world, &format!("atproto {}", include(10)));
-        assert_eq!((answer.status, questions(&world).len()), (if number < 50 { 201 } else { 429 }, if number == 1 { 30 } else { 0 }), "{number}");
+        let answer = push_for(&world, &format!("atproto {}", include(16)));
+        assert_eq!((answer.status, questions(&world).len()), (if number < 50 { 201 } else { 429 }, if number == 1 { 48 } else { 0 }), "{number}");
     }
 }
 

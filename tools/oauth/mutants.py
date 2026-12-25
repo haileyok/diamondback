@@ -712,7 +712,7 @@ MUTANTS = [
     ('a set is looked up only when a person comes', 'crates/server/src/oauth/par.rt', '    sets::expand(turn, &client.id, &request.scope)?;\n', ''),
     ('no request makes a set known', 'crates/server/src/oauth/sets.rt', '        turn.server.apps.clients.served_set(app, id);\n', ''),
     ('a request counts each time that it goes on', 'crates/server/src/oauth/par.rt', 'let may = turn.drawn("whether an app may push", || {\n        vec![if is_signed { limits.may_push_signed(&client.id, now) } else { limits.may_push(address, &client.id, now) } as u8]\n    });', 'let may = vec![if is_signed { limits.may_push_signed(&client.id, now) } else { limits.may_push(address, &client.id, now) } as u8];'),
-    ('a request may need as little as a method', 'crates/server/src/job.rt', 'const MOST_NEEDS_OAUTH: u32 = 48;', 'const MOST_NEEDS_OAUTH: u32 = MOST_NEEDS;'),
+    ('a request may need as little as a method', 'crates/server/src/job.rt', 'const MOST_NEEDS_OAUTH: u32 = 72;', 'const MOST_NEEDS_OAUTH: u32 = MOST_NEEDS;'),
     ("the app gets the set's name only", 'crates/server/src/oauth/authorize.rt', '                scope,\n', '                scope: request.scope.clone(),\n'),
     ('what an app asked for is forgotten', 'crates/server/src/oauth/authorize.rt', 'asked: if is_fixed { None } else { Some(request.scope.clone()) },', 'asked: None,'),
     ('each grant has what was asked for twice', 'crates/server/src/oauth/authorize.rt', 'asked: if is_fixed { None } else { Some(request.scope.clone()) },', 'asked: Some(request.scope.clone()),'),
