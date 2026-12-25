@@ -35,6 +35,8 @@ git -C ../rattle checkout 3237c1496
 (cd ../rattle/rattle && ./bootstrap.sh)                             # makes build/rattle, the compiler, and build/cargo/release/antt, its proof checker
 ```
 
+The release `rattle-3237c1496-x86_64-linux` of this repository has what that bootstrap made, for whoever would rather not wait. It isn't an official build of Rattle's. Its `build/` goes into `rattle/build` of the checkout, and `.github/workflows/proof.yml` has its hash.
+
 Where the scripts find things, and where they write, is in the environment (`tools/paths.sh`, and `tools/paths.py` for Python). Without these variables they take the defaults:
 
 | Variable | What it names | Default |
@@ -444,6 +446,13 @@ tools/rattle/try-proved FOLDER OUT          # every test of the whole server, on
 [MEMORY-SAFETY.md](MEMORY-SAFETY.md) says what the verdict means, and has the quicker steps for a single change. **A verdict is about one program. So before a changed `crates/*/src` is published, run `build-proved` on it and put its row into that page:** otherwise the page and the README claim a proof for sources that have none. Its last lines have to say `allowed` for the calls, too.
 
 **None of the tests in `tools/` and `conformance/` talks to a real PDS, relay, PLC directory or AppView.** All of these are stand-ins, on loopback or in a container without a way out. Keep it so: what goes to the real PLC directory can't be taken back.
+
+### On GitHub
+
+- `.github/workflows/tests.yml` runs `tools/rig/check-all.sh` for each pull request and for `main`.
+- `.github/workflows/proof.yml` runs `tools/rattle/build-proved` for `main`, and for pull requests that change `tools/rattle` or the workflow. From `main` the image with that program goes to `ghcr.io/haileyok/diamondback`. Nothing is deployed by it.
+
+What takes the reference or a long time isn't there: the comparison, `try-proved`, and `docker/rehearsal`.
 
 ## What the server tells whoever runs it
 
