@@ -236,6 +236,11 @@ impl Handler for Demo {
         match (head.path.as_str(), body) {
             // Which loop has the connection
             ("/where", _) => reply.answer(typed(200, Body::Bytes(format!("{:?}", thread::current().id()).into_bytes()))),
+            // And which thread that is, for who looks in /proc
+            ("/task", _) => {
+                let task = std::fs::read_link("/proc/thread-self").unwrap();
+                reply.answer(typed(200, Body::Bytes(task.to_str().unwrap().as_bytes().to_vec())))
+            }
             ("/hello", _) => reply.answer(typed(200, Body::Bytes(b"{\"version\":\"0.4.0\"}".to_vec()))),
             ("/echo", RequestBody::Bytes(bytes)) => {
                 let mut response = Response::new(200, Body::Bytes(bytes));

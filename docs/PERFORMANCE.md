@@ -74,8 +74,8 @@ Beside it:
 | resident memory at the end of a run, MB | 892 | 334 to 376 | 214 to 216 | 120 to 125 | 133 to 139 |
 | the program, MB | – | 56.2 | 5.7 | 8.0 | 9.5 |
 
-These are the least and the most of the three runs, of which the reference was in one. The 208 was in one of them, and the others had 24 and 31. Ours takes more than that because one thread more looks each second whether the operator has begun a round through all identities, and two look every five seconds for what has to
-go out about spaces: three calls of the system a second, and not 1.4.
+These are the least and the most of the three runs, of which the reference was in one. The 208 was in one of them, and the others had 24 and 31. Ours took more than that because one thread more looked each second whether the operator had begun a round through all identities, and two looked every five seconds for what had to
+go out about spaces: three calls of the system a second, and not 1.4. Since then no thread looks for anything, see "A small server at rest".
 
 ## Many clients on many cores
 
@@ -96,6 +96,31 @@ the work. Now each connection goes to the loop with the fewest, unless that one 
 A request costs more CPU than when it has a core for itself, a createRecord 96 us and not 60 to 70: two threads share each core here, and at 27,000 writes a second a tenth of the time goes to waiting for the lock of the store's index, which a write holds while it notes where its records are.
 
 **Several loops on a single core are a loss.** An event for 100 consumers then costs 1.16 times as much as before, since each loop that has some of them is woken. `DIAMONDBACK_LOOPS` is one for each core unless it is set, and a container that gets less of the processor than the program can see should set it.
+
+## A small server at rest
+
+Measured on 2027-01-01 on a machine with 48 processors and other work, ext4 on an NVMe disk, with one account, 31 records and consumers of the firehose that answer pings. "Before" is e5f31db, built by `compile.py --checked`, and "now" a file that `build-proved` made.
+
+| | before | now |
+|---|---|---|
+| from the start of the process to its first answer, after a stop: ms | 41.8 (38.4–42.6) | **5.6 (5.4–5.9)** |
+| after a SIGKILL right behind the start | 61.0 (59.2–61.6) | **5.5 (5.0–10.1)** |
+| after 12 s of rest and a SIGKILL, with the program and the data out of the kernel's cache | 73.3 (71.1–75.6) | **12.4 (12.3–14.3)** |
+| wake-ups of any thread a second, with one consumer | 3.7 | **0.08** |
+| with four | 6.8 | **0.23** |
+| CPU a day at that rate, with one consumer: s | 20 | **0.5** |
+| with four | 34 | **1.4** |
+| a createRecord and the 12 s of rest behind it: ms of CPU | 5.3 | **1.4** |
+
+Medians of 5 and 11 starts, with the least and the most; what is at rest was watched for three minutes before, and for five now.
+
+- **What is left at rest are pings**, one to each consumer after 36 to 45 s in which it said nothing. Each wakes its loop twice, for the ping and for the answer. So 20 s without one have no wake-up at all.
+- A start is this quick only if the log was at rest when the process ended ("Opening after a crash" in [crates/store/DESIGN.md](../crates/store/DESIGN.md)). A kill within some 10 s of the last write still costs the log's last file, written again: up to 70 ms here.
+- The egress proxy beside it wakes up twice a minute, 0.2 s of CPU a day. Before, Go's collector ran every two minutes whether there was garbage or not, and that was 3 s a day (`Resting`, conformance/egress/proxy/rest.go).
+
+**A day of one person**, as we made it up: 1,500 requests of 30 KB that go on to the AppView, 55 new records and 5 that go, 4 uploads of 500 KB, a sign-in, 12 refreshes, and 219 others, 18 ms apart, with four consumers. All of these together take 0.65 s of CPU here, and 1.6 s in the egress proxy, nearly all of it for
+the 1,500: 0.35 ms each here and 1.07 there, where TLS is. So that is some 4 s for the day, with what both take at rest.
+**With `DIAMONDBACK_LOOPS=1` and `GOMAXPROCS=1` for the egress proxy it is 2.4 s:** the pings are then sent by one loop instead of four (0.6 s a day), and a request in the proxy doesn't go from thread to thread (0.67 ms). For a few people that is enough.
 
 ## Memory, disk and start
 

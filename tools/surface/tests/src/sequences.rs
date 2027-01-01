@@ -1142,7 +1142,7 @@ impl Play {
         match action {
             Action::Minutes(minutes) => pass(&self.world, *minutes),
             Action::Restart => forget(&mut self.world),
-            _ => sweep_warnings(&self.world.server, now_ms(), &|question| crate::accounts::steps::answer(&self.world, &question)),
+            _ => drop(sweep_warnings(&self.world.server, now_ms(), &|question| crate::accounts::steps::answer(&self.world, &question))),
         }
         let mails = self.known.mails(&self.world, &since);
         self.go_on(action, &nothing(), &mails, &since)

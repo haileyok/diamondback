@@ -251,7 +251,7 @@ impl ServerOptions {
             idle_ms: 300_000,
             pause_ms: 300_000,
             bytes_per_second: 16 * 1024,
-            ping_ms: 30_000,
+            ping_ms: 45_000,
             pong_ms: 90_000,
             memory: 512 << 20,
             send_buffer: 128 * 1024,

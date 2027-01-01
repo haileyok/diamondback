@@ -736,6 +736,42 @@ fn callbacks_may_use_the_store() {
     assert_eq!(seen.recv_timeout(Duration::from_secs(10)), Ok(true));
 }
 
+/// 15. Whoever waits for rows of the server's own hears of each batch that writes one, and can read it then. Of other batches it hears nothing.
+#[test]
+fn whoever_waits_for_rows_is_called() {
+    let store: Arc<OnceLock<Store>> = Arc::new(OnceLock::new());
+    let _ = store.set(open("sync_ms=5"));
+    let it = store.get().unwrap();
+    let account = Account::new(it, "a");
+    let before = it.view(0, Reads::Wait).unwrap().version();
+    let (sender, seen) = channel();
+    let listen = |name: &'static str, beginnings: &[&[u8]]| {
+        let (there, sender) = (Arc::downgrade(&store), sender.clone());
+        let wake = move || {
+            let Some(store) = there.upgrade() else { return };
+            let root = store.get().unwrap().view(0, Reads::Wait).unwrap();
+            sender.send((name, root.scan_meta(b"", None, 100).unwrap().len())).unwrap();
+        };
+        it.on_rows(beginnings, Box::new(wake));
+    };
+    listen("a or b", &[b"a/", b"b/"]);
+    listen("b", &[b"b/"]);
+    let row = |owner: u32, key: &[u8], value: Option<&[u8]>| (owner, key.to_vec(), value.map(|it| it.to_vec()));
+    let heard = |rows: Vec<(u32, Vec<u8>, Option<Vec<u8>>)>| {
+        // It's called before `submit` comes back.
+        it.submit(Batch { meta: rows, ..batch() }).unwrap();
+        seen.try_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(heard(vec![row(0, b"a/1", Some(b"x"))]), [("a or b", 1)]);
+    assert_eq!(heard(vec![row(0, b"b/1", Some(b"x")), row(0, b"b/2", Some(b"x")), row(0, b"a/1", None)]), [("a or b", 2), ("b", 2)]);
+    // One that goes, other keys, and an account's
+    assert_eq!(heard(vec![row(0, b"b/1", None), row(0, b"b", Some(b"x")), row(0, b"c/b/", Some(b"x")), row(account.number, b"a/1", Some(b"x"))]), []);
+    // One that nobody takes
+    let refused = Batch { expect: vec![(0, b"b/2".to_vec(), before)], meta: vec![row(0, b"b/3", Some(b"x"))], ..batch() };
+    assert_eq!(it.submit(refused).err(), CONFLICT);
+    assert_eq!(seen.try_iter().count(), 0);
+}
+
 /// INTERFACES.md, Store::close: "takes no more batches, waits for the last group, calls everybody who waits [..]. Everything after it is Closed."
 #[test]
 fn a_store_that_is_closed_has_finished_what_was_submitted() {

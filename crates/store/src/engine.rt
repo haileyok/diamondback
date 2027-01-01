@@ -75,6 +75,8 @@ pub struct Shared<D: Disk> {
     /// Everything before it is durable, and its events can be read. The sync thread says so for each group, some time after the log does.
     announced: AtomicU64,
     wakes: Mutex<Vec<Arc<Wake>>>,
+    /// Who is called when a row of the server's own is written, and how the keys begin that they wait for.
+    watches: Mutex<Vec<(Vec<Vec<u8>>, Arc<Wake>)>>,
     mark: Mutex<MarkFile<D::File>>,
     calls: Mutex<Calls>,
     called: Condvar,
@@ -142,6 +144,7 @@ impl<D: Disk> Engine<D> {
             waiting: Mutex::new(Waiting { count: 0, list: BTreeMap::new() }),
             announced,
             wakes: Mutex::new(Vec::new()),
+            watches: Mutex::new(Vec::new()),
             mark: Mutex::new(opened.mark),
             calls: Mutex::new(Calls { is_called: false, is_closed: false }),
             called: Condvar::new(),
@@ -199,6 +202,13 @@ impl<D: Disk> Engine<D> {
     /// Calls `wake` after each group with events, on the sync thread. Those who asked before are called too.
     pub fn on_events(&self, wake: Wake) {
         self.shared.wakes.lock().unwrap().push(Arc::new(wake));
+    }
+
+    /// Calls `wake` after each batch that gives a value to a row of owner 0 whose key begins with one of these. The row can be read then, and needn't be durable. That is on the thread that
+    /// submits the batch. Those who asked before are called too. So whoever has to do something about such rows can sleep until there is one.
+    pub fn on_rows(&self, beginnings: &[&[u8]], wake: Wake) {
+        let beginnings = beginnings.iter().map(|beginning| beginning.to_vec()).collect();
+        self.shared.watches.lock().unwrap().push((beginnings, Arc::new(wake)));
     }
 
     pub fn reserve_account(&self) -> u32 {
@@ -332,6 +342,7 @@ impl<D: Disk> Shared<D> {
             && !batch.deletions.is_empty();
         let kind = if makes_room { Use::Deletion } else { Use::Normal };
         let has_deletions = !batch.deletions.is_empty();
+        let called = self.watching(&batch);
         let mut ready = Ready::new(&self.log.secret, batch, files).ok_or(SubmitError::Malformed)?;
         if ready.length() > most {
             return Err(SubmitError::Malformed);
@@ -377,7 +388,21 @@ impl<D: Disk> Shared<D> {
         for (account, nodes) in ready.nodes() {
             self.nodes.put_all(account, nodes);
         }
+        for wake in called {
+            (*wake)();
+        }
         Ok(Some(Ticket(told.end())))
+    }
+
+    /// Who waits for a row that this batch writes. Most batches have none of the server's own, and take no lock for this.
+    fn watching(&self, batch: &Batch) -> Vec<Arc<Wake>> {
+        let is_own = |row: &(u32, Vec<u8>, Option<Vec<u8>>)| row.0 == 0 && row.2.is_some();
+        if !batch.meta.iter().any(is_own) {
+            return Vec::new();
+        }
+        let begins = |beginning: &Vec<u8>| batch.meta.iter().any(|row| is_own(row) && row.1.starts_with(beginning));
+        let watches = self.watches.lock().unwrap();
+        watches.iter().filter(|(beginnings, _)| beginnings.iter().any(begins)).map(|(_, wake)| wake.clone()).collect()
     }
 
     /// Submits a batch that names files which have more than the log ever said (load.rt). `maps`: how many the account's tail had when its rows were taken for the top. What
@@ -438,7 +463,7 @@ impl<D: Disk> Shared<D> {
 
     /// The sync thread's work on one group. Whether to go on.
     fn sync(&self, wait: bool) -> bool {
-        match self.log.write(&self.disk, wait) {
+        match self.log.write(&self.disk, wait, || self.soil_mark()) {
             Written::Until(synced, began) => {
                 let end = synced.position();
                 // Whoever submitted a batch holds the state's lock until the feed has its events. So all events before `end` are there.
@@ -561,14 +586,32 @@ impl<D: Disk> Shared<D> {
         self.log.refuse_next();
     }
 
-    /// Notes how far the log is durable, if that has changed.
+    /// Notes how far the log is durable, and whether it is at rest, if that has changed. A start after that is a quick one, however the process came to its end.
+    ///
+    /// Whoever writes to the log first takes the pen and then the mark's lock (`soil_mark`). So if the pen is there, nothing is written before this is on the disk.
     pub(crate) fn sync_mark(&self) -> io::Result<()> {
-        let synced = self.log.synced();
         let mut mark = self.mark.lock().unwrap();
-        if mark.last.synced.position() == synced.position() && !mark.last.is_clean {
+        let (synced, is_at_rest) = self.log.rest();
+        if mark.last.synced.position() == synced.position() && mark.last.is_clean == is_at_rest {
             return Ok(());
         }
-        mark.write(&self.log.secret, synced, false)
+        mark.write(&self.log.secret, synced, is_at_rest)
+    }
+
+    /// Before something is written to a log that the mark may have at rest. The housekeeper may sleep for long then, and hears of it.
+    fn soil_mark(&self) -> io::Result<()> {
+        let mut mark = self.mark.lock().unwrap();
+        if mark.may_be_clean {
+            mark.soil(&self.log.secret)?;
+            drop(mark);
+            self.call();
+        }
+        Ok(())
+    }
+
+    /// Whether the log is at rest, and the mark says so. Then whatever is written next calls the housekeeper.
+    pub(crate) fn is_at_rest(&self) -> bool {
+        self.mark.lock().unwrap().last.is_clean && self.log.rest().1
     }
 
     /// Whether the disk takes something and syncs it: the log's mark once more. If a write of the log itself failed, that would be the end of the store.
@@ -766,6 +809,11 @@ impl<D: Disk> Shared<D> {
             is_free
         });
         free
+    }
+
+    /// Whether there are files that `retired` may give later.
+    pub(crate) fn has_retired(&self) -> bool {
+        self.state.lock().unwrap().has_retired()
     }
 
     /// The account, the top's position and the base's, of each account that had files when the store was opened. Only the first call gets them.

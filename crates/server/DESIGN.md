@@ -238,6 +238,9 @@ With one core the hashes also compete with the loop for CPU time. The kernel sha
 Whatever answers 503 since there wasn't enough of something counts that in `Refusals` with its reason, a full store too, and so does the 400 for a client without a name. The log gets the first at once, and then at most a line a minute with how many there were
 since the last one, by reason. The thread of the sweeper logs what is left if nobody comes after them, and `Pds::close` the last.
 
+**Who has something to do only now and then sleeps until then** (bell.rt): the threads for rounds, for warnings and what is told again, and the courier. The store calls them when a batch writes a row that they care for (`Store::on_rows`), and the first refusal that isn't logged at once rings too. Each looks at its rows
+before it sleeps, so what a server left behind is found at the next start, and at the most an hour later whatever happens. While there are rows that are due later, the courier sleeps until the first of them, and the others look every few seconds. Before, all of them always did, and that was most of what an idle server did (docs/PERFORMANCE.md, "A small server at rest"). Only the sweep of every five minutes goes by the clock.
+
 ## Rows
 
 What isn't a record is a meta row: an owner, a key and a value. A key starts with one letter and `/`; parts are divided by a zero byte where they can hold a `/`. Values are canonical DAG-CBOR
@@ -597,7 +600,7 @@ stranger. As it is, the stranger has the mailbox but no session, the thief has a
 
 **When the 72 hours begin.** A warning that never went out warns nobody. So they begin when the mail server has taken it, and until then the account is held without an end.
 
-- updateEmail sends nothing itself. It writes the row `y/<account>` in the batch that changes the address, and a thread looks at those rows every 5 seconds. So a restart loses nothing, and nobody waits for a mail server.
+- updateEmail sends nothing itself. It writes the row `y/<account>` in the batch that changes the address, and a thread sends what those rows say. The store calls it as soon as there is one (`on_rows`, bell.rt), and while there is any it looks every 5 seconds. So a restart loses nothing, and nobody waits for a mail server.
 - Each try is written down before the mail goes out. If it isn't known what came of it, or the store takes no more, the same mail can go out twice, but not every 5 seconds. The next tries are 1, 2, 4 and up to 240 minutes later.
 - While a warning is due, another change without a code is refused with a 429: with two of them one address might never hear of it. For the owner that is a few seconds.
 - If the mail server says that there is no such mailbox (`no-such-mailbox`), nobody will ever read it, and the 72 hours begin at that.

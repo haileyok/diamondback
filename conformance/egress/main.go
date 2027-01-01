@@ -52,6 +52,7 @@ func main() {
 		log.Fatal("egress: ", err)
 	}
 	s := proxy.Server(proxy.New(cfg))
+	s.Handler = proxy.Resting(s.Handler)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	drained := make(chan struct{})

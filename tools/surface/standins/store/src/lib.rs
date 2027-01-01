@@ -261,6 +261,7 @@ pub struct Shared {
     /// After how many views of which owner's rows it happens.
     after_view: Mutex<Option<(u32, u32, Box<dyn FnOnce() + Send>)>>,
     wakes: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+    watches: Mutex<Vec<(Vec<Vec<u8>>, Arc<dyn Fn() + Send + Sync>)>>,
 }
 
 impl Store {
@@ -309,6 +310,7 @@ impl Store {
             after_events: Mutex::new(None),
             after_view: Mutex::new(None),
             wakes: Mutex::new(Vec::new()),
+            watches: Mutex::new(Vec::new()),
         }))
     }
 
@@ -513,13 +515,25 @@ impl Store {
         self.standin_before();
         let expected = batch.expect.iter().map(|row| (row.0, row.1.clone())).collect();
         let written = batch.meta.iter().map(|row| (row.0, row.1.clone())).collect();
+        let called = self.watching(&batch);
         let result = self.submit_now(batch);
+        if result.is_ok() {
+            for wake in called {
+                (*wake)();
+            }
+        }
         match result {
             Ok(_) => compare(expected, written),
             // It begins anew, and reads all of it again.
             Err(_) => WATCH.with_borrow_mut(|watch| watch.looked.clear()),
         }
         result
+    }
+
+    /// Who waits for a row of the server's own that this batch writes.
+    fn watching(&self, batch: &Batch) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+        let is_called = |beginning: &Vec<u8>| batch.meta.iter().any(|row| row.0 == 0 && row.2.is_some() && row.1.starts_with(beginning));
+        self.watches.lock().unwrap().iter().filter(|(beginnings, _)| beginnings.iter().any(is_called)).map(|(_, wake)| wake.clone()).collect()
     }
 
     fn submit_now(&self, batch: Batch) -> Result<Ticket, SubmitError> {
@@ -699,6 +713,11 @@ impl Store {
 
     pub fn on_events(&self, wake: Box<dyn Fn() + Send + Sync>) {
         self.wakes.lock().unwrap().push(wake);
+    }
+
+    pub fn on_rows(&self, beginnings: &[&[u8]], wake: Box<dyn Fn() + Send + Sync>) {
+        let beginnings = beginnings.iter().map(|beginning| beginning.to_vec()).collect();
+        self.watches.lock().unwrap().push((beginnings, Arc::from(wake)));
     }
 
     pub fn reserve_account(&self) -> u32 {
