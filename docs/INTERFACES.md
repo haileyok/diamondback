@@ -322,6 +322,7 @@ impl Store {
     pub fn when_durable(&self, ticket: Ticket, done: Box<dyn FnOnce(io::Result<()>) + Send>); // called on the sync thread: do little there
     pub fn now(&self) -> Ticket;                                                               // of everything submitted so far, by anybody
     pub fn on_events(&self, wake: Box<dyn Fn() + Send + Sync>);                               // after each group with events is durable
+    pub fn on_rows(&self, beginnings: &[&[u8]], wake: Box<dyn Fn() + Send + Sync>);           // after each batch that gives a value to a row of the server's own (owner 0) whose key begins so
     pub fn reserve_account(&self) -> u32;
     pub fn account(&self, did: &str) -> Option<u32>;
     pub fn accounts_after(&self, account: Option<u32>, limit: usize) -> Vec<(u32, String)>;

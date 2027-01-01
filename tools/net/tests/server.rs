@@ -3232,6 +3232,30 @@ fn silent_sockets() {
     assert!(passed > 2.0 && passed < 6.0, "{passed}");
 }
 
+/// A loop whose connections all keep still sleeps until the first of them is due, and doesn't look each second.
+#[test]
+fn a_still_loop_sleeps() {
+    let server = server();
+    let mut still = connect(&server);
+    still.write_all(b"GET /task HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let head = read_head(&mut still);
+    let length = head.lines().find_map(|it| it.to_ascii_lowercase().strip_prefix("content-length: ").map(|it| it.parse().unwrap())).unwrap();
+    let mut task = vec![0; length];
+    still.read_exact(&mut task).unwrap();
+    let status = format!("/proc/{}/status", String::from_utf8(task).unwrap());
+    let sockets = [open_socket(&server, "/events"), open_socket(&server, "/events")];
+    let sleeps = || {
+        let text = std::fs::read_to_string(&status).unwrap();
+        text.lines().find_map(|it| it.strip_prefix("voluntary_ctxt_switches:")).unwrap().trim().parse::<u64>().unwrap()
+    };
+    thread::sleep(Duration::from_millis(300));
+    let before = sleeps();
+    thread::sleep(Duration::from_secs(5));
+    // None, or one if the time of a ping is just now.
+    assert!(sleeps() - before <= 1, "{} times in 5 s", sleeps() - before);
+    drop((still, sockets));
+}
+
 // ---- The client
 
 /// A proxy that answers each request by what its URL says. It keeps connections open.

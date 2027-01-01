@@ -4,7 +4,7 @@ Rattle's compiler gives a program a verdict if its proof checker has accepted a 
 time. **For a server that runs any other file, nothing here applies.** That goes for rustc's build and for `compile.py --checked` too: they check bounds and overflow at run time, and no proof speaks of them.
 
 These programs got the verdict, `proved` and without any axiom, each made from nothing. "In one run" is what `tools/rattle/try-proved` said of the file, which has some 40 tests of the whole server.
-Commits named here are from before this repository's history begins, but for the last nine rows. The last one is of the sources in `crates/*/src` as they are here. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
+Commits named here are from before this repository's history begins, but for the last nine rows. **For the sources in `crates/*/src` as they are here there is no row yet:** since the last one the server sleeps when nothing happens, and a start reads less of the log. **Whoever changes those has to make a new row** (`tools/rattle/build-proved`), or say here that there is none yet.
 
 | Commit | SHA-256 | Verdict | In one run |
 |---|---|---|---|

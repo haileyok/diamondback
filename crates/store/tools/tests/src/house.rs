@@ -172,7 +172,9 @@ impl World {
         loop {
             self.engine.sync();
             let pause = self.engine.keep();
-            assert!(pause <= self.options.mark_ms);
+            // For longer only if nothing waits for the disk. Whoever writes something calls.
+            let figures = self.engine.figures();
+            assert!(pause <= self.options.mark_ms || pause == 60 * self.options.mark_ms && figures.durable >= figures.end);
             if self.now() >= until {
                 return;
             }
@@ -341,6 +343,34 @@ fn a_quiet_store_comes_to_rest() {
     nothing(&mut world);
     assert_eq!([world.count("log/", ""), world.count("log/", ".log"), world.count("index/", "")], [4, 1, 2]);
     assert_eq!(world.reports(), [""; 0]);
+}
+
+/// Once the log is at rest the mark says so. A process that is killed after that, or loses its power, starts as quickly as one that was stopped: it reads only what was written, and writes nothing. The
+/// first group takes that back, and then a start writes the newest file again.
+#[test]
+fn a_killed_store_that_was_at_rest() {
+    let mut world = World::new(11, small());
+    for _ in 0..60 {
+        world.act();
+    }
+    world.pass(DAY);
+    let writes = |world: &mut World| world.disk.done().into_iter().filter(|it| ["create ", "write ", "remove ", "rename "].iter().any(|what| it.starts_with(what))).collect::<Vec<_>>();
+    writes(&mut world);
+    world.restart(false);
+    assert_eq!(writes(&mut world), [""; 0]);
+    world.check();
+    // The log is as it was, and goes on.
+    for _ in 0..5 {
+        world.act();
+    }
+    while world.engine.sync() {}
+    writes(&mut world);
+    world.restart(false);
+    let again = writes(&mut world);
+    assert!(again.iter().any(|it| it == "write log/mark") && again.iter().any(|it| it.starts_with("write log/spare")), "{again:?}");
+    world.check();
+    world.pass(DAY);
+    world.check();
 }
 
 /// How long bytes that were deleted or replaced can still be found in the folder, against the table in DESIGN.md, "How long do deleted bytes stay?".

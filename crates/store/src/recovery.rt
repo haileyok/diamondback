@@ -64,12 +64,6 @@ pub fn open<D: Disk>(disk: &D, options: &Options) -> io::Result<Opened<D>> {
     if files.is_empty() && (has_mark || !disk.list(INDEX)?.is_empty() || !disk.list(ACCOUNTS)?.is_empty()) {
         return Err(damaged("the log is gone, and other files are there".to_string()));
     }
-    // Before anything is written, as they take room that may be needed.
-    for leftover in [NEXT, AGAIN] {
-        if names.iter().any(|name| leftover.strip_prefix("log/") == Some(name)) {
-            disk.remove(leftover)?;
-        }
-    }
     if files.is_empty() {
         files = open_files(disk, &[make_first(disk, options)?])?;
     }
@@ -95,12 +89,14 @@ pub fn open<D: Disk>(disk: &D, options: &Options) -> io::Result<Opened<D>> {
     let mut walk = Walk::new(from, &files[start].1)
         .ok_or_else(|| damaged(format!("the log starts at {}, and is needed from {from} on", oldest.first)))?;
     for ((file, header), (_, next)) in files[start..].iter().zip(&files[start + 1..]) {
-        let bytes = all_of(file, header)?;
-        again(&mut index, header.first, walk.finished(next, &bytes[HEADER..]).map_err(lost)?)?;
+        // Its groups end where the next file begins, so nobody asks for what is behind that.
+        let end = HEADER + (next.first - header.first) as usize;
+        let bytes = start_of(file, header, end)?;
+        again(&mut index, header.first, walk.finished(next, &bytes[HEADER..end.min(bytes.len())]).map_err(lost)?)?;
     }
     let mut mark = MarkFile::open(disk, &secret, has_mark)?;
-    let last_file = all_of(&files[files.len() - 1].0, &newest)?;
-    let (groups, ended) = walk.last(mark.last.synced.or(reached), &last_file[HEADER..]).map_err(lost)?;
+    let (last_file, read) = newest_of(&files[files.len() - 1].0, &newest, &mark.last)?;
+    let (groups, ended) = walk.last(mark.last.synced.or(reached), &last_file[HEADER..read]).map_err(lost)?;
     let is_used = again(&mut index, newest.first, groups)?;
     let end = ended.end();
     let (index, mut feed) = index.finish(end).map_err(|account| damaged(format!("the log speaks of account {account}, which nobody made")))?;
@@ -109,9 +105,6 @@ pub fn open<D: Disk>(disk: &D, options: &Options) -> io::Result<Opened<D>> {
     }
 
     let left = Pen::left(ended, &mark.last);
-    // From here on it isn't stopped any more. This comes before anything else is written, and into both places, so that no old answer can come back.
-    mark.write(&secret, mark.last.synced, false)?;
-    mark.write(&secret, mark.last.synced, false)?;
     let mut segments: Vec<Segment<D::File>> = Vec::with_capacity(files.len());
     for (file, header) in files {
         let length = file.length()?;
@@ -121,6 +114,7 @@ pub fn open<D: Disk>(disk: &D, options: &Options) -> io::Result<Opened<D>> {
     let pen = match left {
         Ok(pen) => pen,
         Err(ended) => {
+            mark.soil(&secret)?;
             let last = segments.last_mut().unwrap();
             let (pen, file) = Pen::again(ended, disk, last.end - last.first)?;
             last.file = file;
@@ -165,12 +159,48 @@ fn again<F: DiskFile>(index: &mut Start<F>, first: u64, groups: Vec<Vec<&[u8]>>)
     Ok(is_used)
 }
 
-/// All of a file of the log, whose groups are behind the first page. With that page it has 64 MiB. So much memory Rattle's heap gives back to the
-/// system as soon as it isn't used, but of anything smaller it keeps a block, and a server would hold it as long as it runs.
-fn all_of<F: DiskFile>(file: &F, header: &Header) -> io::Result<Vec<u8>> {
+/// A file of the log as far as `end`, and zeros for the rest of it. Its groups are behind the first page. With that page it has 64 MiB. So much memory Rattle's heap gives back to the
+/// system as soon as it isn't used, but of anything smaller it keeps a block, and a server would hold it as long as it runs. The system has to find memory only for what is written to, so the
+/// rest costs nothing.
+fn start_of<F: DiskFile>(file: &F, header: &Header, end: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; (file.length()? as usize).max(HEADER)];
-    file.read(0, &mut bytes, Reads::Wait).map_err(|_| io::Error::other(format!("{} can't be read", names::segment(header.first))))?;
+    let end = end.min(bytes.len());
+    read_at(file, header, 0, &mut bytes[..end])?;
     Ok(bytes)
+}
+
+/// The newest file of the log, and how much of it `Walk::last` has to see.
+///
+/// If the mark says that the log was at rest, it was synced as far as that, and nothing was written behind it. So there is nothing to look for, and a start doesn't have to read 64 MiB of zeros.
+/// The next page is still looked at: a group that follows would begin just there. Then the mark is older than the file, as somebody put one of them back, and all of it counts.
+fn newest_of<F: DiskFile>(file: &F, header: &Header, mark: &Mark) -> io::Result<(Vec<u8>, usize)> {
+    let length = (file.length()? as usize).max(HEADER);
+    if mark.is_clean && let Some(groups) = mark.synced.position().checked_sub(header.first) && groups <= (length - HEADER) as u64 {
+        let end = HEADER + groups as usize;
+        let seen = (end + PAGE).min(length);
+        let bytes = start_of(file, header, seen)?;
+        if bytes[end..seen].iter().all(|byte| *byte == 0) {
+            return Ok((bytes, end));
+        }
+    }
+    // Most of it was never written to. What is zero there is zero here already, and takes no memory.
+    let mut bytes = vec![0; length];
+    let mut piece = vec![0; ZEROS];
+    let zeros = vec![0; ZEROS];
+    let mut at = 0;
+    while at < length {
+        let size = ZEROS.min(length - at);
+        read_at(file, header, at, &mut piece[..size])?;
+        if piece[..size] != zeros[..size] {
+            bytes[at..at + size].copy_from_slice(&piece[..size]);
+        }
+        at += size;
+    }
+    Ok((bytes, length))
+}
+
+fn read_at<F: DiskFile>(file: &F, header: &Header, at: usize, bytes: &mut [u8]) -> io::Result<()> {
+    file.read(at as u64, bytes, Reads::Wait).map_err(|_| io::Error::other(format!("{} can't be read", names::segment(header.first))))
 }
 
 fn lost(at: u64) -> io::Error {
@@ -227,7 +257,16 @@ fn make_first<D: Disk>(disk: &D, options: &Options) -> io::Result<u64> {
 pub(crate) fn write_again<D: Disk>(disk: &D, header: &Header, groups: &[u8], length: u64) -> io::Result<D::File> {
     let (file, name) = match disk.open(SPARE, Reads::Wait) {
         Ok(file) => (file, SPARE),
-        Err(OpenError::Missing) => (disk.create(AGAIN)?, AGAIN),
+        Err(OpenError::Missing) => {
+            // What another process had begun takes room that may be needed now. If nobody comes here, the housekeeper replaces it, and a start doesn't wait for that.
+            for leftover in [NEXT, AGAIN] {
+                match disk.remove(leftover) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+            (disk.create(AGAIN)?, AGAIN)
+        }
         Err(OpenError::Cold) => return Err(io::Error::other("an open that may wait doesn't wait")),
         Err(OpenError::Failed(error)) => return Err(error),
     };
@@ -283,6 +322,8 @@ pub struct MarkFile<F: DiskFile> {
     pub last: Mark,
     /// The place of the one before `last`.
     next_at: u64,
+    /// One of the two may say that the log is at rest. Whoever writes to the log takes that back first.
+    pub may_be_clean: bool,
 }
 
 impl<F: DiskFile> MarkFile<F> {
@@ -291,13 +332,13 @@ impl<F: DiskFile> MarkFile<F> {
         if !is_there {
             let file = disk.create(MARK)?;
             disk.sync_folder(LOG)?;
-            return Ok(MarkFile { file, last: nothing, next_at: 0 });
+            return Ok(MarkFile { file, last: nothing, next_at: 0, may_be_clean: true });
         }
         let file = disk.open(MARK, Reads::Wait).map_err(|_| io::Error::other("log/mark can't be opened"))?;
         // A process that was killed may have written one place without a sync. Until that is on the disk, the other one mustn't be written.
         file.sync()?;
         let length = file.length()?;
-        let mut found = MarkFile { file, last: nothing, next_at: 0 };
+        let mut found = MarkFile { file, last: nothing, next_at: 0, may_be_clean: true };
         for at in [0, SECOND] {
             if at + MARK_SIZE as u64 > length {
                 continue;
@@ -314,7 +355,25 @@ impl<F: DiskFile> MarkFile<F> {
         Ok(found)
     }
 
+    /// Takes it back that the log is at rest. This comes before anything is written to it, and into both places, so that no old answer can come back.
+    pub fn soil(&mut self, secret: &Secret) -> io::Result<()> {
+        self.put(secret, self.last.synced, false)?;
+        self.put(secret, self.last.synced, false)?;
+        self.may_be_clean = false;
+        Ok(())
+    }
+
     pub fn write(&mut self, secret: &Secret, synced: Synced, is_clean: bool) -> io::Result<()> {
+        if is_clean {
+            // Also if the disk doesn't take it: nobody knows what is there then.
+            self.may_be_clean = true;
+        } else if self.may_be_clean {
+            self.soil(secret)?;
+        }
+        self.put(secret, synced, is_clean)
+    }
+
+    fn put(&mut self, secret: &Secret, synced: Synced, is_clean: bool) -> io::Result<()> {
         let mark = Mark { counter: self.last.counter + 1, synced, is_clean };
         self.file.write(self.next_at, &write_mark(secret, &mark))?;
         self.file.sync()?;

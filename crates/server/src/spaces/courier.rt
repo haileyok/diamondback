@@ -31,8 +31,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use store::{Batch, Reads};
 
-/// How often somebody looks what is due, if nobody says that something is.
+/// How often somebody looks at what was due and couldn't go, if nobody says that it can.
 pub const PAUSE: Duration = Duration::from_secs(5);
+/// If nothing is due yet, it sleeps until something is, and no longer than this, as the clock may be set.
+const LONGEST_PAUSE: u64 = HOUR;
 /// How long a message rests of which nothing came, because of us.
 const REST: Duration = Duration::from_secs(60);
 /// How many notes `due` looks at before the courier does something else. It goes on behind them the next time, so those that can't go now keep no other from its turn.
@@ -119,6 +121,8 @@ struct Waiting {
     resting: BTreeMap<(u32, Vec<u8>), Rest>,
     /// The note behind which `due` goes on.
     place: Option<Vec<u8>>,
+    /// How long nothing will be due, by what `due` has seen. A new note wakes the courier, see `drive`.
+    pause: Duration,
     count: usize,
     by_server: HashMap<String, usize, RandomState>,
     by_authority: HashMap<u32, usize, RandomState>,
@@ -151,6 +155,7 @@ impl Courier {
             flying: BTreeSet::new(),
             resting: BTreeMap::new(),
             place: None,
+            pause: PAUSE,
             count: 0,
             by_server: HashMap::with_hasher(RandomState::new()),
             by_authority: HashMap::with_hasher(RandomState::new()),
@@ -212,11 +217,12 @@ impl Courier {
         self.changed.notify_all();
     }
 
-    /// Waits until there is something to do, or for as long as `PAUSE`. `is_more`: there is. `false`: it is the end.
+    /// Waits until there is something to do, or for as long as `due` has said. `is_more`: there is. `false`: it is the end.
     pub fn wait(&self, is_more: bool) -> bool {
         let mut waiting = self.waiting.lock().unwrap();
         if !is_more && !waiting.is_awake && !waiting.is_closing {
-            waiting = self.changed.wait_timeout(waiting, PAUSE).unwrap().0;
+            let pause = waiting.pause;
+            waiting = self.changed.wait_timeout(waiting, pause).unwrap().0;
         }
         waiting.is_awake = false;
         !waiting.is_closing
@@ -363,23 +369,39 @@ pub fn question_of(news: &News) -> Option<Question> {
 /// Nothing has a note for a later time than this from when it is written.
 const LONGEST: u64 = GONE;
 
-/// Does what is due and needs nobody else, and gives the messages that are due. `true`: there is more to do at once.
+/// Does what is due and needs nobody else, and gives the messages that are due. `true`: there is more to do at once. If not, the courier sleeps until the next note is due. If any was due just now, it
+/// looks again after `PAUSE`: that one may have had to wait for something.
 pub fn due(server: &Server, now: u64) -> (Vec<Message>, bool) {
+    let mut next = Some(now + LONGEST_PAUSE);
+    let found = look(server, now, &mut next);
+    let pause = next.map_or(PAUSE, |next: u64| Duration::from_millis(next.saturating_sub(now)).max(PAUSE));
+    server.courier.waiting.lock().unwrap().pause = pause;
+    found
+}
+
+/// `next`: when the next note is due, at most. `None`: one is that was left where it is.
+fn look(server: &Server, now: u64, next: &mut Option<u64>) -> (Vec<Message>, bool) {
     let (mut messages, mut is_more): (Vec<Message>, bool) = (Vec::new(), false);
     let (mut last, mut looked_at) = (server.courier.waiting.lock().unwrap().place.take(), 0);
     let mut of_one: HashMap<u32, usize, RandomState> = HashMap::with_hasher(RandomState::new());
     'pages: loop {
         let Some(root) = server.store.view(0, Reads::Wait) else { return (messages, false) };
         let Ok(notes) = root.scan_meta(keys::DUE, last.as_deref(), PAGE) else {
+            *next = None;
             say!("can't read what is due for spaces");
             return (messages, false);
         };
         for (note, _) in &notes {
             let Some((due, account, row)) = keys::due_of(note) else { continue };
             if !clock::has_come(due, now, LONGEST) {
+                *next = next.map(|known: u64| known.min(due));
                 // The notes are in the order of their times. Behind all that are for later are those from a clock that was far ahead, and they may be due.
                 last = Some(keys::due_key(now + LONGEST + MINUTE, u32::MAX, b"\xff"));
                 continue 'pages;
+            }
+            // While the setting is off, nothing is due that somebody else has to hear.
+            if server.config.has_spaces || matches!(row.get(2), Some(b'g' | b'w' | b'x' | b's')) {
+                *next = None;
             }
             let swept = match row.get(2) {
                 Some(b'g') if server.courier.is_imported(account, row) => continue,

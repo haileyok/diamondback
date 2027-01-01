@@ -368,6 +368,8 @@ impl Folder {
         for (change, happens) in std::mem::take(&mut self.unsynced).into_iter().zip(chosen) {
             if happens {
                 change.happen(&mut self.safe);
+                // A file's earlier changes are over with that. Otherwise one could still come, and take the file back to the name that it had before.
+                self.unsynced.retain(|earlier| earlier.node != change.node);
             } else {
                 self.unsynced.push(change);
             }

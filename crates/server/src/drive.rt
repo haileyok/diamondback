@@ -10,6 +10,7 @@ use crate::again;
 use crate::answer::{self, Asker};
 use crate::arrival::{Arriving, Called, Joined as Queued, Wanted};
 use crate::auth;
+use crate::bell::{Bell, Heard};
 use crate::clock;
 use crate::crawlers::{self, Crawlers};
 use crate::crowds::Joined;
@@ -31,6 +32,7 @@ use crate::proxy::{self, Passage};
 use crate::refusals::Why;
 use crate::restored;
 use crate::rounds;
+use crate::rows;
 use crate::spaces::courier;
 use crate::pull::{self, Task};
 use crate::route::{Body as Takes, Kind, MISSING, Route, Verb, is_of_agents, is_of_pulls, is_of_spaces, piece_for, route_for};
@@ -73,8 +75,8 @@ const SHORT: u64 = 64 * 1024;
 /// How long another server may pause while it sends a repository.
 const PAUSE_MS: u64 = 60_000;
 
-/// How often somebody looks whether refusals are to be logged.
-const LOOK: Duration = Duration::from_secs(10);
+/// A thread that waits for somebody's bell looks at least this often. That is for a clock that somebody has set, and for what nobody has thought of.
+const LONGEST_SLEEP: Duration = Duration::from_secs(3600);
 
 /// If the clock is set by more milliseconds than this, whoever runs the server reads it in the log.
 const NOTED: u64 = 60_000;
@@ -1151,7 +1153,14 @@ fn start_pulls(shared: &Arc<Shared>) {
 /// Four threads, and after a restore a fifth one, which looks at each account once (restored.rt). One runs `staged::clear_all`, `staged::sweep`, `grants::sweep` and `orphans::sweep` from time to time, and logs what
 /// was refused. Another sends warnings, and says once more which accounts have become active (again.rt), and both must not wait for the PLC directory. The third goes through all accounts if the operator says so
 /// (rounds.rt), which can take hours. The fourth is the courier's (spaces/courier.rt).
-struct Sweeper(Arc<Closing>, Arc<Server>);
+///
+/// What they have to do stands in rows of owner 0. So the store rings for them when one is written, and they sleep as long as there is none.
+struct Sweeper {
+    closing: Arc<Closing>,
+    server: Arc<Server>,
+    /// For the rounds, and for the warnings. The courier and the refusals have their own.
+    bells: [Arc<Bell>; 2],
+}
 
 struct Closing {
     is_closing: Mutex<bool>,
@@ -1161,37 +1170,47 @@ struct Closing {
 impl Sweeper {
     fn start(server: Arc<Server>, client: Client) -> Sweeper {
         let closing = Arc::new(Closing { is_closing: Mutex::new(false), changed: Condvar::new() });
-        let (also_server, also_client, also_closing) = (server.clone(), client.clone(), closing.clone());
-        let (third_server, third_client, third_closing) = (server.clone(), client.clone(), closing.clone());
-        if let Err(error) = thread::Builder::new().name("rounds".to_string()).spawn(move || go_round(&third_server, &third_client, &third_closing)) {
+        let bells = [Arc::new(Bell::new()), Arc::new(Bell::new())];
+        let [for_rounds, for_warnings] = bells.clone();
+        server.store.on_rows(&[rows::ROUND, rows::SENDING], Box::new(move || for_rounds.ring()));
+        server.store.on_rows(&[rows::WARNINGS, rows::AGAIN], Box::new(move || for_warnings.ring()));
+        let for_courier = server.courier.clone();
+        server.store.on_rows(&[rows::DUE], Box::new(move || for_courier.wake()));
+        let [for_rounds, for_warnings] = bells.clone();
+        let (also_server, also_client) = (server.clone(), client.clone());
+        let (third_server, third_client) = (server.clone(), client.clone());
+        if let Err(error) = thread::Builder::new().name("rounds".to_string()).spawn(move || go_round(&third_server, &third_client, &for_rounds)) {
             panic!("can't start a thread: {}", error);
         }
         let (courier_server, courier_client, stopped) = (server.clone(), client.clone(), server.clone());
-        let shared = closing.clone();
         let (restored_server, restored_client, restored_closing) = (server.clone(), client.clone(), closing.clone());
         if !server.restores.is_empty()
             && let Err(error) = thread::Builder::new().name("restored".to_string()).spawn(move || tell_restored(&restored_server, &restored_client, &restored_closing))
         {
             panic!("can't start a thread: {}", error);
         }
-        if let Err(error) = thread::Builder::new().name("orphans".to_string()).spawn(move || sweep(&server, &client, &shared)) {
+        if let Err(error) = thread::Builder::new().name("orphans".to_string()).spawn(move || sweep(&server, &client)) {
             panic!("can't start a thread: {}", error);
         }
         if let Err(error) = thread::Builder::new().name("spaces".to_string()).spawn(move || carry(&courier_server, &courier_client)) {
             panic!("can't start a thread: {}", error);
         }
-        if let Err(error) = thread::Builder::new().name("warnings".to_string()).spawn(move || warn(&also_server, &also_client, &also_closing)) {
+        if let Err(error) = thread::Builder::new().name("warnings".to_string()).spawn(move || warn(&also_server, &also_client, &for_warnings)) {
             panic!("can't start a thread: {}", error);
         }
-        Sweeper(closing, stopped)
+        Sweeper { closing, server: stopped, bells }
     }
 
     /// It asks for nothing more, but for what it is waiting for.
     fn stop(&self) {
-        *self.0.is_closing.lock().unwrap() = true;
-        self.1.courier.stop();
-        self.1.pulls.stop();
-        self.0.changed.notify_all();
+        *self.closing.is_closing.lock().unwrap() = true;
+        self.server.courier.stop();
+        self.server.pulls.stop();
+        self.server.refusals.bell.end();
+        for bell in &self.bells {
+            bell.end();
+        }
+        self.closing.changed.notify_all();
     }
 }
 
@@ -1216,47 +1235,49 @@ fn tell_restored(server: &Server, client: &Client, closing: &Closing) {
     restored::tell(server, &ask, &|ticket: Ticket| server.wait_for_disk(ticket), &pause);
 }
 
-fn go_round(server: &Server, client: &Client, closing: &Closing) {
+fn go_round(server: &Server, client: &Client, bell: &Bell) {
     let ask = |question: Question| {
         let (request, limits) = request_of(&question);
         read_answer(server, client.send_and_wait(request, limits))
     };
     let sync = |ticket: Ticket| server.wait_for_disk(ticket);
     rounds::note_name(server);
-    let mut looked: Option<Instant> = None;
-    let mut is_closing = closing.is_closing.lock().unwrap();
-    while !*is_closing {
-        drop(is_closing);
-        if looked.is_none_or(|looked: Instant| looked.elapsed() >= Duration::from_millis(rounds::LOOK)) {
-            rounds::finish(server, clock::now_ms(), looked.is_none(), &ask, &sync);
+    // Whether somebody's DID may be about to change, and when that was last looked at.
+    let (mut is_any, mut looked): (bool, Option<Instant>) = (true, None);
+    let between = Duration::from_millis(rounds::LOOK);
+    loop {
+        if is_any && looked.is_none_or(|looked: Instant| looked.elapsed() >= between) {
+            is_any = rounds::finish(server, clock::now_ms(), looked.is_none(), &ask, &sync);
             looked = Some(Instant::now());
         }
-        // The operator may stop a round that waits.
-        let pause = match rounds::step(server, clock::now_ms(), &ask, &sync) {
-            rounds::Next::Now => 0,
-            rounds::Next::In(pause) => pause.min(rounds::SOON),
-            rounds::Next::Never => rounds::SOON,
+        // What the operator asks for is a row, and rings. So a round that waits can be stopped.
+        let mut pause = match rounds::step(server, clock::now_ms(), &ask, &sync) {
+            rounds::Next::Now => Duration::ZERO,
+            rounds::Next::In(pause) => Duration::from_millis(pause.min(clock::MINUTE)),
+            rounds::Next::Never => LONGEST_SLEEP,
         };
-        is_closing = closing.is_closing.lock().unwrap();
-        if !*is_closing && pause > 0 {
-            is_closing = closing.changed.wait_timeout(is_closing, Duration::from_millis(pause)).unwrap().0;
+        if is_any && let Some(looked) = looked {
+            pause = pause.min(between.saturating_sub(looked.elapsed()));
+        }
+        match bell.wait(pause) {
+            Heard::Ring => is_any = true,
+            Heard::Nothing => {}
+            Heard::End => return,
         }
     }
 }
 
-fn warn(server: &Server, client: &Client, closing: &Closing) {
+fn warn(server: &Server, client: &Client, bell: &Bell) {
     let ask = |question: Question| {
         let (request, limits) = request_of(&question);
         read_answer(server, client.send_and_wait(request, limits))
     };
-    let mut is_closing = closing.is_closing.lock().unwrap();
-    while !*is_closing {
-        drop(is_closing);
-        again::sweep(server, clock::now_ms());
-        warnings::sweep(server, clock::now_ms(), &ask);
-        is_closing = closing.is_closing.lock().unwrap();
-        if !*is_closing {
-            is_closing = closing.changed.wait_timeout(is_closing, Duration::from_millis(warnings::PAUSE)).unwrap().0;
+    loop {
+        let has_news = again::sweep(server, clock::now_ms());
+        let has_warnings = warnings::sweep(server, clock::now_ms(), &ask);
+        let pause = if has_news || has_warnings { Duration::from_millis(warnings::PAUSE) } else { LONGEST_SLEEP };
+        if bell.wait(pause) == Heard::End {
+            return;
         }
     }
 }
@@ -1363,7 +1384,7 @@ fn fly(server: &Arc<Server>, client: &Client, back: &Arc<Mutex<Vec<Back>>>, job:
     }
 }
 
-fn sweep(server: &Server, client: &Client, closing: &Closing) {
+fn sweep(server: &Server, client: &Client) {
     let ask = |question: Question| {
         let (request, limits) = request_of(&question);
         read_answer(server, client.send_and_wait(request, limits))
@@ -1379,16 +1400,16 @@ fn sweep(server: &Server, client: &Client, closing: &Closing) {
         orphans::sweep(server, clock::now_ms(), is_first, &ask, &sync);
         is_first = false;
         let until = Instant::now() + Duration::from_millis(orphans::PAUSE);
-        let mut is_closing = closing.is_closing.lock().unwrap();
         loop {
-            if *is_closing {
-                return;
-            }
-            let now = Instant::now();
-            if now >= until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
             }
-            is_closing = closing.changed.wait_timeout(is_closing, (until - now).min(LOOK)).unwrap().0;
+            // Refusals wait for the next line, if there are any. Those that come while this sleeps ring.
+            let pause = server.refusals.rest().map_or(left, |rest: Duration| rest.min(left));
+            if server.refusals.bell.wait(pause) == Heard::End {
+                return;
+            }
             server.refusals.log(false);
             let by = clock::moved_ms() - moved;
             if by.unsigned_abs() >= NOTED {

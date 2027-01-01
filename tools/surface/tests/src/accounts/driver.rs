@@ -580,6 +580,28 @@ fn refusals_make_no_more_than_a_line_a_minute() {
     assert_eq!(line(500, true), None);
 }
 
+/// Whoever logs what has to wait sleeps until there is something, and then until it may be logged.
+#[test]
+fn refusals_that_wait_ring_once() {
+    let refusals = Refusals::new();
+    let rings = || refusals.bell.wait(Duration::ZERO) == server::Heard::Ring;
+    assert!(!rings() && refusals.rest().is_none());
+    // That one is logged at once.
+    refusals.add(Why::Store);
+    assert!(!rings() && refusals.rest().is_none());
+    refusals.add(Why::Store);
+    assert!(rings());
+    let rest = refusals.rest().unwrap();
+    assert!(rest > Duration::from_secs(50) && rest <= Duration::from_secs(60), "{rest:?}");
+    refusals.add(Why::Disk);
+    refusals.name_account("did:web:a");
+    assert!(!rings());
+    assert!(refusals.line(Instant::now() + Duration::from_secs(61), false).is_some());
+    assert!(refusals.rest().is_none());
+    refusals.add(Why::Disk);
+    assert!(rings());
+}
+
 #[test]
 fn the_operation_waits_until_its_row_is_on_disk() {
     let site = Site::new(|_| ());

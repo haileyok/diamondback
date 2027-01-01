@@ -236,6 +236,11 @@ impl Store {
         self.shared.wakes.lock().unwrap().push(Arc::from(wake));
     }
 
+    pub fn on_rows(&self, beginnings: &[&[u8]], wake: Box<dyn Fn() + Send + Sync>) {
+        let beginnings = beginnings.iter().map(|beginning| beginning.to_vec()).collect();
+        self.shared.watches.lock().unwrap().push((beginnings, Arc::from(wake)));
+    }
+
     pub fn reserve_account(&self) -> u32 {
         let mut state = self.shared.state.lock().unwrap();
         state.next_account += 1;
@@ -309,6 +314,7 @@ impl Store {
 impl Shared {
     /// `last`: what is found out about the batch only now that nobody else can come before it.
     fn submit<E: From<SubmitError>>(&self, mut batch: Batch, most: usize, last: impl FnOnce(&Contents, &mut Batch) -> Result<(), E>) -> Result<Ticket, E> {
+        let called = self.watching(&batch);
         let mut state = self.state.lock().unwrap();
         if state.is_closed {
             return Err(SubmitError::Closed.into());
@@ -319,7 +325,18 @@ impl Shared {
         if self.dice.conflict() {
             return Err(SubmitError::Conflict.into());
         }
-        Ok(self.apply(&mut state, batch)?)
+        let ticket = self.apply(&mut state, batch)?;
+        drop(state);
+        for wake in called {
+            (*wake)();
+        }
+        Ok(ticket)
+    }
+
+    /// Who waits for a row of the server's own that this batch writes.
+    fn watching(&self, batch: &Batch) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+        let is_called = |beginning: &Vec<u8>| batch.meta.iter().any(|row| row.0 == 0 && row.2.is_some() && row.1.starts_with(beginning));
+        self.watches.lock().unwrap().iter().filter(|(beginnings, _)| beginnings.iter().any(is_called)).map(|(_, wake)| wake.clone()).collect()
     }
 
     fn apply(&self, state: &mut sync::State, batch: Batch) -> Result<Ticket, SubmitError> {

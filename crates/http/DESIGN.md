@@ -50,7 +50,7 @@ With a client of ours (`Stage` in connection.rt):
 | Handling | the handler's answer | **no limit here**: the handler has to have its own | |
 | Handling, with a body that streams in | the client's next bytes, but not while the handler is behind | as Body | it closes, and the handler's body fails |
 | Answering | the client takes the answer | as Body, for what it takes. The time in which the source has nothing doesn't count | the connection closes before the answer is whole. If neither a length nor chunks would show that, as in HTTP/1.0, it closes with a reset, once the client has all that was sent before |
-| WebSocket | whatever the source sends | a ping after 30 s of silence, over after 90 s without a word. 30 s if something waits and the client takes nothing | closes with 1008, or what the source says |
+| WebSocket | whatever the source sends | a ping after 45 s of silence or up to 9 s sooner, so that those of one loop go out together, over after 90 s without a word. 30 s if something waits and the client takes nothing | closes with 1008, or what the source says |
 | Lingering | the client's close, after our last word | 5 s after whatever still comes, and 30 s in all. After `Admit::Refuse` it is 300 s in all and a second for each 16 KiB that the body announced, if that is no more than would have been taken | it closes |
 | Lingering, before a reset | the client's kernel to have what was sent before | 30 s in all, however slowly it takes it. While places are short it has to take 4 KiB a second | the reset |
 

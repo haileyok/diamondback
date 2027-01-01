@@ -36,6 +36,7 @@ pub struct Shared {
     pub state: Mutex<State>,
     pub work: Condvar,
     pub wakes: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    pub watches: Mutex<Vec<(Vec<Vec<u8>>, Arc<dyn Fn() + Send + Sync>)>>,
     pub dice: Arc<Dice>,
     timing: Timing,
 }
@@ -61,6 +62,7 @@ impl Shared {
             }),
             work: Condvar::new(),
             wakes: Mutex::new(Vec::new()),
+            watches: Mutex::new(Vec::new()),
             dice: Arc::new(dice),
             timing,
         }

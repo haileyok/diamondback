@@ -23,7 +23,7 @@ store/log/0000000100000000.log         a segment, named by its first position
 store/log/next                         the next one, already full of zeros
 store/log/spare                        as large as a segment: the room that a start needs on a full disk
 store/log/again                        a file of the log that a start writes, until it is whole
-store/log/mark                         how far the log was surely synced: a lower bound
+store/log/mark                         how far the log was surely synced: a lower bound, and whether it ends there
 store/index/00000001a2b4e000.index     a checkpoint, named by the position from which to replay
 store/accounts/2a/0000002a-00000001a2b4d1c8.base     account 42's base as of that position
 store/accounts/2a/0000002a-00000001a2f00c10.top      its top, which continues that base
@@ -195,12 +195,16 @@ therefore given a *floor*, the largest position up to which the log is known to 
 
 - the first position of any later segment, as a segment is begun only when the one before is finished and synced;
 - the newest checkpoint: the part of it that says where it ends is written only once the log is durable up to there;
-- `log/mark`: at most every 10 seconds, if the log has grown, the housekeeper writes the durable position there and syncs it: 32 bytes with a counter and a checksum, into two
+- `log/mark`: at most every 10 seconds, if the log has grown or come to rest, the housekeeper writes the durable position there and syncs it: 32 bytes with a counter and a checksum, into two
   slots by turns, 4,096 bytes apart. The higher counter counts. As each write is synced before the next, never more than one slot is in danger, and one can always be read.
   (A write after each group, unsynced, was the first plan. A power cut could have torn both slots, and it would have told nothing more.) A mark can be too low, but never too high.
 
-A clean stop writes into the mark that it was one, and syncs it. **Every start takes that back before it writes anything else**, into one slot, then into the other, each synced, whatever they
-said before. "Whatever", because a start that was killed between the write and the sync leaves a cache that says "not clean", and a disk that says "clean".
+**The mark also says whether the log is at rest:** all of it is synced, no group waits and nobody is writing one. A clean stop writes that, and so does the housekeeper once nobody has written anything since he last looked. Whatever ends the process then, be it a kill or a power cut,
+the next start is as quick as after a clean stop ("Opening after a crash").
+
+**Whoever writes to the log first takes that back** (`MarkFile::soil`): into one slot, then into the other, each synced, whatever they said before. "Whatever", because a process that was killed between the write and the sync leaves a cache that says "not clean", and a disk that says
+"clean". The sync thread does it when it has the pen and before it writes its group, and a start before it writes the newest file again. So the first write after a rest costs two syncs more, at most once in 10 seconds, and a start that writes nothing leaves the mark as it is. The housekeeper takes
+the mark's lock before he looks whether the pen is there, and the sync thread has the pen before it takes that lock. So no mark can say "at rest" while a group is being written.
 
 **The segments have to fit together** (`recover_all`). For each one but the last, the groups must end *exactly* where the next one begins. Ending before it is
 the floor's case. Ending behind it means damage too, or two logs that got mixed up.
@@ -377,11 +381,12 @@ impl<D: Disk> View<D> {
 | `OpenFiles::list`, a `Kept`'s | open files | reads of a view, the housekeeper |
 | `Shared::loading` | the accounts for which a repository comes as a whole, and how often the housekeeper has named files of theirs since | `load`, `submit` of such a one, the housekeeper |
 | `Shared::waiting`, `wakes`, `calls` | who waits for what; whom to wake; whether the housekeeper has something to do | whoever waits, the sync thread |
-| `Shared::mark` | `log/mark` | the housekeeper, `close` |
+| `Shared::watches` | who waits for which of the server's own rows | `submit` of a batch that has such a row, before it takes any other |
+| `Shared::mark` | `log/mark` | the housekeeper, `close`, and the sync thread before each group |
 
-**The order is `state`, `feed`, and then one of the others**, and while one of those is held nothing else is taken. No lock is held during a read, a write or a sync, but for the mark's, which only the housekeeper
-and `close` take. A group becomes durable first, then the sync thread takes `state` for a moment: `submit` holds that from giving a batch its place until the index and the feed have it, so after that every event of the group is there.
-**No callback runs under a lock** (`when_durable`, `on_events`, `Options::report`), so they may call the store.
+**The order is `state`, `feed`, and then one of the others**, and while one of those is held nothing else is taken. No lock is held during a read, a write or a sync, but for the mark's. Under that one `Log::queue` is
+taken for a moment, to see whether the log is at rest, and the sync thread holds nothing else when it waits for it. A group becomes durable first, then the sync thread takes `state` for a moment: `submit` holds that from giving a batch its place until the index and the feed have it, so after that every event of the group is there.
+**No callback runs under a lock** (`when_durable`, `on_events`, `on_rows`, `Options::report`), so they may call the store.
 
 ### `engine`, for the housekeeper and for `load`
 
@@ -390,7 +395,8 @@ impl<D: Disk> Shared<D> {
     pub(crate) fn wants_next(&self) -> bool;                              // log/next was taken, or there is none yet
     pub(crate) fn give_next(&self, file: D::File, length: u64);           // log/next, full of zeros and synced
     pub(crate) fn refuse_next(&self);                                     // the disk doesn't take one: from here on it's `Full` and not `NotYet`, until give_next
-    pub(crate) fn sync_mark(&self) -> io::Result<()>;                     // if it has changed
+    pub(crate) fn sync_mark(&self) -> io::Result<()>;                     // if it has changed. It says that the log is at rest, if it is
+    pub(crate) fn is_at_rest(&self) -> bool;                              // the log is, and the mark says so: whoever writes next calls the housekeeper
     pub(crate) fn roll(&self) -> Result<(), SubmitError>;                 // an empty batch that begins a new segment, if the newest one has a group
     pub(crate) fn segments(&self) -> Vec<(u64, u64)>;                     // first position, and when it was begun (ms), oldest first
     pub(crate) fn drop_segment(&self, before: u64) -> Option<String>;     // forgets the oldest one if nobody needs it, and gives its name, to be removed. before: where the older checkpoint begins
@@ -404,6 +410,7 @@ impl<D: Disk> Shared<D> {
     pub(crate) fn figures(&self) -> Figures;                              // the durable end, the end of what was applied, the tail's size
     pub(crate) fn needs(&self) -> Vec<Need>;                              // each account with a tail or something to forget: the oldest position that it needs, its size, forget
     pub(crate) fn retired(&self) -> Vec<String>;                          // files that no durable batch names and no view holds any more: remove them
+    pub(crate) fn has_retired(&self) -> bool;                             // whether there are some that a view still holds
     pub(crate) fn named_at_start(&self) -> Vec<(u32, u64, u64)>;          // what the replayed log named, for the sweep
     pub(crate) fn room_for(&self, account: u32) -> Maker<D::File>;        // makes a file without a name, for what a large file's writer puts aside
     // For load.rt: a view at a position that nobody else has, and how often the housekeeper has named files of the account; the batch that names a load's files. Refused::Changed: see "A repository that comes as a whole"
@@ -449,6 +456,8 @@ The store does this, and a model of it has to do the same (`tools/rig/store` doe
 15. `load`: `Conflict` if there is no such account, or another repository is on its way for it. `NotYet` also in the first moment after a start, until the housekeeper has removed what a crash left. The calls come in one order: `block` for the commit and then each node in
     preorder, `begin_kind` before the first `row` of that kind, `record` and `again` in the order of the keys, `end_base` until it says true, `begin_rows`, `rows` until it says true, `submit`. Any other order is an `InvalidInput`. That a block has the digest that its CID says, that
     the nodes are the tree of these records, and that a record comes only once by `record`, is for the caller to see to, as with a batch.
+16. `on_rows` adds one more to be called, after each batch that gives a value to a row of owner 0 whose key begins with one of `beginnings`. On the thread that submits it, with no lock held, once whoever looks finds the row. That row needn't be durable. Once for a batch, however many such rows it has,
+    and never for one that only deletes them or that is refused.
 
 ## The index in memory
 
@@ -696,6 +705,9 @@ stand for 100,000. (Nice 19 on a busy machine, so the housekeeper waited for a C
 What comes beyond that goes into the tail, up to twice its limit, and then `submit` says `Full`. Nothing is lost, and the tail shrinks again as soon as less comes. With the usual limit, 550,000 creates beyond the pace fit in before the first `Full`. A server
 with 100,000 accounts has about one create a second, so this is a matter of attacks, and of many imports at once that each fit into a batch. If it's ever too little: the work splits by account, so a second thread would do, or a higher limit.
 
+**With nothing to do it sleeps.** It looks every 10 seconds (`Options::mark_ms`) at what is due, and once the mark says that the log is at rest, only every 10 minutes (`QUIET`), unless a checkpoint is being written, a file waits to be removed or something has failed. The first write
+after that calls it. What gets old meanwhile, such as events and deleted records, goes up to 10 minutes later.
+
 ### Which clock
 
 The owner's clock (`Options::clock`) may be wrong and be set back or forwards at any time. It's for the times that are written and that a later start reads: when a segment was begun, an event happened, a checkpoint was written, a record was removed.
@@ -803,8 +815,8 @@ So it adds at most a quarter to the log's bytes.
 | the tail at 1.6 times its limit (424 MB): 2 million records that are only in the log, a commit for each 200 | 1.3 to 3.1 s | 0.9 s | 456 MB |
 
 The number of records in the accounts' files doesn't matter, since a start opens none of them. It reads the newest checkpoint and replays at most 128 MB of log or 4 times the
-checkpoint's size, and writes the last segment again (64 MB) if the store wasn't closed. It reads each segment as a whole, first page and all. That is just what Rattle's heap gives back to the system when it's freed, and a
-smaller buffer it would keep for as long as the server runs. While a start lasts, it needs those 64 MB. The second row is about as bad as it gets: some days' writes in an hour.
+checkpoint's size, and writes the last segment again (64 MB) if the log wasn't at rest. For each segment it asks for room for all of it, first page and all, and reads only as far as its groups go. That much is just what Rattle's heap gives back to the system when it's freed, and a
+smaller buffer it would keep for as long as the server runs. Only what is written to takes memory, so a start needs as much as the largest segment has groups, 64 MB at the most. The second row is about as bad as it gets: some days' writes in an hour.
 
 By calculation, for more accounts than were measured:
 
@@ -1028,18 +1040,21 @@ batch that was called durable is there after the next start, and a subscriber ha
 
 **Opening after a crash.** What the page cache shows may never have reached the disk: after a failed sync the pages count as clean, and after a killed
 process they may be unwritten. So a group could be read, given to a consumer, and vanish in a power cut. `posix_fadvise(DONTNEED)` is only advice,
-so nothing rests on it. Unless the mark says that the store was stopped cleanly at exactly the position where the log ends, `open` does this with the last segment:
+so nothing rests on it. Unless the mark says that the log was at rest at exactly the position where it ends, `open` does this with the last segment:
 
 0. Before anything else: sync the store's folders **and every folder that these are in, up to the root**, as a process that was killed may have left names that the disk doesn't have. If the store's own name isn't
    there after a crash, everything is gone that was called durable. Some folders above can't be synced, as one that we may not read. If the next name is in it already, that has to do, and nobody makes one in it: that is tried before.
-   Remove `next` and leftovers, which take room.
 1. Read it and run `recover`.
-2. Write its header and whole groups to `log/spare`, zeros behind them up to the end, and `fsync`. If there is none, to a new file.
+2. Take back what the mark may say. Write the file's header and whole groups to `log/spare`, zeros behind them up to the end, and `fsync`. If there is none, remove `next` and leftovers, which take room, and write to a new file.
 3. Rename that over the old name, and `fsync` the directory. Only then go on.
 
 Each page of that file is written, so a sync that succeeds means what it says, whatever the cache knew before. The torn group is gone with the old
 file. A crash in between leaves the old file or the new one, with the same groups. It costs up to 64 MB written, so an estimated 0.1 s here and a second on a
 spinning disk. The segments before it were synced when the next one began.
+
+**If the log was at rest, a start writes nothing, and reads only what there is.** Nothing was written behind the place that the mark names, so the groups end there, and of the newest file a start reads as much as that and one page more. This page has to be zero: a group that follows would begin just there, and then
+somebody has put an older mark beside a newer log, or the other way round. So the whole file is read, and it goes on as after a kill. `next` and leftovers stay for the housekeeper, who replaces them while the server already answers. Of a file that was finished a start reads only the groups too, as the next
+one's name says where they end.
 
 **A start needs no room on the disk.** `log/spare` is as large as a segment and full of zeros that were synced, so writing into it takes nothing. The rename frees the
 old file, and that is the room for another spare one. The housekeeper makes the spare file before it makes `next`, so a store never goes on to its next segment without

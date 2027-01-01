@@ -1508,20 +1508,45 @@ fn marks(disk: &Sim) -> Vec<(u64, Mark)> {
     found
 }
 
+/// If the newest mark of this disk says that the log is at rest, nothing may stand at or behind what it calls the end: the proof counts on one torn group and zeros there. Gives whether it says so.
+fn is_surely_at_rest(image: &Sim, case: &str) -> bool {
+    let Some((_, newest)) = marks(image).first().copied() else { return false };
+    if !newest.is_clean {
+        return false;
+    }
+    let at = newest.synced.position();
+    for name in image.files().into_keys().filter(|path| path.ends_with(".log")) {
+        let first = names::parse_segment(name.strip_prefix("log/").unwrap()).expect("a name of a segment");
+        let bytes = image.bytes(&name);
+        let from = HEADER + at.saturating_sub(first) as usize;
+        let is_empty = first >= at || bytes.get(from..).is_none_or(|rest| rest.iter().all(|byte| *byte == 0));
+        assert!(is_empty, "{case}: a clean mark at {at}, and {name} says more\n{}", image.trace());
+    }
+    true
+}
+
 /// `log/mark` itself: what it says has to be true, and the two places are never in one page. A keyed sum makes a wrong answer out of an old group
 /// improbable, so only a test that reads the file sees whether the clean mark was cleared.
 #[test]
 fn the_mark_tells_the_truth() {
-    let (mut clean, mut images) = (0, 0);
+    let (mut clean, mut images, mut resting, mut moments) = (0, 0, 0, 0);
     for (house, seed) in lives(4_100_000, 10) {
+        let case = format!("{house:?}, STORE_SEED={seed}");
         let mut run = Run::base(house, seed);
         run.open();
         run.settle(run.durable());
         for _ in 0..4 {
             for _ in 0..20 + run.random.below(80) {
                 run.step();
+                // The housekeeper says so too, once nobody writes any more. Whenever a crash comes, it is true.
+                if run.random.one_in(4) {
+                    let copy = run.sim.snapshot();
+                    let image = if run.random.one_in(3) { copy.kill() } else { copy.crash(run.random.next()) };
+                    moments += 1;
+                    resting += is_surely_at_rest(&image, &case) as usize;
+                }
             }
-            // Both places are in use, and each start writes them in turn.
+            // Both places are in use, and each start that finds the log as a crash left it writes them in turn.
             let both = marks(&run.sim);
             let what = |mark: &Mark| (mark.counter, mark.synced.position(), mark.is_clean);
             let is_apart = both.len() == 2 && both[0].0 != both[1].0 && both[0].1.counter == both[1].1.counter + 1;
@@ -1536,9 +1561,15 @@ fn the_mark_tells_the_truth() {
             run.must(if is_clean { Ok(()) } else { Err(format!("{:?} after a clean stop at {end}", what(&newest))) }, "the mark");
             run.go_on(disk, batches);
 
-            // From the first group of a new process on, no crash may leave a mark that says it was clean.
-            run.submit();
-            while run.engine().sync() {}
+            // From the first group of a new process on, no crash may leave a mark that says it was clean. A batch that is refused writes none.
+            let before = run.engine().figures().durable;
+            for _ in 0..100 {
+                run.submit();
+                while run.engine().sync() {}
+                if run.engine().figures().durable > before {
+                    break;
+                }
+            }
             // Neither place may still say that the store was stopped cleanly: a torn write could bring an old answer back.
             let stale: Vec<u64> = marks(&run.sim).iter().filter(|it| it.1.is_clean).map(|it| it.0).collect();
             run.must(if stale.is_empty() { Ok(()) } else { Err(format!("{stale:?} still say so")) }, "a clean mark after a group was written");
@@ -1547,20 +1578,10 @@ fn the_mark_tells_the_truth() {
                 let copy = run.sim.snapshot();
                 let image = if run.random.one_in(3) { copy.kill() } else { copy.crash(run.random.next()) };
                 images += 1;
-                let Some((_, newest)) = marks(&image).first().copied() else { continue };
-                if !newest.is_clean {
+                if !is_surely_at_rest(&image, &case) {
                     continue;
                 }
                 clean += 1;
-                // Then nothing may stand at or behind what it calls the end: the proof counts on one torn group and zeros there.
-                let at = newest.synced.position();
-                for name in image.files().into_keys().filter(|path| path.ends_with(".log")) {
-                    let first = names::parse_segment(name.strip_prefix("log/").unwrap()).expect("a name of a segment");
-                    let bytes = image.bytes(&name);
-                    let from = HEADER + at.saturating_sub(first) as usize;
-                    let is_empty = first >= at || bytes.get(from..).is_none_or(|rest| rest.iter().all(|byte| *byte == 0));
-                    assert!(is_empty, "{house:?}, STORE_SEED={seed}: a clean mark at {at}, and {name} says more\n{}", image.trace());
-                }
                 run.seen.clear();
                 (run.coming, run.engine) = (None, None);
                 run.sim = image;
@@ -1572,7 +1593,8 @@ fn the_mark_tells_the_truth() {
         run.check(Depth::All);
         run.close();
     }
-    println!("{images} images after a crash, {clean} of them with a mark that calls itself clean");
+    println!("{images} images after a crash, {clean} of them with a mark that calls itself clean, and {resting} of {moments} at other moments");
+    crate::enough!(resting > 20);
 }
 
 /// A group that was synced is gone: the last page of the log is zeros. What the mark or the newest checkpoint said was durable has to be there

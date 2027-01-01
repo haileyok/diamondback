@@ -123,6 +123,7 @@ func main() {
 		}
 	}()
 	s := proxy.Server(p)
+	s.Handler = proxy.Resting(s.Handler)
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
